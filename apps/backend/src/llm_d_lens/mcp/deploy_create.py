@@ -18,6 +18,7 @@ from .deployment_refs import resolve
 from .errors import ToolError
 from .evaluation_design import canonical
 from .guide_fields import LONE_DEPLOYMENT, GuidePlanFields, normalize_fields
+from .lens_api import LensApiError
 from .planning import plan_configuration, slug
 
 CREATED_VIA = "lens-mcp"
@@ -65,11 +66,63 @@ class Prepared:
     source: dict[str, Any] | None = None
     applied_patches: list[dict[str, Any]] = field(default_factory=list)
     digest: str = ""
+    placement: dict[str, Any] | None = None
+
+    @property
+    def fits_now(self) -> bool | None:
+        if isinstance(self.placement, dict) and isinstance(self.placement.get("fits"), bool):
+            if not self.placement["fits"]:
+                return False
+            if self.gpus is not None and self.free_gpus is not None:
+                return self.gpus <= self.free_gpus
+            return True
+        if self.gpus is None or self.free_gpus is None:
+            return None
+        return self.gpus <= self.free_gpus
 
     @property
     def needs_review(self) -> bool:
         """Lens deploys a DisaggregatedSet only from a reviewed plan."""
         return requires_prepared_plan([SimpleNamespace(content=self.configuration.get("content") or {})])
+
+
+def _placement_roles(resolved: dict[str, Any]) -> list[dict[str, Any]]:
+    if any(
+        key in resolved
+        for key in ("prefillReplicas", "decodeReplicas", "prefillTensorParallelSize", "decodeTensorParallelSize")
+    ):
+        roles: list[dict[str, Any]] = []
+        p_replicas = int(resolved.get("prefillReplicas") or 0)
+        p_tp = int(resolved.get("prefillTensorParallelSize") or 1)
+        if p_replicas > 0 and p_tp > 0:
+            roles.append({"name": "prefill", "replicas": p_replicas, "tensorParallelSize": p_tp})
+        d_replicas = int(resolved.get("decodeReplicas") or 0)
+        d_tp = int(resolved.get("decodeTensorParallelSize") or 1)
+        if d_replicas > 0 and d_tp > 0:
+            roles.append({"name": "decode", "replicas": d_replicas, "tensorParallelSize": d_tp})
+        return roles
+    replicas = int(resolved.get("replicas") or 1)
+    tp = int(resolved.get("tensorParallelSize") or 1)
+    if replicas > 0 and tp > 0:
+        return [{"name": "decode", "replicas": replicas, "tensorParallelSize": tp}]
+    return []
+
+
+async def _probe_node_placement(ctx: ToolContext, cluster_id: str, resolved: dict[str, Any]) -> dict[str, Any] | None:
+    """Advisory node-level placement check (PCIe roots / per-node capacity); returns None if unsupported."""
+    roles = _placement_roles(resolved)
+    if not roles:
+        return None
+    try:
+        outcome = await ctx.api.request(
+            "POST",
+            f"/cluster/clusters/{cluster_id}/placement/probe",
+            body={"roles": roles, "roleNodesDisjoint": False, "excludeNodes": []},
+            timeout=30,
+        )
+    except LensApiError:
+        return None
+    return outcome if isinstance(outcome, dict) and isinstance(outcome.get("fits"), bool) else None
 
 
 def _executable(configuration: dict[str, Any], source: dict[str, Any] | None, chosen: str) -> str:
@@ -123,6 +176,21 @@ async def _from_configuration(
     warnings = [{"code": "guide_warning", "message": text} for text in planned.warnings]
     if free is not None and planned.gpus > free:
         warnings.append({"code": "insufficient_capacity", "message": "The plan exceeds currently free accelerators."})
+    placement = await _probe_node_placement(ctx, cluster_id, resolved)
+    if placement is not None and not placement["fits"]:
+        reasons = "; ".join(str(reason) for reason in (placement.get("reasons") or [])[:5])
+        warnings.append(
+            {
+                "code": "placement_does_not_fit",
+                "message": (
+                    "Node-level placement check reports this topology does not fit right now"
+                    f"{f': {reasons}' if reasons else '.'} "
+                    f"Inspect per-node PCIe/NIC layout with cluster_get(cluster_id='{cluster_id}', "
+                    "include=['nodes', 'topology']) and adjust replicas/tensorParallelSize or supply customPatches "
+                    "to match the cluster topology."
+                ),
+            }
+        )
     return Prepared(
         cluster_id,
         session["sessionId"],
@@ -135,6 +203,7 @@ async def _from_configuration(
         planned.source,
         planned.applied_patches,
         _digest(cluster_id, resolved, _executable(planned.configuration, planned.source, chosen)),
+        placement,
     )
 
 

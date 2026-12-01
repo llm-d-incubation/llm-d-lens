@@ -154,6 +154,46 @@ async def test_plan_reports_missing_capacity_as_warning(api, ctx):
 
 
 @pytest.mark.asyncio
+async def test_plan_uses_placement_probe_for_node_level_fit_and_topology_guidance(api, ctx):
+    plan_routes(api)
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["role decode needs 2 whole PCIe roots on one node; max free on any node is 1"],
+            "freeRoots": {"n1": 1, "n2": 1},
+            "unusableNodes": [],
+        },
+    )
+    payload, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}},
+    )
+    assert not is_error, payload
+    assert payload["resources"]["gpus_total"] == 4 and payload["resources"]["accelerators_free"] == 26
+    assert payload["resources"]["fits_now"] is False
+    assert payload["resources"]["placement"]["fits"] is False
+    assert payload["resources"]["placement"]["free_roots"] == {"n1": 1, "n2": 1}
+    warning = next(w for w in payload["validation"]["warnings"] if w["code"] == "placement_does_not_fit")
+    assert "include=['nodes', 'topology']" in warning["message"]
+    assert "customPatches" in warning["message"]
+    assert "2 whole PCIe roots" in warning["message"]
+
+
+@pytest.mark.asyncio
+async def test_plan_unknown_constraints_guides_user_to_inspect_topology(api, ctx):
+    pd_routes(api)
+    payload, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error, payload
+    assert "include=['nodes', 'topology']" in payload["next"]
+    assert "placement_probe" in payload["next"]
+    assert "customPatches" in payload["next"]
+
+
+@pytest.mark.asyncio
 async def test_plan_rejects_unsupported_accelerator_as_invalid_status(api, ctx):
     plan_routes(api)
     payload, is_error = await call_tool(

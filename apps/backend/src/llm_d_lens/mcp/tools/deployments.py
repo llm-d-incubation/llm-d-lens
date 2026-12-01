@@ -85,6 +85,18 @@ class DeploymentIdArgs(BaseModel):
 
 def _describe(prepared: Prepared) -> dict[str, Any]:
     status = "valid_with_warnings" if prepared.warnings else "valid"
+    resources: dict[str, Any] = {
+        "gpus_total": prepared.gpus,
+        "accelerators_free": prepared.free_gpus,
+        "fits_now": prepared.fits_now,
+    }
+    if isinstance(prepared.placement, dict):
+        resources["placement"] = {
+            "fits": prepared.placement["fits"],
+            "assignment": prepared.placement.get("assignment") or {},
+            "reasons": prepared.placement.get("reasons") or [],
+            "free_roots": prepared.placement.get("freeRoots") or {},
+        }
     return {
         "status": status,
         "digest": prepared.digest,
@@ -92,13 +104,7 @@ def _describe(prepared: Prepared) -> dict[str, Any]:
         "resolved_configuration": prepared.resolved,
         "source": prepared.source,
         "applied_custom_patches": prepared.applied_patches,
-        "resources": {
-            "gpus_total": prepared.gpus,
-            "accelerators_free": prepared.free_gpus,
-            "fits_now": None
-            if prepared.gpus is None or prepared.free_gpus is None
-            else prepared.gpus <= prepared.free_gpus,
-        },
+        "resources": resources,
         "validation": {"errors": [], "warnings": prepared.warnings},
         "not_checked": NOT_CHECKED,
     }
@@ -160,10 +166,21 @@ async def plan_deployment(ctx: ToolContext, args: PlanDeploymentArgs) -> dict[st
         if review["preflight"]["status"] == "fail":
             result["status"] = "invalid"
             result["validation"]["errors"] = review["preflight"]["errors"]
-            next_step = "Preflight failed on the cluster as it is now; fix that and call deployment_plan again."
-        else:
             next_step = (
-                f"{DEPLOYMENT_REVIEW} Then call deployment_create(plan_id='{review['plan_id']}', "
+                "Preflight failed on the cluster as it is now; inspect per-node layout with "
+                f"cluster_get(cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or "
+                "placement_probe, adjust replicas/tensorParallelSize or customPatches, and call deployment_plan again."
+            )
+        else:
+            topology_note = (
+                f" Because preflight reported unmodeled constraints, inspect cluster_get("
+                f"cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or placement_probe if needed "
+                "and adjust replicas/tensorParallelSize or customPatches to match the node topology."
+                if review["preflight"]["unknown_constraints"]
+                else ""
+            )
+            next_step = (
+                f"{DEPLOYMENT_REVIEW}{topology_note} Then call deployment_create(plan_id='{review['plan_id']}', "
                 f"plan_digest='{review['plan_digest']}') to deploy '{prepared.name}' without repeating configuration."
             )
     return {**result, "next": location_caveat(next_step, [prepared.resolved])}
