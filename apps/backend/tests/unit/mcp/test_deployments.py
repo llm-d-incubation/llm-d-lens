@@ -408,6 +408,62 @@ async def test_a_plan_id_is_refused_for_a_single_server_deployment(api, ctx):
     assert api.called("POST", "/deployments/runs") == []
 
 
+@pytest.mark.asyncio
+async def test_create_from_reviewed_plan_id_without_repeating_configuration_returns_namespace(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/deployments/plans/plan-1",
+        {
+            "id": "plan-1",
+            "digest": "sha256:abc",
+            "clusterId": "c1",
+            "status": "prepared",
+            "cases": [{"namespace": "llmd-pd-demo", "deploymentName": "pd-demo"}],
+            "preflight": {"status": "pass", "errors": [], "warnings": [], "unmodeled": []},
+        },
+    )
+    api.on("POST", "/deployments/runs", {"id": "run-pd", "status": "queued", "cases": []})
+
+    created, is_error = await call_tool(
+        ctx,
+        "deployment_create",
+        {"plan_id": "plan-1", "plan_digest": "sha256:abc", "acknowledge_unknown": True},
+    )
+    assert not is_error, created
+    assert created["deployment_id"] == "run-pd"
+    assert created["name"] == "pd-demo"
+    assert created["namespace"] == "llmd-pd-demo"
+    assert api.called("POST", "/guide-planning/plan") == []
+    assert api.called("POST", "/configurations/render") == []
+    (body,) = api.called("POST", "/deployments/runs")
+    assert body["configurations"] == []
+    assert body["prepared_plan_id"] == "plan-1"
+    assert body["expected_plan_digest"] == "sha256:abc"
+    assert body["acknowledge_unknown"] is True
+
+    missing_digest, is_error = await call_tool(ctx, "deployment_create", {"plan_id": "plan-1"})
+    assert is_error and missing_digest["error"]["field"] == "plan_digest"
+
+
+@pytest.mark.asyncio
+async def test_create_returns_namespace_when_run_response_includes_it(api, ctx):
+    plan_routes(api)
+    api.on(
+        "POST",
+        "/deployments/runs",
+        {
+            "id": "run-ns",
+            "status": "queued",
+            "provenance": {"target_namespace": "llmd-demo-ns"},
+            "cases": [],
+        },
+    )
+    created, is_error = await call_tool(ctx, "deployment_create", ARGS)
+    assert not is_error, created
+    assert created["namespace"] == "llmd-demo-ns"
+
+
 # create --------------------------------------------------------------------------------------------------------
 
 

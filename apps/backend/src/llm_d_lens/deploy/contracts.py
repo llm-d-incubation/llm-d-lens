@@ -158,7 +158,7 @@ class RuntimeBinding(BaseModel):
 
 
 class DeploymentRunCreateRequest(BaseModel):
-    configurations: list[DeployableConfiguration] = Field(min_length=1)
+    configurations: list[DeployableConfiguration] = Field(default_factory=list)
     failure_policy: str = Field(default="continue", pattern="^(stop|continue)$")
     provenance: dict[str, Any] = Field(default_factory=dict)
     runtime_binding: RuntimeBinding | None = None
@@ -167,6 +167,12 @@ class DeploymentRunCreateRequest(BaseModel):
     acknowledge_unknown: bool = Field(
         default=False, description="Explicitly acknowledge listed unmodeled scheduling risks."
     )
+
+    @model_validator(mode="after")
+    def _require_configurations_or_prepared_plan(self) -> DeploymentRunCreateRequest:
+        if not self.configurations and not self.prepared_plan_id:
+            raise ValueError("configurations must contain at least one item unless prepared_plan_id is provided")
+        return self
 
 
 class DeploymentPreparedPlan(BaseModel):

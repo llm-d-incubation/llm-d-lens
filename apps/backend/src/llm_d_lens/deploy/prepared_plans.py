@@ -417,12 +417,22 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
 
 def public_plan(plan: DeploymentPreparedPlan) -> dict:
     cases = []
-    for item in plan.payload["artifacts"]:
+    run_cases = (plan.payload.get("run") or {}).get("cases") or []
+    for index, item in enumerate(plan.payload["artifacts"]):
         bundle = item["artifact"]["deployment_contract"].get("deploymentBundle")
         secret = (item["context"].get("deployment_policy") or {}).get("model_secret") or {"mode": "none"}
+        case_meta = run_cases[index] if index < len(run_cases) else {}
+        case_req = case_meta.get("create_request") or {}
+        deployment_name = (
+            (item["context"].get("provenance") or {}).get("deployment_name")
+            or (item["context"].get("deployment_policy") or {}).get("deployment_name")
+            or (case_req.get("provenance") or {}).get("deployment_name")
+            or ((case_req.get("deployment_policy") or {}).get("value") or {}).get("deployment_name")
+        )
         cases.append(
             {
                 "namespace": item["context"]["namespace"],
+                "deploymentName": deployment_name,
                 "manifest": item["manifest"],
                 "namespaceManifest": item["artifact"]["deployment_contract"].get("preparedNamespace"),
                 "storageResources": item["artifact"]["deployment_contract"].get("preparedStorage", []),
@@ -523,7 +533,9 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
     if plan is None or plan.owner_user_id != owner_user_id:
         raise ValueError("Prepared plan is not available to this owner")
     session = require_active_session(request.provenance.get("cluster_session_id"))
-    if plan.cluster_id != session.server_id or request_identity(request) != plan.payload["requestIdentity"]:
+    if plan.cluster_id != session.server_id or (
+        request.configurations and request_identity(request) != plan.payload["requestIdentity"]
+    ):
         raise ValueError("Configuration, runtime binding or cluster changed; prepare a new plan")
     artifacts = plan.payload.get("artifacts") or []
     raw_target_ns = request.provenance.get("target_namespace")

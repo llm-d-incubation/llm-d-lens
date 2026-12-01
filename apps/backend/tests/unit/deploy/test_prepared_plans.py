@@ -513,6 +513,109 @@ def test_restart_request_clears_consumed_binding_without_mutating_history():
 
 
 @pytest.mark.asyncio
+async def test_consume_plan_only_without_configurations_verifies_digest_and_runs_frozen_plan(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from pydantic import ValidationError
+
+    from llm_d_lens.deploy import application, prepared_plans
+    from llm_d_lens.deploy.contracts import (
+        ConfigurationArtifact,
+        DeploymentCase,
+        DeploymentCreateRequest,
+        DeploymentRunCreateRequest,
+    )
+    from llm_d_lens.deploy.providers.guide_adapter import GuideDeploymentArtifact
+    from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum
+
+    with pytest.raises(ValidationError):
+        DeploymentRunCreateRequest(configurations=[])
+
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    configuration = DeployableConfiguration(
+        type="pd",
+        format="manifest",
+        provider_ref="pd-disaggregation",
+        content={},
+        checksum=configuration_checksum({}),
+        provenance={"cluster_ref": {"id": "cluster"}, "deployment_name": "pd-bench"},
+    )
+    prepare_req = DeploymentRunCreateRequest(
+        configurations=[configuration],
+        provenance={"cluster_session_id": "session", "cluster_server_id": "cluster"},
+    )
+    run = DeploymentRun(source_configurations=[configuration])
+    run.cases = [
+        DeploymentCase(
+            run_id=run.id,
+            ordinal=0,
+            source_configuration_ordinal=0,
+            provider_ref=configuration.provider_ref,
+            component="pd",
+            create_request=DeploymentCreateRequest(
+                configuration_artifacts=[
+                    ConfigurationArtifact(
+                        schema_version="v1",
+                        kind="pd",
+                        provider_ref=configuration.provider_ref,
+                        media_type="application/json",
+                        content="{}",
+                        checksum=configuration.checksum,
+                    )
+                ],
+                provenance={**prepare_req.provenance, "deployment_name": "pd-bench"},
+            ),
+        )
+    ]
+    manifest = "apiVersion: v1\nkind: Service\nmetadata:\n  name: reviewed\n"
+    path = tmp_path / "workload.yaml"
+    path.write_text(manifest)
+    artifact = GuideDeploymentArtifact(
+        guide_id="pd-disaggregation",
+        artifact_hash="saved",
+        manifest_ref=str(path),
+        deployment_contract={
+            "deploymentBundle": {
+                "frozen": {"manifest": manifest, "chartChecksum": "sha256:chart"},
+                "helm": {"values": [{"content": "router: {}"}]},
+                "resources": [],
+            }
+        },
+    )
+    worker = SimpleNamespace(
+        prepare_case=AsyncMock(return_value=(artifact, {"namespace": "llmd-pd-bench", "runtime": {}}))
+    )
+    manager = SimpleNamespace(
+        store=SimpleNamespace(get_run=Mock(return_value=run), create_run=Mock(), list_executions=Mock(return_value=[])),
+        _worker=Mock(return_value=worker),
+        worker_for_run=Mock(return_value=worker),
+        _schedule_run=Mock(),
+    )
+    monkeypatch.setattr(
+        prepared_plans, "require_active_session", lambda _: SimpleNamespace(id="renewed", server_id="cluster")
+    )
+    monkeypatch.setattr(application, "cluster_deployment_source", lambda *args: {})
+    monkeypatch.setattr(prepared_plans.DeploymentPlanService, "build_run", lambda *args: run)
+    monkeypatch.setattr(prepared_plans, "preflight", AsyncMock(return_value={"status": "pass"}))
+
+    plan = await prepared_plans.prepare(manager, prepare_req)
+    review = prepared_plans.public_plan(plan)
+    assert review["cases"][0]["namespace"] == "llmd-pd-bench"
+    assert review["cases"][0]["deploymentName"] == "pd-bench"
+
+    plan_only = DeploymentRunCreateRequest(
+        configurations=[],
+        prepared_plan_id=plan.id,
+        expected_plan_digest=plan.digest,
+        provenance={"cluster_session_id": "renewed", "cluster_server_id": "cluster"},
+    )
+    saved = await prepared_plans.consume(manager, plan_only)
+    assert saved.id == run.id
+    manager._schedule_run.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_prepared_plan_preflight_handles_non_admin_403_fallbacks_and_401(monkeypatch):
     import asyncio
     from types import SimpleNamespace

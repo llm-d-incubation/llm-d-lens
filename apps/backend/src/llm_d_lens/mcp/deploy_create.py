@@ -242,3 +242,50 @@ async def launch(
     return await ctx.api.request(
         "POST", "/deployments/runs", body=_run_body(prepared, description, **plan), timeout=120
     )
+
+
+async def launch_plan(
+    ctx: ToolContext,
+    *,
+    cluster_id: str,
+    session_id: str,
+    plan_id: str,
+    plan_digest: str,
+    description: str | None = None,
+    acknowledge_unknown: bool = False,
+) -> dict[str, Any]:
+    """Create a deployment run directly from a reviewed prepared plan without re-submitting configuration."""
+    body = {
+        "configurations": [],
+        "prepared_plan_id": plan_id,
+        "expected_plan_digest": plan_digest,
+        "acknowledge_unknown": acknowledge_unknown,
+        "provenance": {
+            "cluster_session_id": session_id,
+            "cluster_server_id": cluster_id,
+            "created_via": CREATED_VIA,
+            **({"description": description} if description is not None else {}),
+        },
+    }
+    return await ctx.api.request("POST", "/deployments/runs", body=body, timeout=120)
+
+
+def run_namespace(run: dict[str, Any]) -> str | None:
+    """Best-effort target namespace from a freshly created run response, if already bound."""
+    provenance = run.get("provenance") or {}
+    if isinstance(provenance.get("target_namespace"), str) and provenance["target_namespace"].strip():
+        return provenance["target_namespace"].strip()
+    cases = run.get("cases") or []
+    if not cases or not isinstance(cases[0], dict):
+        return None
+    first = cases[0]
+    if isinstance(first.get("namespace"), str) and first["namespace"].strip():
+        return first["namespace"].strip()
+    case_req = first.get("create_request") or {}
+    case_prov = case_req.get("provenance") or {}
+    if isinstance(case_prov.get("target_namespace"), str) and case_prov["target_namespace"].strip():
+        return case_prov["target_namespace"].strip()
+    ns_policy = ((case_req.get("deployment_policy") or {}).get("value") or {}).get("namespace_policy") or {}
+    if isinstance(ns_policy.get("exact"), str) and ns_policy["exact"].strip():
+        return ns_policy["exact"].strip()
+    return None
