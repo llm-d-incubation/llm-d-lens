@@ -111,6 +111,10 @@ def select_manifest_paths(paths: list[str], guide: str, accelerator: str, model_
 
 def merge_patch(target, patch):
     if isinstance(patch, list):
+        if any(isinstance(item, dict) and item.get("$patch") == "replace" for item in patch):
+            return [
+                deepcopy(item) for item in patch if not (isinstance(item, dict) and item.get("$patch") == "replace")
+            ]
         if not isinstance(target, list) or not all(
             isinstance(item, dict) and isinstance(item.get("name"), str) for item in [*target, *patch]
         ):
@@ -118,7 +122,10 @@ def merge_patch(target, patch):
         result = deepcopy(target)
         for item in patch:
             index = next((index for index, value in enumerate(result) if value["name"] == item["name"]), None)
-            if index is None:
+            if item.get("$patch") == "delete":
+                if index is not None:
+                    result.pop(index)
+            elif index is None:
                 result.append(deepcopy(item))
             else:
                 result[index] = merge_patch(result[index], item)
@@ -510,6 +517,40 @@ def plan_documents(
         name = document.get("metadata", {}).get("name", document_index)
         if not requests:
             errors.append(f"ResourceClaimTemplate {name} has no DRA device requests.")
+        # A template may split one role's devices into several aligned groups (for example two
+        # "gpu-N + nic-N" groups that each share a PCIe root). Distribute counts evenly across groups.
+        accelerator_requests = [
+            request
+            for request in requests
+            if request.get("exactly") and resolve_by_device_class(request["exactly"].get("deviceClassName", ""))
+        ]
+        nic_claim_requests = [
+            request
+            for request in requests
+            if profile
+            and request.get("exactly")
+            and request["exactly"].get("deviceClassName", "") == profile.dranet_device_class
+        ]
+        request_share = 0
+        if tp > 0 and len(accelerator_requests) > 1:
+            if int(tp) % len(accelerator_requests):
+                errors.append(
+                    f"Requested TP={int(tp)} cannot be split evenly across the {len(accelerator_requests)} "
+                    f"accelerator requests of ResourceClaimTemplate {name}."
+                )
+            else:
+                request_share = int(tp) // len(accelerator_requests)
+        nic_request_share = None
+        if "rdmaNicCount" in settings and len(nic_claim_requests) > 1:
+            requested_nics = int(settings["rdmaNicCount"])
+            if requested_nics % len(nic_claim_requests):
+                errors.append(
+                    f"Requested rdmaNicCount={requested_nics} cannot be split evenly across the "
+                    f"{len(nic_claim_requests)} NIC requests of ResourceClaimTemplate {name}."
+                )
+            else:
+                nic_request_share = requested_nics // len(nic_claim_requests)
+        template_accelerators = 0
         for request_index, request in enumerate(requests):
             exactly = request.get("exactly")
             if not exactly:
@@ -528,25 +569,27 @@ def plan_documents(
                     )
             if profile and device_class == profile.dranet_device_class:
                 nic_requests += 1
-                if "rdmaNicCount" in settings:
+                if "rdmaNicCount" in settings and (nic_request_share is not None or len(nic_claim_requests) <= 1):
                     replace(
                         exactly,
                         "count",
-                        settings["rdmaNicCount"],
+                        nic_request_share if nic_request_share is not None else settings["rdmaNicCount"],
                         pointer + "/count",
                         "apply requested NIC count independently of GPU topology",
                     )
             if not resolve_by_device_class(device_class):
                 continue
-            if tp > 0:
+            if tp > 0 and (request_share or len(accelerator_requests) <= 1):
                 replace(
                     exactly,
                     "count",
-                    int(tp),
+                    request_share or int(tp),
                     pointer + "/count",
                     "match accelerator claim to requested tensor parallel size",
                 )
-            claims[role] = max(claims.get(role, 0), tp or exactly.get("count", 0))
+            template_accelerators += (
+                exactly.get("count", 0) if len(accelerator_requests) > 1 else (tp or exactly.get("count", 0))
+            )
             if devices:
                 deployment = profile.deployment if profile else None
                 if (
@@ -568,6 +611,8 @@ def plan_documents(
                     pointer + "/selectors",
                     "restrict allocation to configured devices present in the selected cluster",
                 )
+        if template_accelerators:
+            claims[role] = max(claims.get(role, 0), template_accelerators)
 
     for workload in workloads:
         spec = workload["spec"]

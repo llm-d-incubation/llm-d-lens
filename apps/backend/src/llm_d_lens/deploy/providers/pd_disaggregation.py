@@ -38,6 +38,7 @@ from llm_d_lens.deploy.providers.hardware_profile import (
     guide_overlays,
     requires_dra_claim,
     set_accelerator_request,
+    split_dra_request_count,
 )
 from llm_d_lens.deploy.providers.model_cache_environment import model_cache_environment
 from llm_d_lens.deploy.providers.storage_mount import resolve_mount
@@ -209,23 +210,22 @@ class PdDisaggregationAdapter:
         # rewrite the ResourceClaimTemplate count; extended-resource profiles
         # (e.g. NVIDIA nvidia.com/gpu) set the container's resource limits.
         selectors = gpu_device_selectors(accelerator=self._accelerator)
+        device_classes = active_profile(self._accelerator).device_classes
         for claim in (item for item in documents if item.get("kind") == "ResourceClaimTemplate"):
             role = "prefill" if "prefill" in claim["metadata"]["name"] else "decode"
             requests = claim["spec"]["spec"]["devices"]["requests"]
-            gpu_request = next(
-                (
-                    item
-                    for item in requests
-                    if item.get("exactly", {}).get("deviceClassName")
-                    in active_profile(self._accelerator).device_classes
-                ),
-                None,
-            )
-            if gpu_request is None:
+            gpu_requests = [
+                item for item in requests if item.get("exactly", {}).get("deviceClassName") in device_classes
+            ]
+            if not gpu_requests:
                 continue
-            gpu_request["exactly"]["count"] = parameters[role]["tensor_parallel_size"]
-            if selectors:
-                gpu_request["exactly"].setdefault("selectors", []).extend(selectors)
+            per_request = split_dra_request_count(
+                parameters[role]["tensor_parallel_size"], len(gpu_requests), label="tensorParallelSize"
+            )
+            for gpu_request in gpu_requests:
+                gpu_request["exactly"]["count"] = per_request
+                if selectors:
+                    gpu_request["exactly"].setdefault("selectors", []).extend(selectors)
         for workload in workloads:
             role = workload["role"]
             if role not in {"prefill", "decode"}:

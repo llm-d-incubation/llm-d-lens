@@ -1022,3 +1022,115 @@ def test_plan_route_required_mode_allows_unverified_dra_device_classes_with_warn
     assert any("Could not verify DRA device class gpu.intel.com" in w for w in result["validation"]["warnings"])
     assert result["plannedDeployment"]["content"]
     assert result["deploymentBundle"]
+
+
+def test_multi_request_dra_claim_splits_tp_and_rdma_nic_counts_evenly(monkeypatch):
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
+    dranet_class = guide.profile_for_key("xpu").dranet_device_class
+    machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 8, "memoryGiB": 48}}
+    cluster = {
+        "allocatable": {"accelerators": {"gpu.intel.com/i915": 8}},
+        "deviceClasses": ["gpu.intel.com", dranet_class],
+        "deviceClassesVerified": True,
+        "preflightPassed": True,
+    }
+    docs = [
+        disaggregated_set(),
+        _dra_claim_template("prefill-claim", "gpu.intel.com", dranet_class, "gpu.intel.com", dranet_class),
+        _dra_claim_template("decode-claim", "gpu.intel.com", dranet_class),
+    ]
+    planned = guide.plan_documents(
+        deepcopy(docs),
+        "Qwen/Qwen3-0.6B",
+        machine,
+        cluster,
+        {
+            "guide": "pd-disaggregation",
+            "accelerator": "xpu",
+            "prefillReplicas": 1,
+            "decodeReplicas": 1,
+            "prefillTensorParallelSize": 4,
+            "decodeTensorParallelSize": 2,
+            "guideSettings": {"rdmaNicCount": 2},
+        },
+    )
+    assert planned["validation"]["errors"] == []
+    prefill_requests = planned["documents"][1]["spec"]["spec"]["devices"]["requests"]
+    assert [r["exactly"]["count"] for r in prefill_requests] == [2, 1, 2, 1]
+    decode_requests = planned["documents"][2]["spec"]["spec"]["devices"]["requests"]
+    assert [r["exactly"]["count"] for r in decode_requests] == [2, 2]
+
+    indivisible = guide.plan_documents(
+        deepcopy(docs),
+        "Qwen/Qwen3-0.6B",
+        machine,
+        cluster,
+        {
+            "guide": "pd-disaggregation",
+            "accelerator": "xpu",
+            "prefillReplicas": 1,
+            "decodeReplicas": 1,
+            "prefillTensorParallelSize": 3,
+            "decodeTensorParallelSize": 2,
+            "guideSettings": {"rdmaNicCount": 3},
+        },
+    )
+    assert any(
+        "Requested TP=3 cannot be split evenly across the 2 accelerator requests" in err
+        for err in indivisible["validation"]["errors"]
+    )
+    assert any(
+        "Requested rdmaNicCount=3 cannot be split evenly across the 2 NIC requests" in err
+        for err in indivisible["validation"]["errors"]
+    )
+
+
+def test_custom_patch_supports_replace_and_delete_directives_on_named_lists():
+    claim = _dra_claim_template("prefill-claim", "gpu.intel.com", "dra.net")
+    docs = [deepcopy(claim)]
+    errors, warnings = [], []
+    patch_yaml = yaml.safe_dump(
+        {
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "prefill-claim"},
+            "spec": {
+                "spec": {
+                    "devices": {
+                        "requests": [
+                            {"$patch": "replace"},
+                            {"name": "gpu-0", "exactly": {"deviceClassName": "gpu.intel.com", "count": 2}},
+                            {"name": "nic-0", "exactly": {"deviceClassName": "dra.net", "count": 1}},
+                            {"name": "gpu-1", "exactly": {"deviceClassName": "gpu.intel.com", "count": 2}},
+                            {"name": "nic-1", "exactly": {"deviceClassName": "dra.net", "count": 1}},
+                        ]
+                    }
+                }
+            },
+        }
+    )
+    guide.apply_custom_patches(docs, [{"path": "split-claim.yaml", "content": patch_yaml}], errors, warnings)
+    assert errors == []
+    assert [r["name"] for r in docs[0]["spec"]["spec"]["devices"]["requests"]] == ["gpu-0", "nic-0", "gpu-1", "nic-1"]
+
+    delete_yaml = yaml.safe_dump(
+        {
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "prefill-claim"},
+            "spec": {"spec": {"devices": {"requests": [{"name": "nic-1", "$patch": "delete"}]}}},
+        }
+    )
+    guide.apply_custom_patches(docs, [{"path": "drop-nic.yaml", "content": delete_yaml}], errors, warnings)
+    assert errors == []
+    assert [r["name"] for r in docs[0]["spec"]["spec"]["devices"]["requests"]] == ["gpu-0", "nic-0", "gpu-1"]
+
+
+def test_set_accelerator_request_splits_across_multi_request_dra_claim():
+    from llm_d_lens.deploy.providers.hardware_profile import set_accelerator_request
+
+    claim = _dra_claim_template("prefill-claim", "gpu.intel.com", "dra.net", "gpu.intel.com", "dra.net")
+    set_accelerator_request({}, claim, 4, accelerator="xpu")
+    assert [r["exactly"]["count"] for r in claim["spec"]["spec"]["devices"]["requests"]] == [2, 1, 2, 1]
+
+    with pytest.raises(ValueError, match="cannot be split evenly"):
+        set_accelerator_request({}, claim, 3, accelerator="xpu")

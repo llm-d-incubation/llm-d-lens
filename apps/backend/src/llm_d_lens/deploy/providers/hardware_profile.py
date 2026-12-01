@@ -417,6 +417,15 @@ def guide_overlays(
     return {str(p.relative_to(base)): p for p in sorted(paths) if p.resolve().is_relative_to(root.resolve())}
 
 
+def split_dra_request_count(total: int, request_count: int, *, label: str = "count") -> int:
+    """Split a total DRA device count evenly across aligned requests in one claim template."""
+    if request_count <= 1:
+        return total
+    if total % request_count != 0:
+        raise ValueError(f"Requested {label}={total} cannot be split evenly across {request_count} DRA device requests")
+    return total // request_count
+
+
 def set_accelerator_request(
     container: dict, claim: dict | None, count: int, *, accelerator: str | None = None, access_mode: str | None = None
 ) -> None:
@@ -438,8 +447,9 @@ def set_accelerator_request(
         ]
         if not matched:
             raise ValueError("No accelerator request matches the deployment hardware")
+        per_request = split_dra_request_count(count, len(matched), label="tensorParallelSize")
         for request in matched:
-            request["count"] = count
+            request["count"] = per_request
         return
     mode = deployment_mode(profile, access_mode, request_model="extended-resource")
     resources = container.setdefault("resources", {})
