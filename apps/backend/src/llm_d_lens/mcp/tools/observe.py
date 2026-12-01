@@ -49,9 +49,10 @@ class GetDeploymentArgs(BaseModel):
         le=25,
         description="Long poll: return when the status changes or after this many seconds (0 = answer now).",
     )
-    include: list[Literal["verifications"]] = Field(
+    include: list[Literal["verifications", "pods"]] = Field(
         default_factory=list,
-        description="'verifications' reads saved checks without inference.",
+        description="'pods' lists per-pod node, phase, readiness, restarts and status reason; "
+        "'verifications' reads saved checks without inference.",
     )
 
 
@@ -145,6 +146,11 @@ async def get_deployment(ctx: ToolContext, args: GetDeploymentArgs) -> dict[str,
         result["configuration"] = execution["configuration"]
     if view["failure"]:
         result["untrusted_text"] = [{"source": "lens_failure", "lines": [view["failure"]]}]
+    if "pods" in args.include:
+        result["pods"] = [
+            {key: pod.get(key) for key in ("name", "role", "phase", "ready", "restarts", "reason", "node")}
+            for pod in view["pods"]
+        ]
     if "verifications" in args.include:
         result["verifications"] = (
             (await ctx.api.request("GET", f"/deployments/executions/{ref.execution_id}/verifications"))["items"]

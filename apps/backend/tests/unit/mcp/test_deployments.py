@@ -573,7 +573,47 @@ async def test_get_deployment_reports_roles_endpoint_and_spec(api, ctx):
     assert got["roles"]["decode"] == {"ready": 1, "total": 2, "desired": 2}
     assert "router" in got["roles"] and len(got["roles"]) == 2  # the harness pod is not part of the deployment
     assert got["spec"]["model"] == "Qwen/Qwen3-0.6B" and got["endpoint"] == "http://gw" and got["observed_at"]
+    assert "pods" not in got
     assert "expires_at" not in got
+
+
+@pytest.mark.asyncio
+async def test_get_deployment_include_pods_exposes_node_and_state_without_extra_calls(api, ctx):
+    lens_state(
+        api,
+        status="deploying",
+        replicas=2,
+        pods=[
+            {**pod("p1", "prefill", ready=True, phase="Running", restarts=0), "node_name": "smc-18"},
+            {
+                **pod("d1", "decode", ready=False, phase="Pending", restarts=1, reason="Unschedulable"),
+                "node_name": None,
+            },
+            pod("harness", None),
+        ],
+    )
+    got, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1", "include": ["pods"]})
+    assert not is_error, got
+    assert got["pods"] == [
+        {
+            "name": "p1",
+            "role": "prefill",
+            "phase": "Running",
+            "ready": True,
+            "restarts": 0,
+            "reason": None,
+            "node": "smc-18",
+        },
+        {
+            "name": "d1",
+            "role": "decode",
+            "phase": "Pending",
+            "ready": False,
+            "restarts": 1,
+            "reason": "Unschedulable",
+            "node": None,
+        },
+    ]
 
 
 @pytest.mark.asyncio
