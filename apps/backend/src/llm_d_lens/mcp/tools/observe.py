@@ -151,6 +151,8 @@ async def get_deployment(ctx: ToolContext, args: GetDeploymentArgs) -> dict[str,
             {key: pod.get(key) for key in ("name", "role", "phase", "ready", "restarts", "reason", "node")}
             for pod in view["pods"]
         ]
+        if view.get("pods_error"):
+            result["pods_error"] = view["pods_error"]
     if "verifications" in args.include:
         result["verifications"] = (
             (await ctx.api.request("GET", f"/deployments/executions/{ref.execution_id}/verifications"))["items"]

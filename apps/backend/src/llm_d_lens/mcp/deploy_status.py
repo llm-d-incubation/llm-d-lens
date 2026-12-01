@@ -63,8 +63,8 @@ def pod_role(labels: dict[str, str]) -> str | None:
     return labels.get(ROLE_LABEL) or ("router" if ROUTER_LABEL in labels else None)
 
 
-async def fetch_pods(ctx: ToolContext, execution_id: str) -> list[dict[str, Any]]:
-    """Pods that belong to the deployment; the namespace may also hold harness or tooling pods."""
+async def fetch_pods_with_error(ctx: ToolContext, execution_id: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Pods that belong to the deployment, plus any backend error returned while listing pods."""
     data = await ctx.api.request("GET", f"/deployments/executions/{execution_id}/pods", timeout=30)
     pods = []
     for pod in data.get("pods") or []:
@@ -91,6 +91,13 @@ async def fetch_pods(ctx: ToolContext, execution_id: str) -> list[dict[str, Any]
                 ],
             }
         )
+    error = data.get("error")
+    return pods, str(error) if error else None
+
+
+async def fetch_pods(ctx: ToolContext, execution_id: str) -> list[dict[str, Any]]:
+    """Pods that belong to the deployment; the namespace may also hold harness or tooling pods."""
+    pods, _ = await fetch_pods_with_error(ctx, execution_id)
     return pods
 
 
@@ -120,12 +127,18 @@ def role_readiness(pods: list[dict[str, Any]], execution: dict[str, Any]) -> dic
 
 async def load_view(ctx: ToolContext, ref: DeploymentRef) -> dict[str, Any]:
     """Status, execution payload and pods for one deployment."""
-    view: dict[str, Any] = {"execution": ref.execution or None, "pods": [], "failure": None, "case": None}
+    view: dict[str, Any] = {
+        "execution": ref.execution or None,
+        "pods": [],
+        "pods_error": None,
+        "failure": None,
+        "case": None,
+    }
     if ref.execution:
         view["status"] = public_status(ref.execution.get("status"))
         view["failure"] = failure_text(ref.execution.get("failure"))
         if ref.execution.get("namespace") and view["status"] != "deleted":
-            view["pods"] = await fetch_pods(ctx, ref.execution_id)
+            view["pods"], view["pods_error"] = await fetch_pods_with_error(ctx, ref.execution_id)
         return view
     case = latest_case(await get_run(ctx, ref.run_id) or {}) if ref.run_id else None
     view["case"] = case

@@ -771,6 +771,21 @@ async def test_get_deployment_include_pods_exposes_node_and_state_without_extra_
             "node": None,
         },
     ]
+    assert "pods_error" not in got
+
+
+@pytest.mark.asyncio
+async def test_get_deployment_include_pods_surfaces_backend_pod_listing_error(api, ctx):
+    lens_state(api, status="deploying", replicas=1, pods=[])
+    api.on(
+        "GET",
+        f"/deployments/executions/{EXEC}/pods",
+        {"execution_id": EXEC, "namespace": "ns-1", "pods": [], "error": "RBAC denied listing pods"},
+    )
+    got, is_error = await call_tool(ctx, "deployment_get", {"deployment_id": "run-1", "include": ["pods"]})
+    assert not is_error, got
+    assert got["pods"] == []
+    assert got["pods_error"] == "RBAC denied listing pods"
 
 
 @pytest.mark.asyncio

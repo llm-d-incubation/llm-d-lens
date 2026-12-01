@@ -1913,3 +1913,25 @@ async def test_get_execution_pod_logs_403_graceful_messages(monkeypatch):
     assert "cleaned up" in res_cleaned["logs"]
     assert "Forbidden" not in res_cleaned["logs"]
     assert "403" not in res_cleaned["logs"]
+
+
+def test_map_k8s_pod_item_uses_pod_scheduled_false_reason_when_pending():
+    mapped = router._map_k8s_pod_item(
+        {
+            "metadata": {"name": "vllm-decode-0", "namespace": "ns-1"},
+            "spec": {},
+            "status": {
+                "phase": "Pending",
+                "conditions": [
+                    {
+                        "type": "PodScheduled",
+                        "status": "False",
+                        "reason": "Unschedulable",
+                        "message": "0/4 nodes are available: cannot allocate DRA devices",
+                    }
+                ],
+            },
+        }
+    )
+    assert mapped["phase"] == "Pending"
+    assert mapped["status_reason"] == "Unschedulable"

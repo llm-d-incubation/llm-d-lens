@@ -1024,6 +1024,11 @@ def _map_k8s_pod_item(item: dict) -> dict:
             status_reason = state["waiting"].get("reason") or status_reason
         elif "terminated" in state and state["terminated"].get("reason"):
             status_reason = state["terminated"].get("reason")
+    if status_reason == "Pending":
+        for cond in conditions:
+            if cond.get("type") == "PodScheduled" and cond.get("status") == "False" and cond.get("reason"):
+                status_reason = cond["reason"]
+                break
 
     containers = []
     for cs in container_statuses:
