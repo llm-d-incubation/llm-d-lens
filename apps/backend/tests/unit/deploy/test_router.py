@@ -1935,3 +1935,72 @@ def test_map_k8s_pod_item_uses_pod_scheduled_false_reason_when_pending():
     )
     assert mapped["phase"] == "Pending"
     assert mapped["status_reason"] == "Unschedulable"
+
+
+@pytest.mark.asyncio
+async def test_start_run_atomically_rejects_duplicate_active_name_including_queued_runs(monkeypatch, tmp_path):
+    from fastapi.responses import JSONResponse
+
+    from llm_d_lens.deploy import application
+    from llm_d_lens.deploy.contracts import DeploymentRunCreateRequest
+    from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
+
+    store = JsonDeploymentRunStore(tmp_path / "runs")
+    manager = application.DeploymentRunManager(store=store)
+    monkeypatch.setattr(
+        application, "require_active_session", lambda sid: SimpleNamespace(id=sid, server_id="cluster-a")
+    )
+    monkeypatch.setattr(
+        application, "cluster_deployment_source", lambda _session, _src: {"resolved_repository": str(tmp_path)}
+    )
+    monkeypatch.setattr(manager, "_worker", lambda _run=None: SimpleNamespace())
+    monkeypatch.setattr(manager, "_schedule_run", lambda *_args: None)
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.deployment_batch.DeploymentBatchDao.set_owner",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr("llm_d_lens.cluster.registry.get_cluster", lambda _cid: None)
+    monkeypatch.setattr("llm_d_lens.cluster.registry.cluster_kubeconfig_namespace", lambda _cid: None)
+
+    cfg = build_standard_kubernetes_service_configuration(
+        StandardKubernetesServiceRequest(
+            model="Qwen/Qwen3-0.6B",
+            deployment_name="qwen-dup",
+            cluster_session_id="a" * 36,
+            replicas=1,
+            tensor_parallel_size=1,
+            storage_volume_id="vol-1",
+        )
+    )
+    req = DeploymentRunCreateRequest(
+        configurations=[cfg],
+        provenance={"cluster_session_id": "s-1", "cluster_server_id": "cluster-a", "deployment_name": "qwen-dup"},
+    )
+
+    first = await manager.start_run(req)
+    assert first.cases[0].execution_id is None  # still queued, no execution yet
+
+    with pytest.raises(application.DuplicateActiveDeploymentNameError) as exc_info:
+        await manager.start_run(req.model_copy(deep=True))
+    assert exc_info.value.existing_deployment_id == first.id
+    assert exc_info.value.existing_status == "queued"
+
+    # router.create_run maps DuplicateActiveDeploymentNameError to structured HTTP 409
+    monkeypatch.setattr(router, "deployment_run_manager", manager)
+    monkeypatch.setattr(router, "current_principal", lambda _req: None)
+    monkeypatch.setattr(router, "owner_for_create", lambda _p: None)
+    monkeypatch.setattr(router, "require_cluster_access", lambda _p, _cid: None)
+    monkeypatch.setattr(router, "_validate_cluster_placement", lambda *_args: asyncio.sleep(0))
+    resp = await router.create_run(req.model_copy(deep=True), None)
+    assert isinstance(resp, JSONResponse) and resp.status_code == 409
+    body = json.loads(resp.body)
+    assert body["code"] == "duplicate_deployment_name"
+    assert body["existing_deployment_id"] == first.id
+    assert body["existing_status"] == "queued"
+
+    # Once the queued case fails/cancels, reusing the name succeeds
+    stored = store.get_run(first.id)
+    stored.cases[0].status = DeploymentCaseStatus.FAILED
+    store.save_run(stored)
+    second = await manager.start_run(req.model_copy(deep=True))
+    assert second.id != first.id

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -108,6 +109,139 @@ async def resolve_bootstrapped_target_namespace(cluster_id: str, request, case) 
     return None
 
 
+class DuplicateActiveDeploymentNameError(ValueError):
+    """Raised when a cluster already has an active deployment with the same name."""
+
+    def __init__(
+        self,
+        *,
+        deployment_name: str,
+        cluster_id: str,
+        existing_deployment_id: str,
+        existing_status: str,
+    ) -> None:
+        self.deployment_name = deployment_name
+        self.cluster_id = cluster_id
+        self.existing_deployment_id = existing_deployment_id
+        self.existing_status = existing_status
+        super().__init__(
+            f"An active deployment named '{deployment_name}' already exists on cluster {cluster_id} "
+            f"(deployment_id={existing_deployment_id}, status={existing_status})."
+        )
+
+
+_TERMINAL_EXECUTION_STATUSES = {
+    DeploymentStatus.FAILED,
+    DeploymentStatus.ROLLED_BACK,
+    DeploymentStatus.CLEANED,
+    DeploymentStatus.CLEANED_UP,
+}
+_TERMINAL_CASE_STATUSES = {
+    DeploymentCaseStatus.FAILED,
+    DeploymentCaseStatus.STOPPED,
+    DeploymentCaseStatus.CANCELLED,
+    DeploymentCaseStatus.CLEANED,
+    DeploymentCaseStatus.CLEANED_UP,
+}
+_TERMINAL_RUN_STATUSES = {
+    DeploymentRunStatus.FAILED,
+    DeploymentRunStatus.CANCELLED,
+    DeploymentRunStatus.CLEANED,
+}
+
+
+def _explicit_case_deployment_name(run, case) -> str | None:
+    case_prov = getattr(getattr(case, "create_request", None), "provenance", None) or {}
+    run_prov = getattr(run, "provenance", None) or {}
+    cases = getattr(run, "cases", None) or []
+    ordered = (
+        (run_prov.get("deployment_name"), case_prov.get("deployment_name"))
+        if len(cases) <= 1
+        else (case_prov.get("deployment_name"), run_prov.get("deployment_name"))
+    )
+    for raw in ordered:
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def find_active_deployment_name_conflict(
+    store,
+    cluster_id: str | None,
+    deployment_name: str | None,
+) -> dict[str, str] | None:
+    """Return an active deployment on ``cluster_id`` already using ``deployment_name``, including queued runs."""
+    if not cluster_id or not deployment_name:
+        return None
+    list_runs = getattr(store, "list_runs", None)
+    if not callable(list_runs):
+        return None
+    executions_by_request_id = {}
+    list_executions = getattr(store, "list_executions", None)
+    if callable(list_executions):
+        try:
+            executions_by_request_id = {
+                execution.request_id: execution
+                for execution in list_executions()
+                if getattr(execution, "request_id", None)
+            }
+        except Exception:
+            executions_by_request_id = {}
+    get_execution = getattr(store, "get_execution", None)
+
+    for existing_run in reversed(list_runs()):
+        if str((existing_run.provenance or {}).get("cluster_server_id") or "") != cluster_id:
+            continue
+        cases = getattr(existing_run, "cases", None) or []
+        for case in cases:
+            execution = None
+            if case.execution_id and callable(get_execution):
+                execution = get_execution(case.execution_id)
+            elif case.create_request and case.create_request.request_id in executions_by_request_id:
+                execution = executions_by_request_id[case.create_request.request_id]
+
+            names = {
+                name
+                for name in (
+                    _explicit_case_deployment_name(existing_run, case),
+                    getattr(execution, "display_name", None) if execution is not None else None,
+                    getattr(execution, "name", None) if execution is not None else None,
+                )
+                if isinstance(name, str) and name.strip()
+            }
+            if deployment_name not in names:
+                continue
+            if execution is not None:
+                if execution.status in _TERMINAL_EXECUTION_STATUSES:
+                    continue
+                status_str = execution.status.value if hasattr(execution.status, "value") else str(execution.status)
+                existing_id = existing_run.id if len(cases) == 1 else execution.execution_id
+                return {"existing_deployment_id": existing_id, "existing_status": status_str}
+            if case.status in _TERMINAL_CASE_STATUSES or existing_run.status in _TERMINAL_RUN_STATUSES:
+                continue
+            status_str = case.status.value if hasattr(case.status, "value") else str(case.status)
+            return {"existing_deployment_id": existing_run.id, "existing_status": status_str}
+    return None
+
+
+def ensure_unique_active_deployment_names(store, cluster_id: str | None, run) -> None:
+    """Reject persisting a run whose explicit deployment_name collides with an active deployment on the cluster."""
+    seen: set[str] = set()
+    for case in getattr(run, "cases", None) or []:
+        name = _explicit_case_deployment_name(run, case)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        conflict = find_active_deployment_name_conflict(store, cluster_id, name)
+        if conflict is not None:
+            raise DuplicateActiveDeploymentNameError(
+                deployment_name=name,
+                cluster_id=str(cluster_id),
+                existing_deployment_id=conflict["existing_deployment_id"],
+                existing_status=conflict["existing_status"],
+            )
+
+
 def ensure_namespace_not_used_by_active_execution(store, namespace: str) -> None:
     """Reject reusing a verified namespace that already belongs to an active execution."""
     list_executions = getattr(store, "list_executions", None)
@@ -161,6 +295,7 @@ class DeploymentRunManager:
         self._default_worker: DeploymentRunWorker | None = None
         self._run_workers: dict[str, DeploymentRunWorker] = {}
         self._run_tasks: dict[str, asyncio.Task[None]] = {}
+        self._create_run_lock = threading.Lock()
 
     def _schedule_run(self, run_id: str, worker: DeploymentRunWorker) -> None:
         existing = self._run_tasks.get(run_id)
@@ -274,7 +409,9 @@ class DeploymentRunManager:
         request.provenance["deployment_source"] = cluster_deployment_source(session, deployment_source)
         run = DeploymentPlanService(self.store).build_run(request)
         async with self.verified_namespace_binding(run, request, session.server_id, owner_user_id):
-            run = self.store.create_run(run)
+            with self._create_run_lock:
+                ensure_unique_active_deployment_names(self.store, session.server_id, run)
+                run = self.store.create_run(run)
             if owner_user_id:
                 from llm_d_lens.db.dao.deployment_batch import DeploymentBatchDao
 

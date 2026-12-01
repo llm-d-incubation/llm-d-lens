@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..context import ToolContext
 from ..deploy_create import (
     Prepared,
+    duplicate_name_rejection,
     ensure_unique_active_name,
     find_active_deployment_by_name,
     freeze_plan,
@@ -260,6 +261,9 @@ async def _create_from_plan(ctx: ToolContext, args: CreateDeploymentArgs) -> dic
             acknowledge_unknown=args.acknowledge_unknown,
         )
     except LensApiError as error:
+        dup = duplicate_name_rejection(error)
+        if dup is not None:
+            raise dup from error
         raise plan_rejection(error) from error
     namespace = run_namespace(run) or plan_namespace
     return {
@@ -327,6 +331,9 @@ async def create_deployment(ctx: ToolContext, args: CreateDeploymentArgs) -> dic
     try:
         run = await launch(ctx, prepared, args.description, **reviewed)
     except LensApiError as error:
+        dup = duplicate_name_rejection(error)
+        if dup is not None:
+            raise dup from error
         if not reviewed:
             raise
         raise plan_rejection(error) from error

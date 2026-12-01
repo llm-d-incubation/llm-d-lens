@@ -23,14 +23,62 @@ from .planning import plan_configuration, slug
 
 CREATED_VIA = "lens-mcp"
 _TERMINAL_STATUSES = {"failed", "stopped", "deleted"}
+_TERMINAL_RUN_CASE_STATUSES = {"failed", "cancelled", "stopped", "rolled_back", "cleaned", "cleaned_up", "deleted"}
 
 
 async def find_active_deployment_by_name(ctx: ToolContext, cluster_id: str, name: str) -> dict[str, Any] | None:
-    """Return an active deployment on ``cluster_id`` that already uses ``name``, if any."""
+    """Return an active deployment on ``cluster_id`` that already uses ``name`` (executions or queued runs)."""
     for entry in await list_deployments(ctx, cluster_id):
         if entry.get("name") == name and entry.get("status") not in _TERMINAL_STATUSES:
             return entry
+    try:
+        runs = await ctx.api.request("GET", "/deployments/runs", timeout=30)
+    except LensApiError:
+        return None
+    items = runs.get("items") if isinstance(runs, dict) else runs
+    if not isinstance(items, list):
+        return None
+    for run in items:
+        if not isinstance(run, dict):
+            continue
+        run_prov = run.get("provenance") or {}
+        if str(run_prov.get("cluster_server_id") or "") != cluster_id:
+            continue
+        run_status = str(run.get("status") or "").lower()
+        if run_status in _TERMINAL_RUN_CASE_STATUSES:
+            continue
+        for case in run.get("cases") or []:
+            if not isinstance(case, dict) or case.get("execution_id"):
+                continue
+            case_status = str(case.get("status") or run_status or "queued").lower()
+            if case_status in _TERMINAL_RUN_CASE_STATUSES:
+                continue
+            case_prov = (case.get("create_request") or {}).get("provenance") or {}
+            case_name = case_prov.get("deployment_name") or run_prov.get("deployment_name")
+            if case_name == name:
+                return {"id": run.get("id"), "name": name, "status": case_status}
     return None
+
+
+def duplicate_name_rejection(error: LensApiError) -> ToolError | None:
+    """Translate a backend 409 duplicate_deployment_name response into a structured MCP conflict_state error."""
+    if error.status != 409 or error.code() != "duplicate_deployment_name":
+        return None
+    body = error.detail if isinstance(error.detail, dict) else {}
+    existing_id = body.get("existing_deployment_id")
+    existing_status = body.get("existing_status")
+    extra: dict[str, Any] = {}
+    if existing_id:
+        extra["existing_deployment_id"] = existing_id
+    if existing_status:
+        extra["existing_status"] = existing_status
+    hint = (
+        f"Inspect it with deployment_get(deployment_id='{existing_id}'), "
+        "stop or delete it first, or choose a different deployment_name."
+        if existing_id
+        else "Stop or delete the existing active deployment, or choose a different deployment_name."
+    )
+    return ToolError("conflict_state", error.message(), field="deployment_name", hint=hint, **extra)
 
 
 async def ensure_unique_active_name(ctx: ToolContext, cluster_id: str, name: str) -> None:

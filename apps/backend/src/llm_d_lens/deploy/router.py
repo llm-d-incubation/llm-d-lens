@@ -22,7 +22,7 @@ from llm_d_lens.auth.access import (
 )
 from llm_d_lens.db.dao.deployment_batch import DeploymentBatchDao
 from llm_d_lens.deploy import verification
-from llm_d_lens.deploy.application import deployment_run_manager
+from llm_d_lens.deploy.application import DuplicateActiveDeploymentNameError, deployment_run_manager
 from llm_d_lens.deploy.capabilities import (
     DeploymentAdminSetupRequiredError,
     DeploymentBootstrapVerifyRequest,
@@ -460,6 +460,18 @@ async def create_run(request: DeploymentRunCreateRequest, http_request: Request 
         placement = request.runtime_binding.placement if request.runtime_binding else None
         await _validate_cluster_placement(placement, request.provenance.get("cluster_server_id"), http_request)
         return await deployment_run_manager.start_run(request, owner_user_id=owner_user_id)
+    except DuplicateActiveDeploymentNameError as error:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(error),
+                "code": "duplicate_deployment_name",
+                "deployment_name": error.deployment_name,
+                "cluster_id": error.cluster_id,
+                "existing_deployment_id": error.existing_deployment_id,
+                "existing_status": error.existing_status,
+            },
+        )
     except DeploymentAdminSetupRequiredError as error:
         return JSONResponse(status_code=403, content=error.to_response_payload())
     except DeploymentCapabilityUnavailableError as error:

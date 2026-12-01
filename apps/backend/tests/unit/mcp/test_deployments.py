@@ -577,6 +577,57 @@ async def test_create_from_reviewed_plan_id_rejects_multi_case_plans(api, ctx):
     assert api.called("POST", "/deployments/runs") == []
 
 
+@pytest.mark.asyncio
+async def test_create_rejects_queued_duplicate_run_and_maps_backend_409_race(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/deployments/runs",
+        [
+            {
+                "id": "run-queued-1",
+                "status": "queued",
+                "provenance": {"cluster_server_id": "c1", "deployment_name": "demo"},
+                "cases": [
+                    {
+                        "status": "queued",
+                        "execution_id": None,
+                        "create_request": {"provenance": {"deployment_name": "demo"}},
+                    }
+                ],
+            }
+        ],
+    )
+    queued_dup, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "demo"})
+    assert is_error and queued_dup["error"]["code"] == "conflict_state"
+    assert queued_dup["error"]["existing_deployment_id"] == "run-queued-1"
+    assert queued_dup["error"]["existing_status"] == "queued"
+    assert api.called("POST", "/deployments/runs") == []
+
+    # Simulate a concurrent race where pre-check passes but POST /deployments/runs returns 409
+    api.on("GET", "/deployments/runs", [])
+    api.on(
+        "POST",
+        "/deployments/runs",
+        LensApiError(
+            409,
+            {
+                "detail": "An active deployment named 'demo' already exists on cluster c1.",
+                "code": "duplicate_deployment_name",
+                "existing_deployment_id": "run-raced",
+                "existing_status": "queued",
+            },
+            "POST",
+            "/deployments/runs",
+        ),
+    )
+    raced, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "demo"})
+    assert is_error and raced["error"]["code"] == "conflict_state"
+    assert raced["error"]["field"] == "deployment_name"
+    assert raced["error"]["existing_deployment_id"] == "run-raced"
+    assert raced["error"]["existing_status"] == "queued"
+
+
 # create --------------------------------------------------------------------------------------------------------
 
 

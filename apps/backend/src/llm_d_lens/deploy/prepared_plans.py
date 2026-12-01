@@ -587,7 +587,10 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
                 prepared_plan_id=plan.id,
             )
     try:
-        from llm_d_lens.deploy.application import ensure_namespace_not_used_by_active_execution
+        from llm_d_lens.deploy.application import (
+            ensure_namespace_not_used_by_active_execution,
+            ensure_unique_active_deployment_names,
+        )
 
         for entry in artifacts:
             entry_ns = (entry.get("context") or {}).get("namespace")
@@ -605,7 +608,14 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
                     "cluster_session_id": session.id,
                 }
             )
-        run_id = dao.consume(plan.id, plan.digest, run)
+        create_lock = getattr(manager, "_create_run_lock", None)
+        if create_lock is not None:
+            with create_lock:
+                ensure_unique_active_deployment_names(manager.store, plan.cluster_id, run)
+                run_id = dao.consume(plan.id, plan.digest, run)
+        else:
+            ensure_unique_active_deployment_names(manager.store, plan.cluster_id, run)
+            run_id = dao.consume(plan.id, plan.digest, run)
         saved = manager.store.get_run(run_id)
         worker = manager.worker_for_run(run_id)
     except BaseException:
