@@ -12,6 +12,7 @@ from .context import ToolContext
 from .errors import ToolError
 from .kinds import register_kind
 from .lens_api import LensApiError
+from .models_cache import is_model_cache_volume, volume_location
 from .path_ids import check_id
 
 VOLUMES = "/storage/volumes"
@@ -111,7 +112,7 @@ def volume_view(
         "capacity_gib": capacity_gib(volume.get("capacity")),
         "used_gib": round(volume["usedBytes"] / 2**30, 2) if volume.get("usedBytes") is not None else None,
         "read_only": bool(volume.get("readOnly")),
-        "location": _location(volume),
+        "location": volume_location(volume),
         "in_use_count": volume.get("inUseCount", 0),
         "model_cache_count": volume.get("modelCacheCount"),
     }
@@ -124,14 +125,6 @@ def volume_view(
     if entries is not None:
         view["models"] = model_rows(entries)
     return view
-
-
-def _location(volume: dict[str, Any]) -> str | None:
-    if volume.get("localDisk"):
-        return f"hostPath {volume['localDisk']['hostPath']}"
-    if volume.get("nfs"):
-        return f"nfs {volume['nfs']['server']}:{volume['nfs']['path']}"
-    return None
 
 
 # --- storage_volume kind: used by resource_list and resource_delete --------------------------------
@@ -147,6 +140,8 @@ def _entry(volume: dict[str, Any]) -> dict[str, Any]:
         "cluster_id": volume.get("clusterId"),
         "created_at": volume.get("createdAt"),
         "volume_kind": volume["kind"],
+        "location": volume_location(volume),
+        "model_cache": is_model_cache_volume(volume),
         "capacity_gib": capacity_gib(volume.get("capacity")),
         "in_use_count": volume.get("inUseCount", 0),
     }

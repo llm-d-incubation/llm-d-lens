@@ -604,6 +604,56 @@ async def test_cache_model_volume_resolution(lens, ctx):
     )
     assert is_error and payload["error"]["code"] == "not_found"
     assert payload["error"]["field"] == "volume_id" and "cluster_get" in payload["error"]["hint"]
+    assert [item["volume_id"] for item in payload["error"]["choices"]] == ["storage-a", "storage-b"]
+
+
+@pytest.mark.asyncio
+async def test_volume_view_exposes_location_and_reject_errors_list_usable_choices(lens, ctx):
+    nfs_vol = {
+        **volume("storage-nfs"),
+        "kind": "nfs",
+        "nfs": {"server": "192.168.100.1", "path": "/mnt/pool/huggingface-cache"},
+    }
+    local_vol = {
+        **volume("storage-local", purposes=("workspace",)),
+        "kind": "local-disk",
+        "localDisk": {"hostPath": "/data/cache"},
+    }
+    pending_vol = {
+        **volume("storage-pvc", status="pending"),
+        "kind": "dynamic-pvc",
+        "dynamicPvc": {"storageClass": "fast-ssd"},
+    }
+    lens.on("GET", "/storage/volumes", {"items": [nfs_vol, local_vol, pending_vol]})
+
+    cluster_payload, is_error = await call_tool(ctx, "cluster_get", {"cluster_id": "c1", "include": ["storage"]})
+    assert not is_error, cluster_payload
+    locations = {item["volume_id"]: item["location"] for item in cluster_payload["storage"]}
+    assert locations == {
+        "storage-nfs": "nfs 192.168.100.1:/mnt/pool/huggingface-cache",
+        "storage-local": "hostPath /data/cache",
+        "storage-pvc": "storageClass fast-ssd",
+    }
+
+    wrong_purpose, is_error = await call_tool(
+        ctx, "model_cache_create", {"model": MODEL, "cluster_id": "c1", "volume_id": "storage-local"}
+    )
+    assert is_error and wrong_purpose["error"]["code"] == "invalid_argument"
+    assert [item["volume_id"] for item in wrong_purpose["error"]["choices"]] == ["storage-nfs"]
+    assert wrong_purpose["error"]["choices"][0]["location"] == "nfs 192.168.100.1:/mnt/pool/huggingface-cache"
+
+    not_ready, is_error = await call_tool(
+        ctx, "model_cache_create", {"model": MODEL, "cluster_id": "c1", "volume_id": "storage-pvc"}
+    )
+    assert is_error and not_ready["error"]["code"] == "prerequisite_missing"
+    assert [item["volume_id"] for item in not_ready["error"]["choices"]] == ["storage-nfs"]
+
+    lens.on("GET", "/storage/volumes", {"items": [local_vol]})
+    no_usable, is_error = await call_tool(
+        ctx, "model_cache_create", {"model": MODEL, "cluster_id": "c1", "volume_id": "storage-local"}
+    )
+    assert is_error and no_usable["error"]["code"] == "invalid_argument"
+    assert "choices" not in no_usable["error"] and "storage_volume_create" in no_usable["error"]["hint"]
 
 
 @pytest.mark.asyncio
