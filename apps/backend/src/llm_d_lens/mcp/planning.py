@@ -315,17 +315,26 @@ async def cached_volume(ctx: ToolContext, cluster_id: str, model: str, requested
         for entry in entries_for_model(await list_entries(ctx, cluster_id), model, None)
         if entry.get("status") == "ready"
     ]
+    cached_ids = {entry["storageVolumeId"] for entry in entries if entry.get("storageVolumeId")}
     if requested:
-        volume = await resolve_volume(ctx, cluster_id, requested, "model_cache_volume_id")
-        if not any(entry.get("storageVolumeId") == volume["id"] for entry in entries):
+        volume = await resolve_volume(ctx, cluster_id, requested, "model_cache_volume_id", cached_volume_ids=cached_ids)
+        if volume["id"] not in cached_ids:
+            extra = {"choices": sorted(cached_ids)} if cached_ids else {}
+            hint = (
+                f"{model} is already cached in choices; pick one of them, or call "
+                f"model_cache_create(model='{model}', volume_id='{requested}') and wait until it is ready."
+                if cached_ids
+                else f"Call model_cache_create(model='{model}', volume_id='{requested}') and wait until it is ready."
+            )
             raise ToolError(
                 "model_not_cached",
                 f"{model} is not ready in volume {requested}.",
                 field="model_cache_volume_id",
-                hint=f"Call model_cache_create(model='{model}', volume_id=...) and wait until it is ready.",
+                hint=hint,
+                **extra,
             )
         return volume
-    volumes = sorted({entry["storageVolumeId"] for entry in entries if entry.get("storageVolumeId")})
+    volumes = sorted(cached_ids)
     if len(volumes) == 1:
         return await resolve_volume(ctx, cluster_id, volumes[0])
     if not volumes:

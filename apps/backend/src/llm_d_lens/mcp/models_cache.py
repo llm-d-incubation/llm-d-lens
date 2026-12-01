@@ -91,19 +91,41 @@ def no_usable_volume(
 
 
 async def resolve_volume(
-    ctx: ToolContext, cluster_id: str, volume_id: str | None, field: str = "volume_id"
+    ctx: ToolContext,
+    cluster_id: str,
+    volume_id: str | None,
+    field: str = "volume_id",
+    *,
+    cached_volume_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Pick the ready model-cache volume to download into: the given Lens id, or the only choice."""
     volumes = await list_volumes(ctx, cluster_id)
     usable = [volume for volume in volumes if is_model_cache_volume(volume) and volume.get("status") == "ready"]
     if volume_id:
-        choices = [volume_view(item) for item in usable]
+        choices = [
+            {
+                **volume_view(item),
+                **({"model_cached": item.get("id") in cached_volume_ids} if cached_volume_ids is not None else {}),
+            }
+            for item in usable
+        ]
+        if cached_volume_ids is not None:
+            choices.sort(key=lambda item: (not item["model_cached"], item.get("volume_id") or ""))
         extra = {"choices": choices} if choices else {}
+        has_cached = cached_volume_ids is not None and any(item.get("model_cached") for item in choices)
+        cache_note = (
+            " Pick a choice with model_cached=true, or cache the model into another choice with model_cache_create."
+            if cached_volume_ids is not None and has_cached
+            else " None of choices currently holds a ready copy of the model; call model_cache_create first."
+            if cached_volume_ids is not None and choices
+            else ""
+        )
         for volume in volumes:
             if volume.get("id") == volume_id:
                 if not is_model_cache_volume(volume):
                     hint = (
                         "Pick a ready model-cache volume from choices, or call cluster_get(include=['storage'])."
+                        + cache_note
                         if choices
                         else f"Cluster {cluster_id} has no ready model-cache volume. {create_volume_advice(ctx)}"
                     )
@@ -116,7 +138,7 @@ async def resolve_volume(
                     )
                 if volume.get("status") != "ready":
                     hint = (
-                        "Wait for it to become ready, or pick a ready model-cache volume from choices."
+                        "Wait for it to become ready, or pick a ready model-cache volume from choices." + cache_note
                         if choices
                         else "Wait for the volume to become ready, or check cluster_get(include=['storage'])."
                     )
@@ -132,7 +154,7 @@ async def resolve_volume(
             "not_found",
             f"No volume {volume_id} on cluster {cluster_id}.",
             field=field,
-            hint="cluster_get(include=['storage']) lists the volumes registered on this cluster.",
+            hint="cluster_get(include=['storage']) lists the volumes registered on this cluster." + cache_note,
             **extra,
         )
     if len(usable) == 1:

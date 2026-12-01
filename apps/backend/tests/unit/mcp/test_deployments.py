@@ -262,6 +262,53 @@ async def test_plan_needs_the_model_in_a_model_cache_volume_and_records_it(api, 
 
 
 @pytest.mark.asyncio
+async def test_plan_volume_rejection_marks_which_choices_already_cache_the_model(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/storage/volumes",
+        {
+            "items": [
+                {"id": "storage-workspace", "name": "ws", "status": "ready", "purposes": ["workspace"]},
+                {"id": "storage-empty", "name": "empty", "status": "ready", "purposes": ["model-cache"]},
+                {"id": "storage-cached", "name": "cached", "status": "ready", "purposes": ["model-cache"]},
+            ]
+        },
+    )
+    api.on(
+        "GET",
+        "/model-cache/entries",
+        {
+            "items": [
+                {
+                    "source": {"huggingface": {"repoId": "Qwen/Qwen3-0.6B"}},
+                    "status": "ready",
+                    "storageVolumeId": "storage-cached",
+                }
+            ]
+        },
+    )
+
+    wrong_purpose, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "model_cache_volume_id": "storage-workspace"}
+    )
+    assert is_error, wrong_purpose
+    err = wrong_purpose["error"]
+    assert err["code"] == "invalid_argument"
+    assert [(c["volume_id"], c["model_cached"]) for c in err["choices"]] == [
+        ("storage-cached", True),
+        ("storage-empty", False),
+    ]
+    assert "model_cached=true" in err["hint"]
+
+    uncached, is_error = await call_tool(ctx, "deployment_plan", {**ARGS, "model_cache_volume_id": "storage-empty"})
+    assert not is_error and uncached["status"] == "invalid"
+    err2 = uncached["validation"]["errors"][0]
+    assert err2["code"] == "model_not_cached"
+    assert err2["choices"] == ["storage-cached"]
+
+
+@pytest.mark.asyncio
 async def test_plan_reports_a_misspelled_guide_before_judging_its_fields(api, ctx):
     plan_routes(api)
     configuration = {**FIELDS, "guide": "pd-disagregation", "prefillReplicas": 1}
