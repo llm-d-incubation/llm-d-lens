@@ -326,6 +326,43 @@ def test_namespace_factory_rejects_prefix_outside_allowlist(requested_prefix):
         build_namespace_factory("llmd-")(request)
 
 
+def test_namespace_factory_includes_sanitized_deployment_name_within_dns_limit():
+    request = type(
+        "Request",
+        (),
+        {
+            "provenance": {"guide_id": "pd-disaggregation", "deployment_name": "Qwen3_PD-2p1d-tp2"},
+            "deployment_policy": type("Policy", (), {"value": {}})(),
+            "configuration_artifacts": [type("Artifact", (), {"content": "{}"})()],
+        },
+    )()
+
+    namespace = build_namespace_factory("llmd-")(request)
+
+    assert namespace.startswith("llmd-qwen3-pd-2p1d-tp2-")
+    assert len(namespace) <= 63
+
+    long_request = type(
+        "Request",
+        (),
+        {
+            "provenance": {"guide_id": "pd-disaggregation"},
+            "deployment_policy": type(
+                "Policy",
+                (),
+                {"value": {"deployment_name": "very-long-experiment-deployment-name-exceeding-limit-1234567890"}},
+            )(),
+            "configuration_artifacts": [type("Artifact", (), {"content": "{}"})()],
+        },
+    )()
+
+    long_namespace = build_namespace_factory("llmd-")(long_request)
+
+    assert long_namespace.startswith("llmd-very-long-experiment-")
+    assert len(long_namespace) <= 63
+    assert "--" not in long_namespace
+
+
 def test_registered_guide_helm_allows_only_planned_data_plane_values(tmp_path: Path):
     namespace = "llm-d-bench-router"
     guide = RegisteredGuideRuntime(

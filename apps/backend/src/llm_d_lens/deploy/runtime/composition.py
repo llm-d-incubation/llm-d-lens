@@ -1393,6 +1393,27 @@ def build_namespace_factory(namespace_prefix: str):
                 )
             return f"{requested_prefix}{suffix}"
         guide_id = str(request.provenance["guide_id"])
+        raw_deployment_name = (
+            request.provenance.get("deployment_name")
+            if isinstance(getattr(request, "provenance", None), Mapping)
+            else None
+        ) or (
+            request.deployment_policy.value.get("deployment_name")
+            if isinstance(getattr(request.deployment_policy, "value", None), Mapping)
+            else None
+        )
+        normalized_name = (
+            re.sub(r"[^a-z0-9-]+", "-", str(raw_deployment_name).lower()).strip("-")
+            if isinstance(raw_deployment_name, str) and raw_deployment_name.strip()
+            else ""
+        )
+        if normalized_name:
+            name_suffix = f"-{timestamp}"
+            available_name_length = 63 - len(namespace_prefix) - len(name_suffix)
+            if available_name_length >= 1:
+                slug = normalized_name[:available_name_length].rstrip("-")
+                if slug:
+                    return f"{namespace_prefix}{slug}{name_suffix}"
         suffix = f"-{replicas}-{tensor_parallelism}-{timestamp}"
         available_guide_length = 63 - len(namespace_prefix) - len(suffix)
         normalized_guide_id = re.sub(r"[^a-z0-9-]+", "-", guide_id.lower()).strip("-")
