@@ -551,6 +551,32 @@ async def test_create_returns_namespace_when_run_response_includes_it(api, ctx):
     assert created["namespace"] == "llmd-demo-ns"
 
 
+@pytest.mark.asyncio
+async def test_create_from_reviewed_plan_id_rejects_multi_case_plans(api, ctx):
+    plan_routes(api)
+    api.on(
+        "GET",
+        "/deployments/plans/plan-multi",
+        {
+            "id": "plan-multi",
+            "digest": "sha256:multi",
+            "clusterId": "c1",
+            "status": "prepared",
+            "cases": [
+                {"namespace": "llmd-case-1", "deploymentName": "case-1"},
+                {"namespace": "llmd-case-2", "deploymentName": "case-2"},
+            ],
+            "preflight": {"status": "pass", "errors": [], "warnings": [], "unmodeled": []},
+        },
+    )
+    payload, is_error = await call_tool(
+        ctx, "deployment_create", {"plan_id": "plan-multi", "plan_digest": "sha256:multi"}
+    )
+    assert is_error and payload["error"]["code"] == "invalid_argument"
+    assert payload["error"]["field"] == "plan_id"
+    assert api.called("POST", "/deployments/runs") == []
+
+
 # create --------------------------------------------------------------------------------------------------------
 
 

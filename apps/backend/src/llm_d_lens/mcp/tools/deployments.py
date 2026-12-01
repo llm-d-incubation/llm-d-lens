@@ -227,7 +227,16 @@ async def _create_from_plan(ctx: ToolContext, args: CreateDeploymentArgs) -> dic
             f"Reviewed plan '{args.plan_id}' targets cluster '{cluster_id}', not '{args.cluster_id}'.",
             field="cluster_id",
         )
-    first_case = (plan.get("cases") or [{}])[0]
+    cases = plan.get("cases") if isinstance(plan.get("cases"), list) else []
+    if len(cases) != 1:
+        raise ToolError(
+            "invalid_argument",
+            f"Reviewed plan '{args.plan_id}' contains {len(cases)} deployment cases; "
+            "deployment_create supports only single-deployment plans.",
+            field="plan_id",
+            hint="Use deployment_plan for a single deployment, or run multi-case plans through experiment_create.",
+        )
+    first_case = cases[0]
     plan_namespace = first_case.get("namespace") if isinstance(first_case, dict) else None
     plan_name = first_case.get("deploymentName") if isinstance(first_case, dict) else None
     if args.deployment_name and plan_name and args.deployment_name != plan_name:
