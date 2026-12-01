@@ -1147,6 +1147,50 @@ async def test_ids_that_are_not_single_path_segments_never_reach_lens(api, ctx, 
 
 
 @pytest.mark.asyncio
+async def test_experiment_plan_uses_placement_probe_for_tri_state_fits_now(api, ctx, lens):
+    # Probe fails with 503 -> aggregate fits, fits_now is None with reason
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        LensApiError(503, {"detail": "probe unavailable"}, "POST", "/cluster/clusters/c1/placement/probe"),
+    )
+    unverified, is_error = await run(ctx, "experiment_plan", **DESIGN)
+    assert not is_error, unverified
+    assert unverified["aggregate_capacity_fits"] is True
+    assert unverified["fits_now"] is None
+    assert "503" in unverified["fit_reason"]
+
+    # Probe returns fits=False -> fits_now is False and warning emitted even when aggregate GPUs suffice
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["not enough free roots on one node"],
+            "freeRoots": {"n1": 0},
+            "unusableNodes": [],
+        },
+    )
+    blocked, is_error = await run(ctx, "experiment_plan", **DESIGN)
+    assert not is_error, blocked
+    assert blocked["aggregate_capacity_fits"] is True
+    assert blocked["fits_now"] is False
+    assert any(w["code"] == "PLACEMENT_DOES_NOT_FIT" for w in blocked["warnings"])
+
+    # Probe returns fits=True -> fits_now is True
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 4}, "unusableNodes": []},
+    )
+    verified, is_error = await run(ctx, "experiment_plan", **DESIGN)
+    assert not is_error, verified
+    assert verified["fits_now"] is True
+    assert "fit_reason" not in verified
+
+
+@pytest.mark.asyncio
 async def test_a_stale_name_refuses_the_whole_experiment_delete(api, ctx, lens):
     mine = running_workflow(lens)
     lens.workflows[mine]["status"] = "cancelled"

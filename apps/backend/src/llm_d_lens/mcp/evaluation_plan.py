@@ -12,6 +12,13 @@ from llm_d_lens.evaluation.router import baseline_configuration
 
 from .cluster_info import cluster_summary
 from .context import ToolContext
+from .deploy_create import (
+    PlacementCheck,
+    evaluate_fit,
+    manifest_dra_constraints,
+    placement_roles,
+    probe_node_placement,
+)
 from .errors import ToolError
 from .evaluation_design import (
     LARGE_EXPERIMENT_PLANS,
@@ -46,6 +53,7 @@ class Prepared:
     free_gpus: int | None
     digest: str
     baseline_gpus: dict[tuple[str, str], int] = field(default_factory=dict)  # (variant id, baseline type) -> GPUs
+    variant_placements: dict[str, PlacementCheck] = field(default_factory=dict)
 
 
 async def resolve_cluster(ctx: ToolContext, cluster_id: str | None) -> str:
@@ -195,6 +203,15 @@ async def prepare(ctx: ToolContext, design: ExperimentDesign) -> Prepared:
     variants = {item.variant_id: item for item in planned}
     plans = expand(design, seed)
     timing = await _timing(ctx, [scenario for plan in plans[:1] for scenario in plan.scenarios])
+    unique_shapes: dict[str, dict[str, Any]] = {}
+    variant_shape_keys: dict[str, str] = {}
+    for variant_id, item in variants.items():
+        key = canonical(placement_roles(item.fields))
+        variant_shape_keys[variant_id] = key
+        unique_shapes.setdefault(key, item.fields)
+    probed = await asyncio.gather(*(probe_node_placement(ctx, cluster_id, fields) for fields in unique_shapes.values()))
+    by_shape = dict(zip(unique_shapes.keys(), probed, strict=True))
+    variant_placements = {variant_id: by_shape[key] for variant_id, key in variant_shape_keys.items()}
     return Prepared(
         design,
         seed,
@@ -207,6 +224,7 @@ async def prepare(ctx: ToolContext, design: ExperimentDesign) -> Prepared:
         summary.get("accelerators_free"),
         _digest(design, seed, variants, cluster_id),
         _baseline_gpus(design, variants),
+        variant_placements,
     )
 
 
@@ -306,6 +324,17 @@ def warnings(prepared: Prepared) -> list[dict[str, Any]]:
     for variant_id, item in prepared.variants.items():
         for text in item.warnings:
             add("GUIDE_WARNING", text, [variant_id])
+        check = prepared.variant_placements.get(variant_id)
+        if check and isinstance(check.result, dict) and check.result.get("fits") is False:
+            reasons = "; ".join(str(reason) for reason in (check.result.get("reasons") or [])[:5])
+            add(
+                "PLACEMENT_DOES_NOT_FIT",
+                "Node-level placement check reports this variant does not fit right now"
+                f"{f': {reasons}' if reasons else '.'} "
+                f"Inspect per-node PCIe/NIC layout with cluster_get(cluster_id='{prepared.cluster_id}', "
+                "include=['nodes', 'topology']).",
+                [variant_id],
+            )
     for estimate in prepared.timing.values():
         if estimate.get("timeout_warning"):
             add("TIMEOUT_TOO_SHORT", estimate["timeout_warning"], [])
@@ -331,17 +360,51 @@ def cases_breakdown(prepared: Prepared) -> dict[str, Any]:
     return breakdown
 
 
+def _experiment_fit(prepared: Prepared, peak: int, run_count: int) -> tuple[bool | None, str | None]:
+    if prepared.free_gpus is not None and peak > prepared.free_gpus:
+        return (
+            False,
+            f"Peak demand ({peak} accelerators) exceeds currently free cluster accelerators ({prepared.free_gpus}).",
+        )
+    unverified_reason: str | None = None
+    for variant_id, item in prepared.variants.items():
+        check = prepared.variant_placements.get(variant_id)
+        fits, reason = evaluate_fit(
+            gpus=item.gpus,
+            free_gpus=prepared.free_gpus,
+            placement_check=check,
+            unmodeled_constraints=manifest_dra_constraints(item.manifest),
+        )
+        if fits is False:
+            return False, f"Variant '{variant_id}': {reason}"
+        if fits is None and unverified_reason is None:
+            unverified_reason = f"Variant '{variant_id}': {reason}" if reason else None
+    if prepared.free_gpus is None:
+        return None, "Cluster free accelerator capacity is unavailable."
+    if prepared.design.preserve_deployment and run_count > 1:
+        return (
+            None,
+            "preserve_deployment keeps multiple deployments concurrently; per-variant placement checks do not verify "
+            "combined multi-deployment placement.",
+        )
+    if unverified_reason is not None:
+        return None, unverified_reason
+    return True, None
+
+
 def describe(prepared: Prepared) -> dict[str, Any]:
     peak = peak_gpus(prepared)
     times = eta(prepared)
     runs = deployments(prepared)
+    aggregate_fits = None if prepared.free_gpus is None else peak <= prepared.free_gpus
+    fits_now, fit_reason = _experiment_fit(prepared, peak, len(runs))
     gpu_hours = None
     if times["benchmark"]["upper"] is not None:
         per_deployment = (times["benchmark"]["upper"] + times["deploy"]) / max(1, len(runs))
         gpu_hours = round(
             sum(deployment_gpus(prepared, plan_id, baseline) * per_deployment for plan_id, baseline in runs) / 3600, 1
         )
-    return {
+    result: dict[str, Any] = {
         "cluster_id": prepared.cluster_id,
         "seed": prepared.seed,
         "order": prepared.design.order,
@@ -370,7 +433,11 @@ def describe(prepared: Prepared) -> dict[str, Any]:
         "gpu_hours_estimate": gpu_hours,
         "eta_seconds": times,
         "limits": {"plans": MAX_PLANS, "scenarios_per_plan": MAX_SCENARIOS, "baseline_types": MAX_BASELINES},
-        "fits_now": None if prepared.free_gpus is None else peak <= prepared.free_gpus,
+        "aggregate_capacity_fits": aggregate_fits,
+        "fits_now": fits_now,
         "warnings": warnings(prepared),
         "request_digest": prepared.digest,
     }
+    if fit_reason:
+        result["fit_reason"] = fit_reason
+    return result

@@ -188,9 +188,95 @@ async def test_plan_unknown_constraints_guides_user_to_inspect_topology(api, ctx
     pd_routes(api)
     payload, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
     assert not is_error, payload
+    assert payload["resources"]["fits_now"] is None
+    assert "DRA" in payload["resources"]["fit_reason"]
     assert "include=['nodes', 'topology']" in payload["next"]
     assert "placement_probe" in payload["next"]
     assert "customPatches" in payload["next"]
+
+
+@pytest.mark.asyncio
+async def test_plan_fits_now_is_tri_state_across_probe_dra_constraints_and_preflight(api, ctx):
+    # 1. Placement probe 503 -> aggregate fits, fits_now is None with reason and warning (never silent True)
+    plan_routes(api)
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        LensApiError(503, {"detail": "cluster topology unreachable"}, "POST", "/cluster/clusters/c1/placement/probe"),
+    )
+    probe_err, is_error = await call_tool(ctx, "deployment_plan", ARGS)
+    assert not is_error, probe_err
+    assert probe_err["resources"]["aggregate_capacity_fits"] is True
+    assert probe_err["resources"]["fits_now"] is None
+    assert "503" in probe_err["resources"]["fit_reason"]
+    assert any(w["code"] == "placement_probe_unavailable" for w in probe_err["validation"]["warnings"])
+
+    # 2. Placement probe fits=True on a plain manifest (no DRA constraints) -> fits_now is True
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    verified, is_error = await call_tool(ctx, "deployment_plan", ARGS)
+    assert not is_error, verified
+    assert verified["resources"]["fits_now"] is True
+    assert "fit_reason" not in verified["resources"]
+
+    # 3. Placement probe fits=True, but manifest has DRA matchAttribute constraint (e.g. same-NUMA) -> fits_now is None
+    numa_plan = load_plan()
+    numa_plan["plannedDeployment"]["content"] = numa_plan["plannedDeployment"]["content"].replace(
+        "        name: intel\n",
+        "        name: intel\n      constraints:\n      - matchAttribute: intel.com/numa\n",
+    )
+    api.on("POST", "/guide-planning/plan", numa_plan)
+    numa_unverified, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}}
+    )
+    assert not is_error, numa_unverified
+    assert numa_unverified["resources"]["aggregate_capacity_fits"] is True
+    assert numa_unverified["resources"]["fits_now"] is None
+    assert "matchAttribute:intel.com/numa" in numa_unverified["resources"]["fit_reason"]
+
+    # 4. Reviewed PD plan: preflight fail overrides probe fits=True to fits_now=False
+    failed = {**PD_PLAN, "preflight": {"status": "fail", "errors": [{"message": "no same-NUMA pair"}], "unmodeled": []}}
+    pd_routes(api, failed)
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    pf_fail, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error and pf_fail["status"] == "invalid"
+    assert pf_fail["resources"]["fits_now"] is False
+    assert "no same-NUMA pair" in pf_fail["resources"]["fit_reason"]
+
+    # 5. Reviewed PD plan: preflight unknown overrides probe fits=True to fits_now=None
+    pd_routes(api, PD_PLAN)
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    pf_unknown, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error, pf_unknown
+    assert pf_unknown["resources"]["fits_now"] is None
+    assert "DRA" in pf_unknown["resources"]["fit_reason"]
+
+    # 6. Reviewed PD plan: preflight unknown does NOT weaken a definitive probe fits=False
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["insufficient free roots"],
+            "freeRoots": {"n1": 0},
+            "unusableNodes": [],
+        },
+    )
+    pf_still_false, is_error = await call_tool(ctx, "deployment_plan", PD_ARGS)
+    assert not is_error, pf_still_false
+    assert pf_still_false["resources"]["fits_now"] is False
 
 
 @pytest.mark.asyncio

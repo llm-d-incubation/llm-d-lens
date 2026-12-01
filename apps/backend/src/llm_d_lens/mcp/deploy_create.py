@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
+import yaml
+
 from llm_d_lens.deploy.prepared_plans import requires_prepared_plan
 
 from .cluster_info import cluster_summary
@@ -102,6 +104,91 @@ async def ensure_unique_active_name(ctx: ToolContext, cluster_id: str, name: str
 
 
 @dataclass
+class PlacementCheck:
+    """Outcome of probing per-node PCIe/RDMA placement on the cluster."""
+
+    status: str  # "verified" | "unsupported" | "unavailable" | "skipped"
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    http_status: int | None = None
+
+
+def manifest_dra_constraints(manifest: str) -> list[str]:
+    """Extract DRA ResourceClaimTemplate constraint labels not modeled by the PCIe-root probe."""
+    if not manifest or not isinstance(manifest, str):
+        return []
+    found: list[str] = []
+    try:
+        docs = list(yaml.safe_load_all(manifest))
+    except yaml.YAMLError:
+        return []
+    for doc in docs:
+        if not isinstance(doc, dict) or doc.get("kind") != "ResourceClaimTemplate":
+            continue
+        devices = ((doc.get("spec") or {}).get("spec") or {}).get("devices") or {}
+        if not isinstance(devices, dict):
+            continue
+        for constraint in devices.get("constraints") or []:
+            if not isinstance(constraint, dict):
+                continue
+            if constraint.get("matchAttribute"):
+                label = f"matchAttribute:{constraint['matchAttribute']}"
+            elif constraint.get("distinctAttribute"):
+                label = f"distinctAttribute:{constraint['distinctAttribute']}"
+            else:
+                label = "constraint"
+            if label not in found:
+                found.append(label)
+    return found
+
+
+def evaluate_fit(
+    *,
+    gpus: int | None,
+    free_gpus: int | None,
+    placement_check: PlacementCheck | None,
+    unmodeled_constraints: list[str] | None = None,
+) -> tuple[bool | None, str | None]:
+    """Tri-state placement fit: False on definitive failure, True when verified, None with reason when unverified."""
+    if gpus is not None and free_gpus is not None and gpus > free_gpus:
+        return False, f"Needs {gpus} accelerators, but only {free_gpus} are currently free cluster-wide."
+    placement = placement_check.result if placement_check else None
+    if isinstance(placement, dict) and placement.get("fits") is False:
+        reasons = "; ".join(str(reason) for reason in (placement.get("reasons") or [])[:5])
+        return False, f"Node-level placement check failed{f': {reasons}' if reasons else '.'}"
+    if gpus is None or free_gpus is None:
+        return None, "Cluster free accelerator capacity is unavailable."
+    status = placement_check.status if placement_check else "skipped"
+    if status == "unavailable":
+        return (
+            None,
+            (
+                placement_check.error
+                if placement_check and placement_check.error
+                else "Node-level placement probe failed."
+            )
+            + " Only cluster-wide free accelerators were checked.",
+        )
+    if status == "unsupported":
+        return (
+            None,
+            "Cluster does not publish per-node PCIe/RDMA placement topology; "
+            "only cluster-wide free accelerators were checked.",
+        )
+    if unmodeled_constraints:
+        joined = ", ".join(unmodeled_constraints[:5])
+        return (
+            None,
+            "Node-level placement probe checks whole free PCIe roots per node and does not verify "
+            f"DRA ResourceClaimTemplate constraints ({joined}); inspect per-node layout with "
+            "cluster_get(..., include=['nodes', 'topology']).",
+        )
+    if isinstance(placement, dict) and placement.get("fits") is True:
+        return True, None
+    return None, "Node-level placement was not verified; only cluster-wide free accelerators were checked."
+
+
+@dataclass
 class Prepared:
     cluster_id: str
     session_id: str
@@ -115,18 +202,34 @@ class Prepared:
     applied_patches: list[dict[str, Any]] = field(default_factory=list)
     digest: str = ""
     placement: dict[str, Any] | None = None
+    placement_check: PlacementCheck | None = None
+    unmodeled_constraints: list[str] = field(default_factory=list)
 
     @property
-    def fits_now(self) -> bool | None:
-        if isinstance(self.placement, dict) and isinstance(self.placement.get("fits"), bool):
-            if not self.placement["fits"]:
-                return False
-            if self.gpus is not None and self.free_gpus is not None:
-                return self.gpus <= self.free_gpus
-            return True
+    def aggregate_capacity_fits(self) -> bool | None:
         if self.gpus is None or self.free_gpus is None:
             return None
         return self.gpus <= self.free_gpus
+
+    @property
+    def fit_assessment(self) -> tuple[bool | None, str | None]:
+        check = self.placement_check
+        if check is None and isinstance(self.placement, dict):
+            check = PlacementCheck("verified", result=self.placement)
+        return evaluate_fit(
+            gpus=self.gpus,
+            free_gpus=self.free_gpus,
+            placement_check=check,
+            unmodeled_constraints=self.unmodeled_constraints,
+        )
+
+    @property
+    def fits_now(self) -> bool | None:
+        return self.fit_assessment[0]
+
+    @property
+    def fit_reason(self) -> str | None:
+        return self.fit_assessment[1]
 
     @property
     def needs_review(self) -> bool:
@@ -134,7 +237,7 @@ class Prepared:
         return requires_prepared_plan([SimpleNamespace(content=self.configuration.get("content") or {})])
 
 
-def _placement_roles(resolved: dict[str, Any]) -> list[dict[str, Any]]:
+def placement_roles(resolved: dict[str, Any]) -> list[dict[str, Any]]:
     if any(
         key in resolved
         for key in ("prefillReplicas", "decodeReplicas", "prefillTensorParallelSize", "decodeTensorParallelSize")
@@ -156,11 +259,11 @@ def _placement_roles(resolved: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-async def _probe_node_placement(ctx: ToolContext, cluster_id: str, resolved: dict[str, Any]) -> dict[str, Any] | None:
-    """Advisory node-level placement check (PCIe roots / per-node capacity); returns None if unsupported."""
-    roles = _placement_roles(resolved)
+async def probe_node_placement(ctx: ToolContext, cluster_id: str, resolved: dict[str, Any]) -> PlacementCheck:
+    """Advisory node-level placement check (PCIe roots / per-node capacity), preserving error status."""
+    roles = placement_roles(resolved)
     if not roles:
-        return None
+        return PlacementCheck("skipped")
     try:
         outcome = await ctx.api.request(
             "POST",
@@ -168,9 +271,17 @@ async def _probe_node_placement(ctx: ToolContext, cluster_id: str, resolved: dic
             body={"roles": roles, "roleNodesDisjoint": False, "excludeNodes": []},
             timeout=30,
         )
-    except LensApiError:
-        return None
-    return outcome if isinstance(outcome, dict) and isinstance(outcome.get("fits"), bool) else None
+    except LensApiError as error:
+        if error.status == 409 and error.code() == "topology_unsupported":
+            return PlacementCheck("unsupported", error=error.message(), http_status=error.status)
+        return PlacementCheck(
+            "unavailable",
+            error=f"Node-level placement probe failed (HTTP {error.status}): {error.message()}",
+            http_status=error.status,
+        )
+    if isinstance(outcome, dict) and isinstance(outcome.get("fits"), bool):
+        return PlacementCheck("verified", result=outcome)
+    return PlacementCheck("unavailable", error="Node-level placement probe returned an unexpected response.")
 
 
 def _executable(configuration: dict[str, Any], source: dict[str, Any] | None, chosen: str) -> str:
@@ -224,7 +335,9 @@ async def _from_configuration(
     warnings = [{"code": "guide_warning", "message": text} for text in planned.warnings]
     if free is not None and planned.gpus > free:
         warnings.append({"code": "insufficient_capacity", "message": "The plan exceeds currently free accelerators."})
-    placement = await _probe_node_placement(ctx, cluster_id, resolved)
+    placement_check = await probe_node_placement(ctx, cluster_id, resolved)
+    placement = placement_check.result
+    unmodeled = manifest_dra_constraints(planned.manifest)
     if placement is not None and not placement["fits"]:
         reasons = "; ".join(str(reason) for reason in (placement.get("reasons") or [])[:5])
         warnings.append(
@@ -236,6 +349,17 @@ async def _from_configuration(
                     f"Inspect per-node PCIe/NIC layout with cluster_get(cluster_id='{cluster_id}', "
                     "include=['nodes', 'topology']) and adjust replicas/tensorParallelSize or supply customPatches "
                     "to match the cluster topology."
+                ),
+            }
+        )
+    elif placement_check.status == "unavailable" and (placement_check.http_status or 0) >= 500:
+        warnings.append(
+            {
+                "code": "placement_probe_unavailable",
+                "message": (
+                    f"{placement_check.error} Actual node-level placement could not be verified; "
+                    f"inspect per-node layout with cluster_get(cluster_id='{cluster_id}', "
+                    "include=['nodes', 'topology'])."
                 ),
             }
         )
@@ -252,6 +376,8 @@ async def _from_configuration(
         planned.applied_patches,
         _digest(cluster_id, resolved, _executable(planned.configuration, planned.source, chosen)),
         placement,
+        placement_check,
+        unmodeled,
     )
 
 

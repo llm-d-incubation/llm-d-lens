@@ -72,6 +72,7 @@ class VariantPlan:
     warnings: list[str] = field(default_factory=list)
     source: dict[str, Any] = field(default_factory=dict)
     applied_patches: list[dict[str, Any]] = field(default_factory=list)
+    manifest: str = ""
 
 
 async def plan_configuration(
@@ -185,6 +186,7 @@ async def plan_configuration(
         list(validation.get("warnings") or []),
         plan["source"],
         list(plan.get("appliedCustomPatches") or []),
+        manifest,
     )
 
 

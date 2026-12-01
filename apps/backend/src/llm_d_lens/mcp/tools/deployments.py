@@ -86,11 +86,15 @@ class DeploymentIdArgs(BaseModel):
 
 def _describe(prepared: Prepared) -> dict[str, Any]:
     status = "valid_with_warnings" if prepared.warnings else "valid"
+    fits_now, fit_reason = prepared.fit_assessment
     resources: dict[str, Any] = {
         "gpus_total": prepared.gpus,
         "accelerators_free": prepared.free_gpus,
-        "fits_now": prepared.fits_now,
+        "aggregate_capacity_fits": prepared.aggregate_capacity_fits,
+        "fits_now": fits_now,
     }
+    if fit_reason:
+        resources["fit_reason"] = fit_reason
     if isinstance(prepared.placement, dict):
         resources["placement"] = {
             "fits": prepared.placement["fits"],
@@ -164,20 +168,37 @@ async def plan_deployment(ctx: ToolContext, args: PlanDeploymentArgs) -> dict[st
                 raise
             return invalid_plan(ToolError("plan_invalid", error.message()), "Fix the error and plan again.")
         result["review"] = review
-        if review["preflight"]["status"] == "fail":
+        preflight = review["preflight"]
+        if preflight["status"] == "fail":
             result["status"] = "invalid"
-            result["validation"]["errors"] = review["preflight"]["errors"]
+            result["validation"]["errors"] = preflight["errors"]
+            result["resources"]["fits_now"] = False
+            result["resources"]["fit_reason"] = (
+                "; ".join(str(item) for item in preflight["errors"][:3])
+                or "Deployment preflight failed on the current cluster."
+            )
             next_step = (
                 "Preflight failed on the cluster as it is now; inspect per-node layout with "
                 f"cluster_get(cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or "
                 "placement_probe, adjust replicas/tensorParallelSize or customPatches, and call deployment_plan again."
             )
         else:
+            if (preflight["status"] == "unknown" or preflight["unknown_constraints"]) and result["resources"][
+                "fits_now"
+            ] is not False:
+                unknown = ", ".join(str(item) for item in preflight["unknown_constraints"][:5])
+                result["resources"]["fits_now"] = None
+                result["resources"]["fit_reason"] = (
+                    f"Deployment preflight reported unmodeled scheduling constraints ({unknown}); "
+                    "actual placement could not be verified."
+                    if unknown
+                    else "Deployment preflight status is unknown; actual placement could not be verified."
+                )
             topology_note = (
                 f" Because preflight reported unmodeled constraints, inspect cluster_get("
                 f"cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or placement_probe if needed "
                 "and adjust replicas/tensorParallelSize or customPatches to match the node topology."
-                if review["preflight"]["unknown_constraints"]
+                if preflight["unknown_constraints"]
                 else ""
             )
             next_step = (
