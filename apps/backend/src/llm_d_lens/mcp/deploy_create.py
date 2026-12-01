@@ -13,6 +13,7 @@ from llm_d_lens.deploy.prepared_plans import requires_prepared_plan
 
 from .cluster_info import cluster_summary
 from .context import ToolContext
+from .deploy_kind import list_deployments
 from .deployment_refs import resolve
 from .errors import ToolError
 from .evaluation_design import canonical
@@ -20,6 +21,35 @@ from .guide_fields import LONE_DEPLOYMENT, GuidePlanFields, normalize_fields
 from .planning import plan_configuration, slug
 
 CREATED_VIA = "lens-mcp"
+_TERMINAL_STATUSES = {"failed", "stopped", "deleted"}
+
+
+async def find_active_deployment_by_name(ctx: ToolContext, cluster_id: str, name: str) -> dict[str, Any] | None:
+    """Return an active deployment on ``cluster_id`` that already uses ``name``, if any."""
+    for entry in await list_deployments(ctx, cluster_id):
+        if entry.get("name") == name and entry.get("status") not in _TERMINAL_STATUSES:
+            return entry
+    return None
+
+
+async def ensure_unique_active_name(ctx: ToolContext, cluster_id: str, name: str) -> None:
+    """Reject creating a second active deployment with the same name on the same cluster."""
+    existing = await find_active_deployment_by_name(ctx, cluster_id, name)
+    if existing is None:
+        return
+    existing_id = existing["id"]
+    raise ToolError(
+        "conflict_state",
+        f"An active deployment named '{name}' already exists on cluster {cluster_id} "
+        f"(deployment_id={existing_id}, status={existing.get('status')}).",
+        field="deployment_name",
+        existing_deployment_id=existing_id,
+        existing_status=existing.get("status"),
+        hint=(
+            f"Inspect it with deployment_get(deployment_id='{existing_id}'), "
+            "stop or delete it first, or choose a different deployment_name."
+        ),
+    )
 
 
 @dataclass

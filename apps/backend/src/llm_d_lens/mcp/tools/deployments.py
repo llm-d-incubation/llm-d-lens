@@ -7,7 +7,14 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..context import ToolContext
-from ..deploy_create import Prepared, freeze_plan, launch, prepare
+from ..deploy_create import (
+    Prepared,
+    ensure_unique_active_name,
+    find_active_deployment_by_name,
+    freeze_plan,
+    launch,
+    prepare,
+)
 from ..deploy_kind import delete_deployment, get_deployment, list_deployments
 from ..deployment_refs import require_owned, resolve
 from ..errors import ToolError
@@ -125,6 +132,19 @@ async def plan_deployment(ctx: ToolContext, args: PlanDeploymentArgs) -> dict[st
         prepared = await _prepare(ctx, args)
     except ToolError as error:
         return invalid_plan(error, "Fix the error and call deployment_plan again.")
+    if args.deployment_name:
+        existing = await find_active_deployment_by_name(ctx, prepared.cluster_id, prepared.name)
+        if existing is not None:
+            prepared.warnings.append(
+                {
+                    "code": "duplicate_deployment_name",
+                    "message": (
+                        f"An active deployment named '{prepared.name}' already exists on cluster "
+                        f"{prepared.cluster_id} (deployment_id={existing['id']}, status={existing.get('status')}). "
+                        "Stop or delete it, or choose a different deployment_name before creating."
+                    ),
+                }
+            )
     result = _describe(prepared)
     next_step = "Call deployment_create with the same input and expected_digest=digest."
     if prepared.needs_review:
@@ -196,6 +216,7 @@ async def create_deployment(ctx: ToolContext, args: CreateDeploymentArgs) -> dic
             "plan_id applies only to a prefill/decode (DisaggregatedSet) deployment.",
             field="plan_id",
         )
+    await ensure_unique_active_name(ctx, prepared.cluster_id, prepared.name)
     try:
         run = await launch(ctx, prepared, args.description, **reviewed)
     except LensApiError as error:

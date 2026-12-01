@@ -500,6 +500,67 @@ async def test_create_with_an_uncertain_outcome_points_the_agent_to_the_listing(
 
 
 @pytest.mark.asyncio
+async def test_create_rejects_duplicate_active_deployment_name_and_allows_terminal_reuse(api, ctx):
+    plan_routes(api)
+    api.on("POST", "/deployments/runs", {"id": "run-new"})
+    api.on(
+        "GET",
+        "/deployments/executions",
+        {
+            "items": [
+                {
+                    "execution_id": "exec-live",
+                    "run_id": "run-live",
+                    "display_name": "qwen-bench",
+                    "status": "deploying",
+                    "cluster_id": "c1",
+                    "ownership": "self",
+                }
+            ]
+        },
+    )
+
+    plan, is_error = await call_tool(ctx, "deployment_plan", {**ARGS, "deployment_name": "qwen-bench"})
+    assert not is_error, plan
+    assert plan["status"] == "valid_with_warnings"
+    assert any(w["code"] == "duplicate_deployment_name" for w in plan["validation"]["warnings"])
+
+    blocked, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "qwen-bench"})
+    assert is_error and blocked["error"]["code"] == "conflict_state"
+    assert blocked["error"]["field"] == "deployment_name"
+    assert blocked["error"]["existing_deployment_id"] == "run-live"
+    assert blocked["error"]["existing_status"] == "starting"
+    assert api.called("POST", "/deployments/runs") == []
+
+    api.on(
+        "GET",
+        "/deployments/executions",
+        {
+            "items": [
+                {
+                    "execution_id": "exec-stopped",
+                    "run_id": "run-stopped",
+                    "display_name": "qwen-bench",
+                    "status": "stopped",
+                    "cluster_id": "c1",
+                    "ownership": "self",
+                },
+                {
+                    "execution_id": "exec-failed",
+                    "run_id": "run-failed",
+                    "display_name": "qwen-bench",
+                    "status": "failed",
+                    "cluster_id": "c1",
+                    "ownership": "self",
+                },
+            ]
+        },
+    )
+    created, is_error = await call_tool(ctx, "deployment_create", {**ARGS, "deployment_name": "qwen-bench"})
+    assert not is_error and created["deployment_id"] == "run-new", created
+
+
+@pytest.mark.asyncio
 async def test_create_from_a_deployment_copies_its_configuration_under_a_fresh_name(api, ctx):
     plan_routes(api)
     configuration = {"type": "baseline", "content": {"customParameters": [{"name": "advanced"}]}, "provenance": {}}
