@@ -11,9 +11,14 @@ from typing import Any
 
 import yaml
 
+from llm_d_lens.deploy.placement_preflight import (
+    PREFLIGHT_UNMODELED_DISCLAIMER,
+    PREFLIGHT_UNMODELED_DRA,
+    PREFLIGHT_UNMODELED_VOLUME,
+)
 from llm_d_lens.deploy.prepared_plans import requires_prepared_plan
 
-from .cluster_info import cluster_summary
+from .cluster_info import accelerator_family, cluster_summary
 from .context import ToolContext
 from .deploy_kind import list_deployments
 from .deployment_refs import resolve
@@ -113,79 +118,298 @@ class PlacementCheck:
     http_status: int | None = None
 
 
-def manifest_dra_constraints(manifest: str) -> list[str]:
-    """Extract DRA ResourceClaimTemplate constraint labels not modeled by the PCIe-root probe."""
+_MODELED_RDMA_CEL_PATTERNS = (
+    'device.attributes["dra.net"].rdma',
+    "device.attributes['dra.net'].rdma",
+)
+
+
+def _is_modeled_rdma_cel(expression: str) -> bool:
+    """True when a DRA CEL selector only checks the dra.net RDMA attribute modeled by /placement/probe."""
+    normalized = " ".join(expression.strip().split())
+    for prefix in _MODELED_RDMA_CEL_PATTERNS:
+        if normalized in (prefix, f"{prefix} == true", f"true == {prefix}"):
+            return True
+    return False
+
+
+def _is_rdma_or_nic_device_class(device_class: str) -> bool:
+    lower = device_class.lower()
+    return any(token in lower for token in ("rdma", "dranet", "dra.net", "nic"))
+
+
+def _is_pcie_root_attribute(attribute: str) -> bool:
+    lower = attribute.lower()
+    return "pcieroot" in lower or "pciroot" in lower
+
+
+@dataclass(frozen=True)
+class ManifestPlacementProfile:
+    """Placement-relevant DRA characteristics extracted from a rendered Kubernetes manifest."""
+
+    uses_dra: bool = False
+    requires_whole_root_probe: bool = False
+    unmodeled_dra_constraints: tuple[str, ...] = ()
+
+
+def analyze_manifest_placement(manifest: str) -> ManifestPlacementProfile:
+    """Classify rendered YAML for whole-root/RDMA probe applicability and unmodeled DRA constraints."""
     if not manifest or not isinstance(manifest, str):
-        return []
-    found: list[str] = []
+        return ManifestPlacementProfile()
     try:
         docs = list(yaml.safe_load_all(manifest))
     except yaml.YAMLError:
-        return []
+        return ManifestPlacementProfile()
+
+    uses_dra = False
+    has_rdma_nic = False
+    has_pcie_root = False
+    unmodeled: list[str] = []
+
+    def _add_unmodeled(label: str) -> None:
+        if label not in unmodeled:
+            unmodeled.append(label)
+
+    def _inspect_request_branch(branch: dict[str, Any]) -> None:
+        nonlocal has_rdma_nic
+        device_class = str(branch.get("deviceClassName") or "")
+        if _is_rdma_or_nic_device_class(device_class):
+            has_rdma_nic = True
+        for selector in branch.get("selectors") or []:
+            if not isinstance(selector, dict):
+                continue
+            cel = selector.get("cel")
+            expr = str(cel.get("expression") or "").strip() if isinstance(cel, dict) else ""
+            if not expr:
+                continue
+            if _is_modeled_rdma_cel(expr):
+                has_rdma_nic = True
+            else:
+                _add_unmodeled(f"cel:{expr[:60]}")
+
     for doc in docs:
-        if not isinstance(doc, dict) or doc.get("kind") != "ResourceClaimTemplate":
+        if not isinstance(doc, dict):
             continue
+        if doc.get("kind") != "ResourceClaimTemplate":
+            pod_spec = ((doc.get("spec") or {}).get("template") or {}).get("spec")
+            if isinstance(pod_spec, dict) and pod_spec.get("resourceClaims"):
+                uses_dra = True
+            continue
+        uses_dra = True
         devices = ((doc.get("spec") or {}).get("spec") or {}).get("devices") or {}
         if not isinstance(devices, dict):
             continue
+        for req in devices.get("requests") or []:
+            if not isinstance(req, dict):
+                continue
+            if isinstance(req.get("exactly"), dict):
+                _inspect_request_branch(req["exactly"])
+            elif isinstance(req.get("firstAvailable"), list):
+                _add_unmodeled("firstAvailable")
+                for branch in req["firstAvailable"]:
+                    if isinstance(branch, dict):
+                        _inspect_request_branch(branch)
         for constraint in devices.get("constraints") or []:
             if not isinstance(constraint, dict):
                 continue
-            if constraint.get("matchAttribute"):
-                label = f"matchAttribute:{constraint['matchAttribute']}"
-            elif constraint.get("distinctAttribute"):
-                label = f"distinctAttribute:{constraint['distinctAttribute']}"
+            match_attr = constraint.get("matchAttribute")
+            distinct_attr = constraint.get("distinctAttribute")
+            if match_attr:
+                attr = str(match_attr)
+                if _is_pcie_root_attribute(attr):
+                    has_pcie_root = True
+                else:
+                    _add_unmodeled(f"matchAttribute:{attr}")
+            elif distinct_attr:
+                _add_unmodeled(f"distinctAttribute:{distinct_attr}")
             else:
-                label = "constraint"
-            if label not in found:
-                found.append(label)
-    return found
+                _add_unmodeled("constraint")
+
+    return ManifestPlacementProfile(
+        uses_dra=uses_dra,
+        requires_whole_root_probe=has_rdma_nic or has_pcie_root,
+        unmodeled_dra_constraints=tuple(unmodeled),
+    )
 
 
-def evaluate_fit(
+def manifest_dra_constraints(manifest: str) -> list[str]:
+    """Extract DRA ResourceClaimTemplate constraints not modeled by the PCIe-root probe."""
+    return list(analyze_manifest_placement(manifest).unmodeled_dra_constraints)
+
+
+def max_role_tensor_parallel(resolved: dict[str, Any]) -> int | None:
+    """Largest per-pod tensorParallelSize across all active roles in ``resolved``."""
+    roles = placement_roles(resolved)
+    if not roles:
+        return None
+    return max(int(role.get("tensorParallelSize") or 1) for role in roles)
+
+
+def _profile_matches_accelerator(profile_id: str, accelerator: str) -> bool:
+    lower_profile = profile_id.lower()
+    lower_accel = accelerator.lower()
+    return lower_profile == lower_accel or lower_accel in lower_profile or accelerator_family(profile_id) == lower_accel
+
+
+def max_ready_schedulable_accelerators(summary: dict[str, Any] | None, accelerator: str | None = None) -> int | None:
+    """Largest matching accelerator count on any ready, schedulable node, or None if node inventory is absent."""
+    if not isinstance(summary, dict):
+        return None
+    nodes = summary.get("nodes") or []
+    if not nodes:
+        return None
+    saw_matching_profile = False
+    saw_any_profile = False
+    max_matching = 0
+    max_any = 0
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        by_profile = node.get("accelerators") or {}
+        if not isinstance(by_profile, dict) or not by_profile:
+            continue
+        total_on_node = sum(int(count or 0) for count in by_profile.values())
+        if total_on_node > 0:
+            saw_any_profile = True
+        matching_on_node = (
+            sum(
+                int(count or 0)
+                for profile, count in by_profile.items()
+                if _profile_matches_accelerator(str(profile), accelerator)
+            )
+            if accelerator
+            else total_on_node
+        )
+        if matching_on_node > 0:
+            saw_matching_profile = True
+        if node.get("ready") is False or node.get("schedulable") is False:
+            continue
+        max_any = max(max_any, total_on_node)
+        max_matching = max(max_matching, matching_on_node)
+    if accelerator and saw_matching_profile:
+        return max_matching
+    if saw_any_profile:
+        return max_any
+    return None
+
+
+def preflight_blocking_unknowns(preflight: dict[str, Any] | None, *, dra_verified_by_probe: bool = False) -> list[str]:
+    """Return unmodeled preflight constraints that prevent verifying current placement."""
+    if not isinstance(preflight, dict):
+        return []
+    ignored = {PREFLIGHT_UNMODELED_DISCLAIMER, PREFLIGHT_UNMODELED_VOLUME}
+    if dra_verified_by_probe:
+        ignored.add(PREFLIGHT_UNMODELED_DRA)
+    return [
+        str(item) for item in (preflight.get("unknown_constraints") or []) if str(item) and str(item) not in ignored
+    ]
+
+
+def evaluate_deployment_fit(
     *,
     gpus: int | None,
     free_gpus: int | None,
-    placement_check: PlacementCheck | None,
-    unmodeled_constraints: list[str] | None = None,
+    max_role_tp: int | None = None,
+    max_node_accelerators: int | None = None,
+    manifest_profile: ManifestPlacementProfile | None = None,
+    placement_check: PlacementCheck | None = None,
+    preflight: dict[str, Any] | None = None,
 ) -> tuple[bool | None, str | None]:
-    """Tri-state placement fit: False on definitive failure, True when verified, None with reason when unverified."""
+    """Unified tri-state placement fit: False on definitive failure, True when verified, None with reason otherwise."""
+    profile = manifest_profile or ManifestPlacementProfile()
+
+    # 1. Definitive failures (never weakened by later unverified/unknown signals).
     if gpus is not None and free_gpus is not None and gpus > free_gpus:
         return False, f"Needs {gpus} accelerators, but only {free_gpus} are currently free cluster-wide."
+    if max_role_tp is not None and max_role_tp > 0 and max_node_accelerators is not None:
+        if max_node_accelerators <= 0:
+            return False, "No ready, schedulable node with matching accelerators is available."
+        if max_role_tp > max_node_accelerators:
+            return (
+                False,
+                f"Requires tensorParallelSize={max_role_tp} on a single node, exceeding the largest ready, "
+                f"schedulable node capacity ({max_node_accelerators} accelerators).",
+            )
     placement = placement_check.result if placement_check else None
-    if isinstance(placement, dict) and placement.get("fits") is False:
+    if profile.requires_whole_root_probe and isinstance(placement, dict) and placement.get("fits") is False:
         reasons = "; ".join(str(reason) for reason in (placement.get("reasons") or [])[:5])
         return False, f"Node-level placement check failed{f': {reasons}' if reasons else '.'}"
+    if isinstance(preflight, dict) and preflight.get("status") == "fail":
+        errors = "; ".join(str(item) for item in (preflight.get("errors") or [])[:3])
+        return False, errors or "Deployment preflight failed on the current cluster."
+
+    # 2. Missing aggregate capacity.
     if gpus is None or free_gpus is None:
         return None, "Cluster free accelerator capacity is unavailable."
-    status = placement_check.status if placement_check else "skipped"
-    if status == "unavailable":
-        return (
-            None,
-            (
+
+    # 3. Verify node-level placement according to what this manifest actually requires.
+    unverified_reason: str | None = None
+    dra_verified_by_probe = False
+
+    if profile.requires_whole_root_probe:
+        status = placement_check.status if placement_check else "skipped"
+        if status == "unavailable":
+            unverified_reason = (
                 placement_check.error
                 if placement_check and placement_check.error
                 else "Node-level placement probe failed."
+            ) + " Only cluster-wide free accelerators were checked."
+        elif status == "unsupported":
+            unverified_reason = (
+                "Cluster does not publish per-node PCIe/RDMA placement topology; "
+                "only cluster-wide free accelerators were checked."
             )
-            + " Only cluster-wide free accelerators were checked.",
-        )
-    if status == "unsupported":
-        return (
-            None,
-            "Cluster does not publish per-node PCIe/RDMA placement topology; "
-            "only cluster-wide free accelerators were checked.",
-        )
-    if unmodeled_constraints:
-        joined = ", ".join(unmodeled_constraints[:5])
-        return (
-            None,
-            "Node-level placement probe checks whole free PCIe roots per node and does not verify "
-            f"DRA ResourceClaimTemplate constraints ({joined}); inspect per-node layout with "
-            "cluster_get(..., include=['nodes', 'topology']).",
-        )
-    if isinstance(placement, dict) and placement.get("fits") is True:
-        return True, None
-    return None, "Node-level placement was not verified; only cluster-wide free accelerators were checked."
+        elif profile.unmodeled_dra_constraints:
+            joined = ", ".join(profile.unmodeled_dra_constraints[:5])
+            unverified_reason = (
+                "Node-level placement probe checks whole free PCIe roots per node and does not verify "
+                f"DRA ResourceClaimTemplate constraints ({joined}); inspect per-node layout with "
+                "cluster_get(..., include=['nodes', 'topology'])."
+            )
+        elif isinstance(placement, dict) and placement.get("fits") is True:
+            dra_verified_by_probe = True
+        else:
+            unverified_reason = (
+                "Node-level placement was not verified; only cluster-wide free accelerators were checked."
+            )
+    else:
+        if profile.unmodeled_dra_constraints:
+            joined = ", ".join(profile.unmodeled_dra_constraints[:5])
+            unverified_reason = (
+                f"Manifest declares DRA ResourceClaimTemplate constraints ({joined}) that were not verified; "
+                "inspect per-node layout with cluster_get(..., include=['nodes', 'topology'])."
+            )
+        elif max_role_tp is not None and max_role_tp > 1:
+            # Preflight directly models per-node extended resources (e.g. nvidia.com/gpu) when DRA is not used.
+            preflight_verified_nodes = (
+                isinstance(preflight, dict)
+                and preflight.get("status") == "pass"
+                and not profile.uses_dra
+                and not preflight_blocking_unknowns(preflight, dra_verified_by_probe=False)
+            )
+            if not preflight_verified_nodes:
+                unverified_reason = (
+                    f"Cluster has enough free accelerators overall for tensorParallelSize={max_role_tp}, "
+                    "but per-node free accelerator fragmentation was not verified; inspect per-node layout "
+                    "with cluster_get(..., include=['nodes', 'topology'])."
+                )
+
+    # 4. Overlay reviewed DisaggregatedSet preflight unknowns (filtering non-blocking runtime notes).
+    if isinstance(preflight, dict):
+        blocking_unknowns = preflight_blocking_unknowns(preflight, dra_verified_by_probe=dra_verified_by_probe)
+        if (preflight.get("status") == "unknown" or blocking_unknowns) and unverified_reason is None:
+            if blocking_unknowns:
+                joined = ", ".join(blocking_unknowns[:5])
+                unverified_reason = (
+                    f"Deployment preflight reported unmodeled scheduling constraints ({joined}); "
+                    "actual placement could not be verified."
+                )
+            else:
+                unverified_reason = "Deployment preflight status is unknown; actual placement could not be verified."
+
+    if unverified_reason is not None:
+        return None, unverified_reason
+    return True, None
 
 
 @dataclass
@@ -203,7 +427,8 @@ class Prepared:
     digest: str = ""
     placement: dict[str, Any] | None = None
     placement_check: PlacementCheck | None = None
-    unmodeled_constraints: list[str] = field(default_factory=list)
+    manifest_profile: ManifestPlacementProfile = field(default_factory=ManifestPlacementProfile)
+    max_node_accelerators: int | None = None
 
     @property
     def aggregate_capacity_fits(self) -> bool | None:
@@ -212,16 +437,32 @@ class Prepared:
         return self.gpus <= self.free_gpus
 
     @property
-    def fit_assessment(self) -> tuple[bool | None, str | None]:
+    def dra_verified_by_probe(self) -> bool:
+        placement = self.placement_check.result if self.placement_check else self.placement
+        return (
+            self.manifest_profile.requires_whole_root_probe
+            and not self.manifest_profile.unmodeled_dra_constraints
+            and isinstance(placement, dict)
+            and placement.get("fits") is True
+        )
+
+    def evaluate_fit(self, preflight: dict[str, Any] | None = None) -> tuple[bool | None, str | None]:
         check = self.placement_check
         if check is None and isinstance(self.placement, dict):
             check = PlacementCheck("verified", result=self.placement)
-        return evaluate_fit(
+        return evaluate_deployment_fit(
             gpus=self.gpus,
             free_gpus=self.free_gpus,
+            max_role_tp=max_role_tensor_parallel(self.resolved),
+            max_node_accelerators=self.max_node_accelerators,
+            manifest_profile=self.manifest_profile,
             placement_check=check,
-            unmodeled_constraints=self.unmodeled_constraints,
+            preflight=preflight,
         )
+
+    @property
+    def fit_assessment(self) -> tuple[bool | None, str | None]:
+        return self.evaluate_fit()
 
     @property
     def fits_now(self) -> bool | None:
@@ -332,12 +573,38 @@ async def _from_configuration(
         "runtimeImage": planned.image,
     }
     free = summary.get("accelerators_free")
+    max_node_accelerators = max_ready_schedulable_accelerators(summary, planned.accelerator)
+    max_tp = max_role_tensor_parallel(resolved)
     warnings = [{"code": "guide_warning", "message": text} for text in planned.warnings]
     if free is not None and planned.gpus > free:
         warnings.append({"code": "insufficient_capacity", "message": "The plan exceeds currently free accelerators."})
-    placement_check = await probe_node_placement(ctx, cluster_id, resolved)
+    if max_tp is not None and max_node_accelerators is not None:
+        if max_node_accelerators <= 0:
+            warnings.append(
+                {
+                    "code": "placement_does_not_fit",
+                    "message": "No ready, schedulable node with matching accelerators is available.",
+                }
+            )
+        elif max_tp > max_node_accelerators:
+            warnings.append(
+                {
+                    "code": "placement_does_not_fit",
+                    "message": (
+                        f"Role requires tensorParallelSize={max_tp} on a single node, exceeding the largest ready, "
+                        f"schedulable node capacity ({max_node_accelerators} accelerators). "
+                        f"Inspect nodes with cluster_get(cluster_id='{cluster_id}', include=['nodes']) and reduce "
+                        "tensorParallelSize."
+                    ),
+                }
+            )
+    manifest_profile = analyze_manifest_placement(planned.manifest)
+    placement_check = (
+        await probe_node_placement(ctx, cluster_id, resolved)
+        if manifest_profile.requires_whole_root_probe
+        else PlacementCheck("skipped")
+    )
     placement = placement_check.result
-    unmodeled = manifest_dra_constraints(planned.manifest)
     if placement is not None and not placement["fits"]:
         reasons = "; ".join(str(reason) for reason in (placement.get("reasons") or [])[:5])
         warnings.append(
@@ -377,7 +644,8 @@ async def _from_configuration(
         _digest(cluster_id, resolved, _executable(planned.configuration, planned.source, chosen)),
         placement,
         placement_check,
-        unmodeled,
+        manifest_profile,
+        max_node_accelerators,
     )
 
 

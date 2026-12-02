@@ -15,6 +15,7 @@ from ..deploy_create import (
     freeze_plan,
     launch,
     launch_plan,
+    preflight_blocking_unknowns,
     prepare,
     run_namespace,
 )
@@ -169,36 +170,29 @@ async def plan_deployment(ctx: ToolContext, args: PlanDeploymentArgs) -> dict[st
             return invalid_plan(ToolError("plan_invalid", error.message()), "Fix the error and plan again.")
         result["review"] = review
         preflight = review["preflight"]
+        fits_now, fit_reason = prepared.evaluate_fit(preflight=preflight)
+        result["resources"]["fits_now"] = fits_now
+        if fit_reason:
+            result["resources"]["fit_reason"] = fit_reason
+        else:
+            result["resources"].pop("fit_reason", None)
         if preflight["status"] == "fail":
             result["status"] = "invalid"
             result["validation"]["errors"] = preflight["errors"]
-            result["resources"]["fits_now"] = False
-            result["resources"]["fit_reason"] = (
-                "; ".join(str(item) for item in preflight["errors"][:3])
-                or "Deployment preflight failed on the current cluster."
-            )
             next_step = (
                 "Preflight failed on the cluster as it is now; inspect per-node layout with "
                 f"cluster_get(cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or "
                 "placement_probe, adjust replicas/tensorParallelSize or customPatches, and call deployment_plan again."
             )
         else:
-            if (preflight["status"] == "unknown" or preflight["unknown_constraints"]) and result["resources"][
-                "fits_now"
-            ] is not False:
-                unknown = ", ".join(str(item) for item in preflight["unknown_constraints"][:5])
-                result["resources"]["fits_now"] = None
-                result["resources"]["fit_reason"] = (
-                    f"Deployment preflight reported unmodeled scheduling constraints ({unknown}); "
-                    "actual placement could not be verified."
-                    if unknown
-                    else "Deployment preflight status is unknown; actual placement could not be verified."
-                )
+            blocking_unknowns = preflight_blocking_unknowns(
+                preflight, dra_verified_by_probe=prepared.dra_verified_by_probe
+            )
             topology_note = (
                 f" Because preflight reported unmodeled constraints, inspect cluster_get("
                 f"cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']) or placement_probe if needed "
                 "and adjust replicas/tensorParallelSize or customPatches to match the node topology."
-                if preflight["unknown_constraints"]
+                if (blocking_unknowns or preflight["status"] == "unknown")
                 else ""
             )
             next_step = (

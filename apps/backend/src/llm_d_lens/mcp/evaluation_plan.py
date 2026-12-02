@@ -13,9 +13,12 @@ from llm_d_lens.evaluation.router import baseline_configuration
 from .cluster_info import cluster_summary
 from .context import ToolContext
 from .deploy_create import (
+    ManifestPlacementProfile,
     PlacementCheck,
-    evaluate_fit,
-    manifest_dra_constraints,
+    analyze_manifest_placement,
+    evaluate_deployment_fit,
+    max_ready_schedulable_accelerators,
+    max_role_tensor_parallel,
     placement_roles,
     probe_node_placement,
 )
@@ -54,6 +57,9 @@ class Prepared:
     digest: str
     baseline_gpus: dict[tuple[str, str], int] = field(default_factory=dict)  # (variant id, baseline type) -> GPUs
     variant_placements: dict[str, PlacementCheck] = field(default_factory=dict)
+    variant_profiles: dict[str, ManifestPlacementProfile] = field(default_factory=dict)
+    cluster_summary: dict[str, Any] = field(default_factory=dict)
+    baseline_tp: dict[tuple[str, str], int] = field(default_factory=dict)  # (variant id, baseline type) -> max TP
 
 
 async def resolve_cluster(ctx: ToolContext, cluster_id: str | None) -> str:
@@ -108,9 +114,12 @@ async def _timing(ctx: ToolContext, scenarios: list[dict[str, Any]]) -> dict[str
     return dict(zip(keys, results, strict=True))
 
 
-def _baseline_gpus(design: ExperimentDesign, variants: dict[str, VariantPlan]) -> dict[tuple[str, str], int]:
-    """GPUs of each independent baseline, sized by the same rule Lens applies when it builds the baseline."""
-    sizes: dict[tuple[str, str], int] = {}
+def _baseline_sizing(
+    design: ExperimentDesign, variants: dict[str, VariantPlan]
+) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], int]]:
+    """GPUs and per-pod tensorParallelSize of each independent baseline, matching Lens' builder."""
+    gpus: dict[tuple[str, str], int] = {}
+    tps: dict[tuple[str, str], int] = {}
     for variant_id, item in variants.items():
         for baseline_type in design_baselines(design):
             parameters = design.baseline_parameters.get(baseline_type)
@@ -130,12 +139,19 @@ def _baseline_gpus(design: ExperimentDesign, variants: dict[str, VariantPlan]) -
                     hint="Set baseline_parameters.replicas or tensor_parallel_size explicitly.",
                 ) from error
             decode = content.get("decode") or {}
-            sizes[(variant_id, baseline_type)] = (
-                int(decode.get("replicaCount") or 1) * int(decode.get("tensorParallelSize") or 1)
-                if decode
-                else item.gpus
-            )
-    return sizes
+            if decode:
+                tp = int(decode.get("tensorParallelSize") or 1)
+                gpus[(variant_id, baseline_type)] = int(decode.get("replicaCount") or 1) * tp
+                tps[(variant_id, baseline_type)] = tp
+            else:
+                gpus[(variant_id, baseline_type)] = item.gpus
+                tps[(variant_id, baseline_type)] = max_role_tensor_parallel(item.fields) or 1
+    return gpus, tps
+
+
+def _baseline_gpus(design: ExperimentDesign, variants: dict[str, VariantPlan]) -> dict[tuple[str, str], int]:
+    """GPUs of each independent baseline, sized by the same rule Lens applies when it builds the baseline."""
+    return _baseline_sizing(design, variants)[0]
 
 
 def design_baselines(design: ExperimentDesign) -> list[str]:
@@ -203,15 +219,28 @@ async def prepare(ctx: ToolContext, design: ExperimentDesign) -> Prepared:
     variants = {item.variant_id: item for item in planned}
     plans = expand(design, seed)
     timing = await _timing(ctx, [scenario for plan in plans[:1] for scenario in plan.scenarios])
+    variant_profiles = {variant_id: analyze_manifest_placement(item.manifest) for variant_id, item in variants.items()}
     unique_shapes: dict[str, dict[str, Any]] = {}
     variant_shape_keys: dict[str, str] = {}
     for variant_id, item in variants.items():
+        if not variant_profiles[variant_id].requires_whole_root_probe:
+            continue
         key = canonical(placement_roles(item.fields))
         variant_shape_keys[variant_id] = key
         unique_shapes.setdefault(key, item.fields)
-    probed = await asyncio.gather(*(probe_node_placement(ctx, cluster_id, fields) for fields in unique_shapes.values()))
+    probed = (
+        await asyncio.gather(*(probe_node_placement(ctx, cluster_id, fields) for fields in unique_shapes.values()))
+        if unique_shapes
+        else []
+    )
     by_shape = dict(zip(unique_shapes.keys(), probed, strict=True))
-    variant_placements = {variant_id: by_shape[key] for variant_id, key in variant_shape_keys.items()}
+    variant_placements = {
+        variant_id: by_shape[variant_shape_keys[variant_id]]
+        if variant_id in variant_shape_keys
+        else PlacementCheck("skipped")
+        for variant_id in variants
+    }
+    baseline_gpus, baseline_tp = _baseline_sizing(design, variants)
     return Prepared(
         design,
         seed,
@@ -223,8 +252,11 @@ async def prepare(ctx: ToolContext, design: ExperimentDesign) -> Prepared:
         timing,
         summary.get("accelerators_free"),
         _digest(design, seed, variants, cluster_id),
-        _baseline_gpus(design, variants),
+        baseline_gpus,
         variant_placements,
+        variant_profiles,
+        summary,
+        baseline_tp,
     )
 
 
@@ -324,8 +356,26 @@ def warnings(prepared: Prepared) -> list[dict[str, Any]]:
     for variant_id, item in prepared.variants.items():
         for text in item.warnings:
             add("GUIDE_WARNING", text, [variant_id])
+        max_node = max_ready_schedulable_accelerators(prepared.cluster_summary, item.accelerator)
+        max_tp = max_role_tensor_parallel(item.fields)
+        if max_tp is not None and max_node is not None and (max_node <= 0 or max_tp > max_node):
+            msg = (
+                "No ready, schedulable node with matching accelerators is available."
+                if max_node <= 0
+                else (
+                    f"Variant requires tensorParallelSize={max_tp} on a single node, exceeding the largest ready, "
+                    f"schedulable node capacity ({max_node} accelerators)."
+                )
+            )
+            add("PLACEMENT_DOES_NOT_FIT", msg, [variant_id])
+        profile = prepared.variant_profiles.get(variant_id) or analyze_manifest_placement(item.manifest)
         check = prepared.variant_placements.get(variant_id)
-        if check and isinstance(check.result, dict) and check.result.get("fits") is False:
+        if (
+            profile.requires_whole_root_probe
+            and check
+            and isinstance(check.result, dict)
+            and check.result.get("fits") is False
+        ):
             reasons = "; ".join(str(reason) for reason in (check.result.get("reasons") or [])[:5])
             add(
                 "PLACEMENT_DOES_NOT_FIT",
@@ -335,6 +385,31 @@ def warnings(prepared: Prepared) -> list[dict[str, Any]]:
                 "include=['nodes', 'topology']).",
                 [variant_id],
             )
+        elif (
+            profile.requires_whole_root_probe
+            and check
+            and check.status == "unavailable"
+            and (check.http_status or 0) >= 500
+        ):
+            add(
+                "PLACEMENT_PROBE_UNAVAILABLE",
+                f"{check.error} Actual node-level placement could not be verified; inspect per-node layout with "
+                f"cluster_get(cluster_id='{prepared.cluster_id}', include=['nodes', 'topology']).",
+                [variant_id],
+            )
+    for (variant_id, baseline_type), b_tp in prepared.baseline_tp.items():
+        item = prepared.variants[variant_id]
+        max_node = max_ready_schedulable_accelerators(prepared.cluster_summary, item.accelerator)
+        if max_node is not None and (max_node <= 0 or b_tp > max_node):
+            msg = (
+                "No ready, schedulable node with matching accelerators is available."
+                if max_node <= 0
+                else (
+                    f"Baseline '{baseline_type}' requires tensorParallelSize={b_tp} on a single node, exceeding the "
+                    f"largest ready, schedulable node capacity ({max_node} accelerators)."
+                )
+            )
+            add("PLACEMENT_DOES_NOT_FIT", msg, [variant_id])
     for estimate in prepared.timing.values():
         if estimate.get("timeout_warning"):
             add("TIMEOUT_TOO_SHORT", estimate["timeout_warning"], [])
@@ -368,17 +443,34 @@ def _experiment_fit(prepared: Prepared, peak: int, run_count: int) -> tuple[bool
         )
     unverified_reason: str | None = None
     for variant_id, item in prepared.variants.items():
+        profile = prepared.variant_profiles.get(variant_id) or analyze_manifest_placement(item.manifest)
         check = prepared.variant_placements.get(variant_id)
-        fits, reason = evaluate_fit(
+        max_node = max_ready_schedulable_accelerators(prepared.cluster_summary, item.accelerator)
+        fits, reason = evaluate_deployment_fit(
             gpus=item.gpus,
             free_gpus=prepared.free_gpus,
+            max_role_tp=max_role_tensor_parallel(item.fields),
+            max_node_accelerators=max_node,
+            manifest_profile=profile,
             placement_check=check,
-            unmodeled_constraints=manifest_dra_constraints(item.manifest),
         )
         if fits is False:
             return False, f"Variant '{variant_id}': {reason}"
         if fits is None and unverified_reason is None:
             unverified_reason = f"Variant '{variant_id}': {reason}" if reason else None
+    for (variant_id, baseline_type), b_gpus in prepared.baseline_gpus.items():
+        item = prepared.variants[variant_id]
+        max_node = max_ready_schedulable_accelerators(prepared.cluster_summary, item.accelerator)
+        fits, reason = evaluate_deployment_fit(
+            gpus=b_gpus,
+            free_gpus=prepared.free_gpus,
+            max_role_tp=prepared.baseline_tp.get((variant_id, baseline_type)),
+            max_node_accelerators=max_node,
+        )
+        if fits is False:
+            return False, f"Variant '{variant_id}', baseline '{baseline_type}': {reason}"
+        if fits is None and unverified_reason is None:
+            unverified_reason = f"Variant '{variant_id}', baseline '{baseline_type}': {reason}" if reason else None
     if prepared.free_gpus is None:
         return None, "Cluster free accelerator capacity is unavailable."
     if prepared.design.preserve_deployment and run_count > 1:

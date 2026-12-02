@@ -1,5 +1,10 @@
 import pytest
 
+from llm_d_lens.deploy.placement_preflight import (
+    PREFLIGHT_UNMODELED_DISCLAIMER,
+    PREFLIGHT_UNMODELED_DRA,
+    PREFLIGHT_UNMODELED_VOLUME,
+)
 from llm_d_lens.mcp import deployment_refs
 from llm_d_lens.mcp.context import ToolContext
 from llm_d_lens.mcp.errors import ToolError
@@ -153,9 +158,97 @@ async def test_plan_reports_missing_capacity_as_warning(api, ctx):
     assert payload["resources"]["fits_now"] is False
 
 
+def rdma_plan(*, extra_constraint: str = "", extra_selector: str = "") -> dict:
+    """Guide plan fixture matching the real Intel XPU RDMA ResourceClaimTemplate shape."""
+    plan = load_plan()
+    constraint_block = f"      - matchAttribute: {extra_constraint}\n" if extra_constraint else ""
+    selector_block = (
+        f"          selectors:\n          - cel:\n              expression: '{extra_selector}'\n"
+        if extra_selector
+        else ""
+    )
+    replacement = (
+        "          deviceClassName: gpu.intel.com\n"
+        f"{selector_block}"
+        "        name: gpu\n"
+        "      - exactly:\n"
+        "          count: 1\n"
+        "          deviceClassName: dranet-rdma\n"
+        "          selectors:\n"
+        "          - cel:\n"
+        '              expression: device.attributes["dra.net"].rdma == true\n'
+        "        name: nic\n"
+        "      constraints:\n"
+        "      - matchAttribute: resource.kubernetes.io/pcieRoot\n"
+        f"{constraint_block}"
+    )
+    plan["plannedDeployment"]["content"] = plan["plannedDeployment"]["content"].replace(
+        "          deviceClassName: gpu.intel.com\n        name: intel\n", replacement
+    )
+    return plan
+
+
+def non_dra_plan() -> dict:
+    """Guide plan fixture without DRA ResourceClaimTemplate (e.g., extended nvidia.com/gpu)."""
+    plan = load_plan()
+    docs = [doc for doc in plan["plannedDeployment"]["content"].split("\n---\n") if "ResourceClaimTemplate" not in doc]
+    cleaned = "\n---\n".join(docs).replace(
+        "      resourceClaims:\n"
+        "      - name: intel-decode-claim\n"
+        "        resourceClaimTemplateName: optimized-baseline-xpu-vllm-intel-claim-template-decode\n",
+        "",
+    )
+    plan["plannedDeployment"]["content"] = cleaned
+    return plan
+
+
+@pytest.mark.asyncio
+async def test_plan_skips_whole_root_probe_for_non_rdma_workloads_and_checks_node_ceiling(api, ctx):
+    # 1. Default TP=1 non-RDMA manifest skips /placement/probe even on whole-root clusters (e.g., B60 gpusPerRoot=2)
+    plan_routes(api)
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {
+            "fits": False,
+            "assignment": {},
+            "reasons": ["role decode requires tensorParallelSize divisible by 2 (gpusPerRoot)"],
+            "freeRoots": {"n1": 4},
+            "unusableNodes": [],
+        },
+    )
+    tp1, is_error = await call_tool(ctx, "deployment_plan", ARGS)
+    assert not is_error, tp1
+    assert tp1["resources"]["fits_now"] is True
+    assert "fit_reason" not in tp1["resources"]
+    assert "placement" not in tp1["resources"]
+    assert api.called("POST", "/cluster/clusters/c1/placement/probe") == []
+
+    # 2. Non-RDMA TP=4 within single-node max (8) skips whole-root probe and reports unverified fragmentation (None)
+    tp4, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}}
+    )
+    assert not is_error, tp4
+    assert tp4["resources"]["aggregate_capacity_fits"] is True
+    assert tp4["resources"]["fits_now"] is None
+    assert "fragmentation" in tp4["resources"]["fit_reason"]
+    assert api.called("POST", "/cluster/clusters/c1/placement/probe") == []
+
+    # 3. Any workload whose per-pod TP exceeds the largest ready, schedulable node (8) fails definitively (False)
+    tp16, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 16}}
+    )
+    assert not is_error, tp16
+    assert tp16["resources"]["aggregate_capacity_fits"] is True
+    assert tp16["resources"]["fits_now"] is False
+    assert "tensorParallelSize=16" in tp16["resources"]["fit_reason"]
+    assert any(w["code"] == "placement_does_not_fit" for w in tp16["validation"]["warnings"])
+
+
 @pytest.mark.asyncio
 async def test_plan_uses_placement_probe_for_node_level_fit_and_topology_guidance(api, ctx):
     plan_routes(api)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
     api.on(
         "POST",
         "/cluster/clusters/c1/placement/probe",
@@ -197,49 +290,137 @@ async def test_plan_unknown_constraints_guides_user_to_inspect_topology(api, ctx
 
 @pytest.mark.asyncio
 async def test_plan_fits_now_is_tri_state_across_probe_dra_constraints_and_preflight(api, ctx):
-    # 1. Placement probe 503 -> aggregate fits, fits_now is None with reason and warning (never silent True)
+    # 1. RDMA/pcieRoot manifest + probe 503 -> aggregate fits, fits_now is None with reason and warning
     plan_routes(api)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
     api.on(
         "POST",
         "/cluster/clusters/c1/placement/probe",
         LensApiError(503, {"detail": "cluster topology unreachable"}, "POST", "/cluster/clusters/c1/placement/probe"),
     )
-    probe_err, is_error = await call_tool(ctx, "deployment_plan", ARGS)
+    probe_err, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}}
+    )
     assert not is_error, probe_err
     assert probe_err["resources"]["aggregate_capacity_fits"] is True
     assert probe_err["resources"]["fits_now"] is None
     assert "503" in probe_err["resources"]["fit_reason"]
     assert any(w["code"] == "placement_probe_unavailable" for w in probe_err["validation"]["warnings"])
 
-    # 2. Placement probe fits=True on a plain manifest (no DRA constraints) -> fits_now is True
+    # 2. RDMA/pcieRoot manifest (standard dra.net.rdma CEL + pcieRoot matchAttribute) + probe fits=True -> fits_now=True
     api.on(
         "POST",
         "/cluster/clusters/c1/placement/probe",
         {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
     )
-    verified, is_error = await call_tool(ctx, "deployment_plan", ARGS)
+    verified, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}}
+    )
     assert not is_error, verified
     assert verified["resources"]["fits_now"] is True
     assert "fit_reason" not in verified["resources"]
 
-    # 3. Placement probe fits=True, but manifest has DRA matchAttribute constraint (e.g. same-NUMA) -> fits_now is None
-    numa_plan = load_plan()
-    numa_plan["plannedDeployment"]["content"] = numa_plan["plannedDeployment"]["content"].replace(
-        "        name: intel\n",
-        "        name: intel\n      constraints:\n      - matchAttribute: intel.com/numa\n",
-    )
-    api.on("POST", "/guide-planning/plan", numa_plan)
+    # 3. RDMA manifest with extra unmodeled DRA constraint (e.g. same-NUMA) -> fits_now is None even if probe passes
+    api.on("POST", "/guide-planning/plan", rdma_plan(extra_constraint="resource.kubernetes.io/numaNode"))
     numa_unverified, is_error = await call_tool(
         ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}}
     )
     assert not is_error, numa_unverified
     assert numa_unverified["resources"]["aggregate_capacity_fits"] is True
     assert numa_unverified["resources"]["fits_now"] is None
-    assert "matchAttribute:intel.com/numa" in numa_unverified["resources"]["fit_reason"]
+    assert "matchAttribute:resource.kubernetes.io/numaNode" in numa_unverified["resources"]["fit_reason"]
 
-    # 4. Reviewed PD plan: preflight fail overrides probe fits=True to fits_now=False
+    # 3b. Custom non-RDMA DRA CEL selector (e.g. productName) -> fits_now is None
+    api.on(
+        "POST",
+        "/guide-planning/plan",
+        rdma_plan(extra_selector='device.attributes["npu.rebellions.ai"].productName.startsWith("RBLN-CR")'),
+    )
+    cel_unverified, is_error = await call_tool(
+        ctx, "deployment_plan", {**ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}}
+    )
+    assert not is_error, cel_unverified
+    assert cel_unverified["resources"]["fits_now"] is None
+    assert "cel:" in cel_unverified["resources"]["fit_reason"]
+
+    # 4. Reviewed RDMA PD plan: real placement_preflight pass (disclaimer + DRA allocation + volume) -> fits_now=True!
+    passing_pd_plan = {
+        **PD_PLAN,
+        "preflight": {
+            "status": "pass",
+            "errors": [],
+            "warnings": [],
+            "unmodeled": [
+                PREFLIGHT_UNMODELED_DISCLAIMER,
+                PREFLIGHT_UNMODELED_DRA,
+                PREFLIGHT_UNMODELED_VOLUME,
+            ],
+        },
+    }
+    pd_routes(api, passing_pd_plan)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    api.on(
+        "POST",
+        "/cluster/clusters/c1/placement/probe",
+        {"fits": True, "assignment": {"decode": {"n1": 1}}, "reasons": [], "freeRoots": {"n1": 2}, "unusableNodes": []},
+    )
+    pf_pass, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**PD_ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}},
+    )
+    assert not is_error, pf_pass
+    assert pf_pass["resources"]["fits_now"] is True
+    assert "fit_reason" not in pf_pass["resources"]
+    assert "unmodeled constraints" not in pf_pass["next"]
+
+    # 4b. Reviewed non-DRA PD plan (e.g. nvidia.com/gpu TP=4): real preflight pass verifies per-node fit -> fits_now=True
+    nvidia_pd_plan = {
+        **PD_PLAN,
+        "preflight": {
+            "status": "pass",
+            "errors": [],
+            "warnings": [],
+            "unmodeled": [PREFLIGHT_UNMODELED_DISCLAIMER, PREFLIGHT_UNMODELED_VOLUME],
+        },
+    }
+    pd_routes(api, nvidia_pd_plan)
+    api.on("POST", "/guide-planning/plan", non_dra_plan())
+    pf_nvidia, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**PD_ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 4}},
+    )
+    assert not is_error, pf_nvidia
+    assert pf_nvidia["resources"]["fits_now"] is True
+    assert "fit_reason" not in pf_nvidia["resources"]
+
+    # 4c. Reviewed PD plan: real unmodeled scheduling constraint (e.g. Pod affinity) downgrades pass to fits_now=None
+    affinity_pd_plan = {
+        **PD_PLAN,
+        "preflight": {
+            "status": "pass",
+            "errors": [],
+            "warnings": [],
+            "unmodeled": [PREFLIGHT_UNMODELED_DISCLAIMER, "Pod affinity and anti-affinity"],
+        },
+    }
+    pd_routes(api, affinity_pd_plan)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
+    pf_affinity, is_error = await call_tool(
+        ctx,
+        "deployment_plan",
+        {**PD_ARGS, "configuration": {**FIELDS, "replicas": 1, "tensorParallelSize": 2}},
+    )
+    assert not is_error, pf_affinity
+    assert pf_affinity["resources"]["fits_now"] is None
+    assert "Pod affinity and anti-affinity" in pf_affinity["resources"]["fit_reason"]
+    assert "unmodeled constraints" in pf_affinity["next"]
+
+    # 5. Reviewed PD plan: preflight fail overrides probe fits=True to fits_now=False
     failed = {**PD_PLAN, "preflight": {"status": "fail", "errors": [{"message": "no same-NUMA pair"}], "unmodeled": []}}
     pd_routes(api, failed)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
     api.on(
         "POST",
         "/cluster/clusters/c1/placement/probe",
@@ -250,8 +431,9 @@ async def test_plan_fits_now_is_tri_state_across_probe_dra_constraints_and_prefl
     assert pf_fail["resources"]["fits_now"] is False
     assert "no same-NUMA pair" in pf_fail["resources"]["fit_reason"]
 
-    # 5. Reviewed PD plan: preflight unknown overrides probe fits=True to fits_now=None
+    # 6. Reviewed PD plan: preflight unknown overrides probe fits=True to fits_now=None
     pd_routes(api, PD_PLAN)
+    api.on("POST", "/guide-planning/plan", rdma_plan())
     api.on(
         "POST",
         "/cluster/clusters/c1/placement/probe",
@@ -262,7 +444,7 @@ async def test_plan_fits_now_is_tri_state_across_probe_dra_constraints_and_prefl
     assert pf_unknown["resources"]["fits_now"] is None
     assert "DRA" in pf_unknown["resources"]["fit_reason"]
 
-    # 6. Reviewed PD plan: preflight unknown does NOT weaken a definitive probe fits=False
+    # 7. Reviewed RDMA PD plan: preflight unknown does NOT weaken a definitive probe fits=False
     api.on(
         "POST",
         "/cluster/clusters/c1/placement/probe",

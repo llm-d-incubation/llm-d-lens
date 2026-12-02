@@ -16,6 +16,12 @@ _PRESSURE_LABELS = (
     ("networkUnavailable", "NetworkUnavailable"),
 )
 
+PREFLIGHT_UNMODELED_DISCLAIMER = (
+    "Admission, quota, competing scheduling and rollout surge are not reserved or simulated"
+)
+PREFLIGHT_UNMODELED_DRA = "DRA allocation"
+PREFLIGHT_UNMODELED_VOLUME = "Volume placement and availability"
+
 
 def max_feasible_slices(capacity: dict[str, Any], policy: dict | None) -> int | None:
     policy = policy or {"type": "None"}
@@ -185,14 +191,14 @@ def placement_preflight(
         pod = item["pod"]
         affinity = pod.get("affinity", {})
         for condition, reason in (
-            (pod.get("resourceClaims"), "DRA allocation"),
+            (pod.get("resourceClaims"), PREFLIGHT_UNMODELED_DRA),
             (pod.get("runtimeClassName") and runtime_classes is None, "RuntimeClass scheduling and overhead"),
             (affinity.get("podAffinity") or affinity.get("podAntiAffinity"), "Pod affinity and anti-affinity"),
             (pod.get("topologySpreadConstraints"), "Topology spread constraints"),
             (pod.get("schedulingGates"), "Scheduling gates"),
             (
                 any("persistentVolumeClaim" in volume or "hostPath" in volume for volume in pod.get("volumes", [])),
-                "Volume placement and availability",
+                PREFLIGHT_UNMODELED_VOLUME,
             ),
             (
                 any(
@@ -334,7 +340,7 @@ def placement_preflight(
                 "message": "No placement satisfies the modeled node capacity and Slice domain constraints.",
             }
         )
-    unmodeled.add("Admission, quota, competing scheduling and rollout surge are not reserved or simulated")
+    unmodeled.add(PREFLIGHT_UNMODELED_DISCLAIMER)
     report["unmodeled"] = sorted(unmodeled)
     report["modeledConstraints"] = "pass" if found else "unknown" if exhausted else "fail"
     report["status"] = report["modeledConstraints"]
