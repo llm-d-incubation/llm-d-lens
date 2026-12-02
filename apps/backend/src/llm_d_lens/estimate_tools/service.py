@@ -7,11 +7,8 @@ from pydantic import TypeAdapter
 from .blis import RuntimeProfile
 from .models import (
     BatchResult,
-    EffectiveConfiguration,
     EstimateRequest,
-    Evaluation,
     OptimizeRequest,
-    Problem,
     ToolSupport,
 )
 
@@ -73,22 +70,7 @@ async def estimate(
         else:
             from .blis import service as blis
 
-            supported = blis.support(request, profiles)
-            evaluations.append(
-                Evaluation(
-                    tool="blis",
-                    strategy="exact",
-                    runtime_profile=supported.runtime_profile,
-                    configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
-                    status="unsupported" if supported.available or supported.status == "unsupported" else "unavailable",
-                    error=supported.reason
-                    or Problem(code="execution_not_enabled", message="Lens BLIS execution is not implemented"),
-                    resolved_input_digest=supported.resolved_input_digest,
-                    revisions=supported.revisions,
-                    evidence_maturity=supported.evidence_maturity,
-                    warnings=supported.warnings,
-                )
-            )
+            evaluations.append(await blis.estimate(request, profiles))
     successes = sum(evaluation.status == "succeeded" for evaluation in evaluations)
     outcome = "succeeded" if successes == len(evaluations) else "partial" if successes else "failed"
     return BatchResult(outcome=outcome, evaluations=evaluations)
