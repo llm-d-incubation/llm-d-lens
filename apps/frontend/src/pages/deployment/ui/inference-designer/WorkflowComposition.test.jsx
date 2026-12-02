@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { DeploymentSummary } from '../AgenticDeploymentWorkspace';
 import { MeasuredOptimizationControls } from '../MeasuredOptimizationControls';
 import { InferenceGuidePresets } from './InferenceGuidePresets';
+import { InferenceSourceComposer } from './InferenceSourceComposer';
 import { InferenceSliceParameters } from './InferenceSliceParameters';
 import { createBlueprint } from '../../model/inference-designer/blueprint';
 import { deploymentCapacityContext, formatTpCapacityIssue } from '../../model/inference-designer/sliceLayout';
@@ -59,6 +60,29 @@ test('all Guide options are initially visible, with unsupported reasons and edit
     assert.match(html, /external operator is required/);
     assert.match(html, /aria-label="fixture-addon MODE"/);
     assert.match(html, /value="fast"/);
+});
+
+test('optimization drawer keeps Guide variants, hardware filtering and explicit plan choices together', () => {
+    const guide = { id: 'pd-disaggregation', variables: {
+        INFRA_PROVIDER: { values: ['base', 'cks-mooncake', 'rdma'] },
+        MODEL_SERVER: { values: ['vllm', 'sglang'] },
+        TPU_SLICE_TOPOLOGY: { values: ['2x2x1', '2x2x2'] },
+    }, support: { accelerators: {
+        gpu: { providers: [{ name: 'base' }, { name: 'cks-mooncake' }] },
+        xpu: { providers: [{ name: 'base' }, { name: 'rdma' }] },
+    } } };
+    const render = (accelerator, guides, choices = []) => renderToStaticMarkup(<InferenceSourceComposer
+        draft={{ ...createBlueprint(), accelerator, sourcePlan: { guides, choices } }}
+        catalog={{ guides: [guide], assets: [] }} entity={{ id: 'transfer', guide: guide.id }} controlsOnly />);
+    const gpu = render('gpu', [guide.id], [{ guide: guide.id, key: 'MODEL_SERVER', label: 'MODEL SERVER', value: 'vllm', options: [{ value: 'vllm', label: 'vllm' }] }]);
+    assert.match(gpu, /value="cks-mooncake"/);
+    assert.doesNotMatch(gpu, /value="rdma"|TPU SLICE TOPOLOGY/);
+    assert.equal(gpu.match(/aria-label="MODEL SERVER"/g)?.length, 1);
+    const xpu = render('xpu', []);
+    assert.match(xpu, /value="rdma"/);
+    assert.match(xpu, /aria-label="MODEL SERVER"/);
+    assert.doesNotMatch(xpu, /value="cks-mooncake"/);
+    assert.match(render('tpu/v5p', [guide.id]), /aria-label="TPU SLICE TOPOLOGY"/);
 });
 
 test('deploymentCapacityContext extracts VRAM and model weights from resource_estimate or memory diagnostics', () => {

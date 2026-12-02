@@ -22,14 +22,11 @@ export function InferenceSourceComposer({ draft, change, catalog, assetPaths = [
     const overrides = JSON.stringify(draft.sourcePlan?.capabilityOverrides);
     const variables = JSON.stringify(draft.sourcePlan?.variables || draft.sourceVariables);
     const choices = (draft.sourcePlan?.choices || []).filter(choice => choice.guide === entity?.guide || entity?.guide?.startsWith(`${choice.guide}/`));
-    const activeGuides = new Set(draft.sourcePlan?.guides || []);
-    const sourceGuide = !['prefix', 'chunked', 'affinity', 'load-routing'].includes(entity?.id) && activeGuides.has(entity?.guide)
-        ? catalog?.guides.find(guide => guide.id === entity?.guide)
-        : null;
+    const sourceGuide = catalog?.guides.find(guide => guide.id === entity?.guide);
     const selectors = Object.entries(sourceGuide?.variables || {}).filter(([key, spec]) => spec?.values
         && !choices.some(choice => choice.key === key)
-        && !['ACCELERATOR_TYPE', 'MONITORING', 'MODEL', 'MODEL_NAME', 'NAMESPACE', 'MODEL_SERVER', 'INFRA_PROVIDER'].includes(key)
-        && !(/^TPU_/i.test(key) && draft.accelerator !== 'tpu'))
+        && !['ACCELERATOR_TYPE', 'MONITORING', 'MODEL', 'MODEL_NAME', 'NAMESPACE'].includes(key)
+        && !(/^TPU_/i.test(key) && !/^tpu(?:\/|$)/i.test(draft.accelerator)))
         .map(([key, spec]) => [key, { ...spec, values: supportedVariantValues(sourceGuide.support?.accelerators?.[draft.accelerator], key, spec.values) }]);
     const missing = choices.some(choice => !choice.value?.length);
     useEffect(() => {

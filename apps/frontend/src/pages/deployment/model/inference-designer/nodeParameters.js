@@ -38,7 +38,7 @@ const engineScopes = {
     cache: /cache|offload|kv-transfer|kv-connector|lmcache|mooncake/i,
     'disk-cache': /cache|offload|kv-transfer|lmcache|mooncake|disk|storage/i,
     'p2p-cache': /cache|offload|kv-transfer|lmcache|mooncake/i,
-    index: /block-size/i,
+    index: /kv-events|block-size|prefix|zmq/i,
     speculation: /speculat|draft|mtp/i,
     'wide-ep': /expert|data-parallel|tensor|pipeline|distributed/i,
     payload: /multimodal|mm-|encoder|media/i,
@@ -96,17 +96,12 @@ function activeEppConfigFiles(documents) {
     return files;
 }
 
-const CURATED_ROUTER_FIELDS = {
-    index: new Set(['blockSizeTokens', 'speculativeIndexing', 'concurrency', 'peakPrefillThroughput']),
-};
-
 function embeddedRouterFields(leaf, configKey, entity) {
     if (typeof leaf.value !== 'string' || !/kind:\s*EndpointPickerConfig\b/.test(leaf.value)) return [];
     let parsed;
     try { parsed = yaml.load(leaf.value, { schema: yaml.JSON_SCHEMA }); } catch { return []; }
     if (!parsed || typeof parsed !== 'object' || parsed.kind !== 'EndpointPickerConfig') return [];
     const match = routerScopes[entity?.id];
-    const curated = CURATED_ROUTER_FIELDS[entity?.id];
     if (entity?.kind === 'capability' && !match && !['coordinator'].includes(entity.id)) return [];
     const results = [];
     const visit = (value, innerPath) => {
@@ -120,7 +115,6 @@ function embeddedRouterFields(leaf, configKey, entity) {
         if (!['string', 'number', 'boolean'].includes(typeof value)) return;
         const lastKey = innerPath.at(-1);
         if (['apiVersion', 'kind', 'name', 'type', 'pluginRef', 'port', 'modelName', 'pluginsConfigFile'].includes(lastKey)) return;
-        if (curated && !curated.has(lastKey)) return;
         const ancestors = innerPath.map((_, index) => at(parsed, innerPath.slice(0, index)));
         const owner = ancestors
             .filter(item => item && typeof item === 'object' && !Array.isArray(item))

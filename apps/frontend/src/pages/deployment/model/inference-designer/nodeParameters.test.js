@@ -86,7 +86,10 @@ test('precise prefix-cache routing exposes active EPP ConfigMap plugin parameter
     assert.ok(keys.includes('pd-config.yaml · precise-prefix-cache-producer.concurrency'));
     assert.ok(keys.includes('pd-config.yaml · prefix-cache-affinity-filter.peakPrefillThroughput'));
     assert.ok(keys.includes('--block-size'));
-    assert.ok(!keys.some(k => k.includes('socketPort') || k.includes('topicFilter') || k === '--kv-events-config'));
+    assert.ok(keys.includes('--kv-events-config'));
+    for (const key of ['socketPort', 'replaySocketPort', 'topicFilter']) {
+        assert.ok(keys.includes(`pd-config.yaml · precise-prefix-cache-producer.${key}`));
+    }
     assert.ok(!keys.some(k => k.startsWith('default-plugins.yaml')));
 
     const blockField = fields.find(field => field.sourceKey.endsWith('.blockSizeTokens'));
