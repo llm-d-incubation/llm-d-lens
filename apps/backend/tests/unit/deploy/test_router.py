@@ -513,7 +513,381 @@ def test_get_execution_pods_returns_pods(monkeypatch):
     assert res["pods"][0]["name"] == "pod-1"
     assert res["pods"][0]["phase"] == "Running"
     assert res["pods"][0]["ready"] is True
+    assert res["pods"][0]["deleting"] is False
+    assert res["pods"][0]["status_reason"] == "Running"
     assert res["pods"][0]["pod_ip"] == "10.244.0.5"
+
+
+@pytest.mark.parametrize(
+    ("pod_item", "expected_reason"),
+    [
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-done-creating"},
+                "spec": {"initContainers": [{"name": "init-cfg"}]},
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [
+                        {"name": "init-cfg", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}
+                    ],
+                    "containerStatuses": [
+                        {"name": "vllm", "ready": False, "state": {"waiting": {"reason": "ContainerCreating"}}}
+                    ],
+                },
+            },
+            "ContainerCreating",
+            id="finished-init-main-container-creating",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-done-running-not-ready"},
+                "spec": {"initContainers": [{"name": "init-cfg"}]},
+                "status": {
+                    "phase": "Running",
+                    "initContainerStatuses": [
+                        {"name": "init-cfg", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}
+                    ],
+                    "containerStatuses": [{"name": "vllm", "ready": False, "state": {"running": {}}}],
+                },
+            },
+            "Running",
+            id="finished-init-main-running-not-ready",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-done-running-ready"},
+                "spec": {"initContainers": [{"name": "init-cfg"}]},
+                "status": {
+                    "phase": "Running",
+                    "initContainerStatuses": [
+                        {"name": "init-cfg", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}
+                    ],
+                    "containerStatuses": [{"name": "vllm", "ready": True, "state": {"running": {}}}],
+                },
+            },
+            "Running",
+            id="finished-init-main-running-ready",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-running-first"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [{"name": "init-1", "state": {"running": {}}}],
+                },
+            },
+            "Init:0/1",
+            id="init-actively-running-single",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-running-second"},
+                "spec": {"initContainers": [{"name": "init-1"}, {"name": "init-2"}]},
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [
+                        {"name": "init-1", "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}},
+                        {"name": "init-2", "state": {"running": {}}},
+                    ],
+                },
+            },
+            "Init:1/2",
+            id="init-first-finished-second-running",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-pod-initializing"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [{"name": "init-1", "state": {"waiting": {"reason": "PodInitializing"}}}],
+                },
+            },
+            "Init:0/1",
+            id="init-waiting-pod-initializing",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-image-pull-backoff"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [{"name": "init-1", "state": {"waiting": {"reason": "ImagePullBackOff"}}}],
+                },
+            },
+            "Init:ImagePullBackOff",
+            id="init-waiting-image-pull-backoff",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-crash-loop"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [{"name": "init-1", "state": {"waiting": {"reason": "CrashLoopBackOff"}}}],
+                },
+            },
+            "Init:CrashLoopBackOff",
+            id="init-waiting-crash-loop-backoff",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-terminated-error"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Failed",
+                    "initContainerStatuses": [
+                        {"name": "init-1", "state": {"terminated": {"exitCode": 1, "reason": "Error"}}}
+                    ],
+                },
+            },
+            "Init:Error",
+            id="init-terminated-error",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-terminated-oom"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Failed",
+                    "initContainerStatuses": [
+                        {"name": "init-1", "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}
+                    ],
+                },
+            },
+            "Init:OOMKilled",
+            id="init-terminated-oomkilled",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-terminated-exitcode"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Failed",
+                    "initContainerStatuses": [{"name": "init-1", "state": {"terminated": {"exitCode": 137}}}],
+                },
+            },
+            "Init:ExitCode:137",
+            id="init-terminated-no-reason-exitcode",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-init-terminated-signal"},
+                "spec": {"initContainers": [{"name": "init-1"}]},
+                "status": {
+                    "phase": "Failed",
+                    "initContainerStatuses": [
+                        {"name": "init-1", "state": {"terminated": {"exitCode": 137, "signal": 9}}}
+                    ],
+                },
+            },
+            "Init:Signal:9",
+            id="init-terminated-signal",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-sidecar-started"},
+                "spec": {"initContainers": [{"name": "istio-proxy", "restartPolicy": "Always"}]},
+                "status": {
+                    "phase": "Running",
+                    "initContainerStatuses": [{"name": "istio-proxy", "started": True, "state": {"running": {}}}],
+                    "containerStatuses": [{"name": "vllm", "ready": True, "state": {"running": {}}}],
+                },
+            },
+            "Running",
+            id="native-sidecar-init-started-main-running",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-sidecar-not-started"},
+                "spec": {"initContainers": [{"name": "istio-proxy", "restartPolicy": "Always"}]},
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [{"name": "istio-proxy", "started": False, "state": {"running": {}}}],
+                },
+            },
+            "Init:0/1",
+            id="native-sidecar-init-not-started",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "calibration-job-pod"},
+                "spec": {},
+                "status": {
+                    "phase": "Succeeded",
+                    "containerStatuses": [
+                        {
+                            "name": "calibrate",
+                            "ready": False,
+                            "state": {"terminated": {"exitCode": 0, "reason": "Completed"}},
+                        }
+                    ],
+                },
+            },
+            "Completed",
+            id="job-pod-succeeded-completed",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-deleting", "deletionTimestamp": "2026-09-06T00:05:00Z"},
+                "spec": {},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [{"name": "vllm", "ready": True, "state": {"running": {}}}],
+                },
+            },
+            "Terminating",
+            id="deleting-pod-terminating",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-deleting-nodelost", "deletionTimestamp": "2026-09-06T00:05:00Z"},
+                "spec": {},
+                "status": {"phase": "Running", "reason": "NodeLost"},
+            },
+            "Unknown",
+            id="deleting-nodelost-unknown",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-multi-running-and-crashloop"},
+                "spec": {},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [
+                        {"name": "sidecar", "ready": True, "state": {"running": {}}},
+                        {"name": "vllm", "ready": False, "state": {"waiting": {"reason": "CrashLoopBackOff"}}},
+                    ],
+                },
+            },
+            "CrashLoopBackOff",
+            id="multi-container-running-and-crashloop",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-multi-oom-and-running"},
+                "spec": {},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [
+                        {"name": "sidecar", "ready": True, "state": {"running": {}}},
+                        {
+                            "name": "vllm",
+                            "ready": False,
+                            "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}},
+                        },
+                    ],
+                },
+            },
+            "OOMKilled",
+            id="multi-container-running-and-oomkilled",
+        ),
+        pytest.param(
+            {
+                "metadata": {"name": "pod-multi-running-unready-and-completed"},
+                "spec": {},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [
+                        {
+                            "name": "helper",
+                            "ready": False,
+                            "state": {"terminated": {"exitCode": 0, "reason": "Completed"}},
+                        },
+                        {"name": "vllm", "ready": False, "state": {"running": {}}},
+                    ],
+                },
+            },
+            "Running",
+            id="multi-container-running-not-ready-beats-completed",
+        ),
+    ],
+)
+def test_derive_pod_status_reason(pod_item, expected_reason):
+    assert router._derive_pod_status_reason(pod_item) == expected_reason
+
+
+def test_get_execution_pods_init_container_and_deleting(monkeypatch):
+    mock_context = SimpleNamespace(
+        execution_id="exec-init",
+        namespace="prism-exec-init",
+        cluster_id="cluster-1",
+        cluster_session_id=None,
+    )
+    monkeypatch.setattr(router, "find_execution_context", lambda _id: mock_context)
+
+    k8s_pods_json = json.dumps(
+        {
+            "items": [
+                {
+                    "metadata": {
+                        "name": "decode-0",
+                        "namespace": "prism-exec-init",
+                        "creationTimestamp": "2026-09-06T00:00:00Z",
+                    },
+                    "spec": {"nodeName": "worker-1", "initContainers": [{"name": "init-model"}]},
+                    "status": {
+                        "phase": "Running",
+                        "podIP": "10.244.0.9",
+                        "conditions": [{"type": "Ready", "status": "False"}],
+                        "initContainerStatuses": [
+                            {
+                                "name": "init-model",
+                                "restartCount": 0,
+                                "state": {"terminated": {"exitCode": 0, "reason": "Completed"}},
+                            }
+                        ],
+                        "containerStatuses": [
+                            {
+                                "name": "vllm",
+                                "image": "vllm:latest",
+                                "ready": False,
+                                "restartCount": 0,
+                                "state": {"running": {}},
+                            }
+                        ],
+                    },
+                },
+                {
+                    "metadata": {
+                        "name": "decode-1",
+                        "namespace": "prism-exec-init",
+                        "creationTimestamp": "2026-09-06T00:00:00Z",
+                        "deletionTimestamp": "2026-09-06T00:05:00Z",
+                    },
+                    "spec": {"nodeName": "worker-2"},
+                    "status": {
+                        "phase": "Running",
+                        "conditions": [{"type": "Ready", "status": "False"}],
+                        "containerStatuses": [
+                            {
+                                "name": "vllm",
+                                "image": "vllm:latest",
+                                "ready": False,
+                                "restartCount": 0,
+                                "state": {"running": {}},
+                            }
+                        ],
+                    },
+                },
+            ]
+        }
+    )
+
+    async def mock_run_kubectl(cmd, cluster_id, timeout):
+        return SimpleNamespace(returncode=0, stdout=k8s_pods_json, stderr="")
+
+    import llm_d_lens.infrastructure.kubernetes as k8s
+
+    monkeypatch.setattr(k8s, "run_kubectl", mock_run_kubectl)
+
+    res = asyncio.run(router.get_execution_pods("exec-init"))
+    assert len(res["pods"]) == 2
+    assert res["pods"][0]["status_reason"] == "Running"
+    assert res["pods"][0]["deleting"] is False
+    assert res["pods"][1]["status_reason"] == "Terminating"
+    assert res["pods"][1]["deleting"] is True
 
 
 def test_get_execution_pod_logs_returns_logs(monkeypatch):
@@ -1811,6 +2185,7 @@ async def test_get_execution_pods_403_phase1_cleanup_and_prometheus_fallback(mon
             "labels": {"app": "vllm"},
             "phase": "Running",
             "ready": False,
+            "deleting": False,
             "pod_ip": "10.0.0.8",
             "node_name": "node-2",
             "restarts": 0,
@@ -2004,3 +2379,216 @@ async def test_start_run_atomically_rejects_duplicate_active_name_including_queu
     store.save_run(stored)
     second = await manager.start_run(req.model_copy(deep=True))
     assert second.id != first.id
+
+
+@pytest.mark.asyncio
+async def test_execution_runtime_config_get_dry_run_and_rolling_update(monkeypatch):
+    from llm_d_lens.deploy import executions
+    from llm_d_lens.deploy.contracts import (
+        DeploymentRuntimeConfigUpdateRequest,
+        DeploymentStatus,
+        EnvVarItem,
+        WorkloadRuntimeUpdate,
+    )
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    live_deployment = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "vllm-decode", "namespace": "ns-edit", "labels": {"llm-d.ai/role": "decode"}},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {"labels": {"llm-d.ai/role": "decode"}},
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "modelserver",
+                            "args": [
+                                "--model",
+                                "Qwen/Qwen3-8B",
+                                "--tensor-parallel-size",
+                                "1",
+                                "--max-model-len=40960",
+                            ],
+                            "env": [
+                                {"name": "VLLM_LOGGING_LEVEL", "value": "INFO"},
+                                {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf", "key": "token"}}},
+                            ],
+                            "resources": {
+                                "limits": {"gpu.intel.com/xe": "1"},
+                                "requests": {"gpu.intel.com/xe": "1"},
+                            },
+                        }
+                    ]
+                },
+            },
+        },
+    }
+
+    fake_execution = SimpleNamespace(
+        id="exec-rt-1",
+        status=DeploymentStatus.READY,
+        namespace="ns-edit",
+        provenance={"cluster_ref": {"id": "cluster-1"}},
+    )
+    saved_provenance: list[dict] = []
+    kubectl_calls: list[list[str]] = []
+
+    class _FakeStore:
+        def get_execution(self, eid):
+            return fake_execution if eid == "exec-rt-1" else None
+
+        def update_execution_provenance(self, _eid, prov):
+            saved_provenance.append(prov)
+            fake_execution.provenance = prov
+
+    async def fake_kubectl(args, **_kw):
+        kubectl_calls.append(list(args))
+        if args[0] == "get":
+            return CommandResult(("kubectl",), 0, json.dumps({"items": [live_deployment]}), "")
+        if args[0] == "patch":
+            return CommandResult(("kubectl",), 0, "deployment.apps/vllm-decode patched", "")
+        return CommandResult(("kubectl",), 1, "", "unexpected")
+
+    monkeypatch.setattr(executions, "_get_store", lambda: _FakeStore())
+    monkeypatch.setattr(executions, "_execution_manifest_documents", lambda _e: [])
+    monkeypatch.setattr(executions, "run_kubectl", fake_kubectl)
+    monkeypatch.setattr(
+        executions,
+        "get_execution_context",
+        lambda _eid: SimpleNamespace(api_payload=lambda: {"execution_id": "exec-rt-1", "status": "ready"}),
+    )
+
+    cfg = await executions.get_deployment_runtime_config("exec-rt-1")
+    assert cfg["source"] == "live"
+    assert len(cfg["workloads"]) == 1
+    assert cfg["workloads"][0]["tensor_parallel_size"] == 1
+    assert cfg["workloads"][0]["env"] == [{"name": "VLLM_LOGGING_LEVEL", "value": "INFO"}]
+    assert cfg["workloads"][0]["protected_env_names"] == ["HF_TOKEN"]
+
+    req = DeploymentRuntimeConfigUpdateRequest(
+        dry_run=True,
+        workloads=[
+            WorkloadRuntimeUpdate(
+                role="decode",
+                replicas=2,
+                tensor_parallel_size=2,
+                args=["--model", "Qwen/Qwen3-8B", "--tensor-parallel-size", "1", "--max-model-len=16384"],
+                env=[EnvVarItem(name="VLLM_LOGGING_LEVEL", value="DEBUG")],
+            )
+        ],
+    )
+    preview = await executions.update_deployment_runtime_config("exec-rt-1", req, actor="user-1")
+    assert preview["dry_run"] is True
+    assert preview["has_changes"] is True
+    assert "--- current" in preview["diff"]
+    assert "+  replicas: 2" in preview["diff"]
+    assert "+    VLLM_LOGGING_LEVEL: DEBUG" in preview["diff"]
+    assert not any(call[0] == "patch" for call in kubectl_calls)
+
+    apply_req = req.model_copy(update={"dry_run": False})
+    applied = await executions.update_deployment_runtime_config("exec-rt-1", apply_req, actor="user-1")
+    assert applied["dry_run"] is False
+    assert applied["has_changes"] is True
+    patch_calls = [call for call in kubectl_calls if call[0] == "patch"]
+    assert len(patch_calls) == 1
+    patch_ops = json.loads(patch_calls[0][patch_calls[0].index("--patch") + 1])
+    env_op = next(op for op in patch_ops if op["path"].endswith("/env"))
+    assert env_op["value"] == [
+        {"name": "VLLM_LOGGING_LEVEL", "value": "DEBUG"},
+        {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf", "key": "token"}}},
+    ]
+    res_op = next(op for op in patch_ops if op["path"].endswith("/resources"))
+    assert res_op["value"]["limits"]["gpu.intel.com/xe"] == "2"
+    assert saved_provenance and saved_provenance[-1]["runtime_update"]["roles"] == ["decode"]
+
+
+@pytest.mark.asyncio
+async def test_execution_runtime_config_patches_disaggregatedset_lwt_paths(monkeypatch):
+    from llm_d_lens.deploy import executions
+    from llm_d_lens.deploy.contracts import (
+        DeploymentRuntimeConfigUpdateRequest,
+        DeploymentStatus,
+        EnvVarItem,
+        WorkloadRuntimeUpdate,
+    )
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    disagg = {
+        "apiVersion": "leaderworkerset.x-k8s.io/v1alpha1",
+        "kind": "DisaggregatedSet",
+        "metadata": {"name": "pd-disagg-xpu", "namespace": "ns-pd"},
+        "spec": {
+            "slices": 1,
+            "roles": [
+                {
+                    "name": "prefill",
+                    "spec": {
+                        "replicas": 1,
+                        "leaderWorkerTemplate": {
+                            "size": 1,
+                            "workerTemplate": {
+                                "spec": {
+                                    "containers": [
+                                        {
+                                            "name": "modelserver",
+                                            "args": ["--tensor-parallel-size=2"],
+                                            "env": [{"name": "UCX_TLS", "value": "tcp"}],
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                    },
+                }
+            ],
+        },
+    }
+    fake_execution = SimpleNamespace(
+        id="exec-pd-1",
+        status=DeploymentStatus.READY,
+        namespace="ns-pd",
+        provenance={"cluster_ref": {"id": "cluster-1"}},
+    )
+    kubectl_calls: list[list[str]] = []
+
+    class _FakeStore:
+        def get_execution(self, eid):
+            return fake_execution if eid == "exec-pd-1" else None
+
+        def update_execution_provenance(self, _eid, prov):
+            fake_execution.provenance = prov
+
+    async def fake_kubectl(args, **_kw):
+        kubectl_calls.append(list(args))
+        if args[0] == "get" and args[1] == "disaggregatedset":
+            return CommandResult(("kubectl",), 0, json.dumps(disagg), "")
+        if args[0] == "get":
+            return CommandResult(("kubectl",), 0, json.dumps({"items": []}), "")
+        if args[0] == "patch":
+            return CommandResult(("kubectl",), 0, "disaggregatedset/pd-disagg-xpu patched", "")
+        return CommandResult(("kubectl",), 1, "", "unexpected")
+
+    monkeypatch.setattr(executions, "_get_store", lambda: _FakeStore())
+    monkeypatch.setattr(executions, "_execution_manifest_documents", lambda _e: [disagg])
+    monkeypatch.setattr(executions, "run_kubectl", fake_kubectl)
+    monkeypatch.setattr(
+        executions,
+        "get_execution_context",
+        lambda _eid: SimpleNamespace(api_payload=lambda: {"execution_id": "exec-pd-1", "status": "ready"}),
+    )
+
+    req = DeploymentRuntimeConfigUpdateRequest(
+        dry_run=False,
+        workloads=[WorkloadRuntimeUpdate(role="prefill", env=[EnvVarItem(name="UCX_TLS", value="shm,tcp")])],
+    )
+    applied = await executions.update_deployment_runtime_config("exec-pd-1", req, actor="user-1")
+    assert applied["has_changes"] is True
+    patch_calls = [call for call in kubectl_calls if call[0] == "patch"]
+    assert len(patch_calls) == 1
+    ops = json.loads(patch_calls[0][patch_calls[0].index("--patch") + 1])
+    paths = [op["path"] for op in ops]
+    assert "/spec/roles/0/spec/replicas" in paths
+    assert "/spec/roles/0/spec/leaderWorkerTemplate/workerTemplate/spec/containers/0/args" in paths
+    assert "/spec/roles/0/spec/leaderWorkerTemplate/workerTemplate/spec/containers/0/env" in paths

@@ -28,6 +28,16 @@ from typing import Any
 import yaml
 
 from llm_d_lens.hardware.service import NFD_FEATURE_RULES_CRD
+from llm_d_lens.model_service.gateway_providers import (
+    AGENTGATEWAY_API,
+    AGENTGATEWAY_API_GROUP,
+    ENVOY_GATEWAY_API,
+    ENVOY_GATEWAY_API_GROUP,
+    GATEWAY_PROVIDER_LABEL,
+    _envoy_service,
+    validate_istioctl_version,
+)
+from llm_d_lens.versions import gateway_provider_version
 
 from .operations import ChartCRDSource, NfdCoexistence, Operation, OperationApply, OperationWait
 from .plan import ProvisioningPlan, plan_hash, plan_hash16
@@ -98,6 +108,10 @@ _CLEANUP_KIND_SPECS: dict[str, tuple[str, str | None]] = {
     "agentgatewaypolicy.agentgateway.dev": (
         "agentgatewaypolicy.agentgateway.dev",
         "agentgatewaypolicies.agentgateway.dev",
+    ),
+    "agentgatewayparameters.agentgateway.dev": (
+        "agentgatewayparameters.agentgateway.dev",
+        "agentgatewayparameters.agentgateway.dev",
     ),
     "envoyfilter.networking.istio.io": (
         "envoyfilter.networking.istio.io",
@@ -391,86 +405,354 @@ def _timeout_arg(timeout_seconds: int) -> str:
     return f" --timeout={int(timeout_seconds)}s"
 
 
-def _gateway_is_istio(operation: Operation) -> bool:
-    for document in operation.apply.manifests:
-        if not isinstance(document, Mapping) or document.get("kind") != "GatewayClass":
-            continue
-        spec = document.get("spec") or {}
-        controller = str(spec.get("controllerName") or "").lower()
-        return "istio" in controller
-    return False
+_NODEPORT_CAPABLE_PROVIDERS = frozenset({"istio", "envoy-ai-gateway", "agentgateway"})
+_KNOWN_GATEWAY_PROVIDERS = _NODEPORT_CAPABLE_PROVIDERS | frozenset({"gke"})
 
 
-def _gateway_node_port(operation: Operation) -> int | None:
-    for document in operation.apply.manifests:
-        if not isinstance(document, Mapping) or document.get("kind") != "ConfigMap":
-            continue
-        data = document.get("data") or {}
-        service = data.get("service")
-        if not isinstance(service, str):
-            continue
-        match = re.search(r"nodePort:\s*(\d+)", service)
-        if match is not None:
-            value = int(match.group(1))
-            if 30000 <= value <= 32767:
-                return value
+def _classify_gateway_controller(controller_name: str) -> str:
+    lowered = controller_name.strip().lower()
+    if "istio" in lowered:
+        return "istio"
+    if "envoyproxy" in lowered or "envoy-ai-gateway" in lowered:
+        return "envoy-ai-gateway"
+    if "agentgateway" in lowered:
+        return "agentgateway"
+    if "gke" in lowered:
+        return "gke"
+    return "unknown"
+
+
+def _classify_gateway_class(class_name: str) -> str:
+    lowered = class_name.strip().lower()
+    if lowered in _KNOWN_GATEWAY_PROVIDERS:
+        return lowered
+    if lowered.startswith("gke"):
+        return "gke"
+    return "unknown"
+
+
+def detect_gateway_provider_from_payload(gateway_obj: Mapping[str, Any] | None) -> str | None:
+    """Detect the gateway provider from a ``Gateway`` manifest or live JSON object."""
+    if not isinstance(gateway_obj, Mapping):
+        return None
+    metadata = gateway_obj.get("metadata")
+    labels = metadata.get("labels") if isinstance(metadata, Mapping) else None
+    if isinstance(labels, Mapping):
+        provider_label = str(labels.get(GATEWAY_PROVIDER_LABEL) or "").strip().lower()
+        if provider_label:
+            return provider_label if provider_label in _KNOWN_GATEWAY_PROVIDERS else "unknown"
+    spec = gateway_obj.get("spec")
+    if isinstance(spec, Mapping):
+        class_name = str(spec.get("gatewayClassName") or "").strip()
+        if class_name:
+            return _classify_gateway_class(class_name)
     return None
 
 
+def detect_gateway_provider_from_manifests(manifests: Iterable[Any]) -> str | None:
+    """Detect the gateway provider from ``operation.apply.manifests``, or ``None`` if inconclusive."""
+    docs = [doc for doc in manifests if isinstance(doc, Mapping)]
+    for document in docs:
+        if document.get("kind") != "GatewayClass":
+            continue
+        spec = document.get("spec")
+        controller = str((spec.get("controllerName") if isinstance(spec, Mapping) else "") or "").strip()
+        if controller:
+            return _classify_gateway_controller(controller)
+    for document in docs:
+        if document.get("kind") != "Gateway":
+            continue
+        detected = detect_gateway_provider_from_payload(document)
+        if detected is not None:
+            return detected
+    return None
+
+
+def _valid_node_port(value: Any) -> int | None:
+    if type(value) is int and 30000 <= value <= 32767:
+        return value
+    return None
+
+
+def _extract_node_port_from_ports(ports: Any) -> int | None:
+    if not isinstance(ports, list):
+        return None
+    for entry in ports:
+        if isinstance(entry, Mapping):
+            port = _valid_node_port(entry.get("nodePort"))
+            if port is not None:
+                return port
+    return None
+
+
+def _referenced_parameters_name(docs: list[Mapping[str, Any]], expected_kind: str) -> str | None:
+    for document in docs:
+        if document.get("kind") != "Gateway":
+            continue
+        spec = document.get("spec")
+        infra = spec.get("infrastructure") if isinstance(spec, Mapping) else None
+        ref = infra.get("parametersRef") if isinstance(infra, Mapping) else None
+        if isinstance(ref, Mapping) and ref.get("kind") == expected_kind:
+            name = str(ref.get("name") or "").strip()
+            if name:
+                return name
+    return None
+
+
+def _manifest_metadata_name(document: Mapping[str, Any]) -> Any:
+    metadata = document.get("metadata")
+    return metadata.get("name") if isinstance(metadata, Mapping) else None
+
+
+def gateway_manifest_service_config(
+    manifests: Iterable[Any],
+    provider: str | None,
+) -> tuple[str | None, int | None]:
+    """Return ``(service_type, node_port)`` configured in ``manifests`` for ``provider``."""
+    docs = [doc for doc in manifests if isinstance(doc, Mapping)]
+    if provider == "istio":
+        ref_name = _referenced_parameters_name(docs, "ConfigMap")
+        for document in docs:
+            if document.get("kind") != "ConfigMap":
+                continue
+            if ref_name is not None and _manifest_metadata_name(document) != ref_name:
+                continue
+            data = document.get("data")
+            if not isinstance(data, Mapping):
+                continue
+            service = data.get("service")
+            if not isinstance(service, str):
+                continue
+            service_type: str | None = None
+            node_port: int | None = None
+            try:
+                parsed = yaml.safe_load(service)
+            except yaml.YAMLError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                spec = parsed.get("spec")
+                if isinstance(spec, Mapping):
+                    raw_type = str(spec.get("type") or "").strip()
+                    if raw_type:
+                        service_type = raw_type
+                    node_port = _extract_node_port_from_ports(spec.get("ports"))
+            if service_type is None:
+                type_match = re.search(r"type:\s*([A-Za-z]+)", service)
+                if type_match is not None:
+                    service_type = type_match.group(1)
+            if node_port is None:
+                port_match = re.search(r"nodePort:\s*(\d+)", service)
+                if port_match is not None:
+                    node_port = _valid_node_port(int(port_match.group(1)))
+            if service_type is not None or node_port is not None:
+                return service_type, node_port
+        return None, None
+    if provider == "envoy-ai-gateway":
+        ref_name = _referenced_parameters_name(docs, "EnvoyProxy")
+        for document in docs:
+            if document.get("kind") != "EnvoyProxy":
+                continue
+            if ref_name is not None and _manifest_metadata_name(document) != ref_name:
+                continue
+            spec = document.get("spec")
+            provider_cfg = spec.get("provider") if isinstance(spec, Mapping) else None
+            kube_cfg = provider_cfg.get("kubernetes") if isinstance(provider_cfg, Mapping) else None
+            envoy_svc = kube_cfg.get("envoyService") if isinstance(kube_cfg, Mapping) else None
+            if not isinstance(envoy_svc, Mapping):
+                continue
+            raw_type = str(envoy_svc.get("type") or "").strip() or None
+            patch = envoy_svc.get("patch")
+            patch_value = patch.get("value") if isinstance(patch, Mapping) else None
+            patch_spec = patch_value.get("spec") if isinstance(patch_value, Mapping) else None
+            patch_ports = patch_spec.get("ports") if isinstance(patch_spec, Mapping) else None
+            node_port = _extract_node_port_from_ports(patch_ports)
+            if raw_type is not None or node_port is not None:
+                return raw_type, node_port
+        return None, None
+    if provider == "agentgateway":
+        ref_name = _referenced_parameters_name(docs, "AgentgatewayParameters")
+        for document in docs:
+            if document.get("kind") != "AgentgatewayParameters":
+                continue
+            if ref_name is not None and _manifest_metadata_name(document) != ref_name:
+                continue
+            spec = document.get("spec")
+            service_cfg = spec.get("service") if isinstance(spec, Mapping) else None
+            service_spec = service_cfg.get("spec") if isinstance(service_cfg, Mapping) else None
+            if not isinstance(service_spec, Mapping):
+                continue
+            raw_type = str(service_spec.get("type") or "").strip() or None
+            node_port = _extract_node_port_from_ports(service_spec.get("ports"))
+            if raw_type is not None or node_port is not None:
+                return raw_type, node_port
+        return None, None
+    return None, None
+
+
+def gateway_backing_service_query(provider: str, gateway_name: str, namespace: str) -> tuple[str, str] | None:
+    """Return ``(service_namespace, label_selector)`` for the Gateway's data-plane Service."""
+    if provider in {"istio", "agentgateway"}:
+        return namespace, f"gateway.networking.k8s.io/gateway-name={gateway_name}"
+    if provider == "envoy-ai-gateway":
+        return (
+            "envoy-gateway-system",
+            f"gateway.envoyproxy.io/owning-gateway-name={gateway_name},"
+            f"gateway.envoyproxy.io/owning-gateway-namespace={namespace}",
+        )
+    return None
+
+
+def gateway_nodeport_fallback_spec(
+    provider: str,
+    gateway_name: str,
+    namespace: str,
+    node_port: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build ``(resource_manifest, gateway_patch_dict)`` to switch a Gateway to NodePort."""
+    safe_gateway_name = _validate_resource_name(gateway_name, "gateway name")
+    safe_namespace = _validate_namespace(namespace, "gateway namespace")
+    valid_port = _valid_node_port(node_port)
+    if node_port is not None and valid_port is None:
+        raise AdminScriptValidationError(
+            f"gateway nodePort must be an integer between 30000 and 32767, got {node_port!r}"
+        )
+    if provider == "istio":
+        resource_name = _validate_resource_name(f"{safe_gateway_name}-config", "gateway fallback resource name")
+        service_lines = ["spec:", "  type: NodePort"]
+        if valid_port is not None:
+            service_lines.extend(["  ports:", "  - name: http", "    port: 80", f"    nodePort: {valid_port}"])
+        resource_doc: dict[str, Any] = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": resource_name, "namespace": safe_namespace},
+            "data": {"service": "\n".join(service_lines) + "\n"},
+        }
+        ref = {"group": "", "kind": "ConfigMap", "name": resource_name}
+    elif provider == "envoy-ai-gateway":
+        resource_name = _validate_resource_name(f"{safe_gateway_name}-proxy", "gateway fallback resource name")
+        resource_doc = {
+            "apiVersion": ENVOY_GATEWAY_API,
+            "kind": "EnvoyProxy",
+            "metadata": {"name": resource_name, "namespace": safe_namespace},
+            "spec": {
+                "provider": {
+                    "type": "Kubernetes",
+                    "kubernetes": {"envoyService": _envoy_service("NodePort", valid_port)},
+                }
+            },
+        }
+        ref = {"group": ENVOY_GATEWAY_API_GROUP, "kind": "EnvoyProxy", "name": resource_name}
+    elif provider == "agentgateway":
+        resource_name = _validate_resource_name(f"{safe_gateway_name}-params", "gateway fallback resource name")
+        service_spec: dict[str, Any] = {"type": "NodePort"}
+        if valid_port is not None:
+            service_spec["ports"] = [{"name": "http", "port": 80, "nodePort": valid_port}]
+        resource_doc = {
+            "apiVersion": AGENTGATEWAY_API,
+            "kind": "AgentgatewayParameters",
+            "metadata": {"name": resource_name, "namespace": safe_namespace},
+            "spec": {"service": {"spec": service_spec}},
+        }
+        ref = {"group": AGENTGATEWAY_API_GROUP, "kind": "AgentgatewayParameters", "name": resource_name}
+    else:
+        raise AdminScriptValidationError(f"gateway provider {provider!r} does not support NodePort fallback")
+    patch_dict = {"spec": {"infrastructure": {"parametersRef": ref}}}
+    return resource_doc, patch_dict
+
+
 def _render_gateway_programmed_wait(wait: OperationWait, operation: Operation) -> list[str]:
-    """Wait for Gateway.Programmed, retrying Istio with a NodePort service."""
+    """Wait for Gateway.Programmed, retrying NodePort-capable providers on missing LoadBalancer."""
     base = _render_wait(wait)
-    if not _gateway_is_istio(operation):
+    provider = detect_gateway_provider_from_manifests(operation.apply.manifests)
+    if provider not in _NODEPORT_CAPABLE_PROVIDERS:
+        return base
+    explicit_service_type, node_port = gateway_manifest_service_config(operation.apply.manifests, provider)
+    if explicit_service_type and explicit_service_type.lower() in {"nodeport", "clusterip"}:
         return base
     target = _validate_target(wait.target, "wait target")
+    kind, name = _target_parts(target, "wait target")
+    if kind != "gateway":
+        return base
+    _validate_resource_name(name, "gateway name")
     namespace = _validate_namespace(wait.namespace or "", "namespace")
-    name = target.split("/", 1)[1]
-    config_name = f"{name}-config"
-    node_port = _gateway_node_port(operation)
-    service_lines = ["    spec:", "      type: NodePort"]
-    if node_port is not None:
-        service_lines += [
-            "      ports:",
-            "      - name: http",
-            "        port: 80",
-            f"        nodePort: {node_port}",
-        ]
-    patch = json.dumps(
-        {
-            "spec": {
-                "infrastructure": {
-                    "parametersRef": {
-                        "group": "",
-                        "kind": "ConfigMap",
-                        "name": config_name,
-                    }
-                }
-            }
-        },
-        separators=(",", ":"),
-    )
+    timeout_seconds = int(wait.timeout_seconds)
+    if timeout_seconds <= 0:
+        raise AdminScriptValidationError("wait timeout must be positive")
+    svc_query = gateway_backing_service_query(provider, name, namespace)
+    if svc_query is None:
+        return base
+    svc_namespace, svc_selector = svc_query
+    _validate_namespace(svc_namespace, "gateway service namespace")
+    _validate_selector(svc_selector, "gateway service selector")
+    resource_doc, patch_dict = gateway_nodeport_fallback_spec(provider, name, namespace, node_port)
+    _validate_resource_name(str(resource_doc["metadata"]["name"]), "gateway fallback resource name")
+    resource_yaml = yaml.safe_dump(resource_doc, sort_keys=False, default_flow_style=False, width=4096)
+    resource_yaml_lines = resource_yaml.rstrip("\n").splitlines()
+    patch_json = json.dumps(patch_dict, separators=(",", ":"))
+    q_target = _quote(target, "wait target")
+    ns_arg = _namespace_arg(namespace)
+    q_svc_ns = _quote(svc_namespace, "gateway service namespace")
+    q_svc_selector = _quote(svc_selector, "gateway service selector")
+    q_reason_jp = _quote('jsonpath={.status.conditions[?(@.type=="Programmed")].reason}', "jsonpath")
+    q_message_jp = _quote('jsonpath={.status.conditions[?(@.type=="Programmed")].message}', "jsonpath")
+    q_accepted_jp = _quote('jsonpath={.status.conditions[?(@.type=="Accepted")].status}', "jsonpath")
+    q_svc_type_jp = _quote("jsonpath={.items[0].spec.type}", "jsonpath")
+    q_svc_ingress_jp = _quote("jsonpath={.items[0].status.loadBalancer.ingress}", "jsonpath")
+    svc_query_prefix = f"kubectl get svc -l {q_svc_selector} --namespace {q_svc_ns}"
     return [
-        f"if ! {base[0]}; then",
-        f'  reason="$(kubectl get {_quote(target, "wait target")}{_namespace_arg(namespace)} '
-        '-o jsonpath=\'{.status.conditions[?(@.type=="Programmed")].reason}\' 2>/dev/null || true)"',
-        '  if [[ "$reason" == "AddressNotAssigned" ]]; then',
-        "    printf 'Gateway has no address; retrying with NodePort...\\n' >&2",
-        f"    kubectl apply{_namespace_arg(namespace)} -f - <<'LENS_GATEWAY_NODEPORT'",
-        "apiVersion: v1",
-        "kind: ConfigMap",
-        "metadata:",
-        f"  name: {config_name}",
-        f"  namespace: {namespace}",
-        "data:",
-        "  service: |",
-        *service_lines,
-        "LENS_GATEWAY_NODEPORT",
-        f"    kubectl patch {_quote(target, 'wait target')}{_namespace_arg(namespace)} "
-        f"--type=merge -p {_quote(patch, 'gateway patch')}",
-        f"    {base[0]}",
-        "  else",
-        f'    die "Timed out waiting for {target} to be Programmed (reason: ${{reason:-unknown}})"',
+        f"gw_deadline=$((SECONDS + {timeout_seconds}))",
+        "gw_programmed=0",
+        "gw_nodeport_retried=0",
+        "gw_lb_pending=0",
+        "while (( SECONDS < gw_deadline )); do",
+        "  gw_remaining=$((gw_deadline - SECONDS))",
+        "  (( gw_remaining > 0 )) || break",
+        "  gw_slice=$(( gw_remaining < 15 ? gw_remaining : 15 ))",
+        f"  if kubectl wait --for=condition=Programmed {q_target}{ns_arg} "
+        '--timeout="${gw_slice}s" >/dev/null 2>&1; then',
+        "    gw_programmed=1",
+        "    break",
         "  fi",
+        "  if (( ! gw_nodeport_retried )); then",
+        f'    gw_reason="$(kubectl get {q_target}{ns_arg} -o {q_reason_jp} 2>/dev/null || true)"',
+        f'    gw_accepted="$(kubectl get {q_target}{ns_arg} -o {q_accepted_jp} 2>/dev/null || true)"',
+        "    gw_fallback_trigger=0",
+        '    if [[ "$gw_reason" == "AddressNotAssigned" ]]; then',
+        "      gw_fallback_trigger=1",
+        '    elif [[ "$gw_accepted" == "True" ]]; then',
+        f'      gw_svc_type="$({svc_query_prefix} -o {q_svc_type_jp} 2>/dev/null || true)"',
+        f'      gw_svc_ingress="$({svc_query_prefix} -o {q_svc_ingress_jp} 2>/dev/null || true)"',
+        '      if [[ "$gw_svc_type" == "LoadBalancer" && '
+        '( -z "$gw_svc_ingress" || "$gw_svc_ingress" == "[]" ) ]]; then',
+        "        gw_lb_pending=$((gw_lb_pending + 1))",
+        "        if (( gw_lb_pending >= 2 )); then",
+        "          gw_fallback_trigger=1",
+        "        fi",
+        "      else",
+        "        gw_lb_pending=0",
+        "      fi",
+        "    else",
+        "      gw_lb_pending=0",
+        "    fi",
+        "    if (( gw_fallback_trigger )); then",
+        "      printf 'Gateway has no address (%s); retrying with NodePort...\\n' "
+        '"${gw_reason:-LoadBalancerPending}" >&2',
+        f"      kubectl apply{ns_arg} -f - <<'LENS_GATEWAY_NODEPORT'",
+        *resource_yaml_lines,
+        "LENS_GATEWAY_NODEPORT",
+        f"      kubectl patch {q_target}{ns_arg} --type=merge -p {_quote(patch_json, 'gateway patch')}",
+        "      gw_nodeport_retried=1",
+        f"      gw_deadline=$((SECONDS + {timeout_seconds}))",
+        "      continue",
+        "    fi",
+        "  fi",
+        "  sleep 1",
+        "done",
+        "if (( ! gw_programmed )); then",
+        f'  gw_reason="$(kubectl get {q_target}{ns_arg} -o {q_reason_jp} 2>/dev/null || true)"',
+        f'  gw_message="$(kubectl get {q_target}{ns_arg} -o {q_message_jp} 2>/dev/null || true)"',
+        f'  die "Timed out waiting for {target} to be Programmed '
+        '(reason: ${gw_reason:-unknown}${gw_message:+: $gw_message})"',
         "fi",
     ]
 
@@ -724,18 +1006,264 @@ def _render_helm_command_with_nfd_coexistence(
     return lines
 
 
+def _resolve_command_tool(apply: OperationApply, operation_id: str, argv: list[str]) -> str | None:
+    if apply.kind != "command":
+        if apply.tool is not None or apply.tool_version is not None:
+            raise AdminScriptValidationError(
+                f"admin operation {operation_id!r} does not support tool resolution for apply kind {apply.kind!r}"
+            )
+        return None
+    tool = apply.tool
+    tool_version = apply.tool_version
+    if tool is None:
+        if tool_version is not None:
+            raise AdminScriptValidationError(f"admin operation {operation_id!r} specifies tool_version without tool")
+        if argv[0] == "istioctl":
+            raw_version = gateway_provider_version("istio")
+            if not isinstance(raw_version, str):
+                raise AdminScriptValidationError(
+                    f"admin operation {operation_id!r} has invalid istioctl version {raw_version!r}"
+                )
+            try:
+                return validate_istioctl_version(raw_version)
+            except ValueError as error:
+                raise AdminScriptValidationError(
+                    f"admin operation {operation_id!r} has invalid istioctl version {raw_version!r}: {error}"
+                ) from error
+        return None
+    if tool != "istioctl":
+        raise AdminScriptValidationError(f"admin operation {operation_id!r} requires unsupported tool {tool!r}")
+    if argv[0] != "istioctl":
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} tool {tool!r} does not match command {argv[0]!r}"
+        )
+    if not isinstance(tool_version, str):
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} has invalid {tool} version {tool_version!r}"
+        )
+    try:
+        return validate_istioctl_version(tool_version)
+    except ValueError as error:
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} has invalid {tool} version {tool_version!r}: {error}"
+        ) from error
+
+
+def _istioctl_helper_lines() -> list[str]:
+    return [
+        'LENS_ISTIOCTL_BIN=""',
+        'LENS_ISTIOCTL_STAGED=""',
+        "trap 'exit 130' INT",
+        "trap 'exit 143' TERM",
+        "",
+        "_lens_istioctl_cache_safe() {",
+        '  local cache_parent="$1" cache_root="$2" version="$3" p=""',
+        '  if [[ -n "$cache_parent" && -L "$cache_parent" ]]; then',
+        "    return 1",
+        "  fi",
+        "  for p in \\",
+        '    "$cache_root" \\',
+        '    "${cache_root}/tools" \\',
+        '    "${cache_root}/tools/istioctl" \\',
+        '    "${cache_root}/tools/istioctl/${version}" \\',
+        '    "${cache_root}/tools/istioctl/${version}/istioctl"; do',
+        '    if [[ -L "$p" ]]; then',
+        "      return 1",
+        "    fi",
+        "  done",
+        "  return 0",
+        "}",
+        "",
+        "ensure_istioctl() {",
+        '  local version="$1"',
+        '  LENS_ISTIOCTL_BIN=""',
+        '  local path_istioctl=""',
+        '  if path_istioctl="$(command -v istioctl 2>/dev/null)"; then',
+        '    local version_out=""',
+        '    version_out="$("$path_istioctl" version --remote=false 2>/dev/null || true)"',
+        '    if [[ -n "$version_out" ]] && awk -v ver="$version" \'',
+        '      BEGIN { found = 0; re = "[0-9A-Za-z._-]" }',
+        "      {",
+        "        line = $0",
+        "        n = length(ver)",
+        "        while ((idx = index(line, ver)) > 0) {",
+        '          before = (idx == 1) ? "" : substr(line, idx - 1, 1)',
+        "          after = substr(line, idx + n, 1)",
+        '          if ((before == "" || before !~ re) && (after == "" || after !~ re)) {',
+        "            found = 1",
+        "          }",
+        "          line = substr(line, idx + 1)",
+        "        }",
+        "      }",
+        "      END { exit (found ? 0 : 1) }",
+        '    \' <<< "$version_out"; then',
+        '      LENS_ISTIOCTL_BIN="$path_istioctl"',
+        "      return 0",
+        "    fi",
+        "  fi",
+        '  local cache_base="" cache_parent="" cache_root="" cache_dir="" cache_bin="" cache_unsafe=0',
+        '  if [[ -n "${LENS_CACHE_DIR:-}" ]]; then',
+        '    cache_base="$LENS_CACHE_DIR"',
+        '    while [[ "$cache_base" == */ && "$cache_base" != "/" ]]; do cache_base="${cache_base%/}"; done',
+        '    cache_root="$cache_base"',
+        '  elif [[ -n "${XDG_CACHE_HOME:-}" ]]; then',
+        '    cache_base="$XDG_CACHE_HOME"',
+        '    while [[ "$cache_base" == */ && "$cache_base" != "/" ]]; do cache_base="${cache_base%/}"; done',
+        '    cache_parent="$cache_base"',
+        '    cache_root="${cache_base}/lens"',
+        '  elif [[ -n "${HOME:-}" ]]; then',
+        '    cache_base="$HOME"',
+        '    while [[ "$cache_base" == */ && "$cache_base" != "/" ]]; do cache_base="${cache_base%/}"; done',
+        '    cache_parent="${cache_base}/.cache"',
+        '    cache_root="${cache_parent}/lens"',
+        "  fi",
+        '  if [[ -n "$cache_root" ]]; then',
+        '    if [[ "$cache_base" != /* || "$cache_base" == "/" ]]; then',
+        "      cache_unsafe=1",
+        "    else",
+        '      case "$cache_base" in',
+        "        */..|*/../*) cache_unsafe=1 ;;",
+        "      esac",
+        "    fi",
+        '    cache_dir="${cache_root}/tools/istioctl/${version}"',
+        '    cache_bin="${cache_dir}/istioctl"',
+        '    if (( ! cache_unsafe )) && _lens_istioctl_cache_safe "$cache_parent" "$cache_root" "$version"; then',
+        '      if [[ -f "$cache_bin" && ! -L "$cache_bin" && -s "$cache_bin" && -x "$cache_bin" ]]; then',
+        '        LENS_ISTIOCTL_BIN="$cache_bin"',
+        "        return 0",
+        "      fi",
+        "    else",
+        "      cache_unsafe=1",
+        "    fi",
+        "  fi",
+        '  local os_name="" arch_name=""',
+        '  case "$(uname -s)" in',
+        '    Linux) os_name="linux" ;;',
+        '    Darwin) os_name="osx" ;;',
+        "  esac",
+        '  case "$(uname -m)" in',
+        '    x86_64|amd64) arch_name="amd64" ;;',
+        '    aarch64|arm64) arch_name="arm64" ;;',
+        '    armv7*) arch_name="armv7" ;;',
+        "  esac",
+        '  local url="https://github.com/istio/istio/releases/download/'
+        '${version}/istioctl-${version}-${os_name:-unknown}-${arch_name:-unknown}.tar.gz"',
+        '  local archive="${TMP_DIR}/istioctl-${version}.tar.gz"',
+        '  local extract_dir="${TMP_DIR}/istioctl-extract-${version}"',
+        '  local extracted="${extract_dir}/istioctl"',
+        "  local extract_ok=0",
+        '  if [[ -n "$os_name" && -n "$arch_name" ]]; then',
+        "    local downloaded=0",
+        "    if command -v curl >/dev/null 2>&1; then",
+        '      if curl -fsSL --retry 3 --proto \'=https\' --tlsv1.2 -o "$archive" "$url"; then',
+        "        downloaded=1",
+        "      fi",
+        "    elif command -v wget >/dev/null 2>&1; then",
+        '      local wget_help=""',
+        '      wget_help="$(wget --help 2>&1 || true)"',
+        '      if [[ "$wget_help" == *"--https-only"* ]]; then',
+        '        if wget -q --https-only -O "$archive" "$url"; then',
+        "          downloaded=1",
+        "        fi",
+        '      elif wget -q -O "$archive" "$url"; then',
+        "        downloaded=1",
+        "      fi",
+        "    fi",
+        '    if (( downloaded )) && [[ -s "$archive" ]]; then',
+        '      local archive_list="" member="" unsafe_entry=0 line=""',
+        '      if archive_list="$(tar -tzf "$archive" 2>/dev/null)"; then',
+        "        while IFS= read -r line; do",
+        '          [[ -z "$line" ]] && continue',
+        '          case "$line" in',
+        "            /*|..|../*|*/..|*/../*|*\\\\*)",
+        "              unsafe_entry=1",
+        "              break",
+        "              ;;",
+        "          esac",
+        '          if [[ "$line" == "istioctl" || "$line" == "./istioctl" ]]; then',
+        '            if [[ -n "$member" ]]; then',
+        "              unsafe_entry=1",
+        "              break",
+        "            fi",
+        '            member="$line"',
+        "          fi",
+        '        done <<< "$archive_list"',
+        '        if (( ! unsafe_entry )) && [[ -n "$member" ]]; then',
+        '          rm -rf -- "$extract_dir"',
+        '          if mkdir -p -- "$extract_dir" 2>/dev/null \\',
+        '            && tar -xOzf "$archive" -- "$member" > "$extracted" 2>/dev/null \\',
+        '            && [[ -f "$extracted" && ! -L "$extracted" && -s "$extracted" ]] \\',
+        '            && chmod 700 -- "$extracted" 2>/dev/null; then',
+        "            extract_ok=1",
+        "          else",
+        '            rm -f -- "$extracted" 2>/dev/null || true',
+        "          fi",
+        "        fi",
+        "      fi",
+        "    fi",
+        "  fi",
+        "  if (( extract_ok )); then",
+        '    if [[ -n "$cache_root" ]]; then',
+        "      if (( ! cache_unsafe )) \\",
+        '        && _lens_istioctl_cache_safe "$cache_parent" "$cache_root" "$version" \\',
+        '        && mkdir -p -- "$cache_dir" 2>/dev/null \\',
+        '        && _lens_istioctl_cache_safe "$cache_parent" "$cache_root" "$version" \\',
+        '        && [[ -d "$cache_dir" && -w "$cache_dir" && ! -L "$cache_bin" && ! -d "$cache_bin" ]]; then',
+        '        local staged=""',
+        '        if staged="$(mktemp "${cache_dir}/.istioctl.XXXXXX" 2>/dev/null)"; then',
+        '          LENS_ISTIOCTL_STAGED="$staged"',
+        '          if cp -- "$extracted" "$staged" 2>/dev/null \\',
+        '            && chmod 700 -- "$staged" 2>/dev/null \\',
+        '            && [[ ! -L "$cache_bin" && ! -d "$cache_bin" ]] \\',
+        '            && mv -f -- "$staged" "$cache_bin" 2>/dev/null; then',
+        '            LENS_ISTIOCTL_STAGED=""',
+        '            LENS_ISTIOCTL_BIN="$cache_bin"',
+        "            return 0",
+        "          fi",
+        '          rm -f -- "$staged" 2>/dev/null || true',
+        '          LENS_ISTIOCTL_STAGED=""',
+        "        fi",
+        "      fi",
+        "      printf 'Warning: could not cache istioctl %s at %s; using temporary binary.\\n'"
+        ' "$version" "$cache_dir" >&2',
+        "    fi",
+        '    if mkdir -p -- "${TMP_DIR}/bin" 2>/dev/null \\',
+        '      && mv -f -- "$extracted" "${TMP_DIR}/bin/istioctl" 2>/dev/null \\',
+        '      && chmod 700 -- "${TMP_DIR}/bin/istioctl" 2>/dev/null; then',
+        '      LENS_ISTIOCTL_BIN="${TMP_DIR}/bin/istioctl"',
+        "      return 0",
+        "    fi",
+        "  fi",
+        '  if [[ -n "$path_istioctl" ]]; then',
+        "    printf 'Warning: could not download istioctl %s; using existing istioctl at %s.\\n'"
+        ' "$version" "$path_istioctl" >&2',
+        '    LENS_ISTIOCTL_BIN="$path_istioctl"',
+        "    return 0",
+        "  fi",
+        '  die "istioctl ${version} is not installed and could not be downloaded from ${url};'
+        ' install istioctl ${version} on PATH and re-run."',
+        "}",
+    ]
+
+
 def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
     if not apply.argv:
         raise AdminScriptValidationError(f"admin command operation {operation_id!r} has no argv")
     argv = [_text(argument, "command argument") for argument in apply.argv]
+    istioctl_version = _resolve_command_tool(apply, operation_id, argv)
     if argv[0] == "helm":
         if any(argument.startswith("--set") for argument in argv[1:]):
             raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use --values, never --set")
         if argv[1:3] != ["upgrade", "--install"]:
             raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use 'helm upgrade --install'")
     lines: list[str] = []
+    if istioctl_version is not None:
+        lines.append(f"ensure_istioctl {shlex.quote(istioctl_version)}")
+        command_str = '"$LENS_ISTIOCTL_BIN"' if len(argv) == 1 else f'"$LENS_ISTIOCTL_BIN" {shlex.join(argv[1:])}'
+    else:
+        command_str = shlex.join(argv)
     if apply.stdin is None:
-        lines.append(shlex.join(argv))
+        lines.append(command_str)
         return lines
     stdin = _text_stripped(apply.stdin, f"{operation_id} stdin")
     if argv == ["bash", "-s"]:
@@ -767,7 +1295,7 @@ def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
         command = shlex.join(rewritten).replace(shlex.quote(placeholder), f'"${{{variable}}}"')
         lines.append(command)
     else:
-        lines.append(f'{shlex.join(argv)} < "${{{variable}}}"')
+        lines.append(f'{command_str} < "${{{variable}}}"')
     return lines
 
 
@@ -825,6 +1353,9 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "}",
         "",
         "cleanup() {",
+        '  if [[ -n "${LENS_ISTIOCTL_STAGED:-}" ]]; then',
+        '    rm -f -- "$LENS_ISTIOCTL_STAGED" 2>/dev/null || true',
+        "  fi",
         '  rm -rf -- "$TMP_DIR"',
         "}",
         "",
@@ -833,6 +1364,7 @@ def _marker_lines(marker_namespace: str, marker_name: str, plan_hash16_value: st
         "  local completed_at",
         '  completed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
         "  (( MARKER_WRITTEN || MARKER_WRITING )) && return 0",
+        "  command -v kubectl >/dev/null 2>&1 || return 1",
         "  MARKER_WRITING=1",
         '  cat > "$TMP_DIR/marker.yaml" <<MARKER_YAML',
         "apiVersion: v1",
@@ -1006,6 +1538,9 @@ def render_admin_operations_script(
         *_marker_lines(marker_namespace, marker_name, plan_hash16(plan)),
         "",
     ]
+    uses_helm = False
+    uses_istioctl = False
+    body_lines: list[str] = []
     source_digests: dict[str, str] = {}
     for operation in ordered:
         apply = operation.apply
@@ -1015,16 +1550,29 @@ def render_admin_operations_script(
             raise AdminScriptValidationError(
                 f"user-owned secret operation {operation.id!r} cannot enter the admin script"
             )
+        if apply.kind != "command" and (apply.tool is not None or apply.tool_version is not None):
+            raise AdminScriptValidationError(
+                f"admin operation {operation.id!r} does not support tool resolution for apply kind {apply.kind!r}"
+            )
         if apply.apply_options is not None and apply.apply_options.delete_before_apply:
             raise AdminScriptValidationError(
                 f"admin operation {operation.id!r} uses delete_before_apply; "
                 "admin scripts never delete existing objects"
             )
+        if (
+            apply.kind == "helm"
+            or (apply.kind == "command" and apply.argv and apply.argv[0] == "helm")
+            or any(wait.kind == "helm" for wait in apply.wait)
+            or operation.id == "gateway.ipp"
+        ):
+            uses_helm = True
+        if apply.kind == "command" and (apply.tool == "istioctl" or (apply.argv and apply.argv[0] == "istioctl")):
+            uses_istioctl = True
         if rbac_placement == "before_storage_pvc" and operation.id == "storage.pvc":
-            lines.extend(rbac_lines)
-        lines.append(f"# operation: {operation.id} - {operation.title}")
+            body_lines.extend(rbac_lines)
+        body_lines.append(f"# operation: {operation.id} - {operation.title}")
         if operation.depends_on:
-            lines.append(f"# depends on: {','.join(operation.depends_on)}")
+            body_lines.append(f"# depends on: {','.join(operation.depends_on)}")
         op_lines: list[str] = []
         ext_var: str | None = None
         bun_var: str | None = None
@@ -1035,7 +1583,7 @@ def render_admin_operations_script(
                     f"admin operation {operation.id!r} cannot use nfd_coexistence with apply kind {apply.kind!r}"
                 )
             ext_var, bun_var = _render_nfd_detection(
-                lines,
+                body_lines,
                 operation_id=operation.id,
                 coexistence=coexistence,
             )
@@ -1056,7 +1604,7 @@ def render_admin_operations_script(
                 validate_crd_yaml(resolved.yaml, operation.id)
             except AdminScriptValidationError as error:
                 raise AdminScriptSourceUnavailableError(str(error)) from error
-            lines.append(f"# source: {source.oci_ref}@{source.version} {resolved.digest}")
+            body_lines.append(f"# source: {source.oci_ref}@{source.version} {resolved.digest}")
             _render_yaml_apply(
                 op_lines,
                 operation_id=operation.id,
@@ -1091,31 +1639,40 @@ def render_admin_operations_script(
             else:
                 skip_condition = skip_clauses
             quoted_id = _quote(operation.id, "operation id")
-            lines.append(f"if {skip_condition}; then")
-            lines.append(f"  printf 'Driver already ready for %s; skipping install.\\n' {quoted_id} >&2")
-            lines.append("else")
-            lines.extend(op_lines)
-            lines.append("fi")
+            body_lines.append(f"if {skip_condition}; then")
+            body_lines.append(f"  printf 'Driver already ready for %s; skipping install.\\n' {quoted_id} >&2")
+            body_lines.append("else")
+            body_lines.extend(op_lines)
+            body_lines.append("fi")
         else:
-            lines.extend(op_lines)
-        lines.append(f"append_done {_quote(operation.id, 'operation id')}")
+            body_lines.extend(op_lines)
+        body_lines.append(f"append_done {_quote(operation.id, 'operation id')}")
         if operation.id == "monitoring.stack":
             from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
                 render_nodeport_discovery_snippet,
             )
 
-            lines.extend(
+            body_lines.extend(
                 render_nodeport_discovery_snippet(
                     monitoring_namespace=plan.monitoring.namespace,
                     emit_marker_vars=True,
                 )
             )
-        lines.append("")
+        body_lines.append("")
         if rbac_placement == "after_storage_namespace" and operation.id == "storage.namespace":
-            lines.extend(rbac_lines)
+            body_lines.extend(rbac_lines)
 
     if rbac_placement == "before_marker":
-        lines.extend(rbac_lines)
+        body_lines.extend(rbac_lines)
+
+    lines.append('command -v kubectl >/dev/null 2>&1 || die "kubectl is required on PATH to run this script."')
+    if uses_helm:
+        lines.append('command -v helm >/dev/null 2>&1 || die "helm is required on PATH to run this script."')
+    lines.append("")
+    if uses_istioctl:
+        lines.extend(_istioctl_helper_lines())
+        lines.append("")
+    lines.extend(body_lines)
 
     lines.extend(
         [

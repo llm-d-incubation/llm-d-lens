@@ -203,10 +203,13 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/simulation/tasks", "simulation:task:create"),
     RoutePermission("DELETE", "/api/simulation/tasks/{task_id}", "simulation:task:delete"),
     RoutePermission("GET", "/api/simulation/tasks/{task_id}", "simulation:task:read"),
+    RoutePermission("POST", "/api/simulation/tasks/{task_id}/ai-analysis", "simulation:task:read"),
     RoutePermission("GET", "/api/simulation/tasks/{task_id}/artifacts/{kind}", "simulation:artifact:download"),
+    RoutePermission("GET", "/api/simulation/tasks/{task_id}/live-telemetry", "simulation:task:read"),
     RoutePermission("POST", "/api/simulation/tasks/{task_id}/rerun", "simulation:task:rerun"),
     RoutePermission("GET", "/api/simulation/tasks/{task_id}/response-code-issues", "simulation:task:read"),
     RoutePermission("POST", "/api/simulation/tasks/{task_id}/stop", "simulation:task:stop"),
+    RoutePermission("GET", "/api/simulation/tasks/{task_id}/telemetry", "simulation:task:read"),
     RoutePermission("GET", "/api/simulation/trace-datasets", "simulation:task:read"),
     RoutePermission("POST", "/api/simulation/trace-datasets/download", "simulation:dataset:download"),
     RoutePermission("GET", "/api/simulation/trace-datasets/{dataset_name}/timeline", "simulation:task:read"),
@@ -272,6 +275,10 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
         "GET", "/api/v1/deployments/executions/{execution_id}/verifications/{verification_id}", "deployment:run:read"
     ),
     RoutePermission("PATCH", "/api/v1/deployments/executions/{execution_id}", "deployment:execution:update"),
+    RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}/runtime-config", "deployment:run:read"),
+    RoutePermission(
+        "PATCH", "/api/v1/deployments/executions/{execution_id}/runtime-config", "deployment:execution:update"
+    ),
     RoutePermission("POST", "/api/v1/deployments/executions/{execution_id}/scale", "deployment:execution:scale"),
     RoutePermission("POST", "/api/v1/deployments/executions/{execution_id}/endpoint", "deployment:execution:connect"),
     RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}/pods", "deployment:run:read"),
@@ -491,6 +498,10 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/v1/models", PUBLIC),
 )
 
+_EXT_AUTHZ_PREFIX = "/api/v1/internal/model-gateway/authorize"
+_EXT_AUTHZ_PREFIX_SLASH = _EXT_AUTHZ_PREFIX + "/"
+_EXT_AUTH_METHODS_SET = frozenset(_EXT_AUTH_METHODS)
+
 _COMPILED: tuple[tuple[str, re.Pattern[str], str | tuple[str, ...] | None], ...] = tuple(
     (entry.method, _regex_for(entry.path), entry.permission) for entry in ROUTE_PERMISSIONS
 )
@@ -499,11 +510,42 @@ _SESSION_ONLY: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 )
 
 
+def _group_compiled_by_method(
+    entries: tuple[tuple[str, re.Pattern[str], str | tuple[str, ...] | None], ...],
+) -> dict[str, tuple[tuple[re.Pattern[str], str | tuple[str, ...] | None], ...]]:
+    grouped: dict[str, list[tuple[re.Pattern[str], str | tuple[str, ...] | None]]] = {}
+    for method, pattern, permission in entries:
+        grouped.setdefault(method, []).append((pattern, permission))
+    return {method: tuple(items) for method, items in grouped.items()}
+
+
+def _group_session_by_method(
+    entries: tuple[tuple[str, re.Pattern[str]], ...],
+) -> dict[str, tuple[re.Pattern[str], ...]]:
+    grouped: dict[str, list[re.Pattern[str]]] = {}
+    for method, pattern in entries:
+        grouped.setdefault(method, []).append(pattern)
+    return {method: tuple(items) for method, items in grouped.items()}
+
+
+_COMPILED_BY_METHOD = _group_compiled_by_method(_COMPILED)
+_SESSION_ONLY_BY_METHOD = _group_session_by_method(_SESSION_ONLY)
+
+
 def resolve_route_permission(method: str, path: str) -> tuple[bool, str | tuple[str, ...] | None]:
     """Return ``(found, permission)`` for a concrete request path."""
     upper = method.upper()
-    for entry_method, pattern, permission in _COMPILED:
-        if entry_method == upper and pattern.match(path):
+    if (
+        upper in _EXT_AUTH_METHODS_SET
+        and "\n" not in path
+        and (
+            path == _EXT_AUTHZ_PREFIX
+            or (path.startswith(_EXT_AUTHZ_PREFIX_SLASH) and len(path) > len(_EXT_AUTHZ_PREFIX_SLASH))
+        )
+    ):
+        return True, PUBLIC
+    for pattern, permission in _COMPILED_BY_METHOD.get(upper, ()):
+        if pattern.match(path):
             return True, permission
     return False, None
 
@@ -511,7 +553,7 @@ def resolve_route_permission(method: str, path: str) -> tuple[bool, str | tuple[
 def route_requires_login_session(method: str, path: str) -> bool:
     """Whether a registered route manages credentials and so accepts only a login session."""
     upper = method.upper()
-    return any(entry_method == upper and pattern.match(path) for entry_method, pattern in _SESSION_ONLY)
+    return any(pattern.match(path) for pattern in _SESSION_ONLY_BY_METHOD.get(upper, ()))
 
 
 #: Routes that are not part of the OpenAPI schema but are still served.

@@ -161,6 +161,18 @@ export async function scaleDeploymentExecution(executionId, { prefillReplicas, d
     });
 }
 
+export async function getDeploymentRuntimeConfig(executionId, signal) {
+    return requestJson(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/runtime-config`, { signal });
+}
+
+export async function updateDeploymentRuntimeConfig(executionId, { workloads, dryRun = false } = {}) {
+    return requestJson(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/runtime-config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workloads, dry_run: dryRun }),
+    });
+}
+
 export async function deleteDeploymentExecution(executionId, { deleteNamespace, runId, clusterId } = {}) {
     // Deleting can clean up cluster resources (see delete_namespace), which needs
     // a live cluster session. Rebind proactively, matching stop/restart/clean below,

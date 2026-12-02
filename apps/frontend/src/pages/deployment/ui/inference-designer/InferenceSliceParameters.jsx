@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Badge, Button, Input, Select } from '../../../../shared/ui/index';
+import { FormError } from '../../../../shared/ui/FormError';
+import { cn } from '../../../../shared/lib/cn';
 import { listDeploymentNodeLabels } from '../../../optimization/ui/OptimizationWorkspace/remoteDeployBackend';
 import { automaticSliceSizing, matchesSliceRecommendation, podPlacementConflict, sliceTopologyKeys } from '../../model/inference-designer/sliceLayout';
 
@@ -15,11 +17,13 @@ const FIELDS = [
     ['replicas', 'Decode replicas / slice', ''],
     ['tp', 'Decode TP', ''],
 ];
+const TP_FIELDS = new Set(['prefillTp', 'tp']);
 
 /** P/D slice sizing and placement; omitted values are recommended from current cluster topology. */
-export function InferenceSliceParameters({ draft, change, recommendation, disabled }) {
+export function InferenceSliceParameters({ draft, change, recommendation, disabled, tpErrors = {}, tpChecking = false }) {
     const runtime = draft.runtimeConfiguration || {};
     const [keys, setKeys] = useState([]), [error, setError] = useState('');
+    const [draftInputs, setDraftInputs] = useState({});
     useEffect(() => {
         const controller = new AbortController();
         listDeploymentNodeLabels(draft.clusterId, controller.signal)
@@ -29,17 +33,42 @@ export function InferenceSliceParameters({ draft, change, recommendation, disabl
     }, [draft.clusterId]);
     const policy = runtime.placementPolicy || { type: 'None' };
     const update = values => change({ runtimeConfiguration: { ...runtime, ...values } });
-    const number = (key, input) => {
-        if (key === 'slices' && input.value.trim() === '') {
-            setError(''); update(automaticSliceSizing(runtime)); return;
-        }
-        const value = Number(input.value);
-        if (!Number.isSafeInteger(value) || value < 1 || (key === 'slices' && value > 64)) {
-            setError(`${key} must be a whole number${key === 'slices' ? ' from 1 to 64' : ' of at least 1'}; kept ${runtime[key] ?? 'Auto'}.`);
-            input.value = runtime[key] ?? '';
+    const clearDraftInput = key => setDraftInputs(current => {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+    });
+    const handleNumberChange = (key, raw) => {
+        if (key === 'slices' && raw.trim() === '') {
+            clearDraftInput(key);
+            setError('');
+            if (runtime.slices !== undefined) update(automaticSliceSizing(runtime));
             return;
         }
-        setError(''); update({ [key]: value });
+        const value = Number(raw);
+        if (raw.trim() !== '' && Number.isSafeInteger(value) && value >= 1 && (key !== 'slices' || value <= 64)) {
+            clearDraftInput(key);
+            setError('');
+            if (value !== runtime[key]) update({ [key]: value });
+            return;
+        }
+        setDraftInputs(current => ({ ...current, [key]: raw }));
+    };
+    const handleNumberBlur = (key, raw) => {
+        clearDraftInput(key);
+        if (key === 'slices' && raw.trim() === '') {
+            setError('');
+            if (runtime.slices !== undefined) update(automaticSliceSizing(runtime));
+            return;
+        }
+        const value = Number(raw);
+        if (raw.trim() === '' || !Number.isSafeInteger(value) || value < 1 || (key === 'slices' && value > 64)) {
+            setError(`${key} must be a whole number${key === 'slices' ? ' from 1 to 64' : ' of at least 1'}; kept ${runtime[key] ?? 'Auto'}.`);
+            return;
+        }
+        setError('');
+        if (value !== runtime[key]) update({ [key]: value });
     };
     const devices = (runtime.slices || 1) * ((runtime.prefillReplicas || 0) * (runtime.prefillTp || 1) + (runtime.replicas || 1) * (runtime.tp || 1));
     const matches = matchesSliceRecommendation(runtime, recommendation);
@@ -51,13 +80,19 @@ export function InferenceSliceParameters({ draft, change, recommendation, disabl
         <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold">P/D slices and placement</h4><Badge tone={matches || auto ? 'success' : 'neutral'} size="xs">{auto ? 'Auto' : matches ? 'Recommended' : 'Custom'}</Badge></div>
         {recommendation && <div className="space-y-2 text-xs text-theme-muted">
             <p>Recommended: {recommendation.slices} slice{recommendation.slices > 1 ? 's' : ''} × {recommendation.prefillReplicas}P/{recommendation.replicas}D · {recommendation.placementPolicy?.type}{recommendation.placementPolicy?.topology ? ` on ${recommendation.placementPolicy.topology}` : ''}. {recommendation.reason}</p>
-            {!matches && <Button size="xs" variant="secondary" disabled={disabled} onClick={() => update({ slices: recommendation.slices, prefillReplicas: recommendation.prefillReplicas, replicas: recommendation.replicas, placementPolicy: recommendation.placementPolicy })}>Use recommendation</Button>}
+            {!matches && <Button size="xs" variant="secondary" disabled={disabled} onClick={() => { setDraftInputs({}); update({ slices: recommendation.slices, prefillReplicas: recommendation.prefillReplicas, replicas: recommendation.replicas, placementPolicy: recommendation.placementPolicy }); }}>Use recommendation</Button>}
         </div>}
         <div className="grid gap-3 sm:grid-cols-2">
-            {FIELDS.map(([key, label, hint]) => <label key={key} className="block text-sm">{label}
-                <Input key={`${key}:${runtime[key]}`} className="mt-1" type="number" min="1" max={key === 'slices' ? 64 : undefined} placeholder={key === 'slices' ? 'Auto (recommended on apply)' : undefined} disabled={disabled} defaultValue={runtime[key] ?? ''} onBlur={event => { if (!(event.target.value === '' && runtime[key] === undefined) && Number(event.target.value) !== runtime[key]) number(key, event.target); }} />
-                {hint && <span className="mt-1 block text-xs text-theme-muted">{hint}</span>}
-            </label>)}
+            {FIELDS.map(([key, label, hint]) => {
+                const fieldError = TP_FIELDS.has(key) ? tpErrors[key] : '';
+                const value = key in draftInputs ? draftInputs[key] : (runtime[key] == null ? '' : String(runtime[key]));
+                return <label key={key} className={cn('block text-sm', key === 'slices' && 'sm:col-span-2')}>{label}
+                    <Input className={cn('mt-1', fieldError && 'border-rose-500 focus:border-rose-500 focus:ring-rose-500/30 dark:border-rose-500 dark:focus:border-rose-500 dark:focus:ring-rose-500/30')} type="number" min="1" max={key === 'slices' ? 64 : undefined} placeholder={key === 'slices' ? 'Auto (recommended on apply)' : undefined} disabled={disabled} aria-invalid={Boolean(fieldError) || undefined} value={value} onChange={event => handleNumberChange(key, event.target.value)} onBlur={event => handleNumberBlur(key, event.target.value)} />
+                    {hint && <span className="mt-1 block text-xs text-theme-muted">{hint}</span>}
+                    {TP_FIELDS.has(key) && tpChecking && !fieldError && <span className="mt-1 block text-xs text-theme-muted">Checking accelerator memory…</span>}
+                    {fieldError && <div className="mt-1.5"><FormError message={fieldError} /></div>}
+                </label>;
+            })}
             <label className="block text-sm">Slice placement policy
                 <Select className="mt-1" aria-label="Slice placement policy" disabled={disabled} value={policy.type} onChange={event => update({ placementPolicy: event.target.value === 'None' ? { type: 'None' } : { type: event.target.value, topology: policy.topology || recommendation?.placementPolicy?.topology || firstKey || 'kubernetes.io/hostname' } })}>
                     {TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}

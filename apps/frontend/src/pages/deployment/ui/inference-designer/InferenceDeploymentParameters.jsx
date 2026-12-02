@@ -14,10 +14,11 @@ function reviewedSnapshot(draft, result) {
 }
 
 /** Edit the actual rendered deployment, tied to the current selection checksum. */
-export function InferenceDeploymentParameters({ draft, change, entity, initialTab = 'parameters', tab: controlledTab, reviewedResult }) {
+export function InferenceDeploymentParameters({ draft, change, entity, initialTab = 'parameters', tab: controlledTab, reviewedResult, onBusyChange, hideSliceTopologyFields = false }) {
     const [initial] = useState(() => reviewedSnapshot(draft, reviewedResult));
     const [snapshot, setSnapshot] = useState(initial);
     const [busy, setBusy] = useState(!initial), [error, setError] = useState('');
+    useEffect(() => { onBusyChange?.(busy); return () => onBusyChange?.(false); }, [busy, onBusyChange]);
     const [localTab, setTab] = useState(initialTab), [reload, setReload] = useState(0);
     const tab = controlledTab || localTab;
     const latest = useRef({ draft, change }); useEffect(() => { latest.current = { draft, change }; });
@@ -49,7 +50,15 @@ export function InferenceDeploymentParameters({ draft, change, entity, initialTa
         latest.current.change({ finalConfiguration: next });
     };
     let documents = [], fields = [], parseError = '';
-    try { if (snapshot) { documents = yaml.loadAll(snapshot.content).filter(Boolean); fields = entity ? nodeSourceFields(documents, entity).filter(field => !field.readOnly) : reviewParameterLeaves(documents); } } catch (reason) { parseError = reason.message; }
+    try {
+        if (snapshot) {
+            documents = yaml.loadAll(snapshot.content).filter(Boolean);
+            fields = entity ? nodeSourceFields(documents, entity).filter(field => !field.readOnly) : reviewParameterLeaves(documents);
+            if (hideSliceTopologyFields) {
+                fields = fields.filter(field => field.sourceKey !== '--tensor-parallel-size' && field.path?.at(-1) !== 'replicas');
+            }
+        }
+    } catch (reason) { parseError = reason.message; }
     return <section className="space-y-4" aria-label="Final deployment configuration">
         {entity && <p className="text-sm text-theme-muted">Parameters for this optimization or serving stage.</p>}
         {busy && <LoadingState label="Rendering selected deployment" />}

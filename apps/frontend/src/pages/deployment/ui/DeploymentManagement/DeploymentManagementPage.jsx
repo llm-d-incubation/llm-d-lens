@@ -297,18 +297,31 @@ export function DeploymentManagementPage({ onNavigate, initialSearch = '', initi
         setDialog(kind);
     };
 
-    const handleSave = async ({ displayName, description }) => {
+    const handleSave = async ({ displayName, description, keepOpen = false }) => {
         if (selected.pending) return;
         const executionId = selected.execution_id;
         setMutatingId(executionId);
         try {
             const updated = await updateDeploymentMetadata(executionId, { displayName, description });
             setItems((current) => current.map((item) => (item.execution_id === executionId ? updated : item)));
-            setNotice('Deployment updated');
-            closeDialog();
+            if (!keepOpen) {
+                setNotice('Deployment updated');
+                closeDialog();
+            }
         } finally {
             setMutatingId(null);
         }
+    };
+
+    const handleRuntimeUpdate = (updatedExecution) => {
+        const executionId = selected?.execution_id;
+        if (executionId && updatedExecution) {
+            setItems((current) => current.map((item) => (
+                item.execution_id === executionId ? { ...item, ...updatedExecution } : item
+            )));
+        }
+        setNotice('Rolling update triggered');
+        closeDialog();
     };
 
     const handleScale = async ({ prefillReplicas, decodeReplicas }) => {
@@ -536,7 +549,7 @@ export function DeploymentManagementPage({ onNavigate, initialSearch = '', initi
             </section>
 
             {dialog === 'details' && <DeploymentDetailsModal deployment={selected} clusterNameById={clusterNameById} onClose={closeDialog} onViewPodsLogs={openDialog('pods-logs')} />}
-            {dialog === 'edit' && <EditDeploymentModal deployment={selected} onCancel={closeDialog} onSave={handleSave} />}
+            {dialog === 'edit' && <EditDeploymentModal deployment={selected} onCancel={closeDialog} onSave={handleSave} onRuntimeUpdate={handleRuntimeUpdate} />}
             {dialog === 'scale' && <ScaleDeploymentModal deployment={selected} onCancel={closeDialog} onScale={handleScale} />}
             {dialog === 'benchmark' && <BenchmarkDeploymentModal deployment={selected} onCancel={closeDialog} onStart={handleBenchmark} />}
             {dialog === 'delete' && <DeleteDeploymentModal deployment={selected} clusterNameById={clusterNameById} onCancel={closeDialog} onDelete={handleDelete} onCleanupComplete={handleCleanupComplete} />}

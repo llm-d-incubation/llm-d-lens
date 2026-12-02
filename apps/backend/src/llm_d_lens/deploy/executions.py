@@ -13,6 +13,8 @@ cluster, endpoints, serving metadata).
 from __future__ import annotations
 
 import asyncio
+import copy
+import difflib
 import json
 import re
 from dataclasses import dataclass
@@ -24,6 +26,7 @@ import yaml
 from llm_d_lens.deploy.contracts import (
     DeploymentMetadata,
     DeploymentMetadataUpdateRequest,
+    DeploymentRuntimeConfigUpdateRequest,
     DeploymentScaleRequest,
     DeploymentStatus,
     utcnow,
@@ -1208,6 +1211,499 @@ async def update_execution_metadata(
         get_execution_context(execution_id)
         _get_store().update_execution_metadata(execution_id, request)
         return get_execution_context(execution_id)
+
+
+_STANDARD_K8S_RESOURCES = {"cpu", "memory", "ephemeral-storage"}
+
+
+def _find_model_server_container(pod_spec: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    containers = pod_spec.get("containers")
+    if not isinstance(containers, list) or not containers:
+        return None
+    for idx, container in enumerate(containers):
+        if isinstance(container, dict) and container.get("name") in {"modelserver", "vllm", "model-server"}:
+            return idx, container
+    for idx, container in enumerate(containers):
+        if isinstance(container, dict):
+            return idx, container
+    return None
+
+
+def _detect_accelerator_resource(container: dict[str, Any]) -> tuple[str | None, int | None]:
+    resources = container.get("resources") if isinstance(container.get("resources"), dict) else {}
+    for section in ("limits", "requests"):
+        mapping = resources.get(section)
+        if not isinstance(mapping, dict):
+            continue
+        for key, raw in mapping.items():
+            if key in _STANDARD_K8S_RESOURCES or str(key).startswith("hugepages-"):
+                continue
+            try:
+                count = int(str(raw).strip())
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                return str(key), count
+    return None, None
+
+
+def _parse_int_flag(args: list[str], names: tuple[str, ...]) -> int | None:
+    for idx, token in enumerate(args):
+        for flag in names:
+            if token == flag and idx + 1 < len(args):
+                try:
+                    return int(args[idx + 1])
+                except ValueError:
+                    return None
+            if token.startswith(f"{flag}="):
+                try:
+                    return int(token.split("=", 1)[1])
+                except ValueError:
+                    return None
+    return None
+
+
+def _set_tp_in_args(args: list[str], tp: int) -> list[str]:
+    updated = list(args)
+    for idx, token in enumerate(updated):
+        if token in {"--tensor-parallel-size", "-tp"} and idx + 1 < len(updated):
+            updated[idx + 1] = str(tp)
+            return updated
+        if token.startswith("--tensor-parallel-size="):
+            updated[idx] = f"--tensor-parallel-size={tp}"
+            return updated
+        if token.startswith("-tp="):
+            updated[idx] = f"-tp={tp}"
+            return updated
+    updated.extend(["--tensor-parallel-size", str(tp)])
+    return updated
+
+
+def _split_container_env(container: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    raw_env = container.get("env")
+    if not isinstance(raw_env, list):
+        return [], []
+    editable: list[dict[str, str]] = []
+    protected: list[dict[str, Any]] = []
+    for entry in raw_env:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        if "valueFrom" in entry:
+            protected.append(copy.deepcopy(entry))
+        else:
+            editable.append({"name": str(entry["name"]), "value": str(entry.get("value") or "")})
+    return editable, protected
+
+
+def _extract_runtime_workloads(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from llm_d_lens.configuration.manifest_facts import workload_roles
+
+    workloads: list[dict[str, Any]] = []
+    for item in workload_roles(documents):
+        pod = item.get("pod") or {}
+        if not _has_model_server(pod):
+            continue
+        role = _scale_role(str(item.get("role") or ""))
+        if role is None:
+            continue
+        kind = str(item.get("kind") or "")
+        name = str(item.get("name") or "")
+        if kind not in {"Deployment", "DisaggregatedSet"} or not name:
+            continue
+        found = _find_model_server_container(pod)
+        if found is None:
+            continue
+        container_index, container = found
+        raw_args = [str(a) for a in (container.get("args") or []) if a is not None]
+        editable_env, protected_env = _split_container_env(container)
+        accel_key, accel_count = _detect_accelerator_resource(container)
+        tp = _parse_int_flag(raw_args, ("--tensor-parallel-size", "-tp"))
+        if tp is None and accel_count is not None:
+            tp = accel_count
+        pp = _parse_int_flag(raw_args, ("--pipeline-parallel-size", "-pp")) or 1
+        replicas = item.get("replicas")
+        raw_pod_ptr = str(item.get("pod_pointer") or "")
+        pod_path = re.sub(r"^/documents/\d+", "", raw_pod_ptr) or (
+            f"/spec/roles/{item.get('role_index')}/spec/leaderWorkerTemplate/workerTemplate/spec"
+            if kind == "DisaggregatedSet"
+            else "/spec/template/spec"
+        )
+        raw_rep_ptr = str(item.get("replicas_pointer") or "")
+        replicas_path = re.sub(r"^/documents/\d+", "", raw_rep_ptr) or (
+            f"/spec/roles/{item.get('role_index')}/spec/replicas" if kind == "DisaggregatedSet" else "/spec/replicas"
+        )
+        workloads.append(
+            {
+                "role": role,
+                "name": name,
+                "kind": kind,
+                "roleIndex": item.get("role_index"),
+                "podPath": pod_path,
+                "replicasPath": replicas_path,
+                "slices": int(item.get("slices") or 1),
+                "containerIndex": container_index,
+                "containerName": str(container.get("name") or "modelserver"),
+                "replicas": int(replicas) if isinstance(replicas, int) and replicas >= 0 else 1,
+                "tensor_parallel_size": int(tp) if isinstance(tp, int) and tp >= 1 else 1,
+                "pipeline_parallel_size": int(pp) if isinstance(pp, int) and pp >= 1 else 1,
+                "args": raw_args,
+                "env": editable_env,
+                "protected_env": protected_env,
+                "protected_env_names": [str(e["name"]) for e in protected_env],
+                "accelerator_resource": accel_key,
+                "resources": copy.deepcopy(container.get("resources") or {}),
+                "has_env_field": "env" in container,
+                "has_args_field": "args" in container,
+                "has_resources_field": "resources" in container,
+            }
+        )
+    return workloads
+
+
+async def _load_runtime_workloads(execution: Any) -> tuple[list[dict[str, Any]], str]:
+    if execution.status not in {DeploymentStatus.READY, DeploymentStatus.FAILED}:
+        raise DeploymentScaleError(
+            "Deployment must be ready or failed before runtime configuration can be edited.",
+            code="deployment_runtime_update_conflict",
+            status_code=409,
+        )
+    if not execution.namespace or not _execution_cluster_id(execution):
+        raise DeploymentScaleError(
+            "Deployment namespace or cluster is unavailable.",
+            code="deployment_runtime_update_unsupported",
+        )
+    manifest_docs = _execution_manifest_documents(execution)
+    manifest_workloads = _extract_runtime_workloads(manifest_docs) if manifest_docs else []
+    live_deployments, _ = await _live_deployments(execution)
+    disagg_names = sorted({w["name"] for w in manifest_workloads if w["kind"] == "DisaggregatedSet"})
+    live_sets = await _live_disaggregated_sets(execution, set(disagg_names)) if disagg_names else {}
+
+    live_docs: list[dict[str, Any]] = []
+    if disagg_names:
+        for name in disagg_names:
+            if name in live_sets:
+                live_docs.append(live_sets[name])
+    elif live_deployments:
+        live_docs.extend(live_deployments)
+
+    source = "live" if live_docs else "manifest"
+    workloads = _extract_runtime_workloads(live_docs) if live_docs else manifest_workloads
+    if not workloads:
+        raise DeploymentScaleError(
+            "No editable Deployment or DisaggregatedSet model-server workload was found for this execution.",
+            code="deployment_runtime_update_unsupported",
+        )
+    return workloads, source
+
+
+def _public_workload_runtime(workload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "role": workload["role"],
+        "name": workload["name"],
+        "kind": workload["kind"],
+        "slices": workload["slices"],
+        "container_name": workload["containerName"],
+        "replicas": workload["replicas"],
+        "tensor_parallel_size": workload["tensor_parallel_size"],
+        "args": list(workload["args"]),
+        "env": [dict(item) for item in workload["env"]],
+        "protected_env_names": list(workload["protected_env_names"]),
+        "accelerator_resource": workload["accelerator_resource"],
+    }
+
+
+def _runtime_snapshot_yaml(workloads: list[dict[str, Any]]) -> str:
+    summary = {
+        w["role"]: {
+            "workload": f"{w['kind']}/{w['name']}",
+            "replicas": w["replicas"],
+            "tensor_parallel_size": w["tensor_parallel_size"],
+            "args": w["args"],
+            "env": {item["name"]: item["value"] for item in w["env"]},
+        }
+        for w in workloads
+    }
+    return yaml.safe_dump(summary, sort_keys=False, allow_unicode=True)
+
+
+async def get_deployment_runtime_config(execution_id: str) -> dict[str, Any]:
+    """Return the live editable runtime parameters, environment variables, and topology for a deployment."""
+    execution = _get_store().get_execution(execution_id)
+    if execution is None:
+        raise DeploymentExecutionNotFoundError(f"deployment execution not found: {execution_id}")
+    workloads, source = await _load_runtime_workloads(execution)
+    return {
+        "execution_id": execution_id,
+        "namespace": execution.namespace,
+        "source": source,
+        "workloads": [_public_workload_runtime(w) for w in workloads],
+    }
+
+
+async def update_deployment_runtime_config(
+    execution_id: str,
+    request: DeploymentRuntimeConfigUpdateRequest,
+    *,
+    actor: str | None = None,
+) -> dict[str, Any]:
+    """Preview diff (dry_run=True) or patch live Kubernetes workloads to trigger a rolling update."""
+    async with _execution_lock(execution_id):
+        store = _get_store()
+        execution = store.get_execution(execution_id)
+        if execution is None:
+            raise DeploymentExecutionNotFoundError(f"deployment execution not found: {execution_id}")
+        workloads, _source = await _load_runtime_workloads(execution)
+        by_role: dict[str, list[dict[str, Any]]] = {}
+        for workload in workloads:
+            by_role.setdefault(workload["role"], []).append(workload)
+
+        before_public = [_public_workload_runtime(w) for w in workloads]
+        updated_workloads = copy.deepcopy(workloads)
+        updated_by_role: dict[str, list[dict[str, Any]]] = {}
+        for workload in updated_workloads:
+            updated_by_role.setdefault(workload["role"], []).append(workload)
+
+        changes: list[dict[str, Any]] = []
+        touched_roles: set[str] = set()
+        for patch in request.workloads:
+            targets = updated_by_role.get(patch.role)
+            if not targets:
+                raise DeploymentScaleError(
+                    f"This deployment has no {patch.role} workload to update.",
+                    code="deployment_runtime_update_unsupported",
+                )
+            for target in targets:
+                role_diff: dict[str, Any] = {
+                    "role": target["role"],
+                    "name": target["name"],
+                    "kind": target["kind"],
+                    "fields": [],
+                }
+                if patch.replicas is not None and patch.replicas != target["replicas"]:
+                    role_diff["fields"].append(
+                        {"field": "replicas", "before": target["replicas"], "after": patch.replicas}
+                    )
+                    target["replicas"] = patch.replicas
+                if patch.args is not None:
+                    new_args = [str(a) for a in patch.args]
+                    if new_args != target["args"]:
+                        role_diff["fields"].append({"field": "args", "before": target["args"], "after": new_args})
+                        target["args"] = new_args
+                        parsed_tp = _parse_int_flag(new_args, ("--tensor-parallel-size", "-tp"))
+                        if parsed_tp is not None and parsed_tp >= 1:
+                            target["tensor_parallel_size"] = parsed_tp
+                if (
+                    patch.tensor_parallel_size is not None
+                    and patch.tensor_parallel_size != target["tensor_parallel_size"]
+                ):
+                    role_diff["fields"].append(
+                        {
+                            "field": "tensor_parallel_size",
+                            "before": target["tensor_parallel_size"],
+                            "after": patch.tensor_parallel_size,
+                        }
+                    )
+                    target["tensor_parallel_size"] = patch.tensor_parallel_size
+                    target["args"] = _set_tp_in_args(target["args"], patch.tensor_parallel_size)
+                    accel_key = target.get("accelerator_resource")
+                    if accel_key:
+                        gpu_count = str(patch.tensor_parallel_size * target.get("pipeline_parallel_size", 1))
+                        resources = target.setdefault("resources", {})
+                        for section in ("limits", "requests"):
+                            if isinstance(resources.get(section), dict) and accel_key in resources[section]:
+                                resources[section][accel_key] = gpu_count
+                if patch.env is not None:
+                    seen_names: set[str] = set()
+                    new_env: list[dict[str, str]] = []
+                    for item in patch.env:
+                        if item.name in seen_names:
+                            raise DeploymentScaleError(
+                                f"Duplicate environment variable name: {item.name}",
+                                code="deployment_runtime_update_invalid",
+                                status_code=422,
+                            )
+                        if item.name in target["protected_env_names"]:
+                            raise DeploymentScaleError(
+                                f"Environment variable '{item.name}' is managed by a secret "
+                                "or field reference and cannot be overwritten.",
+                                code="deployment_runtime_update_invalid",
+                                status_code=422,
+                            )
+                        seen_names.add(item.name)
+                        new_env.append({"name": item.name, "value": item.value})
+                    if new_env != target["env"]:
+                        role_diff["fields"].append({"field": "env", "before": target["env"], "after": new_env})
+                        target["env"] = new_env
+                if role_diff["fields"]:
+                    changes.append(role_diff)
+                    touched_roles.add(target["role"])
+
+        after_public = [_public_workload_runtime(w) for w in updated_workloads]
+        before_yaml = _runtime_snapshot_yaml(before_public)
+        after_yaml = _runtime_snapshot_yaml(after_public)
+        diff_text = "".join(
+            difflib.unified_diff(
+                before_yaml.splitlines(keepends=True),
+                after_yaml.splitlines(keepends=True),
+                fromfile="current",
+                tofile="proposed",
+            )
+        )
+        has_changes = bool(changes)
+        if request.dry_run or not has_changes:
+            payload: dict[str, Any] = {
+                "dry_run": request.dry_run,
+                "has_changes": has_changes,
+                "diff": diff_text,
+                "changes": changes,
+                "workloads": after_public,
+            }
+            if not request.dry_run:
+                payload["execution"] = get_execution_context(execution_id).api_payload()
+            return payload
+
+        cluster_id = _execution_cluster_id(execution)
+        failures: list[str] = []
+        changed_targets = [w for w in updated_workloads if w["role"] in touched_roles]
+        disagg_targets = [w for w in changed_targets if w["kind"] == "DisaggregatedSet"]
+        deploy_targets = [w for w in changed_targets if w["kind"] == "Deployment"]
+
+        if disagg_targets:
+            by_set: dict[str, list[dict[str, Any]]] = {}
+            for target in disagg_targets:
+                by_set.setdefault(target["name"], []).append(target)
+            for set_name, targets in by_set.items():
+                ops: list[dict[str, Any]] = []
+                for target in targets:
+                    c_idx = target["containerIndex"]
+                    pod_path = target["podPath"]
+                    replicas_path = target["replicasPath"]
+                    merged_env = [dict(item) for item in target["env"]] + list(target["protected_env"])
+                    ops.append({"op": "add", "path": replicas_path, "value": target["replicas"]})
+                    ops.append(
+                        {
+                            "op": "add",
+                            "path": f"{pod_path}/containers/{c_idx}/args",
+                            "value": target["args"],
+                        }
+                    )
+                    ops.append(
+                        {
+                            "op": "add",
+                            "path": f"{pod_path}/containers/{c_idx}/env",
+                            "value": merged_env,
+                        }
+                    )
+                    if target.get("resources"):
+                        ops.append(
+                            {
+                                "op": "add",
+                                "path": f"{pod_path}/containers/{c_idx}/resources",
+                                "value": target["resources"],
+                            }
+                        )
+                try:
+                    result = await run_kubectl(
+                        [
+                            "patch",
+                            "disaggregatedset",
+                            set_name,
+                            "--namespace",
+                            str(execution.namespace),
+                            "--type=json",
+                            "--patch",
+                            json.dumps(ops, separators=(",", ":")),
+                        ],
+                        timeout=60,
+                        cluster_id=cluster_id,
+                    )
+                except (FileNotFoundError, TimeoutError, OSError) as error:
+                    failures.append(f"DisaggregatedSet/{set_name}: {error}")
+                else:
+                    if result.returncode != 0:
+                        failures.append(
+                            f"DisaggregatedSet/{set_name}: {(result.stderr or result.stdout or 'patch failed').strip()}"
+                        )
+
+        for target in deploy_targets:
+            c_idx = target["containerIndex"]
+            merged_env = [dict(item) for item in target["env"]] + list(target["protected_env"])
+            ops = [
+                {"op": "add", "path": "/spec/replicas", "value": target["replicas"]},
+                {"op": "add", "path": f"/spec/template/spec/containers/{c_idx}/args", "value": target["args"]},
+                {"op": "add", "path": f"/spec/template/spec/containers/{c_idx}/env", "value": merged_env},
+            ]
+            if target.get("resources"):
+                ops.append(
+                    {
+                        "op": "add",
+                        "path": f"/spec/template/spec/containers/{c_idx}/resources",
+                        "value": target["resources"],
+                    }
+                )
+            try:
+                result = await run_kubectl(
+                    [
+                        "patch",
+                        "deployment",
+                        str(target["name"]),
+                        "--namespace",
+                        str(execution.namespace),
+                        "--type=json",
+                        "--patch",
+                        json.dumps(ops, separators=(",", ":")),
+                    ],
+                    timeout=60,
+                    cluster_id=cluster_id,
+                )
+            except (FileNotFoundError, TimeoutError, OSError) as error:
+                failures.append(f"Deployment/{target['name']}: {error}")
+            else:
+                if result.returncode != 0:
+                    failures.append(
+                        f"Deployment/{target['name']}: {(result.stderr or result.stdout or 'patch failed').strip()}"
+                    )
+
+        if failures:
+            raise DeploymentScaleError(
+                "Rolling update patch failed: " + "; ".join(failures),
+                code="deployment_runtime_update_failed",
+                status_code=502,
+            )
+
+        provenance = dict(execution.provenance or {})
+        manual_scale = dict(provenance.get("manual_scale") or {})
+        for w in updated_workloads:
+            if w["role"] == "decode":
+                manual_scale["decodeReplicas"] = w["replicas"]
+            elif w["role"] == "prefill":
+                manual_scale["prefillReplicas"] = w["replicas"]
+        manual_scale["updatedAt"] = utcnow().isoformat()
+        manual_scale["updatedBy"] = actor or ""
+        provenance["manual_scale"] = manual_scale
+        provenance["runtime_update"] = {
+            "updatedAt": utcnow().isoformat(),
+            "updatedBy": actor or "",
+            "roles": sorted(touched_roles),
+            "workloads": [
+                {
+                    "role": w["role"],
+                    "name": w["name"],
+                    "replicas": w["replicas"],
+                    "tensor_parallel_size": w["tensor_parallel_size"],
+                }
+                for w in updated_workloads
+            ],
+        }
+        store.update_execution_provenance(execution_id, provenance)
+        return {
+            "dry_run": False,
+            "has_changes": True,
+            "diff": diff_text,
+            "changes": changes,
+            "workloads": after_public,
+            "execution": get_execution_context(execution_id).api_payload(),
+        }
 
 
 def _auth_error_types() -> tuple[type[BaseException], ...]:

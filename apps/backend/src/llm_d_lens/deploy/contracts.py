@@ -121,6 +121,45 @@ class DeploymentScaleRequest(BaseModel):
         return self
 
 
+class EnvVarItem(BaseModel):
+    """Literal container environment variable key/value pair."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=256, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    value: str = Field(default="", max_length=4096)
+
+
+class WorkloadRuntimeUpdate(BaseModel):
+    """Requested live runtime parameter, environment, or topology updates for one model-server role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["prefill", "decode"]
+    replicas: int | None = Field(default=None, ge=1, le=100)
+    tensor_parallel_size: int | None = Field(default=None, ge=1, le=64)
+    args: list[str] | None = Field(default=None, max_length=200)
+    env: list[EnvVarItem] | None = Field(default=None, max_length=200)
+
+    @model_validator(mode="after")
+    def require_at_least_one_change(self) -> WorkloadRuntimeUpdate:
+        if self.replicas is None and self.tensor_parallel_size is None and self.args is None and self.env is None:
+            raise ValueError("at least one of replicas, tensor_parallel_size, args, or env is required")
+        return self
+
+
+class DeploymentRuntimeConfigUpdateRequest(BaseModel):
+    """Request to preview diff (dry_run=true) or apply a rolling runtime config update to a live deployment."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workloads: list[WorkloadRuntimeUpdate] = Field(..., min_length=1, max_length=4)
+    dry_run: bool = Field(
+        default=False,
+        description="When true, return the computed diff preview without patching Kubernetes.",
+    )
+
+
 class DeployableConfiguration(BaseModel):
     """Immutable Configuration output accepted by the Deploy module."""
 

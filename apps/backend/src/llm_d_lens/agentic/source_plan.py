@@ -328,6 +328,8 @@ async def render_source_plan(service, run_id, payload, request):
     )
     capacity_snapshot = {
         "available_accelerators": refreshed.facts.free_gpu_count,
+        "vram_per_gpu_gib": refreshed.facts.vram_per_gpu_gib,
+        "model_weight_gib": refreshed.facts.model_weight_gib,
         "checked_at": datetime.now(UTC).isoformat(),
         "cluster_id": session.server_id,
         "source": "cluster-planning-facts",

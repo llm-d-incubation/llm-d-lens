@@ -1,5 +1,5 @@
 import { createPortal } from 'react-dom';
-import { CircleAlert, Info, X } from 'lucide-react';
+import { CheckCircle2, CircleAlert, Info, X } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { Button } from './Button';
 import { Panel } from './Panel';
@@ -7,7 +7,8 @@ import { Panel } from './Panel';
 export function Toast({ message, title = 'Notification', tone = 'info', onDismiss }) {
     if (!message || typeof document === 'undefined') return null;
     const danger = tone === 'danger';
-    const Icon = danger ? CircleAlert : Info;
+    const success = tone === 'success';
+    const Icon = danger ? CircleAlert : success ? CheckCircle2 : Info;
 
     return createPortal(
         <div className="pointer-events-none fixed bottom-6 right-4 z-[150] w-[calc(100%-2rem)] max-w-sm sm:right-6">
@@ -16,7 +17,9 @@ export function Toast({ message, title = 'Notification', tone = 'info', onDismis
                     'flex h-8 w-8 shrink-0 items-center justify-center rounded-full',
                     danger
                         ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-400'
-                        : 'bg-sky-100 text-sky-700 dark:bg-sky-500/15 dark:text-sky-400',
+                        : success
+                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
+                            : 'bg-sky-100 text-sky-700 dark:bg-sky-500/15 dark:text-sky-400',
                 )}>
                     <Icon size={17} aria-hidden="true" />
                 </span>

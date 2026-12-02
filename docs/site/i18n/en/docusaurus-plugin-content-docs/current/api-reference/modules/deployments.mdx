@@ -1958,6 +1958,79 @@ asyncio.run(main())
   </TabItem>
 </Tabs>
 
+### Get or update deployment runtime configuration
+
+Inspect or patch the live model-server `Deployment` or `DisaggregatedSet` workloads for a ready or failed execution. `GET` returns editable startup arguments, literal environment variables, replicas, and tensor parallel size per role (protected `valueFrom` / secret variables are reported by name only). `PATCH` computes a unified diff preview when `dry_run` is `true`, or patches the live Kubernetes workload to trigger an in-place rolling update when `dry_run` is `false`.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/deployments/executions/{execution_id}/runtime-config`**
+
+    **`PATCH /api/v1/deployments/executions/{execution_id}/runtime-config`**
+
+    Request (`PATCH`):
+
+    ```json
+    {
+      "dry_run": true,
+      "workloads": [
+        {
+          "role": "decode",
+          "replicas": 2,
+          "tensor_parallel_size": 2,
+          "args": ["--model", "Qwen/Qwen3-8B", "--max-model-len=16384"],
+          "env": [{"name": "VLLM_LOGGING_LEVEL", "value": "DEBUG"}]
+        }
+      ]
+    }
+    ```
+
+    - Path parameter: `execution_id` (`string`, required)
+    - Body fields: `workloads` (non-empty list of role patches with at least one of `replicas`, `tensor_parallel_size`, `args`, or `env`) and `dry_run` (`boolean`, default `false`).
+    - Protected `valueFrom` environment variables cannot be overwritten and are preserved automatically.
+    - `409` when the execution is not ready or failed; `422` when the workload is unsupported or environment names are invalid/protected; `502` when the live Kubernetes patch fails.
+
+    Success: HTTP `200` with `{ dry_run, has_changes, diff, changes, workloads }` (and `execution` when applied).
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+```python
+import asyncio
+
+from llm_d_lens.deploy.contracts import (
+    DeploymentRuntimeConfigUpdateRequest,
+    EnvVarItem,
+    WorkloadRuntimeUpdate,
+)
+from llm_d_lens.deploy.executions import (
+    get_deployment_runtime_config,
+    update_deployment_runtime_config,
+)
+
+
+async def main() -> None:
+    current = await get_deployment_runtime_config("execution-ready")
+    print(current["workloads"])
+    preview = await update_deployment_runtime_config(
+        "execution-ready",
+        DeploymentRuntimeConfigUpdateRequest(
+            dry_run=True,
+            workloads=[
+                WorkloadRuntimeUpdate(
+                    role="decode",
+                    env=[EnvVarItem(name="VLLM_LOGGING_LEVEL", value="DEBUG")],
+                )
+            ],
+        ),
+    )
+    print(preview["diff"])
+
+
+asyncio.run(main())
+```
+  </TabItem>
+</Tabs>
+
 ### Get execution pod status
 
 Get live pod status for all pods in a deployment execution's namespace.

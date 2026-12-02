@@ -236,13 +236,16 @@ changed. Lens opens the benchmark result page after the run is queued.
 6. Use **Disable** to stop monitoring without uninstalling it.
 7. Use **Uninstall** to remove deployment monitoring from that service.
 
-## Edit the deployment name and description
+## Edit a deployment
 
-1. In the deployment row, open the actions menu and select **Edit name and description**.
-2. In **Edit deployment**, update **Display name** and **Description**.
-3. Click **Save changes**.
+1. In the deployment row, open the actions menu and select **Edit deployment**.
+2. Use the tabs in **Edit deployment**:
+   - **Basic**: update **Display name** and **Description**.
+   - **Parameters & Env**: add, edit, or remove startup arguments and literal environment variables per workload role (`prefill` / `decode`). Secret and `valueFrom` environment variables are preserved automatically.
+   - **Scaling & Topology**: adjust **Replicas** and **Tensor Parallelism (TP)** per role.
+3. For metadata-only edits, click **Save changes**. For runtime parameter, environment, or topology edits, click **Review diff & update** to inspect the unified diff, then click **Confirm rolling update** to patch the live workload in place.
 4. If you decide not to keep the edit, click **Cancel**.
-To change the model, image, resources or cluster, [create a new deployment](/user-guide/model-market); this dialog only edits its name and description.
+To change the model, image, namespace, or cluster, [create a new deployment](/user-guide/model-market).
 
 ## Model inference access
 

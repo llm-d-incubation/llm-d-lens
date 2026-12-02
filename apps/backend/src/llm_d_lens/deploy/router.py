@@ -41,6 +41,7 @@ from llm_d_lens.deploy.contracts import (
     DeploymentMetadataUpdateRequest,
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
+    DeploymentRuntimeConfigUpdateRequest,
     DeploymentScaleRequest,
     DeploymentStatus,
 )
@@ -53,9 +54,11 @@ from llm_d_lens.deploy.executions import (
     ensure_execution_endpoint,
     execution_deployment_plan,
     find_execution_context,
+    get_deployment_runtime_config,
     list_execution_contexts,
     scale_deployment_execution,
     serving_metadata,
+    update_deployment_runtime_config,
     update_execution_metadata,
     verify_execution_cleanup,
 )
@@ -992,6 +995,95 @@ def _resolve_execution_cluster_id(context) -> str | None:
     return None
 
 
+def _derive_pod_status_reason(item: dict) -> str:
+    """Derive a kubectl-style pod status reason from a Kubernetes Pod object."""
+    metadata = item.get("metadata") or {}
+    status = item.get("status") or {}
+    spec = item.get("spec") or {}
+
+    reason = status.get("reason") or status.get("phase") or "Unknown"
+    init_restart_policies = {
+        c.get("name"): c.get("restartPolicy") for c in (spec.get("initContainers") or []) if c.get("name")
+    }
+    init_statuses = status.get("initContainerStatuses") or []
+    init_total = len(spec.get("initContainers") or []) or len(init_statuses)
+
+    initializing = False
+    for index, cs in enumerate(init_statuses):
+        state = cs.get("state") or {}
+        is_sidecar = init_restart_policies.get(cs.get("name")) == "Always"
+        if "terminated" in state and state["terminated"] is not None:
+            term = state["terminated"]
+            exit_code = term.get("exitCode", 0)
+            signal = term.get("signal")
+            if exit_code == 0 and not signal:
+                continue
+            if term.get("reason"):
+                reason = f"Init:{term['reason']}"
+            elif signal:
+                reason = f"Init:Signal:{signal}"
+            else:
+                reason = f"Init:ExitCode:{exit_code}"
+            initializing = True
+            break
+        if "waiting" in state and state["waiting"] is not None:
+            wait_reason = state["waiting"].get("reason") or ""
+            reason = (
+                f"Init:{wait_reason}"
+                if wait_reason and wait_reason != "PodInitializing"
+                else f"Init:{index}/{init_total}"
+            )
+            initializing = True
+            break
+        if "running" in state and state["running"] is not None:
+            if is_sidecar and cs.get("started"):
+                continue
+            reason = f"Init:{index}/{init_total}"
+            initializing = True
+            break
+        reason = f"Init:{index}/{init_total}"
+        initializing = True
+        break
+
+    if not initializing:
+        container_statuses = status.get("containerStatuses") or status.get("container_statuses") or []
+        has_running_any = any(
+            "running" in (cs.get("state") or {}) and (cs.get("state") or {})["running"] is not None
+            for cs in container_statuses
+        )
+        active_reason: str | None = None
+        completed_reason: str | None = None
+        for cs in reversed(container_statuses):
+            state = cs.get("state") or {}
+            waiting = state.get("waiting")
+            terminated = state.get("terminated")
+            if waiting and waiting.get("reason"):
+                active_reason = waiting["reason"]
+            elif "terminated" in state and terminated is not None:
+                exit_code = terminated.get("exitCode", 0)
+                signal = terminated.get("signal")
+                t_reason = terminated.get("reason") or (f"Signal:{signal}" if signal else f"ExitCode:{exit_code}")
+                if exit_code != 0 or signal:
+                    active_reason = t_reason
+                else:
+                    completed_reason = t_reason
+        if active_reason is not None:
+            reason = active_reason
+        elif completed_reason is not None:
+            reason = "Running" if has_running_any and status.get("phase") != "Succeeded" else completed_reason
+
+    if reason == "Pending":
+        for cond in status.get("conditions") or []:
+            if cond.get("type") == "PodScheduled" and cond.get("status") == "False" and cond.get("reason"):
+                reason = cond["reason"]
+                break
+
+    if metadata.get("deletionTimestamp"):
+        reason = "Unknown" if status.get("reason") == "NodeLost" else "Terminating"
+
+    return reason
+
+
 def _has_phase1_cleanup_completed(context) -> bool:
     """Return True when execution diagnostics record completed Phase 1 namespace cleanup."""
     execution = getattr(context, "execution", None)
@@ -1028,19 +1120,7 @@ def _map_k8s_pod_item(item: dict) -> dict:
     restarts = sum(cs.get("restartCount", 0) for cs in container_statuses) + sum(
         cs.get("restartCount", 0) for cs in init_statuses
     )
-
-    status_reason = status.get("phase", "Unknown")
-    for cs in container_statuses + init_statuses:
-        state = cs.get("state") or {}
-        if "waiting" in state:
-            status_reason = state["waiting"].get("reason") or status_reason
-        elif "terminated" in state and state["terminated"].get("reason"):
-            status_reason = state["terminated"].get("reason")
-    if status_reason == "Pending":
-        for cond in conditions:
-            if cond.get("type") == "PodScheduled" and cond.get("status") == "False" and cond.get("reason"):
-                status_reason = cond["reason"]
-                break
+    status_reason = _derive_pod_status_reason(item)
 
     containers = []
     for cs in container_statuses:
@@ -1070,6 +1150,7 @@ def _map_k8s_pod_item(item: dict) -> dict:
         "labels": metadata.get("labels") or {},
         "phase": status.get("phase", "Unknown"),
         "ready": ready,
+        "deleting": bool(metadata.get("deletionTimestamp")),
         "pod_ip": status.get("podIP"),
         "node_name": spec.get("nodeName"),
         "restarts": restarts,
@@ -1376,6 +1457,82 @@ async def scale_execution(
         request.decode_replicas,
     )
     return context.api_payload()
+
+
+@router.get(
+    "/executions/{execution_id}/runtime-config",
+    summary="Read live editable runtime parameters, environment variables, and topology for a deployment.",
+    description=(
+        "Inspect the live model-server Deployment or DisaggregatedSet workloads for a ready or failed deployment "
+        "and return editable startup args, literal environment variables, replicas, and tensor parallel size per role. "
+        "Secret and fieldRef valueFrom environment variables are reported by name only and never exposed."
+    ),
+    operation_id="get_deployment_execution_runtime_config",
+)
+async def get_execution_runtime_config(execution_id: str, http_request: Request = None):
+    """Return editable runtime parameters and topology for a live deployment execution."""
+    principal = current_principal(http_request)
+    existing = find_execution_context(execution_id)
+    if existing is not None:
+        _require_execution_permission(principal, existing, "deployment:run:read")
+    try:
+        return await get_deployment_runtime_config(execution_id)
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentScaleError as error:
+        return problem(
+            error.status_code,
+            "Deployment runtime config unavailable",
+            redact_kubectl_error(str(error)),
+            error.code,
+            expose_detail=True,
+        )
+
+
+@router.patch(
+    "/executions/{execution_id}/runtime-config",
+    summary="Preview diff or apply a rolling runtime configuration update to a live deployment.",
+    description=(
+        "Update startup arguments, literal environment variables, replica counts, or tensor parallelism on a live "
+        "ready or failed deployment. Set dry_run=true to compute a unified diff preview without patching Kubernetes; "
+        "set dry_run=false to patch the live Kubernetes Deployment or DisaggregatedSet and trigger a rolling update. "
+        "Protected secret/valueFrom environment variables are preserved automatically."
+    ),
+    operation_id="update_deployment_execution_runtime_config",
+)
+async def patch_execution_runtime_config(
+    execution_id: str,
+    request: DeploymentRuntimeConfigUpdateRequest,
+    http_request: Request = None,
+):
+    """Preview diff or patch live model-server workloads to trigger a Kubernetes rolling update."""
+    principal = current_principal(http_request)
+    existing = find_execution_context(execution_id)
+    if existing is not None:
+        _require_execution_permission(principal, existing, "deployment:execution:update")
+    try:
+        result = await update_deployment_runtime_config(
+            execution_id,
+            request,
+            actor=principal.user_id if principal else None,
+        )
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentScaleError as error:
+        return problem(
+            error.status_code,
+            "Deployment runtime update failed",
+            redact_kubectl_error(str(error)),
+            error.code,
+            expose_detail=True,
+        )
+    if not request.dry_run and result.get("has_changes"):
+        logger.info(
+            "event=deployment_runtime_updated execution_id=%s roles=%s",
+            execution_id,
+            ",".join(sorted({item["role"] for item in result.get("changes") or []})),
+        )
+    return result
 
 
 @router.delete(

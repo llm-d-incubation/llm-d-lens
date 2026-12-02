@@ -1702,6 +1702,79 @@ asyncio.run(main())
   </TabItem>
 </Tabs>
 
+### 读取或更新部署运行配置
+
+读取或修改处于就绪或失败状态的部署执行中实时 `Deployment` 或 `DisaggregatedSet` 工作负载的运行配置。`GET` 返回各角色可编辑的启动参数、明文环境变量、副本数与张量并行度（受保护的 `valueFrom` / Secret 环境变量仅返回名称）。`PATCH` 在 `dry_run=true` 时返回统一 Diff 预览而不改动集群，在 `dry_run=false` 时对 Kubernetes 工作负载执行原地 Patch 并触发滚动更新。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/deployments/executions/{execution_id}/runtime-config`**
+
+    **`PATCH /api/v1/deployments/executions/{execution_id}/runtime-config`**
+
+    请求（`PATCH`）：
+
+    ```json
+    {
+      "dry_run": true,
+      "workloads": [
+        {
+          "role": "decode",
+          "replicas": 2,
+          "tensor_parallel_size": 2,
+          "args": ["--model", "Qwen/Qwen3-8B", "--max-model-len=16384"],
+          "env": [{"name": "VLLM_LOGGING_LEVEL", "value": "DEBUG"}]
+        }
+      ]
+    }
+    ```
+
+    - 路径参数：`execution_id`（`string`，必需）
+    - 请求体字段：`workloads`（非空角色修改列表，每项至少包含 `replicas`、`tensor_parallel_size`、`args` 或 `env` 之一）和 `dry_run`（`boolean`，默认 `false`）。
+    - 受保护的 `valueFrom` 环境变量不可覆盖，系统会自动保留。
+    - 执行不是就绪或失败状态时返回 `409`；工作负载不受支持或环境变量名非法/受保护时返回 `422`；Kubernetes Patch 失败时返回 `502`。
+
+    成功：HTTP `200`，返回 `{ dry_run, has_changes, diff, changes, workloads }`（正式应用时附带 `execution`）。
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+```python
+import asyncio
+
+from llm_d_lens.deploy.contracts import (
+    DeploymentRuntimeConfigUpdateRequest,
+    EnvVarItem,
+    WorkloadRuntimeUpdate,
+)
+from llm_d_lens.deploy.executions import (
+    get_deployment_runtime_config,
+    update_deployment_runtime_config,
+)
+
+
+async def main() -> None:
+    current = await get_deployment_runtime_config("execution-ready")
+    print(current["workloads"])
+    preview = await update_deployment_runtime_config(
+        "execution-ready",
+        DeploymentRuntimeConfigUpdateRequest(
+            dry_run=True,
+            workloads=[
+                WorkloadRuntimeUpdate(
+                    role="decode",
+                    env=[EnvVarItem(name="VLLM_LOGGING_LEVEL", value="DEBUG")],
+                )
+            ],
+        ),
+    )
+    print(preview["diff"])
+
+
+asyncio.run(main())
+```
+  </TabItem>
+</Tabs>
+
 ### 获取执行的 Pod 状态
 
 获取一次部署执行所在命名空间中所有 Pod 的实时状态。

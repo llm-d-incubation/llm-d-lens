@@ -1584,7 +1584,21 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
         )
         if provider == "istio":
             dr = next(doc for doc in authz.apply.manifests if doc.get("kind") == "DestinationRule")
-            assert dr["spec"]["trafficPolicy"] == {"connectionPool": {"http": {"idleTimeout": "90s"}}}
+            assert dr["spec"]["trafficPolicy"] == {
+                "connectionPool": {
+                    "tcp": {
+                        "maxConnections": 1024,
+                        "connectTimeout": "2s",
+                        "tcpKeepalive": {"time": "60s", "interval": "15s", "probes": 4},
+                    },
+                    "http": {
+                        "idleTimeout": "90s",
+                        "http1MaxPendingRequests": 1024,
+                        "http2MaxRequests": 1024,
+                        "maxRequestsPerConnection": 0,
+                    },
+                }
+            }
         expected_checks = {
             (verb, "", resource, None, "namespace")
             for resource in ("services", "endpoints")
@@ -1767,6 +1781,15 @@ def test_gateway_manifest_checks_include_a_provider_crd_read():
     checks = _check_tuples(manifests)
 
     assert ("get", "networking.istio.io", "virtualservices", None, "namespace") in checks
+
+
+def test_gateway_manifest_checks_include_agentgateway_parameters():
+    manifests = _by_id(build_operations(_gateway_plan("agentgateway"), cluster_id=CLUSTER_ID))["gateway.manifests"]
+    checks = _check_tuples(manifests)
+
+    assert ("get", "agentgateway.dev", "agentgatewaybackends", None, "namespace") in checks
+    for verb in ("get", "create", "update", "patch"):
+        assert (verb, "agentgateway.dev", "agentgatewayparameters", None, "namespace") in checks
 
 
 def _cache_plan(**overrides):

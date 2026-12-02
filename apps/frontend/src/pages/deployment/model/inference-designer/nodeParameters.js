@@ -11,6 +11,17 @@ const routerHints = {
     ttftWeight: 'Relative importance of predicted time to first token in the latency score.',
     tpotWeight: 'Relative importance of predicted time per output token in the latency score.',
     maxPrefixTokensToMatch: 'Maximum prefix tokens examined during cache matching. Larger limits increase matching work.',
+    blockSizeTokens: 'Tokens per KV cache block; must match the model server --block-size (vLLM) or --page-size (SGLang).',
+    speculativeIndexing: 'Briefly index predicted prefix blocks before formal KV events arrive.',
+    enableMetrics: 'Expose KV block index metrics from the Endpoint Picker.',
+    topicFilter: 'ZMQ topic prefix subscribed from model server pods (default kv@).',
+    concurrency: 'Worker concurrency for processing incoming KV events.',
+    discoverPods: 'Dynamically discover model server pods and subscribe to their KV events.',
+    socketPort: 'Real-time KV event ZMQ port on model server pods (default 5556).',
+    replaySocketPort: 'Replay ZMQ port for catching up missed vLLM KV events (default 5559).',
+    peakPrefillThroughput: 'Prefill throughput ceiling (tokens/s) used to detect overloaded cached pods and spill traffic.',
+    prefixMatchInfoProducerName: 'Producer plugin supplying prefix match info (precise-prefix-cache-producer).',
+    attemptTimeout: 'Per-attempt render timeout before retrying another ready pod.',
 };
 const routerScopes = {
     affinity: /prefix|affinity/i, 'load-routing': /token-load|inflight|token-producer/i,
@@ -27,7 +38,7 @@ const engineScopes = {
     cache: /cache|offload|kv-transfer|kv-connector|lmcache|mooncake/i,
     'disk-cache': /cache|offload|kv-transfer|lmcache|mooncake|disk|storage/i,
     'p2p-cache': /cache|offload|kv-transfer|lmcache|mooncake/i,
-    index: /kv-events|block-size|prefix|zmq/i,
+    index: /block-size/i,
     speculation: /speculat|draft|mtp/i,
     'wide-ep': /expert|data-parallel|tensor|pipeline|distributed/i,
     payload: /multimodal|mm-|encoder|media/i,
@@ -64,10 +75,96 @@ function argumentField(leaf, flag, value, encode, context, readOnly = false) {
         title: roleTitle, section: context || 'Engine',
         hint: readOnly ? 'Enabled by this source recipe. Edit this flag in Advanced resource YAML below.' : spec?.hint || `Value passed to ${flag}; keep the format accepted by the selected engine.`, sourceKey: flag };
 }
+function activeEppConfigFiles(documents) {
+    const files = new Set();
+    for (const doc of documents) {
+        if (doc?.kind !== 'Deployment') continue;
+        const containers = doc?.spec?.template?.spec?.containers || [];
+        for (const container of containers) {
+            const args = [...(container?.command || []), ...(container?.args || [])];
+            for (let i = 0; i < args.length; i += 1) {
+                const token = String(args[i] || '');
+                const inline = token.match(/^--?config-file=(?:.*\/)?([^\s/]+\.ya?ml)$/i);
+                if (inline) { files.add(inline[1]); continue; }
+                if (/^--?config-file$/i.test(token) && i + 1 < args.length) {
+                    const next = String(args[i + 1] || '').match(/^(?:.*\/)?([^\s/]+\.ya?ml)$/i);
+                    if (next) files.add(next[1]);
+                }
+            }
+        }
+    }
+    return files;
+}
+
+const CURATED_ROUTER_FIELDS = {
+    index: new Set(['blockSizeTokens', 'speculativeIndexing', 'concurrency', 'peakPrefillThroughput']),
+};
+
+function embeddedRouterFields(leaf, configKey, entity) {
+    if (typeof leaf.value !== 'string' || !/kind:\s*EndpointPickerConfig\b/.test(leaf.value)) return [];
+    let parsed;
+    try { parsed = yaml.load(leaf.value, { schema: yaml.JSON_SCHEMA }); } catch { return []; }
+    if (!parsed || typeof parsed !== 'object' || parsed.kind !== 'EndpointPickerConfig') return [];
+    const match = routerScopes[entity?.id];
+    const curated = CURATED_ROUTER_FIELDS[entity?.id];
+    if (entity?.kind === 'capability' && !match && !['coordinator'].includes(entity.id)) return [];
+    const results = [];
+    const visit = (value, innerPath) => {
+        if (value && typeof value === 'object') {
+            for (const [k, child] of Object.entries(value)) {
+                if (['__proto__', 'constructor', 'prototype'].includes(k)) continue;
+                visit(child, [...innerPath, Array.isArray(value) ? Number(k) : k]);
+            }
+            return;
+        }
+        if (!['string', 'number', 'boolean'].includes(typeof value)) return;
+        const lastKey = innerPath.at(-1);
+        if (['apiVersion', 'kind', 'name', 'type', 'pluginRef', 'port', 'modelName', 'pluginsConfigFile'].includes(lastKey)) return;
+        if (curated && !curated.has(lastKey)) return;
+        const ancestors = innerPath.map((_, index) => at(parsed, innerPath.slice(0, index)));
+        const owner = ancestors
+            .filter(item => item && typeof item === 'object' && !Array.isArray(item))
+            .map(item => item.type || item.pluginRef || item.name)
+            .filter(Boolean)
+            .join(' / ');
+        const identity = `${owner} ${innerPath.join('.')}`;
+        if (match && !match.test(identity) && !(entity.id === 'latency' && ['ttftSource', 'maxTTFTPenaltyMs', 'ttftWeight', 'tpotWeight'].includes(lastKey))) return;
+        const innerType = typeof value;
+        const paramPath = innerPath.join('.');
+        results.push({
+            ...leaf,
+            key: `${leaf.key}:${paramPath}`,
+            value,
+            type: 'string',
+            inputType: innerType,
+            title: label(lastKey),
+            section: owner ? `Router · ${owner}` : `Router · ${configKey}`,
+            sourceKey: `${configKey} · ${owner ? `${owner}.` : ''}${lastKey}`,
+            hint: routerHints[lastKey] || (lastKey === 'weight'
+                ? 'Relative contribution of this plugin to endpoint scoring.'
+                : `Router setting in ${configKey} for ${owner || 'Endpoint Picker'}.`),
+            encode: raw => {
+                const converted = innerType === 'boolean' ? raw === 'true' : innerType === 'number' ? Number(raw) : raw;
+                if (innerType === 'number' && (!String(raw).trim() || !Number.isFinite(converted))) {
+                    throw new Error('Enter a finite number.');
+                }
+                const next = structuredClone(parsed);
+                let target = next;
+                for (const segment of innerPath.slice(0, -1)) target = target[segment];
+                target[innerPath.at(-1)] = converted;
+                return yaml.dump(next, { lineWidth: -1, noRefs: true });
+            },
+        });
+    };
+    visit(parsed, []);
+    return results;
+}
+
 /** Show only runtime fields owned by this node; keep original paths and types for writes. */
 export function nodeSourceFields(documents, entity) {
     const moduleScope = { 'cpu-cache': 'cache', 'cache-plane': 'cache', 'index-service': 'index' }[entity?.id];
     if (moduleScope) entity = { ...entity, id: moduleScope, kind: 'capability' };
+    const activeEppFiles = activeEppConfigFiles(documents);
     const fields = [];
     for (const leaf of sourceParameterLeaves(documents)) {
         const parent = at(documents, leaf.path.slice(0, -1));
@@ -111,6 +208,10 @@ export function nodeSourceFields(documents, entity) {
             fields.push({ ...leaf, title: [role && label(role), `${label(leaf.path.at(-2))}: ${key}`].filter(Boolean).join(' '), section: [role, 'Resources'].filter(Boolean).join(' / '), hint: 'Kubernetes resource quantity; requests reserve capacity and limits cap usage.', sourceKey: pathText });
         } else if (['replicas', 'minReplicas', 'maxReplicas', 'minReplicaCount', 'maxReplicaCount', 'pollingInterval', 'cooldownPeriod', 'threshold', 'activationThreshold', 'concurrency'].includes(key) && (!entity || entity.kind === 'module' || !engineScopes[entity.id] || entity.id === 'transfer') && !routerScopes[entity?.id]) {
             fields.push({ ...leaf, title: [role && label(role), label(key)].filter(Boolean).join(' '), section: [role, 'Capacity & scaling'].filter(Boolean).join(' / '), hint: /replica/i.test(key) ? 'Number of workload instances for this resource.' : /Interval|Period/.test(key) ? 'Controller interval in seconds, as declared by the source.' : 'Controller target from the selected recipe.', sourceKey: pathText });
+        } else if (leaf.path[1] === 'data' && documents[leaf.path[0]]?.kind === 'ConfigMap' && typeof leaf.value === 'string' && /kind:\s*EndpointPickerConfig\b/.test(leaf.value)) {
+            if (!activeEppFiles.size || activeEppFiles.has(key)) {
+                fields.push(...embeddedRouterFields(leaf, key, entity));
+            }
         } else if (leaf.path[1] === 'data' && accepts(entity, key) && engineScopes[entity?.id]?.test(key)) {
             fields.push({ ...leaf, title: label(key), section: 'Connector configuration', hint: 'Configuration consumed by the selected connector. Preserve its YAML or JSON format.', sourceKey: key });
         }

@@ -270,6 +270,22 @@ def test_evaluate_capacity(llama3_8b_config):
     assert "model_weights_gib" in result.memory_breakdown
     assert "activation_memory_gib" in result.memory_breakdown
 
+    # Insufficient KV cache for a single request should include KV details and suggestions
+    kv_short_params = ValidationParams(
+        models=["meta-llama/Llama-3-8B"],
+        gpu_memory=24,
+        tp=1,
+        max_model_len=40960,
+        model_config=None,
+        fallback_weight_gib=15.0,
+    )
+    kv_short = evaluate_capacity(kv_short_params)
+    assert kv_short.is_deployable is False
+    assert any("Model loads but cannot serve any requests." in r for r in kv_short.rejection_reasons)
+    assert any("Available KV cache:" in r and "max_model_len=40960" in r for r in kv_short.rejection_reasons)
+    assert any("Suggestion: Increase Tensor Parallelism" in r for r in kv_short.rejection_reasons)
+    assert any("Suggestion: Decrease max_model_len" in r for r in kv_short.rejection_reasons)
+
 
 def test_load_model_config_rejects_paths_and_preserves_explicit_local_config(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
