@@ -276,9 +276,9 @@ async def test_disaggregated_search_rejects_unattributable_role_evidence(
         elif case == "missing_override":
             payload["input"]["options"].pop()
         elif case == "wrong_count":
-            next(option for option in payload["input"]["options"] if option["name"] == "prefill-instances")[
-                "value"
-            ] = "999"
+            next(option for option in payload["input"]["options"] if option["name"] == "prefill-instances")["value"] = (
+                "999"
+            )
         else:
             payload["overrides"].append({"setting": "prefill-instances", "run": "1"})
         output.write_text(json.dumps(payload))
@@ -559,7 +559,9 @@ async def test_joint_validation_rejects_short_run_false_positives(
             else:
                 payload["window"]["duration_s"] = 10
                 payload["window"]["end_us"] = 10_000_000
-            payload["metrics"]["request_throughput"]["value"] = payload["window"]["requests"] / payload["window"]["duration_s"]
+            payload["metrics"]["request_throughput"]["value"] = (
+                payload["window"]["requests"] / payload["window"]["duration_s"]
+            )
             (destination / "stdout.log").write_text(json.dumps(payload))
         return execution
 
@@ -1295,13 +1297,18 @@ def topology_executor(result_case, monkeypatch):
             count = int(request.run.horizon_s * (request.workload.request_rate or 2))
             payload["requests"].update(generated=count, completed=count)
             payload["window"].update(
-                start_us=0, end_us=int(request.run.horizon_s * 1_000_000), duration_s=request.run.horizon_s, requests=count
+                start_us=0,
+                end_us=int(request.run.horizon_s * 1_000_000),
+                duration_s=request.run.horizon_s,
+                requests=count,
             )
             payload["metrics"]["request_throughput"]["value"] = count / request.run.horizon_s
         elif request.run.num_requests != template["frame"]["stop"]["requests"]:
             count = request.run.num_requests
             payload["requests"].update(generated=count, completed=count)
-            payload["window"].update(start_us=0, end_us=int(count / 2 * 1_000_000), duration_s=count / 2, requests=count)
+            payload["window"].update(
+                start_us=0, end_us=int(count / 2 * 1_000_000), duration_s=count / 2, requests=count
+            )
             payload["metrics"]["request_throughput"]["value"] = 2
         payload["frame"]["stop"] = {"horizon_s": request.run.horizon_s}
         if request.run.num_requests:
@@ -1324,12 +1331,9 @@ def topology_executor(result_case, monkeypatch):
             "num-instances": str(sum(role.replicas for role in request.configuration.roles)),
         }
         if request.configuration.mode == "disagg":
-            option_values.update(
-                {f"{role.role}-instances": str(role.replicas) for role in request.configuration.roles}
-            )
+            option_values.update({f"{role.role}-instances": str(role.replicas) for role in request.configuration.roles})
             payload["reports"]["kernel"] = {
-                role.role: deepcopy(payload["reports"]["kernel"]["colocated"])
-                for role in request.configuration.roles
+                role.role: deepcopy(payload["reports"]["kernel"]["colocated"]) for role in request.configuration.roles
             }
             payload["reports"]["router"] = {"requirements": {"Disaggregates": True}}
             payload["breakdowns"] = {"pd": {"disaggregated_requests": payload["requests"]["generated"]}}
@@ -1350,7 +1354,8 @@ def topology_executor(result_case, monkeypatch):
                 "source": f"--{name}",
             }
             for name, value in ((option["name"], option["value"]) for option in payload["input"]["options"])
-            if name == "workload-spec" or (name == "num-instances" and value != "1")
+            if name == "workload-spec"
+            or (name == "num-instances" and value != "1")
             or name in {"prefill-instances", "decode-instances"}
         ]
         (destination / "stdout.log").write_text(json.dumps(payload))
@@ -1817,9 +1822,7 @@ def result_case(bundle_profile, tmp_path):
             "stop": {"requests": 8, "horizon_s": 60},
             "metrics": list(figures),
         },
-        "revisions": {
-            name: revision for name, revision in bundle_profile.revisions.items() if name != "vllm"
-        },
+        "revisions": {name: revision for name, revision in bundle_profile.revisions.items() if name != "vllm"},
         "estimate": {
             "replications": 1,
             "no_interval": "one replication: the figures are point estimates with no interval, so the randomness of the workload is not covered",
@@ -2041,7 +2044,15 @@ def test_result_parser_leaves_incomparable_constraints_unknown(result_case, fiel
 )
 def test_result_parser_reports_incomplete_requests_without_discarding_valid_metrics(result_case, bucket):
     request, profile, directory, payload = result_case
-    if bucket in ("rejected", "dropped_unservable", "routing_rejections", "gateway_queue_rejected", "gateway_evicted", "gateway_expired", "encode_routing_rejections"):
+    if bucket in (
+        "rejected",
+        "dropped_unservable",
+        "routing_rejections",
+        "gateway_queue_rejected",
+        "gateway_evicted",
+        "gateway_expired",
+        "encode_routing_rejections",
+    ):
         dropped_key = {
             "rejected": "admission_rejected",
             "dropped_unservable": "unservable",
@@ -2704,7 +2715,9 @@ async def test_disaggregated_search_with_locked_runtime(
         values = {}
         for candidate in result.candidates:
             evaluation = candidate.evaluations[0]
-            prefill = next(role for role in candidate.effective_configuration.configuration.roles if role.role == "prefill")
+            prefill = next(
+                role for role in candidate.effective_configuration.configuration.roles if role.role == "prefill"
+            )
             if prefill.tp == 8:
                 diagnostic = result.execution_diagnostics[evaluation.configuration_fingerprint]
                 assert evaluation.error.code == "process_failed"
@@ -3455,7 +3468,9 @@ async def test_blis_only_support_and_estimate_ignore_aic_mappings(profile, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case,code", [("topology", "configuration_not_verified"), ("binary", "binary_digest_mismatch")])
+@pytest.mark.parametrize(
+    "case,code", [("topology", "configuration_not_verified"), ("binary", "binary_digest_mismatch")]
+)
 async def test_managed_estimate_rejects_unverified_runs_before_execution(profile, monkeypatch, case, code):
     from llm_d_lens.estimate_tools.blis import service as blis
 

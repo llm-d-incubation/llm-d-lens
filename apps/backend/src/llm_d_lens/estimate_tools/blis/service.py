@@ -1,6 +1,7 @@
 """Compile trusted BLIS inputs and provide private, bounded execution and managed sweeps."""
 
 from __future__ import annotations
+
 import asyncio
 import hashlib
 import json
@@ -676,8 +677,10 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
     measured = phases.get("measured") if isinstance(phases, dict) else None
     if not isinstance(frame_metrics, list) or not all(isinstance(name, str) for name in frame_metrics):
         raise ValueError("Frame does not identify its requested metrics")
-    if not isinstance(measured, dict) or not isinstance(measured.get("start"), str) or not isinstance(
-        measured.get("stop"), str
+    if (
+        not isinstance(measured, dict)
+        or not isinstance(measured.get("start"), str)
+        or not isinstance(measured.get("stop"), str)
     ):
         raise ValueError("Frame does not identify its measured window")
     if len(frame_metrics) != len(set(frame_metrics)) or not result.metrics.keys() <= set(frame_metrics):
@@ -716,7 +719,10 @@ def _assess_constraints(
     assessments = []
     pending = counts.queued_at_horizon + counts.in_flight_at_horizon
     complete = (request.run.num_requests == 0 or counts.generated == request.run.num_requests) and (
-        counts.completed == counts.generated and not pending and not counts.not_started and not counts.planned_not_issued
+        counts.completed == counts.generated
+        and not pending
+        and not counts.not_started
+        and not counts.planned_not_issued
     )
     complete = complete and counts.length_capped == 0 and counts.timed_out == 0 and not counts.dropped
     if not complete:
@@ -734,8 +740,10 @@ def _assess_constraints(
                 if failures / counts.generated <= request.constraints.max_failure_fraction
                 else "not_satisfied"
             )
-            if pending or counts.planned_not_issued or (
-                request.run.num_requests != 0 and counts.generated != request.run.num_requests
+            if (
+                pending
+                or counts.planned_not_issued
+                or (request.run.num_requests != 0 and counts.generated != request.run.num_requests)
             ):
                 if assessments[-1] == "satisfied":
                     assessments[-1] = "unknown"
@@ -940,7 +948,8 @@ def _parse_result(
             **base,
             status="failed",
             error=Problem(
-                code="result_input_mismatch", message=f"Result is not attributable to the locked bundle and request: {error}"
+                code="result_input_mismatch",
+                message=f"Result is not attributable to the locked bundle and request: {error}",
             ),
         )
     try:
@@ -1025,10 +1034,7 @@ def _parse_result(
         pd_requests = pd_breakdown.get("disaggregated_requests") if isinstance(pd_breakdown, dict) else None
         router_requirements = router.get("requirements") if router else None
         evidence_known = (
-            all(
-                isinstance(kernel.get(role), dict) and kernel[role]
-                for role in ("prefill", "decode")
-            )
+            all(isinstance(kernel.get(role), dict) and kernel[role] for role in ("prefill", "decode"))
             and isinstance(pd_breakdown, dict)
             and type(pd_requests) in (int, float)
             and 0 <= pd_requests <= result.requests.generated
@@ -1903,9 +1909,7 @@ async def _search_grid(
                         )
                         evaluation.strategy = "managed_sweep"
                         if evaluation.status == "succeeded":
-                            native = _NativeResult.model_validate(
-                                json.loads((destination / "stdout.log").read_bytes())
-                            )
+                            native = _NativeResult.model_validate(json.loads((destination / "stdout.log").read_bytes()))
                             measured_duration_s = native.window.duration_s
             except asyncio.CancelledError:
                 evaluation = failure(
