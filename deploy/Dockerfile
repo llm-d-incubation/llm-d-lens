@@ -76,7 +76,7 @@ CMD ["sh", "-c", "if [ -f /opt/lens-frontend-deps.sha256 ] && ! sha256sum -c /op
 # ------------------------------------------------------------------------------
 # Stage 4: runtime-base — Shared Python 3.12 runtime + CLI tools + prod deps
 # ------------------------------------------------------------------------------
-FROM python:3.12-slim AS runtime-base
+FROM python:3.15-slim AS runtime-base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
