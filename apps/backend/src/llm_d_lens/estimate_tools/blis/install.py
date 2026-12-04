@@ -15,6 +15,7 @@ from llm_d_lens.infrastructure.storage.paths import storage_path
 from ..models import Problem
 from . import service
 
+
 def installation_root() -> Path:
     return storage_path("cache", "estimate-tools", "managed-blis-762f1605")
 
@@ -33,7 +34,9 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
         if not isinstance(manifest, dict):
             raise ValueError("Managed BLIS installation record must be an object")
         if manifest.get("schema_version") == "blis-installation.source.v1":
-            raise ValueError("Managed BLIS source installations are unsupported; use a new cache root and locked artifacts")
+            raise ValueError(
+                "Managed BLIS source installations are unsupported; use a new cache root and locked artifacts"
+            )
         profile = service.provisioned_profile(binary=root / "blis", inputs=root / "inputs")
         if manifest != _installation_record(profile):
             raise ValueError("Managed BLIS installation record differs from its lock")
