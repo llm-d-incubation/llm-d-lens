@@ -420,7 +420,9 @@ def test_manual_compares_combinations_with_explicit_objective_and_bounded_cache(
     request = _shared_request(objective=objective, workload={"prefillHeavy": True, "prefixReuse": True})
     run = asyncio.run(service.create(request))
     assert run.selected_candidate.provider_ref == provider
-    assert run.selected_candidate.native_cpu_cache_gib is not None
+    assert run.selected_candidate.native_cpu_cache_gib is None
+    assert all(not item.native_cpu_cache_gib for item in run.candidates if item.prefill_replicas)
+    assert any(item.native_cpu_cache_gib for item in run.candidates if not item.prefill_replicas)
     assert len({item.provider_ref for item in run.candidates}) >= 2
     for candidate in run.candidates:
         cache = candidate.native_cpu_cache_gib or 0
@@ -432,12 +434,12 @@ def test_manual_compares_combinations_with_explicit_objective_and_bounded_cache(
     assert run.configuration_plan.resource_estimate["cpu_cache_gib"] <= 8
     assert (
         next(item for item in run.configuration_plan.decisions if item.capability_id == "external_kv_cache").status
-        == "unknown"
+        == "unsupported"
     )
     assert f"the {objective} preference chooses the topology" in run.decision.rationale
     assert run.request.max_num_seqs == request.max_num_seqs
     body = planning_resource_request(run)
-    assert body["guideComposition"]["nativeCpuCacheGiB"] == run.selected_candidate.native_cpu_cache_gib
+    assert "guideComposition" not in body
 
 
 def test_manual_does_not_confuse_workload_benefit_with_compatibility(monkeypatch):
@@ -551,7 +553,7 @@ def test_disabled_engine_cache_excludes_dependent_optimizations(monkeypatch):
     assert planning_resource_request(run)["optimizationPolicy"]["excluded"] == ["prefix"]
 
 
-def test_agentic_uses_the_same_composition_space_without_claiming_baseline_measurements(monkeypatch):
+def test_agentic_rejects_required_pd_and_cpu_offload(monkeypatch):
     service = _shared_service(monkeypatch)
 
     async def resolve(*_args, **_kwargs):
@@ -561,20 +563,19 @@ def test_agentic_uses_the_same_composition_space_without_claiming_baseline_measu
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
     monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", lambda _id: _FirstCandidateProvider())
-    run = asyncio.run(
-        service.create(
-            _shared_request(
-                mode="agentic",
-                workload={"prefillHeavy": True, "prefixReuse": True},
-                required_features=["pd_disaggregation", "external_kv_cache"],
+    with pytest.raises(ValueError, match="external_kv_cache is required"):
+        asyncio.run(
+            service.create(
+                _shared_request(
+                    mode="agentic",
+                    workload={"prefillHeavy": True, "prefixReuse": True},
+                    required_features=["pd_disaggregation", "external_kv_cache"],
+                )
             )
         )
-    )
-    assert run.selected_candidate.native_cpu_cache_gib == 8
-    assert all(item.native_cpu_cache_gib and item.provider_ref == "pd-disaggregation" for item in run.candidates)
 
 
-def test_manual_required_cache_can_compose_with_pd_without_maximizing_parameters(monkeypatch):
+def test_manual_rejects_required_pd_and_cpu_offload(monkeypatch):
     service = _shared_service(monkeypatch)
 
     async def resolve(*_args, **_kwargs):
@@ -583,22 +584,18 @@ def test_manual_required_cache_can_compose_with_pd_without_maximizing_parameters
         return resolved
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    run = asyncio.run(
-        service.create(
-            _shared_request(
-                workload={"prefillHeavy": True, "prefixReuse": True},
-                required_features=["pd_disaggregation", "external_kv_cache"],
+    with pytest.raises(ValueError, match="external_kv_cache is required"):
+        asyncio.run(
+            service.create(
+                _shared_request(
+                    workload={"prefillHeavy": True, "prefixReuse": True},
+                    required_features=["pd_disaggregation", "external_kv_cache"],
+                )
             )
         )
-    )
-    assert run.selected_candidate.provider_ref == "pd-disaggregation"
-    assert run.selected_candidate.replicas == 1
-    assert run.selected_candidate.tensor_parallel_size == 1
-    assert run.selected_candidate.native_cpu_cache_gib == 8
-    assert run.configuration_plan.configuration["content"]["guideComposition"] == {"nativeCpuCacheGiB": 8}
 
 
-def test_manual_throughput_without_shape_combines_pd_routing_and_cache_with_live_resources(monkeypatch):
+def test_manual_throughput_disables_pd_cache_and_preserves_aggregated_cache(monkeypatch):
     from llm_d_lens.agentic.models import AgenticCandidateSelectionRequest
 
     service = _shared_service(monkeypatch)
@@ -613,30 +610,35 @@ def test_manual_throughput_without_shape_combines_pd_routing_and_cache_with_live
     assert run.request.requirements.workload == {}
     assert run.selected_candidate.prefill_replicas == 1
     assert run.selected_candidate.prefix_routing is True
-    assert run.selected_candidate.native_cpu_cache_gib == 8
+    assert run.selected_candidate.native_cpu_cache_gib is None
     request = planning_resource_request(run)
     assert request["prefixRouting"] is True
-    assert request["guideComposition"] == {"nativeCpuCacheGiB": 8}
+    assert "guideComposition" not in request
     assert request["optimizationPolicy"]["required"] == ["prefix"]
+    aggregated = next(
+        item
+        for item in run.candidates
+        if not item.prefill_replicas and item.native_cpu_cache_gib and item.prefix_routing
+    )
     revised = asyncio.run(
         service.revise_candidate(
             run.id,
             AgenticCandidateSelectionRequest(
-                candidate_id=run.selected_candidate.id,
+                candidate_id=aggregated.id,
                 native_cpu_cache_gib=4,
             ),
         )
     )
     assert revised.selected_candidate.native_cpu_cache_gib == 4
     assert revised.selected_candidate.prefix_routing is True
-    assert revised.selected_candidate.prefill_replicas == 1
-    assert run.selected_candidate.native_cpu_cache_gib == 8
+    assert not revised.selected_candidate.prefill_replicas
+    assert run.selected_candidate.native_cpu_cache_gib is None
     with pytest.raises(ValueError, match="host memory"):
         asyncio.run(
             service.revise_candidate(
                 run.id,
                 AgenticCandidateSelectionRequest(
-                    candidate_id=run.selected_candidate.id,
+                    candidate_id=aggregated.id,
                     native_cpu_cache_gib=17,
                 ),
             )

@@ -83,6 +83,8 @@ def test_fingerprint_includes_precision_nodes_and_effective_settings():
         payload(hardware={"profile_id": "nvidia", "model": "H100", "nodes": 2, "devices_per_node": 4}),
         payload(configuration={"engine_settings": {"batch_size": 16}}),
         payload(configuration={"router_settings": {"mode": "prefix"}}),
+        payload(configuration={"pod_placement": "same-node"}),
+        payload(configuration={"pod_placement": "spread"}),
     ]:
         assert (
             EffectiveConfiguration.from_request(EstimateRequest.model_validate(changed)).fingerprint != base.fingerprint
@@ -99,6 +101,7 @@ def test_offload_identity_preserves_legacy_fingerprint_when_disabled():
     base = EffectiveConfiguration.from_request(EstimateRequest.model_validate(payload()))
     legacy = base.model_dump(mode="json")
     legacy["configuration"].pop("offload")
+    legacy["configuration"].pop("pod_placement")
     assert (
         base.fingerprint
         == hashlib.sha256(

@@ -82,6 +82,8 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     const blocked = Object.fromEntries(graph.capabilities.map(cap => {
         const patch = capabilityTogglePatch(cap, draft, catalog);
         return [cap.id, !catalog ? 'Source catalog unavailable.'
+            : cap.id === 'cache' && isDisaggregatedDraft(draft) ? 'CPU KV offload is automatically disabled for P/D deployments.'
+            : cap.id === 'cache' && !cap.enabled && draft.nativeCpuCacheGiB && draft.capabilityOverrides.prefix === false ? 'Enable prefix caching before restoring CPU KV cache.'
             : cap.required ? 'Required by the selected configuration. Change the dependent optimization or source recipe first.'
             : cap.selection === 'recipe' || cap.selection === 'parameter' ? 'Controlled by source parameters; edit this node or its Guide in Technical details.'
                 : ['external-operation', 'requires-adapter', 'unavailable'].includes(cap.generation)
@@ -89,13 +91,13 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     }));
     // A compatible optimization that is off can be enabled and edited in one step.
     const enableable = item => item?.kind === 'capability' && !item.enabled && !blocked[item.id] && Boolean(capabilityTogglePatch(item, draft));
-    const canConfigure = item => nodeParameterPaths(item, draft).length > 0
+    const canConfigure = item => !(item?.id === 'cache' && isDisaggregatedDraft(draft)) && (nodeParameterPaths(item, draft).length > 0
         || plan?.choices?.some(choice => choice.guide === item?.guide) || ['prefix', 'chunked'].includes(item?.id)
         || (item?.id === 'cache' && (draft.nativeCpuCacheGiB != null || enableable(item)))
         || (isDisaggregatedDraft(draft) && item?.id === 'transfer')
         || (Boolean(draft.runtimeConfiguration) && (item?.enabled || item?.inPlan || enableable(item))
             && (item?.kind === 'capability' ? Boolean(nodeResourceKinds(item)) || ['cache', 'index'].includes(item.id)
-                : ['prefill', 'decode', 'prefill-worker', 'decode-worker', 'serving-worker', 'pods'].includes(item?.id)));
+                : ['prefill', 'decode', 'prefill-worker', 'decode-worker', 'serving-worker', 'pods'].includes(item?.id))));
     const change = (patch, automatic = false, { silent = false } = {}) => {
         if (locked) return false;
         // Metadata resolved by previews (e.g. chart pins) is not a user edit.

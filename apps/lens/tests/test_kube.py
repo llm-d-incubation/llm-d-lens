@@ -82,6 +82,15 @@ def test_access_reviews(kube, cluster):
     assert kube.access_reviews(checks) == [True, False]
 
 
+def test_access_reviews_can_be_scoped_to_a_name(kube, cluster):
+    cluster.denied.add(("delete", "roles.rbac.authorization.k8s.io", "planned-role"))
+    checks = [
+        ("delete", "rbac.authorization.k8s.io", "roles", "team-a", "planned-role"),
+        ("delete", "rbac.authorization.k8s.io", "roles", "team-a", "other-role"),
+    ]
+    assert kube.access_reviews(checks) == [False, True]
+
+
 def test_reads_and_deletes(kube, cluster):
     cluster.put("team-a", {**CONFIGMAP, "metadata": {"name": "a", "labels": {"app": "x"}}})
     assert [item["metadata"]["name"] for item in kube.get_json("configmaps", "team-a", selector="app=x")] == ["a"]

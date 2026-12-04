@@ -603,7 +603,12 @@ test('EvaluationTaskWizard preserves acknowledgeUnknown=true across 403 bootstra
                 await onPublished({ artifacts: [dsArtifact] });
             });
 
-            const checkbox = findDomElements(doc.body, (el) => el.tagName === 'INPUT' && (el.type === 'checkbox' || el.getAttribute('type') === 'checkbox'))[0];
+            const findAcknowledgementCheckbox = () => {
+                const checks = findDomElements(doc.body, (el) => el.getAttribute('aria-label') === 'Deployment checks')[0];
+                assert.ok(checks, 'Expected deployment checks');
+                return findDomElements(checks, (el) => el.tagName === 'INPUT' && (el.type === 'checkbox' || el.getAttribute('type') === 'checkbox'))[0];
+            };
+            const checkbox = findAcknowledgementCheckbox();
             assert.ok(checkbox, 'Expected unknown acknowledgement checkbox');
             await act(async () => {
                 domReactProps(checkbox).onChange({ target: { checked: true } });
@@ -611,7 +616,8 @@ test('EvaluationTaskWizard preserves acknowledgeUnknown=true across 403 bootstra
             await clickButton(/^Deploy$/);
             assert.equal(runAttempts, 1);
 
-            const handoffCheckbox = findDomElements(doc.body, (el) => el.tagName === 'INPUT' && (el.type === 'checkbox' || el.getAttribute('type') === 'checkbox'))[0];
+            const handoffCheckbox = findAcknowledgementCheckbox();
+            assert.ok(handoffCheckbox, 'Expected unknown acknowledgement checkbox during admin handoff');
             assert.equal(Boolean(domReactProps(handoffCheckbox).disabled), true, 'Expected acknowledgeUnknown checkbox to be disabled while adminHandoff is open');
 
             await clickButton(/Re-check & Deploy/);

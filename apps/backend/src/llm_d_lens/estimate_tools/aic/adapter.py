@@ -1,8 +1,9 @@
-"""Translate fixed deployments and recommendations to AISimulate engine replay."""
+"""Translate shared requests without changing AISimulate's legacy behavior."""
 
 from __future__ import annotations
 
 import importlib.util
+import logging
 import math
 from importlib.metadata import PackageNotFoundError, version
 
@@ -23,7 +24,6 @@ from . import service
 from .models import AICEstimateRequest, AICExperimentRequest, AICRequest
 
 PROFILE_ID = "aisimulate-engine-replay-v1"
-REPLAY_PROFILE_ID = "aisimulate-engine-replay-v1"
 
 
 def capabilities() -> list[Capability]:
@@ -58,10 +58,11 @@ def system_name(request: Request) -> str | None:
 def representation_problem(request: Request) -> Problem | None:
     configuration, workload = request.configuration, request.workload
     is_estimate = isinstance(request, EstimateRequest)
+    if configuration.pod_placement is not None:
+        return Problem(code="placement_not_representable", message="The legacy AIC API cannot represent Pod placement")
     if configuration.offload is not None:
         return Problem(code="offload_not_representable", message="The legacy AIC API cannot represent KV offloading")
-    expected_profile = REPLAY_PROFILE_ID if is_estimate else PROFILE_ID
-    if request.runtime_profiles.get("aisimulate", expected_profile) != expected_profile:
+    if request.runtime_profiles.get("aisimulate", PROFILE_ID) != PROFILE_ID:
         return Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
     if system_name(request) is None:
         return Problem(code="hardware_mapping_missing", message="No AISimulate mapping for this hardware profile/model")
@@ -69,7 +70,13 @@ def representation_problem(request: Request) -> Problem | None:
         return Problem(
             code="precision_mapping_missing", message="Explicit precision requires a verified AISimulate model mapping"
         )
-    if configuration.engine_version is not None or configuration.engine_settings or configuration.router_settings:
+    if any(configuration.engine_settings.get(name) is not None for name in service.BATCH_SIZE_FIELDS):
+        return Problem(code="batch_size_not_supported", message=service.BATCH_SIZE_UNSUPPORTED)
+    if (
+        configuration.engine_version is not None
+        or set(configuration.engine_settings) - set(service.BATCH_SIZE_FIELDS)
+        or configuration.router_settings
+    ):
         return Problem(
             code="settings_not_representable", message="AIC cannot verify these explicit engine/router settings"
         )
@@ -114,8 +121,6 @@ def legacy_request(request: Request) -> AICRequest:
 
 async def support(request: Request) -> ToolSupport:
     result = availability()
-    if isinstance(request, EstimateRequest):
-        result = result.model_copy(update={"runtime_profile": REPLAY_PROFILE_ID})
     problem = representation_problem(request)
     if problem:
         return result.model_copy(update={"status": "unsupported", "matching": "unsupported", "reason": problem})
@@ -157,7 +162,7 @@ async def estimate(request: EstimateRequest) -> Evaluation:
     base = {
         "tool": "aisimulate",
         "strategy": "engine_replay",
-        "runtime_profile": REPLAY_PROFILE_ID,
+        "runtime_profile": PROFILE_ID,
         "configuration_fingerprint": identity.fingerprint,
     }
     problem = representation_problem(request)
@@ -217,7 +222,21 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                     window=f"replay_duration_ms={accounting['duration_ms']}",
                 )
             )
+    except service.AICPerformanceDataMissingError:
+        logging.getLogger(__name__).exception("AISimulate native performance data is missing")
+        return Evaluation(
+            **base,
+            status="unsupported",
+            error=Problem(
+                code="native_perf_data_missing",
+                message=(
+                    "AISimulate has no measured performance data for this model, hardware, topology "
+                    "and token geometry; no substitute data or metrics were generated"
+                ),
+            ),
+        )
     except (service.AICError, KeyError, TypeError):
+        logging.getLogger(__name__).exception("AISimulate engine replay failed")
         return Evaluation(
             **base,
             status="failed",
@@ -238,6 +257,6 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         revisions={"aisimulate": revision},
         warnings=[
             "Engine replay uses constant token lengths, 32 requests and concurrency 1 unless explicitly supplied; "
-            "latencies are means over completed requests, not analytical capacity predictions"
+            "constraints remain unknown"
         ],
     )

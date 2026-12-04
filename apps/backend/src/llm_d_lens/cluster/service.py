@@ -6046,6 +6046,95 @@ def _node_summary(
     }
 
 
+def _annotate_node_availability(
+    summaries: list[dict[str, Any]],
+    nodes: list[dict[str, Any]],
+    pods: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    slices: list[dict[str, Any]],
+    *,
+    claims_available: bool,
+) -> None:
+    profiles = _hardware_profiles()
+    drivers = {driver: profile.id for profile in profiles for driver in profile.device_classes}
+    inventory = {}
+    for item in slices:
+        spec = item.get("spec") or {}
+        driver = spec.get("driver")
+        for device in spec.get("devices") or []:
+            inventory[(driver, (spec.get("pool") or {}).get("name"), device.get("name"))] = spec.get("nodeName")
+    allocated: dict[str, dict[str, int]] = {}
+    for pod in pods:
+        if (pod.get("status") or {}).get("phase") in {"Succeeded", "Failed"}:
+            continue
+        spec = pod.get("spec") or {}
+        node_name = spec.get("nodeName")
+        if not node_name:
+            continue
+        regular: dict[str, int] = {}
+        sidecars: dict[str, int] = {}
+        peak: dict[str, int] = {}
+        for container in spec.get("initContainers") or []:
+            resources = container.get("resources") or {}
+            counts = _gpu_counts_by_profile(resources.get("requests") or resources.get("limits") or {})
+            if container.get("restartPolicy") == "Always":
+                for profile_id, count in counts.items():
+                    sidecars[profile_id] = sidecars.get(profile_id, 0) + count
+                counts = {}
+            for profile in profiles:
+                peak[profile.id] = max(peak.get(profile.id, 0), sidecars.get(profile.id, 0) + counts.get(profile.id, 0))
+        for container in spec.get("containers") or []:
+            resources = container.get("resources") or {}
+            counts = _gpu_counts_by_profile(resources.get("requests") or resources.get("limits") or {})
+            for profile_id, count in counts.items():
+                regular[profile_id] = regular.get(profile_id, 0) + count
+        bucket = allocated.setdefault(node_name, {})
+        for profile in profiles:
+            bucket[profile.id] = bucket.get(profile.id, 0) + max(
+                regular.get(profile.id, 0) + sidecars.get(profile.id, 0), peak.get(profile.id, 0)
+            )
+    dra_profiles = {
+        drivers[spec["driver"]] for item in slices if (spec := item.get("spec") or {}).get("driver") in drivers
+    }
+    unknown = dra_profiles if not claims_available else set()
+    reserved = set()
+    for claim in claims:
+        results = (((claim.get("status") or {}).get("allocation") or {}).get("devices") or {}).get("results") or []
+        for result in results:
+            driver = result.get("driver")
+            if driver not in drivers or result.get("adminAccess", False):
+                continue
+            key = (driver, result.get("pool"), result.get("device"))
+            if key in reserved:
+                continue
+            reserved.add(key)
+            node_name = inventory.get(key)
+            profile_id = drivers[driver]
+            if not node_name:
+                unknown.add(profile_id)
+                continue
+            bucket = allocated.setdefault(node_name, {})
+            bucket[profile_id] = bucket.get(profile_id, 0) + 1
+    raw_nodes = {(node.get("metadata") or {}).get("name"): node for node in nodes}
+    for summary in summaries:
+        status = raw_nodes.get(summary["name"], {}).get("status") or {}
+        allocatable = _gpu_counts_by_profile(status.get("allocatable") or {})
+        summary["availableGpuByProfile"] = {
+            profile_id: 0
+            if not summary["ready"] or summary["schedulingDisabled"]
+            else (
+                None
+                if profile_id in unknown
+                else max(
+                    0,
+                    min(count, allocatable.get(profile_id, count))
+                    - allocated.get(summary["name"], {}).get(profile_id, 0),
+                )
+            )
+            for profile_id, count in summary["gpuByProfile"].items()
+        }
+
+
 def _active_gpu_allocations(pods: list[dict[str, Any]], resource_claims: list[dict[str, Any]]) -> int:
     """Count Intel GPUs reserved by active pods and exclusive DRA claims."""
     pod_allocations = 0
@@ -6365,7 +6454,7 @@ def _raise_if_fatal_kubectl_error(result: CommandResult, resource_name: str, res
     raise ClusterOverviewError(f"kubectl get {resource_name}: {result.stderr or result.stdout or 'command failed'}")
 
 
-async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
+async def build_overview(cluster: registry.Cluster, *, include_telemetry: bool = True) -> dict[str, Any]:
     kubeconfig = registry.kubeconfig_path(cluster.id)
     if not kubeconfig.is_file():
         raise ClusterOverviewError(
@@ -6374,7 +6463,7 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     kubeconfig_key = _kubeconfig_fingerprint(kubeconfig)
     now = time.monotonic()
     cached_restricted = _RESTRICTED_CLUSTER_CACHE.get(cluster.id)
-    use_restricted_fast_path = (
+    use_restricted_fast_path = include_telemetry and (
         cached_restricted is not None
         and kubeconfig_key is not None
         and cached_restricted[0] == kubeconfig_key
@@ -6504,8 +6593,10 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
                 ["get", "--raw=/apis/metrics.k8s.io/v1beta1/nodes"],
                 cluster_id=cluster.id,
                 timeout=_OVERVIEW_METRICS_KUBECTL_TIMEOUT_SECONDS,
-            ),
-            monitoring_component(cluster),
+            )
+            if include_telemetry
+            else asyncio.sleep(0, result=None),
+            monitoring_component(cluster) if include_telemetry else asyncio.sleep(0, result={}),
         )
         restricted_resources = []
         nodes_restricted = _raise_if_fatal_kubectl_error(nodes_result, "nodes", restricted_resources)
@@ -6519,6 +6610,8 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
         ("resourceslices", slices_result),
         ("metrics", top_nodes_result),
     ):
+        if opt_result is None:
+            continue
         if opt_result.returncode != 0:
             if _is_unauthorized_output(opt_result):
                 raise ClusterOverviewError(
@@ -6561,7 +6654,7 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
         raw_components = json_output(components_result, "kubectl get cluster components").get("items") or []
         deployments = [item for item in raw_components if (item.get("kind") or "").lower() == "deployment"]
         components = component_status(raw_components)
-    components["monitoring"] = monitoring
+    components["monitoring"] = monitoring if include_telemetry else None
 
     # ResourceSlice CRD is optional; treat "not found" or 403 as no readable DRA slices.
     resource_slice_counts: dict[str, int] = {}
@@ -6583,11 +6676,15 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     }
 
     if nodes_restricted:
-        prom_inventory = await fetch_prometheus_node_inventory(cluster.id, kubectl_fn=run_kubectl)
+        prom_inventory = (
+            await fetch_prometheus_node_inventory(cluster.id, kubectl_fn=run_kubectl)
+            if include_telemetry
+            else PrometheusNodeInventory(reachable=False)
+        )
         return _build_restricted_overview_payload(
             cluster_id=cluster.id,
             components=components,
-            monitoring=monitoring,
+            monitoring=monitoring if include_telemetry else {},
             namespaces=namespaces,
             deployments=deployments,
             active_slice_profiles=active_slice_profiles,
@@ -6614,6 +6711,14 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
         if summary.get("role") == "worker"
     ]
     worker_node_names = {node["name"] for node in node_summaries}
+    _annotate_node_availability(
+        node_summaries,
+        nodes,
+        pods,
+        resource_claims,
+        resource_slices,
+        claims_available=claims_result.returncode == 0,
+    )
     vram_by_node = _resource_slice_gpu_vram_by_node(resource_slices, worker_node_names)
     for node in node_summaries:
         if not vram_by_node.get(node["name"]):
@@ -6621,25 +6726,27 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     vram_bytes = sum(vram_by_node.values())
     top_nodes = (
         json_output(top_nodes_result, "kubectl node metrics").get("items") or []
-        if top_nodes_result.returncode == 0
+        if top_nodes_result is not None and top_nodes_result.returncode == 0
         else []
     )
     allocated_gpu_count = _active_gpu_allocations(pods, resource_claims)
-    if components_restricted:
-        prometheus_metrics, disk_usage_by_node, ksm_daemonsets = await asyncio.gather(
-            _prometheus_hardware_metrics(cluster.id, worker_node_names, gpu_devices, nodes=nodes, pods=pods),
-            _node_disk_usage(cluster.id, worker_node_names),
-            fetch_prometheus_daemonsets(cluster.id, kubectl_fn=run_kubectl),
-        )
-        ksm_components = component_status(ksm_daemonsets)
-        components["intelDevicePlugin"] = ksm_components["intelDevicePlugin"]
-        if "acceleratorDevicePlugins" in ksm_components:
-            components["acceleratorDevicePlugins"] = ksm_components["acceleratorDevicePlugins"]
-    else:
-        prometheus_metrics, disk_usage_by_node = await asyncio.gather(
-            _prometheus_hardware_metrics(cluster.id, worker_node_names, gpu_devices, nodes=nodes, pods=pods),
-            _node_disk_usage(cluster.id, worker_node_names),
-        )
+    prometheus_metrics, disk_usage_by_node = {}, {}
+    if include_telemetry:
+        if components_restricted:
+            prometheus_metrics, disk_usage_by_node, ksm_daemonsets = await asyncio.gather(
+                _prometheus_hardware_metrics(cluster.id, worker_node_names, gpu_devices, nodes=nodes, pods=pods),
+                _node_disk_usage(cluster.id, worker_node_names),
+                fetch_prometheus_daemonsets(cluster.id, kubectl_fn=run_kubectl),
+            )
+            ksm_components = component_status(ksm_daemonsets)
+            components["intelDevicePlugin"] = ksm_components["intelDevicePlugin"]
+            if "acceleratorDevicePlugins" in ksm_components:
+                components["acceleratorDevicePlugins"] = ksm_components["acceleratorDevicePlugins"]
+        else:
+            prometheus_metrics, disk_usage_by_node = await asyncio.gather(
+                _prometheus_hardware_metrics(cluster.id, worker_node_names, gpu_devices, nodes=nodes, pods=pods),
+                _node_disk_usage(cluster.id, worker_node_names),
+            )
 
     exporter_models_by_node = prometheus_metrics.get("exporterModels") or {}
     node_labels_by_name = {

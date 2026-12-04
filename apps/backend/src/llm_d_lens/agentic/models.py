@@ -14,6 +14,7 @@ from llm_d_lens.ai_providers.client import AIRequestRecord
 from llm_d_lens.configuration.models import ModelSecretConfiguration
 from llm_d_lens.configuration.plan_models import ConfigurationPlan, DeploymentRequirements
 from llm_d_lens.deploy.standard_kubernetes_service import StandardKubernetesServiceRequest
+from llm_d_lens.estimate_tools.models import BatchResult, EstimateRequest
 
 from .configuration import AGENTIC_RUNTIME_BACKEND
 from .facts import PlanningEvidence
@@ -41,6 +42,18 @@ class AgenticExecutionPolicy(BaseModel):
     allow_trials: bool = Field(
         default=False, description="Permit separately approved trial deployments; planning never starts trials."
     )
+
+
+class AgenticExactEvaluationRequest(BaseModel):
+    configuration_artifact_id: str = Field(min_length=1)
+    estimate_request: EstimateRequest
+
+
+class AgenticExactEvaluationResult(BaseModel):
+    configuration_artifact_id: str
+    result: BatchResult
+    evidence: list[PlanningEvidence]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class AgenticDeploymentCreateRequest(StandardKubernetesServiceRequest):

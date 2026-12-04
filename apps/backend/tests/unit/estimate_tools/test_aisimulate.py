@@ -43,24 +43,57 @@ async def test_exact_adapter_calls_replay_once_with_explicit_definitions(monkeyp
             "ttft_ms": 100,
             "tpot_ms": 10,
             "throughput_tokens_per_sec": 200,
-            "replay_metrics": {"num_requests": 32, "completed_requests": 32, "duration_ms": 5000},
+            "replay_metrics": {"num_requests": 12, "completed_requests": 12, "duration_ms": 5000},
         }
     )
     monkeypatch.setattr(service, "estimate", call)
-    result = await adapter.estimate(request())
+    result = await adapter.estimate(request(workload={"request_rate": 2}, run={"num_requests": 12}))
     call.assert_awaited_once()
-    legacy = call.call_args.args[0]
-    assert legacy.aic_system_name == "h100_sxm"
-    assert legacy.mean_input_tokens == 4000
-    assert legacy.gpu_count == 1
+    payload = call.call_args.args[0]
+    assert payload.aic_system_name == "h100_sxm"
+    assert payload.mean_input_tokens == 4000
+    assert payload.gpu_count == 1
+    assert payload.target_request_rate == 2
+    assert payload.num_requests == 12
     assert result.status == "succeeded"
+    assert result.strategy == "engine_replay"
+    assert result.runtime_profile == "aisimulate-engine-replay-v1"
     assert result.constraint_assessment == "unknown"
     assert [metric.name for metric in result.metrics] == ["ttft_ms", "tpot_ms", "throughput_tokens_per_sec"]
     assert [metric.statistic for metric in result.metrics] == ["mean", "mean", "rate"]
     assert all(metric.window == "replay_duration_ms=5000" for metric in result.metrics)
-    assert result.strategy == "engine_replay"
-    assert result.runtime_profile == adapter.REPLAY_PROFILE_ID
-    assert result.request_accounting == {"submitted": 32, "completed": 32}
+    assert result.request_accounting == {"submitted": 12, "completed": 12}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,settings",
+    [
+        ("agg", {"batch_size": 8}),
+        ("disagg", {"prefill_batch_size": 2}),
+        ("disagg", {"decode_batch_size": 4}),
+        ("disagg", {"prefill_batch_size": 2, "decode_batch_size": 4}),
+    ],
+)
+async def test_exact_adapter_rejects_batch_settings_without_running_replay(monkeypatch, mode, settings):
+    call = AsyncMock()
+    monkeypatch.setattr(service, "estimate", call)
+    roles = [{"role": "colocated"}] if mode == "agg" else [{"role": "prefill"}, {"role": "decode"}]
+    shared = request(configuration={"mode": mode, "roles": roles, "engine_settings": settings})
+    result = await adapter.estimate(shared)
+    assert result.status == "unsupported"
+    assert result.error.code == "batch_size_not_supported"
+    call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "4"])
+async def test_invalid_batch_sizes_do_not_invoke_native_estimate(monkeypatch, value):
+    call = AsyncMock()
+    monkeypatch.setattr(service, "estimate", call)
+    result = await adapter.estimate(request(configuration={"engine_settings": {"batch_size": value}}))
+    assert result.error.code == "batch_size_not_supported"
+    call.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -92,8 +125,8 @@ async def test_native_search_and_experiments_delegate_unchanged(monkeypatch):
         ({"model": {"name": "model", "precision": "fp8"}}, "precision_mapping_missing"),
         ({"configuration": {"engine_settings": {"max_num_seqs": 64}}}, "settings_not_representable"),
         ({"configuration": {"offload": {"tiers": [{"bytes": 1073741824}]}}}, "offload_not_representable"),
+        ({"configuration": {"pod_placement": "same-node"}}, "placement_not_representable"),
         ({"run": {"num_requests": 0}}, "run_controls_not_representable"),
-        ({"runtime_profiles": {"aisimulate": "aisimulate-native"}}, "unknown_runtime_profile"),
         ({"run": {"horizon_s": 60}}, "run_controls_not_representable"),
         ({"runtime_profiles": {"aisimulate": "unknown"}}, "unknown_runtime_profile"),
     ],
@@ -116,6 +149,18 @@ async def test_native_failure_is_structured_without_backend_details(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_missing_measured_data_is_explicit_without_backend_details(monkeypatch):
+    monkeypatch.setattr(
+        service, "estimate", AsyncMock(side_effect=service.AICPerformanceDataMissingError("private database details"))
+    )
+    result = await adapter.estimate(request())
+    assert result.status == "unsupported"
+    assert result.error.code == "native_perf_data_missing"
+    assert "private" not in result.error.message
+    assert result.metrics == []
+
+
+@pytest.mark.asyncio
 async def test_support_uses_selected_serving_mode_and_not_validation_claim(monkeypatch):
     probe = AsyncMock(return_value=AICSupportResponse(supported=True, agg_supported=True, disagg_supported=False))
     monkeypatch.setattr(service, "check_support", probe)
@@ -128,17 +173,22 @@ async def test_support_uses_selected_serving_mode_and_not_validation_claim(monke
 
 @pytest.mark.asyncio
 async def test_nonfinite_native_metrics_are_not_success(monkeypatch):
-    monkeypatch.setattr(
-        service,
-        "estimate",
-        AsyncMock(
-            return_value={
-                "execution_mode": "engine_replay",
-                "ttft_ms": float("inf"),
-                "replay_metrics": {"num_requests": 32, "completed_requests": 32, "duration_ms": 5000},
-            }
-        ),
-    )
+    report = {"execution_mode": "engine_replay", "replay_metrics": {}, "ttft_ms": float("inf")}
+    monkeypatch.setattr(service, "estimate", AsyncMock(return_value=report))
     result = await adapter.estimate(request())
     assert result.status == "failed"
     assert result.error.code == "invalid_native_metric"
+
+
+@pytest.mark.parametrize("name", service.BATCH_SIZE_FIELDS)
+def test_direct_estimate_exposes_batch_rejection(name):
+    payload = service.AICEstimateRequest(
+        model_name="example/model",
+        aic_system_name="h100_sxm",
+        scenario="inference_scheduling",
+        gpu_count=1,
+        **{name: 4},
+    )
+    with pytest.raises(service.AICError) as error:
+        service.estimate_sync(payload)
+    assert error.value.public_message == service.BATCH_SIZE_UNSUPPORTED

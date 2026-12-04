@@ -21,6 +21,7 @@ from llm_d_lens.estimate_tools import service
 from llm_d_lens.estimate_tools.aic import adapter
 from llm_d_lens.estimate_tools.blis.service import (
     RuntimeProfile,
+    _catalog_profile,
     _compile_bundle,
     _compile_workload,
     _deployment_documents,
@@ -1759,6 +1760,120 @@ def test_result_parser_rejects_truncated_json_even_after_exit_zero(bundle_profil
 
 
 @pytest.fixture
+def result_v1_case(bundle_profile, tmp_path):
+    bundle_profile.native_result_version = 1
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    directory = tmp_path / "bundle"
+    bundle = _compile_bundle(request, bundle_profile, directory)
+    assert not isinstance(bundle, Problem)
+    scenario, deployment = yaml.safe_load_all((directory / "inputs/scenarios/deployment.yaml").read_text())
+    definitions = {}
+    for name, formula, statistic in (
+        ("ttft_mean_ms", "ttft", "mean"),
+        ("ttft_p99_ms", "ttft", "p99"),
+        ("itl_mean_ms", "tpot_excl_first", "mean"),
+    ):
+        definitions[name] = {
+            "formula": formula,
+            "statistic": statistic,
+            "population": "per_request",
+            "clock": "simulated",
+            "unit": "ms",
+            "cite": "fixture source",
+        }
+        if statistic == "p99":
+            definitions[name]["percentile_method"] = "numpy_linear"
+    definitions["request_throughput"] = {
+        "formula": "request_throughput",
+        "population": "per_request",
+        "denominator": "profiling_window",
+        "clock": "simulated",
+        "unit": "requests_per_s",
+        "cite": "fixture source",
+    }
+    payload = {
+        "kind": "Result",
+        "schema_version": 1,
+        "name": "fixture-result",
+        "input": {
+            "scenario": scenario,
+            "deployment": deployment,
+            "run": {"load": {"request_rate": 2}, "num_requests": 8, "seed": 42, "horizon_s": 60},
+        },
+        "revisions": {
+            "blis": "unknown",
+            "engine": {"kind": "vllm", "upstream_version": "0.32.0", "release": "fixture-release"},
+        },
+        "metric_defs": definitions,
+        "window": {"start": "first_arrival_after_warmup", "stop": "last_completion", "duration_s": 4, "requests": 8},
+        "metrics": {"ttft_mean_ms": 10, "ttft_p99_ms": 15, "itl_mean_ms": 2, "request_throughput": 2},
+        "requests": dict.fromkeys(
+            (
+                "generated",
+                "rejected",
+                "injected",
+                "completed",
+                "still_queued",
+                "still_running",
+                "dropped_unservable",
+                "timed_out",
+                "routing_rejections",
+                "gateway_queue_depth",
+                "gateway_queue_rejected",
+                "gateway_evicted",
+                "gateway_expired",
+                "encode_routing_rejections",
+                "length_capped",
+            ),
+            0,
+        ),
+        "engine": {
+            "cluster": {
+                "measured_failed_requests": 0,
+                "measured_cancelled_requests": 0,
+                "measured_context_overflow_requests": 0,
+            }
+        },
+        "kernel": {
+            "colocated": {
+                "evidence_source": "kernel",
+                "assumptions": [{"Name": "fixture-assumption", "Method": "assumed"}],
+            }
+        },
+        "overrides": [
+            {
+                "setting": "workload-spec",
+                "run": f"sha256:{file_digest(directory / 'inputs/workload.yaml')}",
+                "source": "--workload-spec",
+            }
+        ],
+    }
+    payload["requests"].update(generated=8, injected=8, completed=8)
+    return request, bundle_profile, directory, payload
+
+
+def test_result_v1_parser_preserves_native_metric_semantics_and_provenance(result_v1_case):
+    request, profile, directory, payload = result_v1_case
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.status == "succeeded", result.error
+    assert result.constraint_assessment == "satisfied"
+    assert result.request_accounting == payload["requests"]
+    metrics = {metric.name: metric for metric in result.metrics}
+    assert metrics["itl_mean_ms"].formula == "tpot_excl_first"
+    assert metrics["itl_mean_ms"].statistic == "mean"
+    assert metrics["itl_mean_ms"].population == "per_request"
+    assert metrics["request_throughput"].statistic == "rate"
+    assert metrics["request_throughput"].unit == "requests_per_s"
+    assert metrics["ttft_p99_ms"].window == "simulated:first_arrival_after_warmup:last_completion"
+    assert result.coefficient_provenance["kernel"] == payload["kernel"]
+    assert result.revisions["native.engine.upstream_version"] == "0.32.0"
+    assert result.revisions["native.blis"] == "unknown"
+    assert result.resolved_input_digest == tree_digest(directory / "inputs")
+    assert result.evidence_maturity == "experimental"
+    assert not any(capability.enabled for capability in availability(profile).capabilities)
+
+
+@pytest.fixture
 def result_case(bundle_profile, tmp_path):
     request = bundle_profile.verified_request.model_copy(deep=True)
     directory = tmp_path / "bundle"
@@ -2463,10 +2578,24 @@ async def test_executor_with_locked_runtime(tmp_path):
     assert [cap.operation for cap in availability(profile).capabilities if cap.enabled] == ["native_exact"]
 
 
-def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
+@pytest.mark.parametrize("name", ["batch_size", "prefill_batch_size", "decode_batch_size"])
+def test_blis_refuses_fixed_batch_instead_of_changing_scheduler_limits(profile, name):
+    request = profile.verified_request.model_copy(deep=True)
+    request.configuration.engine_settings[name] = 4
+    result = _deployment_documents(request, profile)
+    assert isinstance(result, Problem)
+    assert result.code == "fixed_batch_not_supported"
+
+
+@pytest.mark.parametrize("cpu_cache_bytes", [None, 8 * 1024**3])
+def test_deployment_documents_use_native_fields_and_preserve_layout(profile, cpu_cache_bytes):
     profile.coefficient_ids = ["fixture-coefficients"]
+    profile.fabric_mappings = {"public-fabric": "fixture-fabric"}
+    profile.cpu_offload_enabled = True
     profile.verified_request.configuration.engine_settings = {"max_num_seqs": 64}
     request = profile.verified_request.model_copy(deep=True)
+    if cpu_cache_bytes is not None:
+        request.configuration.offload = KVOffload.model_validate({"tiers": [{"bytes": cpu_cache_bytes}]})
     request.configuration.roles[0].tp = 2
     request.configuration.roles[0].dp = 2
     request.configuration.roles[0].replicas = 2
@@ -2474,6 +2603,9 @@ def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
     documents = _deployment_documents(request, profile)
     assert not isinstance(documents, Problem)
     scenario, deployment = documents
+    assert deployment.get("offload") == (
+        request.configuration.offload.model_dump(mode="json") if cpu_cache_bytes is not None else None
+    )
     assert scenario["model"] == profile.catalog_model
     assert scenario["engine"] == {"kind": "vllm"}
     assert "engine_version" not in scenario
@@ -2487,6 +2619,7 @@ def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
     assert "num_instances" not in deployment
     second = request.model_copy(deep=True)
     second.hardware.nodes, second.hardware.devices_per_node = 2, 4
+    second.hardware.fabric = "public-fabric"
     assert (
         EffectiveConfiguration.from_request(second).fingerprint
         != EffectiveConfiguration.from_request(request).fingerprint
@@ -2497,9 +2630,24 @@ def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
     assert _deployment_documents(request, profile) == documents
 
 
-def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_profile, tmp_path):
-    profile = bundle_profile.model_copy(update={"disagg_enabled": True})
+def test_scenario_engine_schema_preserves_legacy_runtime(profile):
+    profile.coefficient_ids = ["fixture-coefficients"]
+    profile.native_result_version = 1
+    request = profile.verified_request.model_copy(deep=True)
+
+    documents = _deployment_documents(request, profile)
+
+    assert not isinstance(documents, Problem)
+    assert documents[0]["engine_version"] == request.configuration.engine_version
+    assert "engine" not in documents[0]
+
+
+@pytest.mark.parametrize("cpu_cache_bytes", [None, 8 * 1024**3])
+def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_profile, tmp_path, cpu_cache_bytes):
+    profile = bundle_profile.model_copy(update={"disagg_enabled": True, "cpu_offload_enabled": True})
     payload = profile.verified_request.model_dump()
+    if cpu_cache_bytes is not None:
+        payload["configuration"]["offload"] = {"tiers": [{"bytes": cpu_cache_bytes}]}
     payload["hardware"].update(nodes=3, devices_per_node=8)
     payload["configuration"].update(
         mode="disagg",
@@ -2510,8 +2658,17 @@ def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_
     before = request.model_dump()
     destination = tmp_path / "pd-bundle"
     bundle = _compile_bundle(request, profile, destination)
+    if cpu_cache_bytes is not None:
+        assert isinstance(bundle, Problem)
+        assert bundle.code == "pd_offload_not_supported"
+        assert request.model_dump() == before
+        assert not destination.exists()
+        return
     assert not isinstance(bundle, Problem)
     _, deployment = yaml.safe_load_all((destination / "inputs/scenarios/deployment.yaml").read_text())
+    assert deployment.get("offload") == (
+        request.configuration.offload.model_dump(mode="json") if cpu_cache_bytes is not None else None
+    )
     pools = {pool["role"]: pool for pool in deployment["pools"]}
     assert {role: pool["nodes"] for role, pool in pools.items()} == {"prefill": 2, "decode": 1}
     assert all(pool["parallel"]["tp"] == 8 for pool in pools.values())
@@ -2565,6 +2722,73 @@ def test_disaggregated_compilation_refuses_unsupported_inputs(disagg_request, bu
     assert isinstance(result, Problem)
     assert result.code == code
     assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "policy,nodes",
+    [
+        (None, [0, 0]),
+        ("same-node", [0, 0]),
+        ("prefer-same-node", [0, 0]),
+        ("none", [0, 0]),
+        ("spread", [0, 1]),
+        ("balanced", [0, 1]),
+    ],
+)
+def test_explicit_pd_placement_honors_pod_policy(disagg_request, bundle_profile, tmp_path, policy, nodes):
+    bundle_profile.explicit_placement_enabled = True
+    payload = disagg_request.model_dump(exclude={"operation", "space", "objective", "budget"})
+    payload["hardware"].update(nodes=2, devices_per_node=4)
+    payload["configuration"]["pod_placement"] = policy
+    request = EstimateRequest.model_validate(payload)
+    before = request.model_dump()
+    destination = tmp_path / "explicit-pd"
+    bundle = _compile_bundle(request, bundle_profile, destination)
+    assert not isinstance(bundle, Problem), bundle
+    scenario, deployment = yaml.safe_load_all((destination / "inputs/scenarios/deployment.yaml").read_text())
+    placements = [pool["gpu_placements"] for pool in deployment["pools"]]
+    assert [[gpu["node"] for gpu in pool] for pool in placements] == [[node] for node in nodes]
+    assert len({(gpu["node"], gpu["gpu"]) for pool in placements for gpu in pool}) == 2
+    assert scenario["cluster"]["nodes"] == 2
+    assert all(pool["nodes"] == 1 for pool in deployment["pools"])
+    assert request.model_dump() == before
+    arguments = dict(zip(bundle.arguments[::2], bundle.arguments[1::2], strict=True))
+    assert arguments["--num-instances"] == "2"
+
+
+@pytest.mark.parametrize("policy,physical_nodes", [("same-node", 1), ("prefer-same-node", 1), ("spread", 2)])
+def test_explicit_pd_placement_uses_physical_nodes(disagg_request, bundle_profile, policy, physical_nodes):
+    bundle_profile.explicit_placement_enabled = True
+    payload = disagg_request.model_dump(exclude={"operation", "space", "objective", "budget"})
+    payload["hardware"].update(
+        nodes=physical_nodes, devices_per_node=4, fabric=None if physical_nodes == 1 else disagg_request.hardware.fabric
+    )
+    payload["configuration"]["pod_placement"] = policy
+    request = EstimateRequest.model_validate(payload)
+    documents = _deployment_documents(request, bundle_profile)
+    assert not isinstance(documents, Problem), documents
+    assert documents[0]["cluster"]["nodes"] == physical_nodes
+    if physical_nodes == 1:
+        assert "fabric" not in documents[0]["cluster"]
+
+
+@pytest.mark.parametrize("case", ["spread", "same-node", "fragmentation", "pp", "legacy_runtime"])
+def test_explicit_pd_placement_refuses_infeasible_or_unsupported(disagg_request, bundle_profile, case):
+    bundle_profile.explicit_placement_enabled = case != "legacy_runtime"
+    payload = disagg_request.model_dump(exclude={"operation", "space", "objective", "budget"})
+    payload["hardware"].update(nodes=1 if case == "spread" else 2, devices_per_node=4)
+    payload["configuration"]["pod_placement"] = case if case in {"spread", "same-node"} else "prefer-same-node"
+    roles = payload["configuration"]["roles"]
+    if case == "same-node":
+        roles[0]["tp"] = roles[1]["tp"] = 3
+    elif case == "fragmentation":
+        roles[0].update(tp=3, replicas=2)
+        roles[1]["tp"] = 2
+    elif case == "pp":
+        roles[0]["pp"] = 2
+    result = _deployment_documents(EstimateRequest.model_validate(payload), bundle_profile)
+    assert isinstance(result, Problem)
+    assert result.code == ("placement_not_supported" if case in {"pp", "legacy_runtime"} else "placement_impossible")
 
 
 @pytest.fixture
@@ -2742,8 +2966,10 @@ async def test_disaggregated_search_with_locked_runtime(
 
 def test_deployment_documents_reject_fragmented_capacity(profile):
     profile.coefficient_ids = ["fixture-coefficients"]
+    profile.fabric_mappings = {"public-fabric": "fixture-fabric"}
     request = profile.verified_request.model_copy(deep=True)
     request.hardware.nodes, request.hardware.devices_per_node = 2, 5
+    request.hardware.fabric = "public-fabric"
     request.configuration.roles[0].tp = 3
     request.configuration.roles[0].replicas = 3
     result = _deployment_documents(request, profile)
@@ -2780,11 +3006,11 @@ def test_deployment_documents_refuse_unpriced_pp_dp_combination(profile):
         ({"configuration": {"engine_version": "99.0.0"}}, "engine_not_supported"),
         ({"configuration": {"engine": "other", "engine_version": "0.32.0"}}, "engine_not_supported"),
         (
-            {"configuration": {"engine_version": "0.34.0+0fda86a35419", "engine_settings": {"unknown": 1}}},
+            {"configuration": {"engine_version": "0.32.0", "engine_settings": {"unknown": 1}}},
             "engine_settings_not_supported",
         ),
         (
-            {"configuration": {"engine_version": "0.34.0+0fda86a35419", "engine_settings": {"max_num_seqs": True}}},
+            {"configuration": {"engine_version": "0.32.0", "engine_settings": {"max_num_seqs": True}}},
             "engine_settings_not_supported",
         ),
         (
@@ -2922,8 +3148,14 @@ def bundle_profile(profile):
     profile.coefficient_ids = ["fixture-coefficients"]
     profile.catalog_fabric = "fixture-fabric"
     profile.verified_request.hardware.fabric = "public-fabric"
-    profile.verified_request.configuration.engine_version = "0.34.0+0fda86a35419"
-    profile.verified_request.configuration.engine_settings = {"max_num_seqs": 64}
+    profile.verified_request.configuration.engine_version = "0.32.0"
+    profile.verified_request.configuration.engine_settings = {
+        "block_size": 16,
+        "max_num_seqs": 64,
+        "max_num_batched_tokens": 8192,
+        "gpu_memory_utilization": 0.9,
+        "max_model_len": 5000,
+    }
     profile.verified_request.run = RunControls(seed=42, num_requests=8, horizon_s=60, request_deadline_s=30)
     for relative in (
         "catalog/models/fixture-model/graph.yaml",
@@ -2940,6 +3172,248 @@ def bundle_profile(profile):
     profile.registry_digest = tree_digest(profile.inputs / "registry")
     profile.inputs_digest = tree_digest(profile.inputs)
     return profile
+
+
+def test_result_parser_preserves_bundled_router_reference_attribution(result_case):
+    request, profile, directory, payload = result_case
+    request.configuration.router_settings = {"manifests": ["router/manifests.yaml"]}
+    destination = directory.with_name("router-bundle")
+    assert not isinstance(_compile_bundle(request, profile, destination), Problem)
+    scenario, deployment = yaml.safe_load_all((destination / "inputs/scenarios/deployment.yaml").read_text())
+    payload["input"].update(scenario=scenario, deployment=deployment)
+    result = _parse_result(request, profile, destination, json.dumps(payload))
+    assert result.status == "succeeded", result.error
+
+
+def test_support_accepts_compilable_configuration_and_workload_changes(bundle_profile):
+    bundle_profile.catalog_execution = True
+    bundle_profile.kernel_construction = "confirmed"
+    bundle_profile.result_digest = "a" * 64
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.configuration.roles[0].tp = 2
+    request.configuration.engine_settings["max_num_seqs"] = 32
+    request.workload.input_tokens = 256
+    request.workload.output_tokens = 16
+    request.workload.request_rate = 1
+    request.run.num_requests = 16
+    request.run.horizon_s = 120
+    result = support(request, (bundle_profile,))
+    assert result.status == "supported", result.reason
+    assert result.execution_confirmed is False
+
+
+def test_catalog_mapping_compiles_source_alias_without_rewriting_request(bundle_profile, tmp_path):
+    bundle_profile.catalog_execution = True
+    model = bundle_profile.inputs / "catalog/models/another-model"
+    model.mkdir()
+    (model / "model.yaml").write_text(
+        "name: another-model\nsource: {provider: huggingface, repo: Example/Another-Model}\n"
+    )
+    (model / "graph.yaml").write_text("kind: ModelGraph\nname: another-model\nglobal: {weight_dtype: bf16}\n")
+    (model / "config.json").write_text("{}")
+    (bundle_profile.inputs / "catalog/models/fixture-model/model.yaml").write_text("name: fixture-model\n")
+    (bundle_profile.inputs / "catalog/hardware/another-chip.yaml").write_text("MemoryGiB: 80\n")
+    bundle_profile.catalog_digest = tree_digest(bundle_profile.inputs / "catalog")
+    bundle_profile.inputs_digest = tree_digest(bundle_profile.inputs)
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.model.name = "Example/Another-Model"
+    request.model.precision = "bfloat16"
+    request.hardware.model = "another_chip"
+    request.hardware.fabric = None
+    result = _compile_bundle(request, bundle_profile, tmp_path / "bundle")
+    assert not isinstance(result, Problem), result
+    scenario, _ = yaml.safe_load_all((tmp_path / "bundle/inputs/scenarios/deployment.yaml").read_text())
+    assert scenario["model"] == "another-model"
+    assert scenario["cluster"]["hardware"] == "another-chip"
+    assert "fabric" not in scenario["cluster"]
+    snapshot = json.loads((tmp_path / "bundle/effective-input.json").read_text())
+    assert snapshot["request"]["model"]["name"] == "Example/Another-Model"
+    request.model.precision = "fp8"
+    assert _deployment_documents(request, bundle_profile).code == "precision_mapping_missing"
+    request.model.precision = "bf16"
+    request.model.quantization = "nvfp4"
+    assert _deployment_documents(request, bundle_profile).code == "precision_mapping_missing"
+    request.model.quantization = None
+    request.model.name = "Unknown/Another-Model"
+    assert _deployment_documents(request, bundle_profile).code == "model_mapping_missing"
+    request.model.name = "Example/Another-Model"
+    duplicate = bundle_profile.inputs / "catalog/models/duplicate"
+    duplicate.mkdir()
+    (duplicate / "model.yaml").write_text(
+        "name: duplicate\nsource: {provider: huggingface, repo: Example/Another-Model}\n"
+    )
+    assert _deployment_documents(request, bundle_profile).code == "model_mapping_ambiguous"
+
+
+@pytest.mark.parametrize(
+    "section,field,value,code",
+    [
+        ("configuration", "engine_version", "0.99.0", "engine_not_supported"),
+        ("configuration", "engine_version", None, "engine_not_supported"),
+        ("configuration", "engine", "other", "engine_not_supported"),
+        ("configuration", "engine_settings", {"max_num_seqs": 0}, "engine_settings_not_supported"),
+        ("configuration", "engine_settings", {"unknown": True}, "engine_settings_not_supported"),
+        ("configuration", "router_settings", {"manifests": ["../escape.yaml"]}, "router_settings_not_supported"),
+        ("workload", "distribution", "native_mean", "distribution_not_supported"),
+        ("run", "seed", None, "run_controls_required"),
+        ("hardware", "fabric", "not-in-catalog", "fabric_mapping_missing"),
+    ],
+)
+def test_catalog_support_rejects_unrepresentable_capabilities(bundle_profile, section, field, value, code):
+    bundle_profile.catalog_execution = True
+    bundle_profile.kernel_construction = "confirmed"
+    bundle_profile.result_digest = "a" * 64
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    setattr(getattr(request, section), field, value)
+    result = support(request, (bundle_profile,))
+    assert result.status == "unsupported"
+    assert result.reason.code == code
+    if code == "engine_not_supported":
+        expected = bundle_profile.verified_request.configuration
+        actual = request.configuration
+        assert f"requires {expected.engine}/{expected.engine_version}" in result.reason.message
+        assert f"received {actual.engine}/{actual.engine_version or 'unspecified'}" in result.reason.message
+
+
+@pytest.mark.parametrize("device", ["NVIDIA-A100-80GB-SXM4", "nvidia-a100-80gb-sxm4", "NVIDIA-A100-80GB-PCIe"])
+def test_catalog_a100_sxm4_alias_does_not_match_pcie(bundle_profile, device):
+    bundle_profile.catalog_execution = True
+    bundle_profile.hardware_aliases = baseline_profile(
+        binary=bundle_profile.binary, inputs=bundle_profile.inputs
+    ).hardware_aliases
+    (bundle_profile.inputs / "catalog/hardware/a100-sxm.yaml").write_text("name: a100-sxm\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.model = device
+    result = _catalog_profile(request, bundle_profile)
+    if "pcie" in device.casefold():
+        assert isinstance(result, Problem)
+        assert result.code == "hardware_mapping_missing"
+    else:
+        assert not isinstance(result, Problem), result
+        assert result.catalog_hardware == "a100-sxm"
+
+
+@pytest.mark.parametrize("device", ["fixture sxm", "FIXTURE_SXM", "fixture-sxm"])
+def test_catalog_hardware_alias_preserves_declared_identity(bundle_profile, tmp_path, device):
+    bundle_profile.catalog_execution = True
+    bundle_profile.hardware_aliases = {"fixture-sxm": "fixture-hardware"}
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.model = device
+    result = _compile_bundle(request, bundle_profile, tmp_path / "bundle")
+    assert not isinstance(result, Problem), result
+    scenario, _ = yaml.safe_load_all((tmp_path / "bundle/inputs/scenarios/deployment.yaml").read_text())
+    assert scenario["cluster"]["hardware"] == "fixture-hardware"
+    snapshot = json.loads((tmp_path / "bundle/effective-input.json").read_text())
+    assert snapshot["request"]["hardware"]["model"] == device
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["block_size", "max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "max_model_len", "all"],
+)
+def test_catalog_support_requires_explicit_native_engine_limits(bundle_profile, missing):
+    bundle_profile.catalog_execution = True
+    bundle_profile.kernel_construction = "confirmed"
+    bundle_profile.result_digest = "a" * 64
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    required = list(request.configuration.engine_settings)
+    if missing == "all":
+        request.configuration.engine_settings = {}
+    else:
+        del request.configuration.engine_settings[missing]
+    result = support(request, (bundle_profile,))
+    assert result.status == "unsupported"
+    assert result.reason.code == "engine_settings_required"
+    for key in required if missing == "all" else [missing]:
+        assert key in result.reason.message
+    assert missing == "all" or missing not in request.configuration.engine_settings
+
+
+@pytest.mark.parametrize(
+    "architecture,capability,multiple",
+    [
+        ("DeepseekV4ForCausalLM", "9.0", 256),
+        ("DeepseekV4ForCausalLM", "10.0", 256),
+        ("DeepseekV41ForCausalLM", "9.0", 64),
+        ("DeepseekV41ForCausalLM", "10.0", 128),
+    ],
+)
+def test_catalog_support_checks_sparse_block_size(bundle_profile, architecture, capability, multiple):
+    bundle_profile.catalog_execution = True
+    bundle_profile.kernel_construction = "confirmed"
+    bundle_profile.result_digest = "a" * 64
+    bundle_profile.verified_request.configuration.engine_settings["block_size"] = 16
+    (bundle_profile.inputs / "catalog/models/fixture-model/graph.yaml").write_text(
+        yaml.safe_dump({"global": {"architecture": architecture}})
+    )
+    (bundle_profile.inputs / "catalog/hardware/fixture-hardware.yaml").write_text(
+        yaml.safe_dump({"ComputeCapability": capability})
+    )
+    bundle_profile.catalog_digest = tree_digest(bundle_profile.inputs / "catalog")
+    bundle_profile.inputs_digest = tree_digest(bundle_profile.inputs)
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    rejected = support(request, (bundle_profile,))
+    assert rejected.status == "unsupported"
+    assert rejected.reason.code == "engine_settings_not_supported"
+    assert f"multiple of {multiple}; received 16" in rejected.reason.message
+    assert request.configuration.engine_settings["block_size"] == 16
+    for block_size in (multiple, multiple * 2):
+        request.configuration.engine_settings["block_size"] = block_size
+        accepted = support(request, (bundle_profile,))
+        assert accepted.status == "supported", accepted.reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "diagnostic,code",
+    [
+        (
+            "private path: kernel reports 80.2 GiB of per-rank fixed occupancy. A per-rank figure cannot exceed the part",
+            "native_memory_layout_rejected",
+        ),
+        ("private path: some other native failure", "process_failed"),
+    ],
+)
+async def test_native_memory_rejection_is_specific_and_sanitized(
+    bundle_profile, tmp_path, monkeypatch, diagnostic, code
+):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    bundle_profile.catalog_execution = True
+    bundle_profile.kernel_construction = "confirmed"
+    bundle_profile.result_digest = "a" * 64
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+
+    async def failed(request, profile, directory, cancel_event):
+        directory.mkdir(parents=True)
+        (directory / "stdout.log").write_text("{}")
+        (directory / "stderr.log").write_text(diagnostic)
+        return blis._ExecutionResult(
+            status="failed", returncode=1, stdout_bytes=2, stderr_bytes=len(diagnostic), output_truncated=False
+        )
+
+    monkeypatch.setattr(blis, "_execute_bundle", failed)
+    estimator = service.EstimateService(blis_profiles=(bundle_profile,))
+    result = await estimator._blis(bundle_profile.verified_request)
+    assert result.status == "failed"
+    assert result.error.code == code
+    assert result.metrics == []
+    assert "private" not in result.model_dump_json()
+    assert not list((tmp_path / "scratch/estimate-tools").iterdir())
+
+
+@pytest.mark.parametrize(
+    "device", ["h100_pcie", "h100 pcie", "NVIDIA-A100-80GB-PCIe", "fixture sxm", "not-in-catalog", "../../h100"]
+)
+def test_catalog_mapping_rejects_unregistered_device_variants(bundle_profile, device):
+    bundle_profile.catalog_execution = True
+    bundle_profile.hardware_aliases = {"h100-sxm": "h100"}
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.model = device
+    reason = support(request, (bundle_profile,)).reason
+    assert reason.code == "hardware_mapping_missing"
+    assert device in reason.message
+    assert "Available hardware IDs: fixture-hardware" in reason.message
 
 
 def test_bundle_is_relocatable_and_records_exact_inputs(bundle_profile, tmp_path):

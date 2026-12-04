@@ -151,18 +151,26 @@ class Kube:
         return None if found is None else found.namespaced
 
     # -- reads ---------------------------------------------------------------------------------------
-    def access_reviews(self, checks: list[tuple[str, str, str, str]]) -> list[bool | None]:
-        """[(verb, group, plural, namespace)] -> allowed? (None when a review was not answered)."""
+    def access_reviews(
+        self,
+        checks: list[tuple[str, str, str, str] | tuple[str, str, str, str, str]],
+    ) -> list[bool | None]:
+        """[(verb, group, plural, namespace[, name])] -> allowed?"""
         if not checks:
             return []
-        items = [
-            {
-                "apiVersion": "authorization.k8s.io/v1",
-                "kind": "SelfSubjectAccessReview",
-                "spec": {"resourceAttributes": {"verb": verb, "group": group, "resource": plural, "namespace": ns}},
-            }
-            for verb, group, plural, ns in checks
-        ]
+        items = []
+        for check in checks:
+            verb, group, plural, namespace, *names = check
+            attributes = {"verb": verb, "group": group, "resource": plural, "namespace": namespace}
+            if names and names[0]:
+                attributes["name"] = names[0]
+            items.append(
+                {
+                    "apiVersion": "authorization.k8s.io/v1",
+                    "kind": "SelfSubjectAccessReview",
+                    "spec": {"resourceAttributes": attributes},
+                }
+            )
         body = json.dumps({"apiVersion": "v1", "kind": "List", "items": items})
         result = self.run("create", "-o", "json", "-f", "-", stdin=body, timeout=60)
         if not result.ok:

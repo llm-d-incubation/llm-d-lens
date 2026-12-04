@@ -133,9 +133,15 @@ def teardown(
         }
     targets = [item for item in record["objects"] if delete_volumes or item["kind"] not in KEPT_KINDS]
     kept = [item for item in record["objects"] if item not in targets]
-    names = sorted({item["resource"] for item in targets} | {"configmaps"})
-    answers = kube.access_reviews([("delete", *_split(name), namespace) for name in names])
-    denied = [name for name, allowed in zip(names, answers, strict=True) if allowed is False]
+    checks = [("delete", *_split(item["resource"]), namespace, item["name"]) for item in targets]
+    checks.append(("delete", "", "configmaps", namespace, inventory.inventory_name(instance)))
+    answers = kube.access_reviews(checks)
+    denied = [
+        f"{resource}/{name}"
+        for (_, group, plural, _, name), allowed in zip(checks, answers, strict=True)
+        if allowed is False
+        for resource in [f"{plural}.{group}" if group else plural]
+    ]
     if denied:
         raise PolicyError(
             f"you cannot delete {', '.join(denied)} in {namespace}; nothing was removed",
