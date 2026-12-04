@@ -22,8 +22,8 @@ def register(commands: argparse._SubParsersAction) -> dict[str, Handler]:
     parser.add_argument(
         "--delete-harness",
         action="store_true",
-        help="also delete every llm-d-benchmark harness pod in the namespace "
-        f"({lifecycle.HARNESS_SELECTOR}); the instance does not own them",
+        help="first delete what llm-d-benchmark left for the instance: the harness pods that benchmark "
+        "its endpoints and, once no other benchmark's pods remain, the harness objects they share",
     )
     parser.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     add_target_arguments(parser)
@@ -43,7 +43,7 @@ def command_teardown(ctx: Context) -> int:
     else:
         owner = f" (deployed by {record['management'].get('manager')}, imported)" if imported else ""
         count = len(record["objects"])
-        harness = ", and every llm-d-benchmark harness pod," if args.delete_harness else ""
+        harness = ", and what llm-d-benchmark left for it," if args.delete_harness else ""
         question = f"Delete instance {args.instance}{owner} and its {count} objects{harness} from {namespace}? [y/N] "
     if not args.yes:
         if not sys.stdin.isatty():
@@ -67,7 +67,9 @@ def command_teardown(ctx: Context) -> int:
         print(f"Stopped managing {args.instance}; no object was changed")
         return 0
     if args.delete_harness:
-        print(f"Removed {len(result['harness'])} llm-d-benchmark harness pod(s) from {namespace}")
+        print(f"Removed {len(result['harness'])} object(s) llm-d-benchmark left for {args.instance}")
+        for item in result["harnessKept"]:
+            print(f"  kept {item}: it benchmarks another endpoint, so the shared harness objects stay too")
     print(f"Removed {len(result['deleted'])} object(s) of {args.instance} from {namespace}")
     for item in result["kept"]:
         print(f"  kept {item} (--delete-volumes removes it)")

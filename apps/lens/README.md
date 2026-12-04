@@ -189,13 +189,27 @@ server-side apply. It also records the `--var` and `--set` values with the
 instance. `teardown` deletes exactly the recorded objects whose UID still
 matches. Claims are kept unless you pass `--delete-volumes`.
 
-A benchmark of the instance is not part of it. `llmdbenchmark run` deletes its
-harness pods when it finishes, but leaves them when a step fails, when it is
-interrupted, or with `--no-cleanup` or `--debug`. `teardown --delete-harness`
-deletes them first, before the stack they send load to: every pod in the
-namespace labelled `app=llmdbench-harness-launcher,function=load_generator`,
-whichever instance it benchmarked. `llmdbenchmark teardown` deletes the same
-pods.
+A benchmark of the instance is not part of it. `llmdbenchmark run` leaves
+objects in the namespace: its harness pods when a step fails, when it is
+interrupted, or with `--no-cleanup` or `--debug`, and objects that every
+benchmark in the namespace shares. `teardown --delete-harness` deletes them
+first, before the stack they send load to, so `llmdbenchmark teardown` is not
+needed:
+
+- the harness pods (`app=llmdbench-harness-launcher,function=load_generator`)
+  that send load to one of the instance's recorded endpoint URLs. This is the
+  `inferenceEndpoint.url` passed to the benchmark above;
+- once no other benchmark's harness pod remains, the shared objects: the
+  data-access pod `access-to-harness-data-workload-pvc` and Service
+  `llm-d-benchmark-harness`, the ConfigMaps `llmdbench-harness-scripts` and
+  `<harness>-profiles`, the Secret `llmdbench-context`, and a finished
+  `download-model` Job.
+
+These objects carry no owner label. Each is matched by llm-d-benchmark's default
+name, and deleted only when it has the shape llm-d-benchmark gives it. An object
+with `llmd`'s labels is left to its own instance, and harness pods that benchmark
+another endpoint are reported as kept. Like `llmdbenchmark teardown`, it keeps
+`workload-pvc`, `model-pvc` and the `llm-d-benchmark-preprocesses` ConfigMap.
 
 ## Companions
 

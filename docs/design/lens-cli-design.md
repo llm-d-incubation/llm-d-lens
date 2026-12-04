@@ -76,8 +76,8 @@ so the record's shape is only documented by reading them.
 - `llmd` applies a cluster-scoped object, or an object outside the target
   namespace.
 - `llmd` overwrites or deletes an object it did not create or record. The one
-  exception is opt-in: `teardown --delete-harness` deletes llm-d-benchmark's
-  harness pods.
+  exception is opt-in: `teardown --delete-harness` deletes what llm-d-benchmark
+  left for the instance.
 - The record stores Secret data.
 - The engine imports `llm_d_lens`, FastAPI, the database layer or auth, or gains
   a runtime dependency beyond PyYAML.
@@ -466,10 +466,16 @@ Local paths follow the [storage layout](storage-layout.md).
   for `mode: llmd`, while it still carries the instance label.
 - `PersistentVolumeClaim` entries are kept by `teardown` unless
   `--delete-volumes` is passed; the record then stays with `phase: Removed`.
-- `teardown --delete-harness` first deletes every pod in the namespace labelled
-  `app=llmdbench-harness-launcher,function=load_generator`. These pods are not
-  recorded, so the label is the only match; the delete permission for pods is
-  checked with the others, and the pods are listed before anything is removed.
+- `teardown --delete-harness` first deletes what llm-d-benchmark left for the
+  instance. These objects are neither recorded nor labelled by an owner, so each
+  is matched by llm-d-benchmark's default name and by its shape:
+  - harness pods by their label, and only when the endpoint URL they send load
+    to is one of the instance's recorded endpoints;
+  - the objects a namespace's benchmarks share, only once no other benchmark's
+    harness pod remains.
+
+  An object with llmd's labels is never matched. Everything is read before the
+  first change, and the delete permission is checked for each object found.
 - A plan's digest is SHA-256 over sorted JSON of namespace, instance and
   rendered objects. `--expected-digest` takes the full value or a prefix of at
   least 16 characters, and `standup` and `rollouts start` refuse any other
