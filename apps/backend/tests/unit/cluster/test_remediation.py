@@ -28,6 +28,7 @@ from llm_d_lens.cluster.remediation import (
     cleanup_cluster_label_value,
     cleanup_digest,
     cleanup_marker_name,
+    cleanup_marker_reader_role_name,
     render_admin_cleanup_script,
     render_admin_operations_script,
     resolve_chart_crds,
@@ -36,6 +37,7 @@ from llm_d_lens.cluster.remediation import (
 )
 
 CLUSTER_ID = "0123456789abcdef"
+LENS_NAMESPACE = f"lens-system-{CLUSTER_ID}"
 
 
 def _plan(**overrides):
@@ -58,11 +60,14 @@ def _operations(plan):
 
 def _render(plan, operation_ids, *, resolver=None):
     operations = _operations(plan)
+    ids = list(operation_ids)
+    if "gateway.manifests" in ids and "gateway.namespace" not in ids:
+        ids.insert(0, "gateway.namespace")
     return render_admin_operations_script(
         cluster_id=CLUSTER_ID,
         plan=plan,
         operations=operations,
-        admin_operation_ids=operation_ids,
+        admin_operation_ids=ids,
         resolver=resolver,
     )
 
@@ -95,7 +100,7 @@ def test_manifests_render_with_wait_and_completion_marker():
     assert "set -euo pipefail" in generated.script
     assert "umask 077" in generated.script
     assert "base64 -d >" in generated.script
-    assert 'kubectl apply --namespace lens-gateway -f "${LENS_YAML_' in generated.script
+    assert f'kubectl apply --namespace {LENS_NAMESPACE} -f "${{LENS_YAML_' in generated.script
     assert "kubectl wait --for=condition=Programmed gateway/lens-gateway" in generated.script
     assert "--timeout=300s" in generated.script
     assert "AddressNotAssigned" not in generated.script
@@ -107,7 +112,7 @@ def test_manifests_render_with_wait_and_completion_marker():
         "name": f"lens-admin-handoff-{plan_hash16(plan)}",
     }
     assert generated.plan_hash == plan_hash(plan)
-    assert generated.admin_operations == ("gateway.manifests",)
+    assert generated.admin_operations == ("gateway.namespace", "gateway.manifests")
     assert f"PLAN_HASH16={plan_hash16(plan)}" in generated.script
     assert 'lens.llm-d.ai/plan-hash: "$PLAN_HASH16"' in generated.script
     assert 'planHash: "$PLAN_HASH"' in generated.script
@@ -124,7 +129,132 @@ def test_helm_uses_values_stdin_and_never_set():
     assert "LENS_STDIN_" in generated.script
     assert "base64 -d >" in generated.script
     assert "--set" not in generated.script
-    assert "kubectl rollout status daemonset/nvidia-device-plugin --namespace kube-system" in generated.script
+    assert (
+        "kubectl rollout status daemonset/nvidia-device-plugin --namespace lens-system-0123456789abcdef"
+        in generated.script
+    )
+
+
+def test_admin_script_records_crds_created_by_install_steps():
+    plan = _plan()
+    crd = {
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.io"},
+        "spec": {"group": "example.io", "names": {"kind": "Widget", "plural": "widgets"}, "scope": "Namespaced"},
+    }
+    operation = Operation(
+        id="crd.install",
+        step="crds",
+        title="Install a CRD",
+        scope="cluster",
+        namespace=None,
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(crd,),
+            wait=(OperationWait(kind="crd-established", target="crd/widgets.example.io", timeout_seconds=60),),
+        ),
+        requirement=OperationRequirement(checks=()),
+        component_key="gateway.crds",
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=(operation,),
+        admin_operation_ids=("crd.install",),
+    )
+
+    assert "CRD_SNAPSHOT_OK=0" in generated.script
+    assert 'CRD_CREATED_FILE="$TMP_DIR/crds-created"' in generated.script
+    assert "kubectl get crd -o name" in generated.script
+    assert 'lens_marker_line "crd.created.$safe_crd"' in generated.script
+    assert "DECLARED_CRDS=widgets.example.io" in generated.script
+    assert "gateway.crds" in generated.script
+    assert generated.script.index("CRD_AFTER=") < generated.script.index("kubectl wait")
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_pool_cleanup_script_aborts_when_the_claim_cannot_be_read():
+    operation = CleanupOperation(
+        id="deploy.clean.lens-deploy-01.contents",
+        title="Clean deployment resources",
+        kind="namespace-contents",
+        name="lens-deploy-01",
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id=CLUSTER_ID,
+        operations=(operation,),
+        marker_namespace="lens-edit",
+    )
+
+    assert "2>/dev/null || true" not in rendered.script
+    assert "--ignore-not-found=true -o jsonpath='{.spec.holderIdentity}'" in rendered.script
+    assert "Cannot read the claim Lease" in rendered.script
+    assert "exit 1" in rendered.script
+    syntax = subprocess.run(["bash", "-n"], input=rendered.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_pool_cleanup_script_does_not_delete_after_a_claim_read_failure(tmp_path):
+    operation = CleanupOperation(
+        id="deploy.clean.lens-deploy-01.contents",
+        title="Clean deployment resources",
+        kind="namespace-contents",
+        name="lens-deploy-01",
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id=CLUSTER_ID,
+        operations=(operation,),
+        marker_namespace="lens-edit",
+    )
+    log = tmp_path / "kubectl.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "kubectl"
+    fake.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "get" && "$2" == "lease" ]]; then\n'
+        '  printf "forbidden\\n" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'printf "%s\\n" "$*" >> "$KUBECTL_LOG"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", "-c", rendered.script],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "KUBECTL_LOG": str(log),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "Cannot read the claim Lease" in result.stderr
+    calls = log.read_text(encoding="utf-8") if log.exists() else ""
+    assert "delete" not in calls
+
+
+def test_admin_script_embeds_the_pool_initialization_script():
+    plan = _plan()
+    embedded = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=("gateway.namespace", "gateway.manifests"),
+        pool_script="#!/usr/bin/env bash\nset -euo pipefail\necho 'pool ready'\n",
+    )
+    assert "deployment namespace pool initialization" in embedded.script
+    assert "lens-pool.sh" in embedded.script
+    syntax = subprocess.run(["bash", "-n"], input=embedded.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
 
 
 def test_command_operations_use_quoted_argv():
@@ -132,7 +262,9 @@ def test_command_operations_use_quoted_argv():
 
     generated = _render(plan, ["accelerator.nfd"])
 
-    assert "kubectl apply -k 'https://github.com/intel/intel-device-plugins-for-kubernetes" in generated.script
+    assert "https://github.com/intel/intel-device-plugins-for-kubernetes" in generated.script
+    assert "namespace: lens-system-0123456789abcdef" in generated.script
+    assert 'kubectl apply -k "$tmp"' in generated.script
     assert "kubectl wait --for=condition=Established crd/nodefeaturerules.nfd.k8s-sigs.io" in generated.script
 
 
@@ -430,6 +562,13 @@ case "$1" in
     printf '%s' "$file" >"$RECORD_DIR/path"
     exit 0
     ;;
+  get)
+    if [[ "${2:-}" == "gatewayclass" ]]; then
+      echo "Error from server (NotFound): gatewayclasses.gateway.networking.k8s.io not found" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
   *) exit 0 ;;
 esac
 """
@@ -723,7 +862,9 @@ def test_script_has_no_handoff_identity_or_user_secret():
     plan = _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}])
     operations = _operations(plan)
     admin_ids = [
-        operation.id for operation in operations if operation.id in {"gateway.manifests", "accelerator.nvidia.plugin.0"}
+        operation.id
+        for operation in operations
+        if operation.id in {"gateway.namespace", "gateway.manifests", "accelerator.nvidia.plugin.0"}
     ]
 
     generated = render_admin_operations_script(
@@ -1183,6 +1324,7 @@ def test_render_admin_cleanup_script_orders_helm_rbac_and_namespace_and_validate
             name="llmd",
             namespace="llm-d-monitoring",
             required=True,
+            lens_owned=True,
         ),
     ]
     rendered = render_admin_cleanup_script(
@@ -1202,6 +1344,8 @@ def test_render_admin_cleanup_script_orders_helm_rbac_and_namespace_and_validate
         in script
     )
     assert "helm uninstall llmd --namespace llm-d-monitoring" in script
+    assert "helm is required to uninstall the Lens Helm releases in this script." in script
+    assert script.index("if ! command -v helm") < script.index("helm uninstall llmd")
     assert "--ignore-not-found" not in script.split("helm uninstall")[1].splitlines()[0]
     assert script.index("helm uninstall llmd --namespace llm-d-monitoring") < script.index(
         "kubectl delete clusterrolebinding llm-d-prism-metrics-reader --ignore-not-found=true"
@@ -1434,7 +1578,7 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
         },
         handoff={"namespace": "team-inference"},
     )
-    storage_ns = f"lens-storage-{CLUSTER_ID}"
+    storage_ns = LENS_NAMESPACE
     assert plan.storage.namespace == storage_ns
     operations = build_operations(plan, cluster_id=CLUSTER_ID)
 
@@ -1454,6 +1598,10 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
     pvc_idx = sa_rendered.script.index("# operation: storage.pvc")
     assert ns_done_idx < rbac_idx < pvc_idx
     assert "ClusterRole" not in sa_rendered.script
+    assert (
+        f"if ! kubectl get rolebinding lens-storage-operator --namespace {storage_ns} >/dev/null 2>&1; then"
+        in sa_rendered.script
+    )
 
     # Execute against fake kubectl to verify decoded YAML manifests
     bindir = tmp_path / "bin"
@@ -1465,6 +1613,7 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
         "#!/usr/bin/env bash\n"
         "set -e\n"
         'if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 1; fi\n'
+        'if [[ "$1" == "get" && "$2" == "rolebinding" ]]; then exit 1; fi\n'
         'if [[ "$1" == "apply" ]]; then\n'
         '  file=""\n'
         "  while (($#)); do\n"
@@ -1516,7 +1665,7 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
             cluster_id=CLUSTER_ID,
             plan=existing_plan,
             operations=existing_ops,
-            admin_operation_ids=("storage.pv", "storage.pvc"),
+            admin_operation_ids=("storage.namespace", "storage.pv", "storage.pvc"),
             storage_rbac_namespace="team-storage",
             storage_rbac_subject=subj,
         )
@@ -1610,7 +1759,7 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
     ipp_section = script.split("# operation: gateway.ipp", 1)[1].split("append_done gateway.ipp", 1)[0]
     assert "--set" not in ipp_section
     assert "--create-namespace" not in ipp_section
-    assert "kubectl rollout status deployment/lens-ipp --namespace lens-gateway --timeout=180s" in ipp_section
+    assert f"kubectl rollout status deployment/lens-ipp --namespace {LENS_NAMESPACE} --timeout=180s" in ipp_section
     assert "append_done gateway.ipp" in script
     assert script.index("# operation: gateway.manifests") < script.index("# operation: gateway.ipp")
 
@@ -1636,6 +1785,10 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
         "#!/usr/bin/env bash\n"
         "set -e\n"
         'printf "kubectl %s\\n" "$*" >> "$CMD_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "gatewayclass" ]]; then\n'
+        '  echo "Error from server (NotFound): gatewayclasses.gateway.networking.k8s.io not found" >&2\n'
+        "  exit 1\n"
+        "fi\n"
         'if [[ "$1" == "apply" ]]; then\n'
         '  prev=""\n'
         '  for arg in "$@"; do\n'
@@ -1697,12 +1850,14 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
     cmds = cmd_log.read_text()
     assert (
         f"helm upgrade --install lens-ipp {inference_payload_processor_chart()} "
-        f"--namespace lens-gateway --version {inference_payload_processor_version()} "
+        f"--namespace {LENS_NAMESPACE} "
+        "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens "
+        f"--version {inference_payload_processor_version()} "
         "--values "
     ) in cmds
-    assert "kubectl patch deploy lens-ipp -n lens-gateway --type=strategic -p " in cmds
-    assert "kubectl rollout status deployment/lens-ipp -n lens-gateway --timeout=180s" in cmds or (
-        "kubectl rollout status deployment/lens-ipp --namespace lens-gateway --timeout=180s" in cmds
+    assert f"kubectl patch deploy lens-ipp -n {LENS_NAMESPACE} --type=strategic -p " in cmds
+    assert f"kubectl rollout status deployment/lens-ipp -n {LENS_NAMESPACE} --timeout=180s" in cmds or (
+        f"kubectl rollout status deployment/lens-ipp --namespace {LENS_NAMESPACE} --timeout=180s" in cmds
     )
     assert "gateway.ipp" in marker.read_text()
 
@@ -1875,9 +2030,7 @@ def test_nvidia_admin_script_nfd_coexistence_no_crd_dual_bundled_and_fail_closed
     # (c) Dual-NFD with ready plugin DaemonSet: bypasses skip_if_driver_ready!
     dual_dir = tmp_path / "dual"
     dual_dir.mkdir()
-    bundled_row = (
-        "kube-system\tnvidia-device-plugin-node-feature-discovery-master\t1\t\t\t\t\t\t\tnvidia-device-plugin\t\n"
-    )
+    bundled_row = "lens-system-0123456789abcdef\tnvidia-device-plugin-node-feature-discovery-master\t1\t\t\t\t\t\t\tnvidia-device-plugin\t\n"
     res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
         dual_dir, deployments_tsv=standalone_row + bundled_row, driver_ready=True
     )
@@ -1910,7 +2063,9 @@ def test_nvidia_admin_script_nfd_coexistence_no_crd_dual_bundled_and_fail_closed
     prec_dir = tmp_path / "prec"
     prec_dir.mkdir()
     scaled_zero = "node-feature-discovery\tnfd-master\t0\t\t\tnfd\t\t\t\t\t\n"
-    other_release = "kube-system\tnvidia-device-plugin-extra-nfd-master\t1\t\t\t\t\t\t\tother-release\t\n"
+    other_release = (
+        "lens-system-0123456789abcdef\tnvidia-device-plugin-extra-nfd-master\t1\t\t\t\t\t\t\tother-release\t\n"
+    )
     res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
         prec_dir, deployments_tsv=scaled_zero + other_release
     )
@@ -1944,6 +2099,27 @@ def _render_gateway_manifests_only(plan):
     )
 
 
+def test_render_admin_script_discovers_gateway_endpoint_when_gateway_is_reused():
+    plan = _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+
+    generated = _render(plan, ["gateway.namespace"])
+
+    script = generated.script
+    assert "Gateway already exists; record its NodePort for the completion marker." in script
+    assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in script
+    assert "printf '  gatewayPort: \"%s\"\\n'" in script
+    assert 'GATEWAY_NODE_ADDRESS=""' in script
+    assert script.rindex("GATEWAY_NODE_ADDRESS") < script.rindex("write_marker complete")
+
+
+def test_render_admin_script_omits_gateway_discovery_for_non_nodeport_provider():
+    plan = _plan(gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"})
+
+    generated = _render(plan, ["gateway.namespace"])
+
+    assert "Gateway already exists; record its NodePort for the completion marker." not in generated.script
+
+
 def test_gateway_programmed_wait_supports_all_providers_and_respects_service_type(tmp_path, monkeypatch):
     monkeypatch.delenv("LENS_GATEWAY_SERVICE_TYPE", raising=False)
 
@@ -1955,7 +2131,14 @@ def test_gateway_programmed_wait_supports_all_providers_and_respects_service_typ
     assert "name: lens-gateway-proxy" in envoy_default.script
     assert '"group":"gateway.envoyproxy.io","kind":"EnvoyProxy","name":"lens-gateway-proxy"' in envoy_default.script
     assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in envoy_default.script
-    assert "--namespace envoy-gateway-system" in envoy_default.script
+    assert (
+        "gateway.envoyproxy.io/owning-gateway-name=lens-gateway,"
+        "gateway.envoyproxy.io/owning-gateway-namespace=lens-system-0123456789abcdef"
+    ) in envoy_default.script
+    assert "kubectl get svc -A -l" in envoy_default.script
+    assert "printf '  gatewayPort: \"%s\"\\n'" in envoy_default.script
+    assert 'GATEWAY_NODE_ADDRESS=""' in envoy_default.script
+    assert "--namespace lens-system-0123456789abcdef" in envoy_default.script
 
     envoy_lb = _render_gateway_manifests_only(
         _plan(
@@ -2101,6 +2284,7 @@ def _run_gateway_wait_bash_scenario(
     svc_type: str = "LoadBalancer",
     svc_ingress: str = "",
     fast_sleep: bool = True,
+    gatewayclass_error: bool = False,
 ) -> tuple[subprocess.CompletedProcess, Path, Path]:
     import sys
 
@@ -2149,6 +2333,12 @@ if cmd == "wait":
 if cmd == "get":
     res = args[1] if len(args) > 1 else ""
     out = args[args.index("-o") + 1] if "-o" in args else ""
+    if res == "gatewayclass":
+        if os.environ.get("GW_CLASS_ERROR"):
+            print("Error from server (Forbidden): gatewayclasses is forbidden", file=sys.stderr)
+        else:
+            print("Error from server (NotFound): gatewayclasses.gateway.networking.k8s.io not found", file=sys.stderr)
+        sys.exit(1)
     if res.startswith("gateway/"):
         if "Programmed" in out and ".reason" in out:
             print(os.environ["GW_REASON"])
@@ -2183,6 +2373,7 @@ sys.exit(0)
         "STATE_DIR": str(state_dir),
         "MARKER_FILE": str(marker_file),
         "SCENARIO": scenario,
+        "GW_CLASS_ERROR": "1" if gatewayclass_error else "",
         "GW_REASON": gateway_reason,
         "GW_MESSAGE": gateway_message,
         "GW_ACCEPTED": gateway_accepted,
@@ -2235,9 +2426,9 @@ def test_gateway_wait_bash_address_not_assigned_fallback(tmp_path, provider, exp
 @pytest.mark.parametrize(
     ("provider", "expected_kind", "expected_svc_ns"),
     [
-        ("istio", "ConfigMap", "lens-gateway"),
-        ("envoy-ai-gateway", "EnvoyProxy", "envoy-gateway-system"),
-        ("agentgateway", "AgentgatewayParameters", "lens-gateway"),
+        ("istio", "ConfigMap", LENS_NAMESPACE),
+        ("envoy-ai-gateway", "EnvoyProxy", LENS_NAMESPACE),
+        ("agentgateway", "AgentgatewayParameters", LENS_NAMESPACE),
     ],
 )
 def test_gateway_wait_bash_pending_loadbalancer_service_fallback(tmp_path, provider, expected_kind, expected_svc_ns):
@@ -2261,8 +2452,20 @@ def test_gateway_wait_bash_pending_loadbalancer_service_fallback(tmp_path, provi
     assert (state / "patched").exists()
     calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines()]
     svc_gets = [c for c in calls if c[:2] == ["get", "svc"]]
-    assert len(svc_gets) == 4  # 2 checks x (type + ingress)
+    assert len(svc_gets) == 5  # 2 checks x (type + ingress) + the marker port discovery
     assert expected_svc_ns in svc_gets[0]
+    if provider == "envoy-ai-gateway":
+        discovery = [call for call in svc_gets if "-A" in call]
+        assert len(discovery) == 1
+        joined = " ".join(discovery[0])
+        assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in joined
+        assert "gateway.envoyproxy.io/owning-gateway-namespace=lens-system-0123456789abcdef" in joined
+    else:
+        assert not any("-A" in call for call in svc_gets)
+        assert any(
+            "--namespace" in call and "gateway.networking.k8s.io/gateway-name=lens-gateway" in " ".join(call)
+            for call in svc_gets
+        )
     fallback_doc = yaml.safe_load((state / "apply_1.yaml").read_text())
     assert fallback_doc["kind"] == expected_kind
     assert 'status: "complete"' in marker.read_text()
@@ -3289,9 +3492,9 @@ def test_admin_script_emits_pending_helm_recovery_without_breaking_nfd_or_valida
     syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
     assert generated.script.count("recover_pending_helm_release() {") == 1
-    assert generated.script.count("recover_pending_helm_release nvidia-device-plugin kube-system") == 1
+    assert generated.script.count("recover_pending_helm_release nvidia-device-plugin lens-system-0123456789abcdef") == 1
     assert generated.script.index(
-        "recover_pending_helm_release nvidia-device-plugin kube-system"
+        "recover_pending_helm_release nvidia-device-plugin lens-system-0123456789abcdef"
     ) < generated.script.index("helm upgrade --install nvidia-device-plugin")
 
     # 2. Execute generated script with stub helm reporting pending-upgrade -> rolls back before upgrade
@@ -3347,7 +3550,7 @@ exit 0
     rb_idx = next(
         i
         for i, line in enumerate(cmds)
-        if line == "helm rollback nvidia-device-plugin 4 --namespace kube-system --cleanup-on-fail"
+        if line == "helm rollback nvidia-device-plugin 4 --namespace lens-system-0123456789abcdef --cleanup-on-fail"
     )
     up_idx = next(i for i, line in enumerate(cmds) if line.startswith("helm upgrade --install nvidia-device-plugin"))
     assert rb_idx < up_idx
@@ -3524,3 +3727,383 @@ def test_admin_script_schedulability_gate_gating_and_disk_pressure_diagnostics(t
     assert partial_run.returncode == 0, partial_run.stderr
     assert "Warning: 1/2 schedulable healthy nodes" in partial_run.stderr
     assert "upgrade --install rel chart" in helm_log.read_text(encoding="utf-8")
+
+
+def test_namespace_claim_cleanup_guards_the_lease_with_one_microtime_read(tmp_path):
+    import os
+    import re
+    import subprocess
+
+    from llm_d_lens.cluster.remediation import CleanupOperation, render_admin_cleanup_script
+    from llm_d_lens.deploy.namespace_pool import claim_holder_prefix
+
+    holder = claim_holder_prefix("c1") + "draft"
+    log = tmp_path / "calls.log"
+    fake_kubectl = tmp_path / "kubectl"
+    fake_kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'if [ "$1" = "get" ]; then\n'
+        f'  printf \'GET %s\\n\' "$*" >> "{log}"\n'
+        f'  printf \'%s\\t%s\\n\' "{holder}" "7"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'printf \'%s\\n\' "$*" >> "{log}"\n'
+        "exit 0\n"
+    )
+    fake_kubectl.chmod(0o755)
+
+    generated = render_admin_cleanup_script(
+        cluster_id="c1",
+        operations=[
+            CleanupOperation(
+                id="pool.namespace-claim.lens-deploy-01",
+                title="Release the pool claim",
+                kind="namespace-claim",
+                name="lens-deploy-01",
+                namespace=None,
+                required=True,
+            )
+        ],
+        marker_namespace=None,
+    )
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = subprocess.run(["bash", "-c", generated.script], env=env, text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+    calls = log.read_text().splitlines()
+    gets = [line for line in calls if line.startswith("GET ")]
+    assert len(gets) == 1, calls
+    assert "$CLAIM_INFO" not in gets[0]
+    patch_calls = [line for line in calls if " patch lease " in f" {line} "]
+    assert patch_calls, calls
+    match = re.search(r'"renewTime":"([^"]+)"', patch_calls[0])
+    assert match is not None
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", match.group(1))
+    assert '"resourceVersion":"7"' in patch_calls[0]
+    assert any(" delete lease " in f" {line} " for line in calls)
+
+
+def test_namespace_creation_rows_dedupe_created_over_existing(tmp_path):
+    import subprocess
+
+    generated = _render(_plan(), ["gateway.namespace"])
+    script = generated.script
+    start = script.index("lens_namespace_created_lines() {")
+    end = script.index("cleanup() {", start)
+    helper = script[start:end]
+    ns_file = tmp_path / "namespaces-created"
+    ns_file.write_text("lens-system-a|existing\nlens-system-a|created\nlens-system-a|existing\n")
+    probe = (
+        f"set -euo pipefail\nNAMESPACE_CREATED_FILE={str(ns_file)!r}\n" + helper + "\nlens_namespace_created_lines\n"
+    )
+    result = subprocess.run(["bash", "-c", probe], text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["lens-system-a|created"]
+
+
+def test_envoy_filter_secret_cleanup_only_deletes_unowned_secrets():
+    import subprocess
+
+    from llm_d_lens.cluster.remediation import CleanupOperation, render_admin_cleanup_script
+
+    generated = render_admin_cleanup_script(
+        cluster_id="c1",
+        operations=[
+            CleanupOperation(
+                id="gateway.namespace",
+                title="Delete Gateway namespace lens-system-a",
+                kind="namespace",
+                name="lens-system-a",
+                namespace=None,
+                required=True,
+            ),
+            CleanupOperation(
+                id="gateway.envoy_ai_filter_secret",
+                title="Delete Envoy AI Gateway filter config Secret",
+                kind="secret-if-unowned",
+                name="lens-gateway-lens-system-a",
+                namespace="envoy-gateway-system",
+                required=True,
+            ),
+        ],
+        marker_namespace=None,
+    )
+    script = generated.script
+    assert script.count("kubectl get secret lens-gateway-lens-system-a") == 1
+    assert "--ignore-not-found=true" in script
+    assert "Cannot read secret" in script
+    assert 'if [ -n "$FILTER_SECRET_NAME" ] && [ -z "$FILTER_SECRET_OWNER" ]; then' in script
+    assert "kubectl delete secret lens-gateway-lens-system-a --namespace envoy-gateway-system" in script
+    assert script.index("kubectl delete namespace lens-system-a") < script.index(
+        "kubectl delete secret lens-gateway-lens-system-a --namespace envoy-gateway-system"
+    )
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_admin_namespace_creation_is_recorded_in_the_handoff_marker():
+    generated = _render(_plan(), ["gateway.namespace"])
+    script = generated.script
+
+    assert "namespaces-created" in script
+    assert "|created" in script and "|existing" in script
+    assert "component.$safe.controllerNamespace" in script
+    assert 'lens_marker_line "namespace.$safe_ns.name"' in script
+    assert 'lens_marker_line "namespace.$safe_ns.createdByLens"' in script
+
+
+def test_marker_component_values_are_escaped_and_single_line(tmp_path):
+    generated = _render(_plan(), ["gateway.namespace"])
+    script = generated.script
+    start = script.index("lens_marker_escape() {")
+    end = script.index("write_marker() {", start)
+    helpers = script[start:end]
+    probe = (
+        "set -euo pipefail\n"
+        f"TMP_DIR={str(tmp_path)!r}\n"
+        + helpers
+        + "\nlens_marker_line component.x.detail 'a\"b\\c\nd'\n"
+        + 'cat "$TMP_DIR/marker.yaml"\n'
+    )
+    result = subprocess.run(["bash", "-c", probe], text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert 'component.x.detail: "a\\"b\\\\cd"' in result.stdout
+
+
+def test_pool_only_admin_script_is_rendered_without_operations():
+    plan = _plan()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=(),
+        pool_script="#!/usr/bin/env bash\nset -euo pipefail\necho 'pool ready'\n",
+    )
+    assert "lens-pool.sh" in generated.script
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_component_decisions_are_detected_once_and_recorded_after_the_last_operation():
+    lws_plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
+    lws_script = _render(lws_plan, ["lws.namespace", "lws.crds", "lws.controller"]).script
+    assert lws_script.count("lens_component_decide lws LENS_COMPONENT_LWS") == 1
+    assert lws_script.count("lens_component_decide lws.crds LENS_COMPONENT_LWS_CRDS") == 1
+    assert lws_script.count("lens_component_installed lws ") == 1
+    assert lws_script.count("lens_component_installed lws.crds ") == 1
+    assert lws_script.index("lens_component_decide lws.crds") < lws_script.index("lens_component_installed lws.crds ")
+    assert lws_script.index("lens_component_installed lws ") > lws_script.index("# operation: lws.controller")
+
+    envoy_plan = _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"})
+    envoy_script = _render(
+        envoy_plan,
+        ["gateway.namespace", "gateway.provider.0", "gateway.provider.1", "gateway.provider.2"],
+    ).script
+    assert envoy_script.count("lens_component_decide gateway:envoy-ai-gateway") == 1
+    assert envoy_script.count("lens_component_installed gateway:envoy-ai-gateway") == 1
+    assert envoy_script.index("lens_component_installed gateway:envoy-ai-gateway") > envoy_script.index(
+        "# operation: gateway.provider.2"
+    )
+
+
+def test_gateway_manifests_reuses_an_existing_matching_gatewayclass():
+    plan = _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"})
+    generated = _render(
+        plan,
+        [
+            "gateway.namespace",
+            "gateway.crds",
+            "gateway.provider.0",
+            "gateway.provider.1",
+            "gateway.provider.2",
+            "gateway.manifests",
+        ],
+    )
+    assert 'if GW_CLASS_OUT="$(kubectl get gatewayclass envoy-ai-gateway' in generated.script
+    assert "GatewayClass envoy-ai-gateway already exists; reusing it." in generated.script
+    assert "GatewayClass envoy-ai-gateway already exists with a different controller" in generated.script
+    assert "Could not read GatewayClass envoy-ai-gateway" in generated.script
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_admin_script_grants_the_lens_namespace_operator_role():
+    from llm_d_lens.cluster.capabilities import CheckRule
+
+    plan = _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"})
+    checks = (
+        CheckRule(verb="create", api_group="", resource="secrets", scope="namespace", namespace=plan.lens_namespace),
+        CheckRule(verb="get", api_group="", resource="pods", scope="namespace", namespace=plan.lens_namespace),
+        CheckRule(
+            verb="create",
+            api_group="",
+            resource="pods",
+            subresource="portforward",
+            scope="namespace",
+            namespace=plan.lens_namespace,
+        ),
+    )
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=[
+            "gateway.namespace",
+            "gateway.crds",
+            "gateway.provider.0",
+            "gateway.provider.1",
+            "gateway.provider.2",
+            "gateway.manifests",
+        ],
+        lens_rbac_namespace=plan.lens_namespace,
+        lens_rbac_subject={"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"},
+        lens_rbac_checks=checks,
+    )
+    assert "lens-namespace-operator" in generated.script
+    import base64
+    import re
+
+    import yaml
+
+    documents = []
+    for block in re.findall(r"LENS_BASE64_[A-Z0-9]+'\n(.+?)\nLENS_BASE64_", generated.script, re.S):
+        documents.extend(doc for doc in yaml.safe_load_all(base64.b64decode(block).decode()) if doc)
+    role = next(
+        doc for doc in documents if doc.get("kind") == "Role" and doc["metadata"]["name"] == "lens-namespace-operator"
+    )
+    binding = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "RoleBinding" and doc["metadata"]["name"] == "lens-namespace-operator"
+    )
+    assert role["metadata"]["namespace"] == plan.lens_namespace
+    assert any("pods/portforward" in rule["resources"] for rule in role["rules"])
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_cleanup_script_grants_read_on_the_cleanup_marker_when_needed():
+    import base64
+    import re
+
+    import yaml
+
+    operation = CleanupOperation(
+        id="gateway.resource",
+        title="Delete shared Gateway",
+        kind="gateway.gateway.networking.k8s.io",
+        name="lens-inference-gateway",
+        namespace="shared-gw",
+        required=True,
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=(operation,),
+        marker_namespace=LENS_NAMESPACE,
+        grant_marker_read=True,
+        marker_rbac_subject={"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"},
+    )
+    documents = []
+    for block in re.findall(r"LENS_BASE64_[A-Z0-9]+'\n(.+?)\nLENS_BASE64_", rendered.script, re.S):
+        documents.extend(doc for doc in yaml.safe_load_all(base64.b64decode(block).decode()) if doc)
+    role = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role"
+        and doc["metadata"]["name"] == cleanup_marker_reader_role_name("1234abcd")
+        and doc["metadata"]["namespace"] == LENS_NAMESPACE
+    )
+    marker_rule = next(
+        rule for rule in role["rules"] if rule["resources"] == ["configmaps"] and rule.get("resourceNames")
+    )
+    assert marker_rule["verbs"] == ["get"]
+    assert marker_rule["resourceNames"] == [cleanup_marker_name("1234abcd")]
+    binding = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "RoleBinding" and doc["metadata"]["name"] == cleanup_marker_reader_role_name("1234abcd")
+    )
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+    syntax = subprocess.run(["bash", "-n"], input=rendered.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_gateway_manifests_dies_when_gatewayclass_read_fails_for_another_reason(tmp_path):
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    res, state, _marker = _run_gateway_wait_bash_scenario(
+        tmp_path,
+        generated.script,
+        scenario="always_fail",
+        gatewayclass_error=True,
+    )
+    assert res.returncode != 0
+    assert "Could not read GatewayClass" in res.stderr
+    assert not list(state.glob("apply_*.yaml"))
+
+
+def test_cleanup_script_only_uninstalls_label_owned_releases_by_default():
+    operation = CleanupOperation(
+        id="monitoring.release.llmd",
+        title="Uninstall llmd",
+        kind="helm_release",
+        name="llmd",
+        namespace="llm-d-monitoring",
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[operation],
+        marker_namespace="lens-edit",
+    )
+    script = rendered.script
+
+    assert "helm status llmd --namespace llm-d-monitoring" in script
+    assert (
+        "kubectl get secret --namespace llm-d-monitoring -l owner=helm,name=llmd,lens.llm-d.ai/managed-by=lens -o name"
+    ) in script
+    assert "Skipping Helm release %s/%s: not labelled as Lens-managed.\\n" in script
+    assert "helm uninstall llmd --namespace llm-d-monitoring" in script
+
+
+def test_cleanup_script_uninstalls_install_proven_release_without_label_check():
+    operation = CleanupOperation(
+        id="monitoring.release.llmd",
+        title="Uninstall llmd",
+        kind="helm_release",
+        name="llmd",
+        namespace="llm-d-monitoring",
+        lens_owned=True,
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[operation],
+        marker_namespace="lens-edit",
+    )
+
+    assert "helm uninstall llmd --namespace llm-d-monitoring" in rendered.script
+    assert "not labelled as Lens-managed" not in rendered.script
+
+
+def test_gateway_marker_prefers_endpoint_node_for_local_traffic_policy(tmp_path):
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    script = generated.script
+
+    assert (
+        'gw_etp="$(kubectl get svc "$gw_svc_name" -n "$gw_svc_ns" -o jsonpath=\'{.spec.externalTrafficPolicy}\''
+        in script
+    )
+    assert 'if [[ "$gw_etp" == "Local" ]]; then' in script
+    assert 'kubectl get endpoints "$gw_svc_name" -n "$gw_svc_ns"' in script
+    assert 'grep -qxF -- "$n_name" <<< "$gw_endpoint_nodes"' in script
+    assert "node-role.kubernetes.io/control-plane" in script
+    assert '"$n_unsched" == "true"' in script
+    assert 'GATEWAY_NODE_ADDRESS="${n_int:-$n_ext}"' in script
+    script_file = tmp_path / "marker-node.sh"
+    script_file.write_text(script)
+    syntax = subprocess.run(["bash", "-n", str(script_file)], capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr

@@ -296,6 +296,18 @@ export function monitoringPlan(config = {}) {
         namespace: firstDefined(
             optionalString(monitoring.namespace),
             optionalString(source.monitoringNamespace),
+            optionalString(source.lensNamespace),
+            optionalString(source.lens_namespace),
+            defaultMonitoringNamespace(source.clusterId),
+        ),
+        grafanaNamespace: firstDefined(
+            optionalString(monitoring.grafanaNamespace),
+            optionalString(monitoring.grafana_namespace),
+            optionalString(source.grafanaNamespace),
+            optionalString(monitoring.namespace),
+            optionalString(source.monitoringNamespace),
+            optionalString(source.lensNamespace),
+            optionalString(source.lens_namespace),
             defaultMonitoringNamespace(source.clusterId),
         ),
         prometheusUrl: optionalString(
@@ -350,7 +362,7 @@ function specPlan(config) {
  * the backend fills the remaining defaults during normalization.
  */
 export function buildPlan(config = {}) {
-    return {
+    const plan = {
         gateway: gatewayPlan(config),
         accelerators: acceleratorPlans(config),
         storage: storagePlan(config),
@@ -363,6 +375,38 @@ export function buildPlan(config = {}) {
         spec: specPlan(config),
         planVersion: firstDefined(config.planVersion, PLAN_VERSION),
     };
+    // One user-chosen Lens namespace holds every namespaced component. Emit it
+    // explicitly and make the component namespaces agree, so the backend cannot
+    // substitute the cluster-default namespace for this plan.
+    const lensNamespace = optionalString(firstDefined(config.lensNamespace, config.lens_namespace));
+    if (lensNamespace) {
+        plan.lensNamespace = lensNamespace;
+        plan.gateway = { ...plan.gateway, namespace: lensNamespace, namespaceMode: 'create' };
+        if (plan.storage.kind && plan.storage.kind !== 'none') {
+            plan.storage = { ...plan.storage, namespace: lensNamespace, namespaceMode: 'create' };
+        }
+        // An externally managed Secret keeps its explicit coordinates; a Secret
+        // Lens creates belongs to the unified Lens namespace.
+        if (!plan.hfTokenSecret.tokenSource?.startsWith('existing-secret:')) {
+            plan.hfTokenSecret = {
+                ...plan.hfTokenSecret,
+                secretNamespace: lensNamespace,
+                secretNamespaceMode: 'create',
+            };
+        }
+        // The monitoring namespace is independent of the Lens namespace. Only
+        // default it to the Lens namespace when the caller did not choose one.
+        plan.monitoring = {
+            ...plan.monitoring,
+            namespace: optionalString(config.monitoringNamespace)
+                || optionalString(plan.monitoring.namespace)
+                || lensNamespace,
+        };
+        if (plan.stack.imagePrepullEnabled || plan.stack.images.length || plan.stack.imagesNamespace) {
+            plan.stack = { ...plan.stack, imagesNamespace: lensNamespace };
+        }
+    }
+    return plan;
 }
 
 function formatValue(value) {
