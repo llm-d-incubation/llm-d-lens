@@ -2,8 +2,7 @@
 
 reviewers:
   - maugustosilva
-  - vezio        # Core Maintainer
-  - mengmeiye
+  - mengmeiye    # Core Maintainer
   - yuanwu2017   # Core Maintainer
   - WenjiaoYue
   - joshuayao
@@ -11,7 +10,7 @@ reviewers:
   - VincyZhang
 
 approvers:
-  - vezio        # Core Maintainer
+  - mengmeiye    # Core Maintainer
   - yuanwu2017   # Core Maintainer
   - WenjiaoYue
   - joshuayao

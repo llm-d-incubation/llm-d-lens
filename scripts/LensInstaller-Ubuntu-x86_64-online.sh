@@ -842,7 +842,7 @@ ensure_python() {
     if [[ ! -x "$bootstrap/bin/python" ]]; then
         python3 -m venv "$bootstrap"
     fi
-    "$bootstrap/bin/python" -m pip install --disable-pip-version-check "uv==$UV_VERSION"
+    "$bootstrap/bin/python" -m pip install --retries 10 --timeout 120 --disable-pip-version-check "uv==$UV_VERSION"
     export UV_PYTHON_INSTALL_DIR="$TOOLS_DIR/python"
     export UV_PYTHON_BIN_DIR="$TOOLS_DIR/python-bin"
     "$bootstrap/bin/uv" python install 3.12
@@ -904,8 +904,45 @@ ensure_venv() {
         info "backend pyproject.toml changed since the last install — refreshing Python dependencies..."
     fi
     info "installing Python dependencies (pip install -e apps/backend${extra})..."
-    .venv/bin/python -m pip install --upgrade pip >/dev/null 2>&1 || true
-    run_with_tail 5 .venv/bin/python -m pip install -e "apps/backend${extra}" || { fail "pip install -e apps/backend${extra} failed"; exit 1; }
+    .venv/bin/python -m pip install --retries 10 --timeout 120 --upgrade pip >/dev/null 2>&1 || true
+    local wheel_dir aisimulate_req pip_find_args=()
+    wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/lens-nvidia-wheels.XXXXXX")"
+    aisimulate_req="$(.venv/bin/python -c '
+import pathlib, re, sys, tomllib
+deps = tomllib.loads(pathlib.Path("apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", [])
+matches = [d.strip() for d in deps if isinstance(d, str) and re.match(r"^\s*aisimulate(?=$|[\s\[<>=!~;@])", d, re.IGNORECASE)]
+if len(matches) > 1:
+    sys.exit(f"Expected at most one aisimulate dependency, found {len(matches)}")
+if matches:
+    req = matches[0]
+    if req.startswith("-") or any(c in req for c in ("\n", "\r", "\0")):
+        sys.exit("Invalid aisimulate requirement string")
+    print(req)
+')" || { rm -rf -- "$wheel_dir"; fail "failed to inspect apps/backend/pyproject.toml"; exit 1; }
+    if [[ -n "$aisimulate_req" ]]; then
+        local nvidia_index="${NVIDIA_PIP_INDEX_URL:-https://pypi.nvidia.com}"
+        if ! (
+            unset PIP_EXTRA_INDEX_URL
+            export PIP_INDEX_URL="$nvidia_index"
+            run_with_tail 5 .venv/bin/python -m pip download \
+                --retries 10 --timeout 120 --no-deps --only-binary=aisimulate \
+                --dest "$wheel_dir" -- "$aisimulate_req"
+        ); then
+            rm -rf -- "$wheel_dir"
+            fail "failed to download $aisimulate_req wheel from NVIDIA package index"
+            exit 1
+        fi
+        pip_find_args=(--find-links "$wheel_dir" --only-binary=aisimulate)
+    fi
+    local pip_rc=0
+    run_with_tail 5 .venv/bin/python -m pip install --retries 10 --timeout 120 \
+        "${pip_find_args[@]}" -e "apps/backend${extra}" || pip_rc=$?
+    rm -rf -- "$wheel_dir"
+    if [[ "$pip_rc" -ne 0 ]]; then
+        fail "pip install -e apps/backend${extra} failed"
+        exit 1
+    fi
+    .venv/bin/python -m pip check || { fail "Python dependency check (pip check) failed"; exit 1; }
     echo "$current_hash" > "$stamp"
     ok "Python dependencies installed"
 }
@@ -1172,7 +1209,7 @@ print_initial_admin_credentials() {
 regenerate_mcp_tools() {
     mkdir -p "$LOG_DIR"
     log "validating MCP tool catalog from the backend API..."
-    if ! .venv/bin/python -c 'from llm_d_lens.api.main import app; from llm_d_lens.mcp.catalog import catalog; print(f"Validated {len(catalog(app))} MCP tools")' >"$LOG_DIR/generate-mcp-tools.log" 2>&1; then
+    if ! .venv/bin/python -c 'from llm_d_lens.api.main import app; from llm_d_lens.assistant_tools.catalog import catalog; print(f"Validated {len(catalog(app))} MCP tools")' >"$LOG_DIR/generate-mcp-tools.log" 2>&1; then
         fail "MCP tool catalog validation failed; see $LOG_DIR/generate-mcp-tools.log"
         return 1
     fi
@@ -1201,7 +1238,7 @@ cmd_start() {
     local scheme="http"
     [[ "$ENABLE_HTTPS" == "1" ]] && scheme="https"
     start_one app env NODE_ENV=production BACKEND_HOST="$APP_HOST" BACKEND_PORT="$APP_PORT" \
-        PRISM_MCP_URL="$scheme://127.0.0.1:$APP_PORT/api/mcp" \
+        PRISM_MCP_URL="$scheme://127.0.0.1:$APP_PORT/api/assistant/mcp" \
         PRISM_MCP_CA_FILE="${TLS_CERT_FILE:-}" \
         LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE="$authz_tls_insecure" \
         TLS_CERT_FILE="$TLS_CERT_FILE" TLS_KEY_FILE="$TLS_KEY_FILE" \

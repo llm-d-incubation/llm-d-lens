@@ -8,8 +8,8 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, Response
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from llm_d_lens.api.problems import problem
 from llm_d_lens.auth.access import (
@@ -21,33 +21,53 @@ from llm_d_lens.auth.access import (
     visible_cluster_ids,
 )
 from llm_d_lens.db.dao.deployment_batch import DeploymentBatchDao
-from llm_d_lens.deploy.application import deployment_run_manager
+from llm_d_lens.deploy import verification
+from llm_d_lens.deploy.application import DuplicateActiveDeploymentNameError, deployment_run_manager
+from llm_d_lens.deploy.capabilities import (
+    DeploymentAdminSetupRequiredError,
+    DeploymentBootstrapVerifyRequest,
+    DeploymentCapabilityUnavailableError,
+    DeploymentCapabilityValidationError,
+    DeploymentClusterAuthError,
+    DeploymentPermissionCheckRequest,
+    check_deployment_permissions,
+    generate_deployment_bootstrap_script,
+    record_verified_namespace,
+    redact_kubectl_error,
+    verify_deployment_bootstrap,
+)
 from llm_d_lens.deploy.contracts import (
     DeploymentCaseStatus,
     DeploymentMetadataUpdateRequest,
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
+    DeploymentRuntimeConfigUpdateRequest,
     DeploymentScaleRequest,
     DeploymentStatus,
 )
 from llm_d_lens.deploy.endpoint import DeploymentEndpointResolutionError
 from llm_d_lens.deploy.executions import (
+    DeploymentCleanupPermissionDenied,
     DeploymentExecutionConflictError,
     DeploymentExecutionNotFoundError,
     DeploymentScaleError,
     ensure_execution_endpoint,
     execution_deployment_plan,
     find_execution_context,
+    get_deployment_runtime_config,
     list_execution_contexts,
     scale_deployment_execution,
     serving_metadata,
+    update_deployment_runtime_config,
     update_execution_metadata,
+    verify_execution_cleanup,
 )
 from llm_d_lens.deploy.executions import (
     delete_execution as delete_execution_record,
 )
 from llm_d_lens.deploy.orphans import (
     OrphanCleanupError,
+    OrphanScanPermissionDeniedError,
     clean_orphan_namespaces,
     namespace_prefix,
     scan_orphan_namespaces,
@@ -58,6 +78,8 @@ from llm_d_lens.deploy.standard_kubernetes_service import (
     StandardKubernetesServiceRequest,
     build_standard_kubernetes_service_configuration,
 )
+from llm_d_lens.deploy.usage import DeploymentInUseError
+from llm_d_lens.deploy.verification_checks import VerificationRequest
 from llm_d_lens.hardware.resolver import deployment_mode
 from llm_d_lens.infrastructure.kubernetes import PortForwardError, list_resources
 
@@ -82,6 +104,38 @@ class CleanOrphansRequest(BaseModel):
 
 class RestartCaseRequest(BaseModel):
     model_token: str | None = None
+
+
+class CleanupVerifyRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    cleanup_digest: str | None = Field(default=None, validation_alias=AliasChoices("cleanup_digest", "cleanupDigest"))
+    delete_record_on_verify: bool = Field(
+        default=True, validation_alias=AliasChoices("delete_record_on_verify", "deleteRecordOnVerify")
+    )
+    force_delete_record: bool = Field(
+        default=False, validation_alias=AliasChoices("force_delete_record", "forceDeleteRecord")
+    )
+
+
+def _is_cluster_auth_error(error: Exception) -> bool:
+    if isinstance(error, DeploymentClusterAuthError):
+        return True
+    from llm_d_lens.deploy import slice_capacity
+
+    auth_cls = getattr(slice_capacity, "ClusterInventoryAuthError", None)
+    return bool(auth_cls is not None and isinstance(error, auth_cls))
+
+
+async def _fetch_nodes_and_pods(cluster_id: str) -> tuple[list[dict], list[dict], str]:
+    from llm_d_lens.deploy import slice_capacity
+
+    fetcher = getattr(slice_capacity, "fetch_cluster_nodes_and_pods", None)
+    if callable(fetcher):
+        return await fetcher(cluster_id)
+    from llm_d_lens.deploy.prepared_plans import inventory
+
+    return await inventory(cluster_id, "nodes"), await inventory(cluster_id, "pods"), "kubernetes"
 
 
 class RuntimeVerificationRequest(BaseModel):
@@ -122,8 +176,12 @@ async def prepare_deployment_plan(request: DeploymentRunCreateRequest, http_requ
                 deployment_run_manager, request, owner_user_id=owner_for_create(current_principal(http_request))
             )
         )
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        raise
 
 
 @router.get(
@@ -160,12 +218,10 @@ async def get_deployment_plan(plan_id: str, http_request: Request):
 )
 async def get_deployment_topology(cluster_id: str, http_request: Request):
     from llm_d_lens.configuration.disaggregated_set import resource_requests
-    from llm_d_lens.deploy.prepared_plans import inventory
 
     require_cluster_access(current_principal(http_request), cluster_id)
     try:
-        nodes = await inventory(cluster_id, "nodes")
-        pods = await inventory(cluster_id, "pods")
+        nodes, pods, _source = await _fetch_nodes_and_pods(cluster_id)
         return {
             "clusterId": cluster_id,
             "nodes": [
@@ -190,8 +246,12 @@ async def get_deployment_topology(cluster_id: str, http_request: Request):
                 for item in pods
             ],
         }
-    except (ValueError, TimeoutError, OSError) as error:
-        raise HTTPException(status_code=503, detail="Cluster topology inventory unavailable") from error
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, (ValueError, TimeoutError, OSError)):
+            raise HTTPException(status_code=503, detail="Cluster topology inventory unavailable") from error
+        raise
 
 
 @router.post(
@@ -235,16 +295,26 @@ async def verify_deployment_execution(execution_id: str, body: RuntimeVerificati
     except (httpx.HTTPError, KeyError, IndexError) as error:
         raise HTTPException(status_code=503, detail="Runtime inference evidence unavailable") from error
     except (ValueError, TimeoutError, OSError) as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
         raise HTTPException(status_code=503, detail="Runtime evidence is unavailable") from error
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        raise
 
 
-def _ready_model_cache_entry(entries, model: str):
+def _ready_model_cache_entry(entries, model: str, revision: str | None = None):
     expected = model.strip().lower()
     for entry in entries:
         source = getattr(entry, "source", None)
         huggingface = getattr(source, "huggingface", None)
         repo_id = str(getattr(huggingface, "repo_id", "") or "").strip().lower()
-        if repo_id == expected and getattr(entry, "status", "") == "ready":
+        if (
+            repo_id == expected
+            and getattr(entry, "status", "") == "ready"
+            and (revision is None or (getattr(huggingface, "revision", None) or "main") == revision)
+        ):
             return entry
     return None
 
@@ -311,6 +381,7 @@ async def _refresh_deployment_records() -> None:
 @router.on_event("startup")
 async def start_deployment_record_refresh() -> None:
     global _refresh_task
+    verification.fail_interrupted_verifications()
     for run in _store.list_runs():
         if run.status == DeploymentRunStatus.CANCELLING:
             deployment_run_manager.reconcile_interrupted_cancellation(run.id)
@@ -339,11 +410,34 @@ async def _validate_cluster_placement(placement: dict | None, cluster_id: str | 
             raise ValueError("cluster_server_id is required for a node label")
         require_cluster_access(current_principal(http_request), cluster_id)
         nodes = await list_resources("nodes", cluster_id=cluster_id)
+        if not nodes:
+            nodes, _pods, _source = await _fetch_nodes_and_pods(cluster_id)
         if not any(
             (node.get("metadata") or {}).get("labels", {}).get(node_label["key"]) == node_label["value"]
             for node in nodes
         ):
             raise ValueError("selected node label is not present in the cluster")
+
+
+def _create_run_target_cluster_ids(request: DeploymentRunCreateRequest, owner_user_id: str | None) -> list[str]:
+    cluster_ids: list[str] = []
+    if request.prepared_plan_id:
+        from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
+
+        plan = DeploymentPlanDao().get(request.prepared_plan_id)
+        if plan is not None and plan.owner_user_id == owner_user_id and plan.cluster_id:
+            cluster_ids.append(plan.cluster_id)
+    session_id = request.provenance.get("cluster_session_id")
+    if isinstance(session_id, str) and session_id.strip():
+        from llm_d_lens.cluster.sessions import get_session
+
+        session = get_session(session_id)
+        if session is not None and session.server_id and session.server_id not in cluster_ids:
+            cluster_ids.append(session.server_id)
+    raw_server_id = request.provenance.get("cluster_server_id")
+    if isinstance(raw_server_id, str) and raw_server_id.strip() and raw_server_id.strip() not in cluster_ids:
+        cluster_ids.append(raw_server_id.strip())
+    return cluster_ids
 
 
 @router.post(
@@ -362,13 +456,35 @@ async def _validate_cluster_placement(placement: dict | None, cluster_id: str | 
 )
 async def create_run(request: DeploymentRunCreateRequest, http_request: Request = None):
     try:
+        principal = current_principal(http_request)
+        owner_user_id = owner_for_create(principal)
+        for target_cluster_id in _create_run_target_cluster_ids(request, owner_user_id):
+            require_cluster_access(principal, target_cluster_id)
         placement = request.runtime_binding.placement if request.runtime_binding else None
         await _validate_cluster_placement(placement, request.provenance.get("cluster_server_id"), http_request)
-        return await deployment_run_manager.start_run(
-            request, owner_user_id=owner_for_create(current_principal(http_request))
+        return await deployment_run_manager.start_run(request, owner_user_id=owner_user_id)
+    except DuplicateActiveDeploymentNameError as error:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(error),
+                "code": "duplicate_deployment_name",
+                "deployment_name": error.deployment_name,
+                "cluster_id": error.cluster_id,
+                "existing_deployment_id": error.existing_deployment_id,
+                "existing_status": error.existing_status,
+            },
         )
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    except DeploymentAdminSetupRequiredError as error:
+        return JSONResponse(status_code=403, content=error.to_response_payload())
+    except DeploymentCapabilityUnavailableError as error:
+        return problem(503, "Cluster permission check unavailable", str(error), error.code)
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        raise
 
 
 @router.get(
@@ -381,6 +497,15 @@ async def create_run(request: DeploymentRunCreateRequest, http_request: Request 
 async def list_deployment_node_labels(cluster_id: str = Query(..., min_length=1), request: Request = None) -> dict:
     require_cluster_access(current_principal(request), cluster_id)
     nodes = await list_resources("nodes", cluster_id=cluster_id)
+    if not nodes:
+        try:
+            nodes, _pods, _source = await _fetch_nodes_and_pods(cluster_id)
+        except Exception as error:
+            if _is_cluster_auth_error(error):
+                return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+            if isinstance(error, (ValueError, TimeoutError, OSError)):
+                raise HTTPException(status_code=503, detail=str(error)) from error
+            raise
     labels = {
         (key, value)
         for node in nodes
@@ -419,8 +544,12 @@ async def list_deployment_runtime_classes(
         raise HTTPException(status_code=422, detail=str(error)) from error
     try:
         capabilities = await discover_runtime_classes(cluster_id)
-    except ValueError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        raise
     items = []
     for runtime in capabilities["items"]:
         scheduling = runtime.get("scheduling") or {}
@@ -441,16 +570,27 @@ async def list_deployment_runtime_classes(
             }
         )
     suggested = mode.get("runtime_class_name")
+    warnings = [
+        "Class existence does not verify node handler, CDI or driver readiness. "
+        "Use node-default only when the node default runtime provides device access."
+    ]
+    if capabilities.get("restricted"):
+        warnings.append(
+            "RuntimeClass discovery is restricted for this kubeconfig (403 Forbidden); "
+            "auto mode uses the unverified profile suggestion when defined, or use node-default or manual selection."
+        )
+    elif capabilities.get("nodes_restricted"):
+        warnings.append(
+            "Node discovery is restricted for this kubeconfig (403 Forbidden); "
+            "matching nodes for RuntimeClass placement could not be verified."
+        )
     return {
         "items": items,
         "profile_suggestion": suggested,
         "available_suggestion": suggested if any(item["name"] == suggested for item in items) else None,
         "requirement": "unknown",
         "node_runtime_readiness": "unknown",
-        "warnings": [
-            "Class existence does not verify node handler, CDI or driver readiness. "
-            "Use node-default only when the node default runtime provides device access."
-        ],
+        "warnings": warnings,
     }
 
 
@@ -468,6 +608,9 @@ async def create_standard_kubernetes_service_run(
 ):
     """Create the current vLLM implementation of a Standard service run."""
     try:
+        from llm_d_lens.model_catalog.service import resolve_deployment_model
+
+        request = resolve_deployment_model(request)
         from llm_d_lens.cluster import registry
         from llm_d_lens.cluster import service as cluster_service
         from llm_d_lens.cluster.sessions import require_active_session
@@ -497,14 +640,19 @@ async def create_standard_kubernetes_service_run(
                 cluster_id=session.server_id,
                 storage_volume_id=request.storage_volume_id,
             )
-            ready_entry = _ready_model_cache_entry(entries, request.model)
+            ready_entry = _ready_model_cache_entry(entries, request.model, request.model_revision)
             if ready_entry is None:
                 raise ValueError("selected model is not ready in the selected model cache storage")
             model_revision = ready_entry.source.huggingface.revision
-        overview = await cluster_service.build_overview(registry.require_cluster(session.server_id))
-        accelerator = cluster_accelerator(overview.get("hardware") or {})
+        cluster = registry.require_cluster(session.server_id)
+        cluster_vllm_image = getattr(cluster, "vllm_image", None)
+        overview = await cluster_service.build_overview(cluster)
+        accelerator = cluster_accelerator(overview.get("hardware") or {}, cluster_vllm_image=cluster_vllm_image)
         configuration = build_standard_kubernetes_service_configuration(
-            request, accelerator=accelerator, model_revision=model_revision
+            request,
+            accelerator=accelerator,
+            model_revision=model_revision,
+            cluster_vllm_image=cluster_vllm_image,
         )
         return await deployment_run_manager.start_run(
             DeploymentRunCreateRequest(
@@ -530,8 +678,12 @@ async def create_standard_kubernetes_service_run(
             ),
             owner_user_id=owner_for_create(current_principal(http_request)),
         )
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        raise
 
 
 def _owner_for_run(run_id: str | None):
@@ -627,6 +779,45 @@ def _require_execution(execution_id: str):
     if context is None:
         raise HTTPException(status_code=404, detail="deployment execution not found")
     return context
+
+
+def _execution_payload(context, principal, owner=None):
+    """Expose canonical links and existing policy decisions without exposing owner identities."""
+    if owner is None:
+        owner = _owner_for_run(context.run_id)
+    user_id, group_id = owner if owner else (None, None)
+    ownership = "unknown" if not user_id else "self" if principal and user_id == principal.user_id else "other"
+
+    def allowed(permission, *, run_only=False):
+        if principal is None:
+            return False
+        return any(
+            resource_readable(
+                principal,
+                permission=permission,
+                resource_type=kind,
+                resource_id=identifier,
+                cluster_id=context.cluster_id,
+                owner_user_id=user_id,
+                owner_group_id=group_id,
+            )
+            for kind, identifier in (("deployment_run", context.run_id), ("deployment_execution", context.execution_id))
+            if identifier and (not run_only or kind == "deployment_run")
+        )
+
+    payload = context.api_payload()
+    payload.update(
+        run_id=context.run_id,
+        case_id=context.case_id,
+        ownership=ownership,
+        capabilities={
+            "connect": allowed("deployment:execution:connect"),
+            "update": allowed("deployment:execution:update"),
+            "stop": allowed("deployment:case:execute", run_only=True),
+            "delete": allowed("deployment:execution:delete"),
+        },
+    )
+    return payload
 
 
 def _list_runs(query: str = "", principal=None):
@@ -740,12 +931,12 @@ async def list_executions(
         limit=limit,
         allowed_cluster_ids=visible_cluster_ids(principal),
     )
+    owners = DeploymentBatchDao().owner_map([context.run_id for context in contexts])
     if principal is not None:
-        owners = DeploymentBatchDao().owner_map([context.run_id for context in contexts])
         contexts = [
             context for context in contexts if _execution_readable(principal, context, owners.get(context.run_id))
         ]
-    return {"items": [context.api_payload() for context in contexts]}
+    return {"items": [_execution_payload(context, principal, owners.get(context.run_id)) for context in contexts]}
 
 
 @router.get(
@@ -764,8 +955,14 @@ async def get_execution(execution_id: str, request: Request = None):
     context = find_execution_context(execution_id)
     if context is None:
         raise HTTPException(status_code=404, detail="deployment execution not found")
-    _require_execution_permission(current_principal(request), context, "deployment:run:read")
-    return context.api_payload()
+    principal = current_principal(request)
+    _require_execution_permission(principal, context, "deployment:run:read")
+    payload = _execution_payload(context, principal)
+    run = _store.get_run(context.run_id) if context.run_id else None
+    case = next((case for case in run.cases if case.id == context.case_id), None) if run else None
+    if case and 0 <= case.source_configuration_ordinal < len(run.source_configurations):
+        payload["configuration"] = run.source_configurations[case.source_configuration_ordinal].model_dump(mode="json")
+    return payload
 
 
 @router.get(
@@ -804,6 +1001,171 @@ def _resolve_execution_cluster_id(context) -> str | None:
     return None
 
 
+def _derive_pod_status_reason(item: dict) -> str:
+    """Derive a kubectl-style pod status reason from a Kubernetes Pod object."""
+    metadata = item.get("metadata") or {}
+    status = item.get("status") or {}
+    spec = item.get("spec") or {}
+
+    reason = status.get("reason") or status.get("phase") or "Unknown"
+    init_restart_policies = {
+        c.get("name"): c.get("restartPolicy") for c in (spec.get("initContainers") or []) if c.get("name")
+    }
+    init_statuses = status.get("initContainerStatuses") or []
+    init_total = len(spec.get("initContainers") or []) or len(init_statuses)
+
+    initializing = False
+    for index, cs in enumerate(init_statuses):
+        state = cs.get("state") or {}
+        is_sidecar = init_restart_policies.get(cs.get("name")) == "Always"
+        if "terminated" in state and state["terminated"] is not None:
+            term = state["terminated"]
+            exit_code = term.get("exitCode", 0)
+            signal = term.get("signal")
+            if exit_code == 0 and not signal:
+                continue
+            if term.get("reason"):
+                reason = f"Init:{term['reason']}"
+            elif signal:
+                reason = f"Init:Signal:{signal}"
+            else:
+                reason = f"Init:ExitCode:{exit_code}"
+            initializing = True
+            break
+        if "waiting" in state and state["waiting"] is not None:
+            wait_reason = state["waiting"].get("reason") or ""
+            reason = (
+                f"Init:{wait_reason}"
+                if wait_reason and wait_reason != "PodInitializing"
+                else f"Init:{index}/{init_total}"
+            )
+            initializing = True
+            break
+        if "running" in state and state["running"] is not None:
+            if is_sidecar and cs.get("started"):
+                continue
+            reason = f"Init:{index}/{init_total}"
+            initializing = True
+            break
+        reason = f"Init:{index}/{init_total}"
+        initializing = True
+        break
+
+    if not initializing:
+        container_statuses = status.get("containerStatuses") or status.get("container_statuses") or []
+        has_running_any = any(
+            "running" in (cs.get("state") or {}) and (cs.get("state") or {})["running"] is not None
+            for cs in container_statuses
+        )
+        active_reason: str | None = None
+        completed_reason: str | None = None
+        for cs in reversed(container_statuses):
+            state = cs.get("state") or {}
+            waiting = state.get("waiting")
+            terminated = state.get("terminated")
+            if waiting and waiting.get("reason"):
+                active_reason = waiting["reason"]
+            elif "terminated" in state and terminated is not None:
+                exit_code = terminated.get("exitCode", 0)
+                signal = terminated.get("signal")
+                t_reason = terminated.get("reason") or (f"Signal:{signal}" if signal else f"ExitCode:{exit_code}")
+                if exit_code != 0 or signal:
+                    active_reason = t_reason
+                else:
+                    completed_reason = t_reason
+        if active_reason is not None:
+            reason = active_reason
+        elif completed_reason is not None:
+            reason = "Running" if has_running_any and status.get("phase") != "Succeeded" else completed_reason
+
+    if reason == "Pending":
+        for cond in status.get("conditions") or []:
+            if cond.get("type") == "PodScheduled" and cond.get("status") == "False" and cond.get("reason"):
+                reason = cond["reason"]
+                break
+
+    if metadata.get("deletionTimestamp"):
+        reason = "Unknown" if status.get("reason") == "NodeLost" else "Terminating"
+
+    return reason
+
+
+def _has_phase1_cleanup_completed(context) -> bool:
+    """Return True when execution diagnostics record completed Phase 1 namespace cleanup."""
+    execution = getattr(context, "execution", None)
+    if execution is None and getattr(context, "execution_id", None):
+        execution = _store.get_execution(context.execution_id)
+    diagnostics = (
+        getattr(execution, "diagnostics", None) if execution is not None else getattr(context, "diagnostics", None)
+    )
+    if isinstance(diagnostics, dict):
+        diag_val = diagnostics
+    else:
+        diag_val = getattr(diagnostics, "value", None) if diagnostics is not None else None
+    if not isinstance(diag_val, dict):
+        return False
+    cleanup = diag_val.get("cleanup")
+    if not isinstance(cleanup, dict):
+        return False
+    phase1 = cleanup.get("phase1")
+    if not isinstance(phase1, dict):
+        return False
+    return phase1.get("phase1Completed") is True
+
+
+def _map_k8s_pod_item(item: dict) -> dict:
+    """Map a Kubernetes or synthetic Prometheus Pod dict into the execution pods schema."""
+    metadata = item.get("metadata") or {}
+    status = item.get("status") or {}
+    spec = item.get("spec") or {}
+    conditions = status.get("conditions") or []
+    container_statuses = status.get("containerStatuses") or status.get("container_statuses") or []
+    init_statuses = status.get("initContainerStatuses") or []
+
+    ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
+    restarts = sum(cs.get("restartCount", 0) for cs in container_statuses) + sum(
+        cs.get("restartCount", 0) for cs in init_statuses
+    )
+    status_reason = _derive_pod_status_reason(item)
+
+    containers = []
+    for cs in container_statuses:
+        state_map = cs.get("state") or {}
+        c_state = (
+            "running"
+            if "running" in state_map
+            else "waiting"
+            if "waiting" in state_map
+            else "terminated"
+            if "terminated" in state_map
+            else "unknown"
+        )
+        containers.append(
+            {
+                "name": cs.get("name"),
+                "image": cs.get("image"),
+                "ready": bool(cs.get("ready")),
+                "restart_count": cs.get("restartCount", 0),
+                "state": c_state,
+            }
+        )
+
+    return {
+        "name": metadata.get("name"),
+        "namespace": metadata.get("namespace"),
+        "labels": metadata.get("labels") or {},
+        "phase": status.get("phase", "Unknown"),
+        "ready": ready,
+        "deleting": bool(metadata.get("deletionTimestamp")),
+        "pod_ip": status.get("podIP"),
+        "node_name": spec.get("nodeName"),
+        "restarts": restarts,
+        "status_reason": status_reason,
+        "containers": containers,
+        "creation_timestamp": metadata.get("creationTimestamp"),
+    }
+
+
 @router.get(
     "/executions/{execution_id}/pods",
     summary="Get live pod status for all pods in a deployment execution\\'s namespace.",
@@ -825,6 +1187,7 @@ async def get_execution_pods(execution_id: str, request: Request = None):
         return {"execution_id": execution_id, "namespace": None, "pods": []}
 
     cluster_id = _resolve_execution_cluster_id(context)
+    from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
     from llm_d_lens.infrastructure.kubernetes import run_kubectl
 
     try:
@@ -834,7 +1197,7 @@ async def get_execution_pods(execution_id: str, request: Request = None):
             timeout=15,
         )
     except (FileNotFoundError, TimeoutError) as error:
-        logger.warning("Unable to list deployment pods for %s: %s", execution_id, error)
+        logger.warning("Unable to list deployment pods for %s: %s", execution_id, redact_kubectl_error(str(error)))
         return {
             "execution_id": execution_id,
             "namespace": context.namespace,
@@ -842,12 +1205,56 @@ async def get_execution_pods(execution_id: str, request: Request = None):
             "error": "Unable to list deployment pods",
         }
 
+    if _is_unauthorized_output(result):
+        return problem(
+            401,
+            "Kubeconfig unauthorized",
+            "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).",
+            "kubeconfig_unauthorized",
+        )
     if result.returncode != 0:
+        if _is_forbidden_output(result):
+            if _has_phase1_cleanup_completed(context):
+                return {
+                    "execution_id": execution_id,
+                    "namespace": context.namespace,
+                    "pods": [],
+                }
+            if cluster_id:
+                from llm_d_lens.deploy.slice_capacity import prometheus_inventory_nodes_and_pods
+
+                try:
+                    _nodes, prom_pods = await prometheus_inventory_nodes_and_pods(cluster_id)
+                except Exception as error:
+                    logger.debug(
+                        "Prometheus pod fallback failed for execution %s (%s): %s",
+                        execution_id,
+                        cluster_id,
+                        redact_kubectl_error(str(error)),
+                    )
+                else:
+                    mapped_pods = [
+                        _map_k8s_pod_item(item)
+                        for item in prom_pods
+                        if isinstance(item, dict) and (item.get("metadata") or {}).get("namespace") == context.namespace
+                    ]
+                    if mapped_pods:
+                        return {
+                            "execution_id": execution_id,
+                            "namespace": context.namespace,
+                            "pods": mapped_pods,
+                        }
+            return {
+                "execution_id": execution_id,
+                "namespace": context.namespace,
+                "pods": [],
+                "error": "Pod status is restricted by cluster RBAC permissions for this namespace.",
+            }
         return {
             "execution_id": execution_id,
             "namespace": context.namespace,
             "pods": [],
-            "error": (result.stderr or result.stdout or "kubectl get pods failed").strip(),
+            "error": redact_kubectl_error((result.stderr or result.stdout or "kubectl get pods failed").strip()),
         }
 
     try:
@@ -856,65 +1263,7 @@ async def get_execution_pods(execution_id: str, request: Request = None):
         return {"execution_id": execution_id, "namespace": context.namespace, "pods": [], "error": "invalid JSON"}
 
     items = payload.get("items") or []
-    pods = []
-    for item in items:
-        metadata = item.get("metadata") or {}
-        status = item.get("status") or {}
-        spec = item.get("spec") or {}
-        conditions = status.get("conditions") or []
-        container_statuses = status.get("containerStatuses") or status.get("container_statuses") or []
-        init_statuses = status.get("initContainerStatuses") or []
-
-        ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
-
-        restarts = sum(cs.get("restartCount", 0) for cs in container_statuses) + sum(
-            cs.get("restartCount", 0) for cs in init_statuses
-        )
-
-        status_reason = status.get("phase", "Unknown")
-        for cs in container_statuses + init_statuses:
-            state = cs.get("state") or {}
-            if "waiting" in state:
-                status_reason = state["waiting"].get("reason") or status_reason
-            elif "terminated" in state and state["terminated"].get("reason"):
-                status_reason = state["terminated"].get("reason")
-
-        containers = []
-        for cs in container_statuses:
-            c_state = (
-                "running"
-                if "running" in cs.get("state", {})
-                else "waiting"
-                if "waiting" in cs.get("state", {})
-                else "terminated"
-                if "terminated" in cs.get("state", {})
-                else "unknown"
-            )
-            containers.append(
-                {
-                    "name": cs.get("name"),
-                    "image": cs.get("image"),
-                    "ready": bool(cs.get("ready")),
-                    "restart_count": cs.get("restartCount", 0),
-                    "state": c_state,
-                }
-            )
-
-        pods.append(
-            {
-                "name": metadata.get("name"),
-                "namespace": metadata.get("namespace"),
-                "labels": metadata.get("labels") or {},
-                "phase": status.get("phase", "Unknown"),
-                "ready": ready,
-                "pod_ip": status.get("podIP"),
-                "node_name": spec.get("nodeName"),
-                "restarts": restarts,
-                "status_reason": status_reason,
-                "containers": containers,
-                "creation_timestamp": metadata.get("creationTimestamp"),
-            }
-        )
+    pods = [_map_k8s_pod_item(item) for item in items]
 
     return {
         "execution_id": execution_id,
@@ -949,6 +1298,7 @@ async def get_execution_pod_logs(
         raise HTTPException(status_code=422, detail="deployment has no namespace")
 
     cluster_id = _resolve_execution_cluster_id(context)
+    from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
     from llm_d_lens.infrastructure.kubernetes import run_kubectl
 
     cmd = ["logs", pod_name, "--namespace", context.namespace, f"--tail={tail}"]
@@ -960,9 +1310,25 @@ async def get_execution_pod_logs(
     try:
         result = await run_kubectl(cmd, cluster_id=cluster_id, timeout=20)
     except (FileNotFoundError, TimeoutError) as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
+        raise HTTPException(status_code=502, detail=redact_kubectl_error(str(error))) from error
 
-    logs = (result.stdout if result.returncode == 0 else result.stderr or result.stdout or "").strip()
+    if _is_unauthorized_output(result):
+        return problem(
+            401,
+            "Kubeconfig unauthorized",
+            "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).",
+            "kubeconfig_unauthorized",
+        )
+    if result.returncode != 0 and _is_forbidden_output(result):
+        logs = (
+            "Pod logs are unavailable because in-namespace workloads for this deployment were already cleaned up."
+            if _has_phase1_cleanup_completed(context)
+            else "Pod log access is restricted by cluster RBAC permissions for this namespace."
+        )
+    else:
+        logs = (
+            result.stdout if result.returncode == 0 else redact_kubectl_error(result.stderr or result.stdout or "")
+        ).strip()
     return {
         "execution_id": execution_id,
         "namespace": context.namespace,
@@ -971,6 +1337,59 @@ async def get_execution_pod_logs(
         "logs": logs,
         "success": result.returncode == 0,
     }
+
+
+@router.post(
+    "/executions/{execution_id}/verifications",
+    status_code=202,
+    operation_id="create_deployment_verification",
+    summary="Start a bounded deployment verification.",
+    description="Persist and start a small inference check on the Lens host. Returns a verification id immediately; "
+    "read its persisted result without replaying requests. The request budget includes prefix warmup.",
+)
+async def create_verification(execution_id: str, request: VerificationRequest, http_request: Request = None):
+    context = find_execution_context(execution_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail="deployment execution not found")
+    principal = current_principal(http_request)
+    _require_execution_permission(principal, context, "deployment:execution:connect")
+    try:
+        return verification.start_verification(execution_id, request)
+    except ValueError as error:
+        return problem(409, "Verification cannot start", str(error), "deployment_conflict")
+
+
+@router.get(
+    "/executions/{execution_id}/verifications",
+    operation_id="list_deployment_verifications",
+    summary="List persisted deployment verifications.",
+    description="Read the most recent 20 verification records attached to this execution. Does not send inference "
+    "requests or advance task lifecycle. Records survive stop and clean, and are removed with the execution.",
+)
+async def list_verifications(execution_id: str, request: Request = None):
+    context = find_execution_context(execution_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail="deployment execution not found")
+    _require_execution_permission(current_principal(request), context, "deployment:run:read")
+    return {"items": verification.list_verifications(execution_id)}
+
+
+@router.get(
+    "/executions/{execution_id}/verifications/{verification_id}",
+    operation_id="get_deployment_verification",
+    summary="Get a persisted deployment verification.",
+    description="Read a verification's lifecycle, request budget, actual counts and evidence-qualified verdict. "
+    "Reads never send requests or resume an interrupted task.",
+)
+async def get_verification(execution_id: str, verification_id: str, request: Request = None):
+    context = find_execution_context(execution_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail="deployment execution not found")
+    _require_execution_permission(current_principal(request), context, "deployment:run:read")
+    try:
+        return verification.get_verification(execution_id, verification_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
 
 
 @router.patch(
@@ -1046,6 +1465,82 @@ async def scale_execution(
     return context.api_payload()
 
 
+@router.get(
+    "/executions/{execution_id}/runtime-config",
+    summary="Read live editable runtime parameters, environment variables, and topology for a deployment.",
+    description=(
+        "Inspect the live model-server Deployment or DisaggregatedSet workloads for a ready or failed deployment "
+        "and return editable startup args, literal environment variables, replicas, and tensor parallel size per role. "
+        "Secret and fieldRef valueFrom environment variables are reported by name only and never exposed."
+    ),
+    operation_id="get_deployment_execution_runtime_config",
+)
+async def get_execution_runtime_config(execution_id: str, http_request: Request = None):
+    """Return editable runtime parameters and topology for a live deployment execution."""
+    principal = current_principal(http_request)
+    existing = find_execution_context(execution_id)
+    if existing is not None:
+        _require_execution_permission(principal, existing, "deployment:run:read")
+    try:
+        return await get_deployment_runtime_config(execution_id)
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentScaleError as error:
+        return problem(
+            error.status_code,
+            "Deployment runtime config unavailable",
+            redact_kubectl_error(str(error)),
+            error.code,
+            expose_detail=True,
+        )
+
+
+@router.patch(
+    "/executions/{execution_id}/runtime-config",
+    summary="Preview diff or apply a rolling runtime configuration update to a live deployment.",
+    description=(
+        "Update startup arguments, literal environment variables, replica counts, or tensor parallelism on a live "
+        "ready or failed deployment. Set dry_run=true to compute a unified diff preview without patching Kubernetes; "
+        "set dry_run=false to patch the live Kubernetes Deployment or DisaggregatedSet and trigger a rolling update. "
+        "Protected secret/valueFrom environment variables are preserved automatically."
+    ),
+    operation_id="update_deployment_execution_runtime_config",
+)
+async def patch_execution_runtime_config(
+    execution_id: str,
+    request: DeploymentRuntimeConfigUpdateRequest,
+    http_request: Request = None,
+):
+    """Preview diff or patch live model-server workloads to trigger a Kubernetes rolling update."""
+    principal = current_principal(http_request)
+    existing = find_execution_context(execution_id)
+    if existing is not None:
+        _require_execution_permission(principal, existing, "deployment:execution:update")
+    try:
+        result = await update_deployment_runtime_config(
+            execution_id,
+            request,
+            actor=principal.user_id if principal else None,
+        )
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentScaleError as error:
+        return problem(
+            error.status_code,
+            "Deployment runtime update failed",
+            redact_kubectl_error(str(error)),
+            error.code,
+            expose_detail=True,
+        )
+    if not request.dry_run and result.get("has_changes"):
+        logger.info(
+            "event=deployment_runtime_updated execution_id=%s roles=%s",
+            execution_id,
+            ",".join(sorted({item["role"] for item in result.get("changes") or []})),
+        )
+    return result
+
+
 @router.delete(
     "/executions/{execution_id}",
     status_code=204,
@@ -1070,12 +1565,25 @@ async def delete_execution(execution_id: str, delete_namespace: bool = True, req
         await delete_execution_record(execution_id, delete_namespace=delete_namespace)
     except DeploymentExecutionNotFoundError as error:
         return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentCleanupPermissionDenied as error:
+        logger.info("event=deployment_delete_admin_handoff execution_id=%s", execution_id)
+        return problem(
+            409,
+            "Deployment cleanup requires Orchestration administrator action",
+            str(error),
+            "deployment_cleanup_permission_denied",
+            extra=error.payload,
+        )
     except DeploymentExecutionConflictError as error:
         logger.info("event=deployment_delete_blocked execution_id=%s code=%s", execution_id, error.code)
         return problem(409, "Deployment cannot be deleted", str(error), error.code)
     except PortForwardError as error:
         logger.warning("event=deployment_delete_cleanup_failed execution_id=%s error=%s", execution_id, error)
         return problem(502, "Deployment cleanup failed", str(error), "deployment_cleanup_failed")
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        raise
     logger.info("event=deployment_deleted execution_id=%s", execution_id)
     return Response(status_code=204)
 
@@ -1159,8 +1667,14 @@ async def list_orphan_namespaces(cluster_id: str, request: Request = None) -> di
     require_cluster_access(principal, cluster_id)
     try:
         orphans = await scan_orphan_namespaces(cluster_id)
+    except OrphanScanPermissionDeniedError as error:
+        return problem(403, "Orphan scan forbidden", str(error), "orphan_scan_forbidden")
     except OrphanCleanupError as error:
         return problem(502, "Orphan scan failed", str(error), "orphan_scan_failed")
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        raise
     return {
         "clusterId": cluster_id,
         "prefix": namespace_prefix(),
@@ -1218,15 +1732,29 @@ async def get_run(run_id: str, request: Request = None):
     ),
     operation_id="delete_deployment_run",
 )
-async def delete_run(run_id: str, request: Request = None) -> None:
+async def delete_run(run_id: str, request: Request = None):
     run = _store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="deployment run not found")
     _require_run_permission(current_principal(request), run, "deployment:execution:delete")
     try:
         await deployment_run_manager.worker_for_run(run_id).delete_run(run_id)
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    except DeploymentCleanupPermissionDenied as error:
+        return problem(
+            409,
+            "Deployment cleanup requires Orchestration administrator action",
+            str(error),
+            "deployment_cleanup_permission_denied",
+            extra=error.payload,
+        )
+    except DeploymentInUseError as error:
+        return problem(409, "Deployment is in use", str(error), "deployment_in_use")
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        raise
 
 
 @router.post(
@@ -1352,6 +1880,8 @@ async def stop_case(run_id: str, case_id: str, request: Request = None):
         _require_run_permission(current_principal(request), run, "deployment:case:execute")
     try:
         case, execution = await deployment_run_manager.worker_for_run(run_id).stop_case(run_id, case_id)
+    except DeploymentInUseError as error:
+        return problem(409, "Deployment is in use", str(error), "deployment_in_use")
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _case_response(case, execution)
@@ -1390,8 +1920,14 @@ async def restart_case(run_id: str, case_id: str, request: RestartCaseRequest, h
         case = await deployment_run_manager.worker_for_run(run_id).restart_case(
             run_id, case_id, model_token=(request.model_token or "").strip() or None
         )
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    except DeploymentInUseError as error:
+        return problem(409, "Deployment is in use", str(error), "deployment_in_use")
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        raise
     return {"case": case}
 
 
@@ -1412,8 +1948,23 @@ async def clean_case(run_id: str, case_id: str, request: CleanCaseRequest, http_
         case, execution = await deployment_run_manager.worker_for_run(run_id).clean_case(
             run_id, case_id, preserve_rendered_overlay=request.preserve_rendered_overlay
         )
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+    except DeploymentCleanupPermissionDenied as error:
+        logger.info("event=deployment_case_clean_admin_handoff run_id=%s case_id=%s", run_id, case_id)
+        return problem(
+            409,
+            "Deployment cleanup requires Orchestration administrator action",
+            str(error),
+            "deployment_cleanup_permission_denied",
+            extra=error.payload,
+        )
+    except DeploymentInUseError as error:
+        return problem(409, "Deployment is in use", str(error), "deployment_in_use")
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        if isinstance(error, ValueError):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        raise
     return _case_response(case, execution)
 
 
@@ -1445,3 +1996,112 @@ def _case_response(case, execution):
         "execution": execution,
         "deployment": _deployment_payload(case, execution),
     }
+
+
+@router.post("/permission-check")
+async def check_deployment_permissions_route(
+    body: DeploymentPermissionCheckRequest,
+    http_request: Request = None,
+):
+    """Run per-namespace SSAR permission preflight for a target deployment."""
+    principal = current_principal(http_request)
+    require_cluster_access(principal, body.cluster_id)
+    try:
+        report = await check_deployment_permissions(body)
+        marker = report.get("marker") or {}
+        explicit_ns = bool(body.namespace and body.namespace.strip())
+        markerless_non_admin = (
+            bool(report.get("namespaceExists")) and not bool(report.get("canCreateNamespaces")) and explicit_ns
+        )
+        if (
+            report.get("sufficient")
+            and marker.get("status") != "stale"
+            and (bool(marker.get("present")) or markerless_non_admin)
+        ):
+            record_verified_namespace(
+                report["clusterId"],
+                report["namespace"],
+                owner_user_id=owner_for_create(principal),
+                agentic_deployment_run_id=body.agentic_deployment_run_id,
+                deployment_name=body.deployment_name,
+                prepared_plan_id=body.prepared_plan_id,
+            )
+        return report
+    except DeploymentClusterAuthError as error:
+        return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+    except DeploymentCapabilityValidationError as error:
+        return problem(error.status_code, "Invalid deployment permission check", str(error), error.code)
+    except DeploymentCapabilityUnavailableError as error:
+        return problem(503, "Cluster permission check unavailable", str(error), error.code)
+
+
+@router.post("/permission-remediation")
+async def generate_deployment_permission_remediation(
+    body: DeploymentPermissionCheckRequest,
+    http_request: Request = None,
+):
+    """Render an idempotent Orchestration administrator bash script for the deployment namespace."""
+    principal = current_principal(http_request)
+    require_cluster_access(principal, body.cluster_id)
+    try:
+        return await generate_deployment_bootstrap_script(body, owner_user_id=owner_for_create(principal))
+    except DeploymentClusterAuthError as error:
+        return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+    except DeploymentCapabilityValidationError as error:
+        return problem(error.status_code, "Invalid deployment bootstrap request", str(error), error.code)
+    except DeploymentCapabilityUnavailableError as error:
+        return problem(503, "Cluster permission check unavailable", str(error), error.code)
+
+
+@router.post("/admin-handoff/verify")
+async def verify_deployment_admin_handoff(
+    body: DeploymentBootstrapVerifyRequest,
+    http_request: Request = None,
+):
+    """Re-verify live SSAR and bootstrap completion marker after Orchestration administrator setup."""
+    principal = current_principal(http_request)
+    require_cluster_access(principal, body.cluster_id)
+    try:
+        return await verify_deployment_bootstrap(body, owner_user_id=owner_for_create(principal))
+    except DeploymentClusterAuthError as error:
+        return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+    except DeploymentCapabilityValidationError as error:
+        return problem(error.status_code, "Invalid bootstrap verification request", str(error), error.code)
+    except DeploymentCapabilityUnavailableError as error:
+        return problem(503, "Cluster permission check unavailable", str(error), error.code)
+
+
+@router.post("/executions/{execution_id}/cleanup-verify")
+async def verify_deployment_execution_cleanup(
+    execution_id: str,
+    body: CleanupVerifyRequest | None = None,
+    http_request: Request = None,
+):
+    """Verify Phase-2 Orchestration administrator namespace cleanup and delete the deployment record."""
+    existing = find_execution_context(execution_id)
+    if existing is None:
+        return problem(
+            404,
+            "Deployment not found",
+            f"deployment execution not found: {execution_id}",
+            "deployment_not_found",
+        )
+    _require_execution_permission(current_principal(http_request), existing, "deployment:execution:delete")
+    payload = body or CleanupVerifyRequest()
+    try:
+        return await verify_execution_cleanup(
+            execution_id,
+            cleanup_digest=payload.cleanup_digest,
+            delete_record_on_verify=payload.delete_record_on_verify,
+            force_delete_record=payload.force_delete_record,
+        )
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentClusterAuthError as error:
+        return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+    except DeploymentExecutionConflictError as error:
+        return problem(409, "Deployment cleanup conflict", str(error), error.code)
+    except Exception as error:
+        if _is_cluster_auth_error(error):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        raise

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -13,18 +14,32 @@ import tarfile
 import tempfile
 import time
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 import yaml
 
+from llm_d_lens.cluster.registry import validate_container_image_ref
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
+from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
+from llm_d_lens.deploy.providers.hardware_profile import resolve_cluster_vllm_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
-from llm_d_lens.infrastructure.kubernetes import run_kubectl
+from llm_d_lens.infrastructure.kubernetes import (
+    CONTROL_PLANE_TAINT_KEYS,
+    common_cluster_static_tolerations,
+    evaluate_cluster_schedulability,
+    extract_node_conditions,
+    extract_node_taints,
+    is_kubelet_condition_taint,
+    merge_tolerations,
+    run_kubectl,
+)
 from llm_d_lens.infrastructure.storage.paths import storage_path
 
-from .guide_planning import GuideError
+from .guide_planning import GuideError, quantity_number
 from .guide_runtime import apply_runtime_overrides, configure_model_server, runtime_overrides
 from .guide_sources import require_internal_permission, validate_planning_session
 from .source_catalog import DEFINITION, authorized_inventory, checksum, command, documents, source_facts, source_file
@@ -244,6 +259,126 @@ def validate_local_kustomization(root: Path, entry: Path, visited: set[Path] | N
             validate_local_kustomization(root, resolved.parent / reference, visited)
 
 
+def _is_llm_d_router_chart(chart: str) -> bool:
+    """Return True when the Helm chart reference names an llm-d router chart."""
+    if not isinstance(chart, str) or not chart.strip():
+        return False
+    return PurePosixPath(chart.strip().rstrip("/")).name in {
+        "llm-d-router-standalone",
+        "llm-d-router-gateway",
+    }
+
+
+def _explicitly_sets_secure_serving(value_docs: list[dict], set_overrides: list[str]) -> bool:
+    """Return True when caller values or --set entries explicitly set router.epp.flags.secure-serving."""
+    for doc in value_docs:
+        if not isinstance(doc, Mapping):
+            continue
+        router = doc.get("router")
+        if not isinstance(router, Mapping):
+            continue
+        epp = router.get("epp")
+        if not isinstance(epp, Mapping):
+            continue
+        flags = epp.get("flags")
+        if isinstance(flags, Mapping) and "secure-serving" in flags:
+            return True
+    for entry in set_overrides:
+        if not isinstance(entry, str):
+            continue
+        for part in re.split(r"(?<!\\),", entry):
+            key, sep, _value = part.partition("=")
+            if sep and key.strip().replace("\\-", "-") == "router.epp.flags.secure-serving":
+                return True
+    return False
+
+
+def _container_has_plaintext_epp_flag(container: Mapping) -> bool:
+    tokens = [str(item) for item in [*(container.get("command") or []), *(container.get("args") or [])]]
+    for index, token in enumerate(tokens):
+        lowered = token.lower()
+        if lowered == "--secure-serving=false":
+            return True
+        if lowered == "--secure-serving" and index + 1 < len(tokens) and tokens[index + 1].lower() == "false":
+            return True
+    return False
+
+
+def _reconcile_envoy_ext_proc_transport(parsed: list[dict]) -> None:
+    """Strip TLS transport settings from Envoy ext_proc when EPP runs with --secure-serving=false."""
+    has_plaintext_epp = False
+    scoped_cm_names: set[str] = set()
+    fallback_cm_names: set[str] = set()
+    for doc in parsed:
+        if not isinstance(doc, dict) or doc.get("kind") != "Deployment":
+            continue
+        pod = ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
+        if not isinstance(pod, dict):
+            continue
+        containers = [c for c in (pod.get("containers") or []) if isinstance(c, dict)]
+        epp_plaintext = any(c.get("name") == "epp" and _container_has_plaintext_epp_flag(c) for c in containers)
+        if epp_plaintext:
+            has_plaintext_epp = True
+        volume_to_cm = {
+            vol["name"]: cm_name
+            for vol in (pod.get("volumes") or [])
+            if isinstance(vol, dict)
+            and isinstance(vol.get("name"), str)
+            and isinstance((vol.get("configMap") or {}).get("name"), str)
+            and (cm_name := vol["configMap"]["name"])
+        }
+        envoy_cms = {
+            volume_to_cm[mount["name"]]
+            for container in containers
+            if container.get("name") == "envoy-proxy"
+            for mount in (container.get("volumeMounts") or [])
+            if isinstance(mount, dict) and mount.get("name") in volume_to_cm
+        }
+        if epp_plaintext:
+            scoped_cm_names.update(envoy_cms)
+        else:
+            fallback_cm_names.update(envoy_cms)
+    if not has_plaintext_epp:
+        return
+    target_cm_names = scoped_cm_names or fallback_cm_names
+    if not target_cm_names:
+        return
+    for doc in parsed:
+        if not isinstance(doc, dict) or doc.get("kind") != "ConfigMap":
+            continue
+        name = (doc.get("metadata") or {}).get("name")
+        if name not in target_cm_names:
+            continue
+        data = doc.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("envoy.yaml"), str):
+            continue
+        try:
+            envoy_cfg = yaml.safe_load(data["envoy.yaml"])
+        except yaml.YAMLError:
+            continue
+        if not isinstance(envoy_cfg, dict):
+            continue
+        clusters = (envoy_cfg.get("static_resources") or {}).get("clusters")
+        if not isinstance(clusters, list):
+            continue
+        modified = False
+        for cluster in clusters:
+            if not isinstance(cluster, dict) or cluster.get("name") != "ext_proc":
+                continue
+            ts = cluster.get("transport_socket")
+            if isinstance(ts, dict) and ts.get("name") == "envoy.transport_sockets.tls":
+                cluster.pop("transport_socket", None)
+                modified = True
+            health_checks = cluster.get("health_checks")
+            if isinstance(health_checks, list):
+                for hc in health_checks:
+                    if isinstance(hc, dict) and "tls_options" in hc:
+                        hc.pop("tls_options", None)
+                        modified = True
+        if modified:
+            data["envoy.yaml"] = yaml.safe_dump(envoy_cfg, sort_keys=False)
+
+
 async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
     asset = next((item for item in catalog["assets"] if item["path"] == selection.get("path")), None)
     if not asset or asset["kind"] == "values":
@@ -291,7 +426,10 @@ async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
                 version = documents(await command(["helm", "show", "chart", asset["chart"]]))[0].get("version")
             archive = await chart_archive(asset["chart"], version)
             values = selection.get("values") or await command(["helm", "show", "values", str(archive)])
-            documents(text_input(values))
+            base_value_docs = documents(text_input(values))
+            caller_value_docs = (
+                [doc for doc in base_value_docs if isinstance(doc, dict)] if selection.get("values") else []
+            )
             value_file = directory / "values.yaml"
             value_file.write_text(values, encoding="utf-8")
             args = [
@@ -311,9 +449,14 @@ async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
                 )
                 if not layer:
                     raise GuideError("Unknown chart values source.")
+                caller_value_docs.extend(doc for doc in documents(layer["content"]) if isinstance(doc, dict))
                 file = directory / f"layer-{index}.yaml"
                 file.write_text(layer["content"], encoding="utf-8")
                 args.extend(["-f", str(file)])
+            if _is_llm_d_router_chart(asset["chart"]) and not _explicitly_sets_secure_serving(
+                caller_value_docs, selection.get("chartSet") or []
+            ):
+                args.extend(["-f", str(PLAINTEXT_EPP_VALUES_PATH)])
             for value in selection.get("chartSet") or []:
                 if not isinstance(value, str) or "=" not in value:
                     raise GuideError("Invalid chart override.")
@@ -331,6 +474,8 @@ async def render_unit(root: Path, catalog: dict, selection: dict) -> dict:
     if "replacementContent" in selection:
         parsed = documents(text_input(selection["replacementContent"], 2_000_000))
     parsed = scalar_edits(parsed, selection.get("edits"))
+    if asset["kind"] == "chart" and _is_llm_d_router_chart(asset["chart"]):
+        _reconcile_envoy_ext_proc_transport(parsed)
     return dict(path=asset["path"], checksum=asset["checksum"], documents=parsed, content=dump(parsed), **extras)
 
 
@@ -395,7 +540,12 @@ async def model_binding(request, body: dict) -> dict:
     volume_id = entry["storageVolumeId"]
     await require_internal_permission(request, f"/api/v1/storage/volumes/{volume_id}")
     volume = await get_volume(volume_id, request)
-    namespace = (volume.get("dynamicPvc") or {}).get("namespace") or "llm-d-bench-storage"
+    namespace = (
+        (volume.get("dynamicPvc") or {}).get("namespace")
+        or (volume.get("localDisk") or {}).get("namespace")
+        or (volume.get("nfs") or {}).get("namespace")
+        or "llm-d-bench-storage"
+    )
     if entry["clusterId"] != body["clusterId"] or volume["clusterId"] != body["clusterId"]:
         raise GuideError("Cached model and storage must belong to the selected cluster.")
     if (
@@ -420,6 +570,32 @@ async def model_binding(request, body: dict) -> dict:
     }
 
 
+def _is_hf_secret_env(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if item.get("name") in {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"}:
+        return True
+    value_from = item.get("valueFrom")
+    if isinstance(value_from, dict):
+        secret_ref = value_from.get("secretKeyRef")
+        if isinstance(secret_ref, dict) and secret_ref.get("name") == "llm-d-hf-token":
+            return True
+    return False
+
+
+def _strip_hf_secret_env(container: object) -> None:
+    if not isinstance(container, dict):
+        return
+    env_items = container.get("env")
+    if not isinstance(env_items, list) or not any(_is_hf_secret_env(item) for item in env_items):
+        return
+    filtered = [item for item in env_items if not _is_hf_secret_env(item)]
+    if filtered:
+        container["env"] = filtered
+    else:
+        container.pop("env", None)
+
+
 def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> None:
     count = 0
     for workload in workload_roles(parsed):
@@ -427,12 +603,15 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
         if any(container.get("name") == "modelserver" for container in leader.get("containers", [])):
             raise GuideError("Model-serving leader templates require a dedicated cache and runtime adapter.")
         pod = workload["pod"]
+        has_modelserver = False
         for container in pod.get("containers", []):
             if container.get("name") != "modelserver":
+                _strip_hf_secret_env(container)
                 continue
+            has_modelserver = True
             if workload["document"]["metadata"].get("namespace") != binding["namespace"]:
                 raise GuideError("Model workloads and cache PVC must share a namespace.")
-            configure_model_server(container, binding["model"], 0, binding["model"], False)
+            configure_model_server(container, binding["model"], 0, binding["model"], True)
             apply_runtime_overrides(container, [{"kind": "argument", "name": "revision", "value": binding["revision"]}])
             if image:
                 container["image"] = image
@@ -454,12 +633,17 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
                 mounts.append(mount)
             env = {"HF_HOME": "/model-cache", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
             container["env"] = [
-                item
-                for item in container.get("env", [])
-                if item.get("name") not in {*env, "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"}
+                item for item in container.get("env", []) if item.get("name") not in env and not _is_hf_secret_env(item)
             ]
             container["env"].extend({"name": key, "value": value} for key, value in env.items())
             count += 1
+        for init_container in pod.get("initContainers", []):
+            _strip_hf_secret_env(init_container)
+            if image and has_modelserver and init_container.get("name") == "lens-kv-connector-check":
+                init_container["image"] = image
+        if isinstance(leader, dict) and leader:
+            for leader_container in [*leader.get("containers", []), *leader.get("initContainers", [])]:
+                _strip_hf_secret_env(leader_container)
     if not count:
         raise GuideError("No supported modelserver workload was found for the cached model.")
 
@@ -485,6 +669,24 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
                 identity(child)
 
     identity(parsed)
+    for doc in parsed:
+        if doc.get("kind") != "ConfigMap":
+            continue
+        data = doc.get("data")
+        if not isinstance(data, dict):
+            continue
+        for name, text in data.items():
+            if not isinstance(text, str) or not re.search(r"\.ya?ml$|\.json$", name, re.IGNORECASE):
+                continue
+            try:
+                configs = documents(text)
+            except GuideError:
+                continue
+            original = deepcopy(configs)
+            identity(configs)
+            if configs != original:
+                is_json = name.lower().endswith(".json") and len(configs) == 1
+                data[name] = json.dumps(configs[0], indent=2) if is_json else dump(configs)
 
 
 def pod_claim_templates(parsed: list[dict], pod: dict, namespace: str) -> list[dict]:
@@ -579,7 +781,7 @@ def apply_runtime(parsed: list[dict], runtime: dict, model: str) -> None:
             claim_sizes[identity] = tp
             set_accelerator_request(engines[0], claim, tp, accelerator=profile.id)
         for container in engines:
-            configure_model_server(container, model, tp, model, False)
+            configure_model_server(container, model, tp, model, True)
             apply_runtime_overrides(container, [row for row in rows if row.get("target") in {"both", role}])
             for group in ("requests", "limits"):
                 for key in container.get("resources", {}).get(group, {}):
@@ -974,7 +1176,162 @@ def resource_references(parsed: list[dict]) -> list[dict]:
     return list(external.values())
 
 
-async def check_target(request, body: dict, parsed: list[dict]) -> dict:
+def _all_dra_claims_verified(
+    parsed: list[dict],
+    device_class_to_profile: Mapping[str, str],
+    dra_profiles: set[str],
+) -> bool:
+    """Return True when every DRA claim request across workload pods maps to a verified profile."""
+    for workload in workload_roles(parsed):
+        namespace = workload["document"].get("metadata", {}).get("namespace", "default")
+        pods = [workload["pod"]]
+        leader = workload["spec"].get("leaderWorkerTemplate", {}).get("leaderTemplate")
+        if leader:
+            pods.append(leader.get("spec", {}))
+        for pod in pods:
+            for claim in pod_claim_templates(parsed, pod, namespace):
+                for request in claim["spec"]["spec"]["devices"]["requests"]:
+                    dc_name = request["exactly"].get("deviceClassName", "")
+                    if device_class_to_profile.get(dc_name) not in dra_profiles:
+                        return False
+    return True
+
+
+def _composition_workload_pods(parsed: list[dict]) -> list[tuple[dict, dict]]:
+    """Return ``(document, pod_spec)`` pairs for all workload pod specs in ``parsed``."""
+    pods: list[tuple[dict, dict]] = []
+    for document in parsed:
+        if not isinstance(document, dict):
+            continue
+        kind = document.get("kind")
+        spec = document.get("spec")
+        if not isinstance(spec, dict):
+            continue
+        if kind in {"Deployment", "StatefulSet"}:
+            pod = (spec.get("template") or {}).get("spec")
+            if isinstance(pod, dict):
+                pods.append((document, pod))
+        elif kind == "LeaderWorkerSet":
+            template = spec.get("leaderWorkerTemplate")
+            if isinstance(template, dict):
+                for key in ("workerTemplate", "leaderTemplate"):
+                    pod = (template.get(key) or {}).get("spec")
+                    if isinstance(pod, dict):
+                        pods.append((document, pod))
+        elif kind == "DisaggregatedSet":
+            for role in spec.get("roles") or []:
+                if not isinstance(role, dict):
+                    continue
+                template = (role.get("spec") or {}).get("leaderWorkerTemplate")
+                if isinstance(template, dict):
+                    for key in ("workerTemplate", "leaderTemplate"):
+                        pod = (template.get(key) or {}).get("spec")
+                        if isinstance(pod, dict):
+                            pods.append((document, pod))
+    return pods
+
+
+def _prefer_non_control_plane_healthy_nodes(nodes: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    healthy: list[Mapping[str, Any]] = []
+    for node in nodes:
+        conds = extract_node_conditions(node)
+        if not conds["ready"] or conds["unschedulable"]:
+            continue
+        if any(conds[f] for f in ("diskPressure", "memoryPressure", "pidPressure", "networkUnavailable")):
+            continue
+        taints = extract_node_taints(node)
+        if any(is_kubelet_condition_taint(t["key"]) for t in taints):
+            continue
+        healthy.append(node)
+    non_cp = [
+        node
+        for node in healthy
+        if not any(
+            t["key"] in CONTROL_PLANE_TAINT_KEYS and t["effect"] in {"NoSchedule", "NoExecute"}
+            for t in extract_node_taints(node)
+        )
+    ]
+    return non_cp if non_cp else healthy
+
+
+def _apply_cluster_static_tolerations(parsed: list[dict], node_items: Sequence[Mapping[str, Any]]) -> None:
+    """Merge common static non-condition tolerations from matching healthy cluster nodes."""
+    if not node_items:
+        return
+    for document, pod in _composition_workload_pods(parsed):
+        candidates = [node for node in node_items if isinstance(node, Mapping)]
+        node_name = pod.get("nodeName")
+        if node_name:
+            candidates = [n for n in candidates if (n.get("metadata") or {}).get("name") == node_name]
+        node_selector = pod.get("nodeSelector")
+        if isinstance(node_selector, Mapping) and node_selector:
+            candidates = [
+                n
+                for n in candidates
+                if all(((n.get("metadata") or {}).get("labels") or {}).get(k) == v for k, v in node_selector.items())
+            ]
+
+        req_resources = {
+            str(key)
+            for container in [*(pod.get("containers") or []), *(pod.get("initContainers") or [])]
+            if isinstance(container, Mapping)
+            for group in ("limits", "requests")
+            for key, value in ((container.get("resources") or {}).get(group) or {}).items()
+            if resolve_by_resource(key) and quantity_number(value) > 0
+        }
+        if req_resources:
+            candidates = [
+                n
+                for n in candidates
+                if all(
+                    quantity_number(((n.get("status") or {}).get("allocatable") or {}).get(key)) > 0
+                    for key in req_resources
+                )
+            ]
+        elif pod.get("resourceClaims"):
+            namespace = (document.get("metadata") or {}).get("namespace", "default")
+            dra_profiles = {
+                profile.id: profile
+                for claim in pod_claim_templates(parsed, pod, namespace)
+                for req in ((claim.get("spec") or {}).get("spec") or {}).get("devices", {}).get("requests", [])
+                if (dc_name := (req.get("exactly") or {}).get("deviceClassName"))
+                and (profile := resolve_by_device_class(dc_name)) is not None
+            }
+            if dra_profiles:
+                labeled = [
+                    n
+                    for n in candidates
+                    if any(
+                        profile.node_label_selector
+                        and all(
+                            ((n.get("metadata") or {}).get("labels") or {}).get(k) == v
+                            for k, v in profile.node_label_selector.items()
+                        )
+                        for profile in dra_profiles.values()
+                    )
+                ]
+                if labeled:
+                    candidates = labeled
+
+        candidates = _prefer_non_control_plane_healthy_nodes(candidates)
+        auto_tolerations = common_cluster_static_tolerations(candidates, include_control_plane_baseline=False)
+        if not auto_tolerations:
+            continue
+        raw_existing = pod.get("tolerations")
+        existing = raw_existing if isinstance(raw_existing, list) else []
+        baseline_existing = merge_tolerations(existing)
+        merged = merge_tolerations(existing, auto_tolerations)
+        if len(merged) > len(baseline_existing):
+            pod["tolerations"] = merged
+
+
+async def check_target(
+    request,
+    body: dict,
+    parsed: list[dict],
+    *,
+    prefetched_nodes: Any | None = None,
+) -> dict:
     demand, warnings = accelerator_demand(parsed)
     intent = body.get("deploymentIntent") or {}
     budget = intent.get("maxDevices")
@@ -988,6 +1345,14 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
     session = await validate_planning_session(request, session_id)
     if session.server_id != body["clusterId"]:
         raise GuideError("Cluster and session do not match.", 409)
+    from .slice_capacity import (
+        ClusterInventoryForbiddenError,
+        is_forbidden_result,
+        is_unauthorized_result,
+        prometheus_inventory_nodes_and_pods,
+    )
+
+    forbidden_device_classes: list[str] = []
     for ref in resource_references(parsed):
         args = ["get", ref["kind"], ref["name"]]
         if ref["namespace"] is not None:
@@ -998,13 +1363,46 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
             cluster_id=session_id,
         )
         if not result.ok:
+            if is_unauthorized_result(result):
+                raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
             location = f" in {ref['namespace']}" if ref["namespace"] is not None else ""
+            if is_forbidden_result(result):
+                if ref["kind"] == "DeviceClass" and ref["namespace"] is None:
+                    forbidden_device_classes.append(ref["name"])
+                else:
+                    warnings.append(f"Could not verify external {ref['kind']}/{ref['name']}{location} (403 Forbidden).")
+                continue
             raise GuideError(f"Required {ref['kind']}/{ref['name']} is unavailable{location}.")
     available = defaultdict(float)
-    nodes = await run_kubectl(["get", "nodes", "-o", "json"], timeout=20, cluster_id=session_id)
+    nodes = (
+        prefetched_nodes
+        if prefetched_nodes is not None
+        else await run_kubectl(["get", "nodes", "-o", "json"], timeout=20, cluster_id=session_id)
+    )
     pods = await run_kubectl(["get", "pods", "--all-namespaces", "-o", "json"], timeout=20, cluster_id=session_id)
-    if not nodes.ok or not pods.ok:
-        raise GuideError("Could not verify current cluster device availability.", 502)
+    for response in (nodes, pods):
+        if not response.ok and is_unauthorized_result(response):
+            raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
+    inventory_source = "kubernetes"
+    failing = [response for response in (nodes, pods) if not response.ok]
+    if failing:
+        if all(is_forbidden_result(response) for response in failing):
+            try:
+                node_items, pod_items = await prometheus_inventory_nodes_and_pods(session.server_id)
+                inventory_source = "prometheus"
+            except ClusterInventoryForbiddenError:
+                inventory_source = "unavailable"
+                node_items, pod_items = [], []
+        else:
+            raise GuideError("Could not verify current cluster device availability.", 502)
+    else:
+        node_items = json.loads(nodes.stdout).get("items", [])
+        pod_items = json.loads(pods.stdout).get("items", [])
+    if inventory_source == "kubernetes" and node_items:
+        schedulability_report = evaluate_cluster_schedulability(node_items)
+        if not schedulability_report.has_schedulable_node:
+            raise GuideError(schedulability_report.summary)
+    unmodeled: list[str] = []
     constrained = any(
         workload["kind"] == "DisaggregatedSet"
         or workload["pod"].get("nodeSelector")
@@ -1016,14 +1414,34 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
         from .placement_preflight import placement_preflight
 
         placement = placement_preflight(
-            parsed, json.loads(nodes.stdout).get("items", []), json.loads(pods.stdout).get("items", [])
+            parsed,
+            node_items,
+            pod_items,
+            complete=inventory_source != "unavailable",
+            inventory_source=inventory_source,
         )
         if placement["status"] == "fail":
             raise GuideError(
                 "Placement validation failed: " + "; ".join(item["message"] for item in placement["errors"])
             )
-        warnings.extend(placement["unmodeled"])
-    for node in json.loads(nodes.stdout).get("items", []):
+        for item in placement.get("warnings") or []:
+            message = item.get("message") if isinstance(item, dict) else str(item)
+            if message:
+                warnings.append(str(message))
+        unmodeled.extend(placement.get("unmodeled") or [])
+    if inventory_source == "prometheus" and not any("prometheus" in note.lower() for note in unmodeled):
+        unmodeled.append("Node capacity derived from Prometheus metrics (cluster-wide Kubernetes read restricted).")
+    elif inventory_source == "unavailable":
+        warnings.append(
+            "Cluster-wide node and device availability could not be verified because Kubernetes node/pod "
+            "listing is restricted (403) and Prometheus metrics are unavailable; scheduling capacity will "
+            "be enforced by Kubernetes at deploy time."
+        )
+        unmodeled.append(
+            "Cluster-wide device availability unverified "
+            "(Kubernetes node/pod listing restricted and Prometheus unavailable)."
+        )
+    for node in node_items:
         if node.get("spec", {}).get("unschedulable") or not any(
             condition.get("type") == "Ready" and condition.get("status") == "True"
             for condition in node.get("status", {}).get("conditions", [])
@@ -1032,18 +1450,28 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
         for key, value in node.get("status", {}).get("allocatable", {}).items():
             if resolve_by_resource(key):
                 available[key] += float(value)
-    for pod in json.loads(pods.stdout).get("items", []):
+    for pod in pod_items:
         if pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"}:
             for key, value in pod_demand(pod.get("spec", {})).items():
                 available[key] -= value
     dra_profiles = {key.removeprefix("dra:") for key in demand if key.startswith("dra:")}
-    if dra_profiles:
+    overview: dict | None = None
+    if (dra_profiles and inventory_source != "unavailable") or forbidden_device_classes:
         from llm_d_lens.cluster import registry
         from llm_d_lens.cluster.service import build_overview
 
-        overview = await build_overview(registry.require_cluster(session.server_id))
-        hardware = overview.get("hardware") or {}
-        detected = {item["id"] for item in hardware.get("accelerators", []) if item.get("gpuCount", 0) > 0}
+        if dra_profiles and inventory_source != "unavailable":
+            overview = await build_overview(registry.require_cluster(session.server_id))
+        else:
+            try:
+                overview = await build_overview(registry.require_cluster(session.server_id))
+            except Exception:
+                logger.warning("Failed to fetch cluster overview for DeviceClass verification", exc_info=True)
+                overview = None
+    hardware = (overview or {}).get("hardware") or {}
+    detected = {item["id"] for item in hardware.get("accelerators", []) if (item.get("gpuCount") or 0) > 0}
+    dra_verified = False
+    if dra_profiles and inventory_source != "unavailable":
         if len(dra_profiles) != 1 or detected != dra_profiles:
             raise GuideError("DRA availability requires an unambiguous matching cluster hardware profile.")
         profile_id = next(iter(dra_profiles))
@@ -1054,13 +1482,39 @@ async def check_target(request, body: dict, parsed: list[dict]) -> dict:
             value for key, value in demand.items() if (owner := resolve_by_resource(key)) and owner.id == profile_id
         )
         available[f"dra:{profile_id}"] = max(0, free - shared)
-    for key, count in demand.items():
-        if count > available[key]:
-            raise GuideError(f"{key}: requires {count:g}; only {max(0, available[key]):g} currently available.")
-    return {"demand": demand, "available": dict(available), "warnings": warnings, "level": "device-count"}
+        dra_verified = True
+    device_class_to_profile = (
+        {device_class: profile.id for profile in all_profiles() for device_class in profile.device_classes}
+        if dra_verified or forbidden_device_classes
+        else {}
+    )
+    if forbidden_device_classes:
+        for dc_name in forbidden_device_classes:
+            profile_id = device_class_to_profile.get(dc_name)
+            if profile_id and profile_id in detected:
+                continue
+            warnings.append(f"Could not verify external DeviceClass/{dc_name} (403 Forbidden).")
+    if dra_verified and _all_dra_claims_verified(parsed, device_class_to_profile, dra_profiles):
+        unmodeled = [item for item in unmodeled if item != "DRA allocation"]
+    elif dra_profiles:
+        unmodeled.append("DRA allocation")
+    unmodeled = list(dict.fromkeys(unmodeled))
+    if inventory_source != "unavailable":
+        for key, count in demand.items():
+            if count > available[key]:
+                raise GuideError(f"{key}: requires {count:g}; only {max(0, available[key]):g} currently available.")
+    return {
+        "demand": demand,
+        "available": None if inventory_source == "unavailable" else dict(available),
+        "warnings": warnings,
+        "unmodeled": unmodeled,
+        "level": "unverified" if inventory_source == "unavailable" else "device-count",
+    }
 
 
 async def render_router(catalog: dict, body: dict) -> list[dict]:
+    from .data_plane import router_data_plane_args
+
     router = body.get("router") or {}
     if not router.get("values"):
         return []
@@ -1073,6 +1527,7 @@ async def render_router(catalog: dict, body: dict) -> list[dict]:
         chart = f"oci://ghcr.io/llm-d/charts/llm-d-router-{router['mode']}"
         archive = await chart_archive(chart, router.get("version"))
         args = ["helm", "template", router["release"], str(archive), "--include-crds", "--namespace", body["namespace"]]
+        parsed_value_docs: list[dict] = []
         for index, layer in enumerate(router["values"]):
             asset = next(
                 (item for item in catalog["assets"] if item["path"] == layer.get("path") and item["kind"] == "values"),
@@ -1084,6 +1539,7 @@ async def render_router(catalog: dict, body: dict) -> list[dict]:
             values = documents(content)
             if len(values) > 1:
                 raise GuideError("Router values must be one YAML mapping.")
+            parsed_value_docs.extend(doc for doc in values if isinstance(doc, dict))
             overrides = (body.get("guideSelection") or {}).get("capabilities") or {}
             if "tracing" in overrides:
                 value = values[0] if values else {}
@@ -1092,11 +1548,27 @@ async def render_router(catalog: dict, body: dict) -> list[dict]:
             file = directory / f"values-{index}.yaml"
             file.write_text(content, encoding="utf-8")
             args.extend(["-f", str(file)])
+        if _is_llm_d_router_chart(chart) and not _explicitly_sets_secure_serving(
+            parsed_value_docs, router.get("set") or []
+        ):
+            args.extend(["-f", str(PLAINTEXT_EPP_VALUES_PATH)])
         for value in router.get("set") or []:
             if not isinstance(value, str) or "=" not in value:
                 raise GuideError("Invalid router override.")
             args.extend(["--set", value])
-        return documents(await command(args))
+        # Keep the independent proxy and EPP on the same protocol from the first
+        # render. Publication must not later flip only the EPP's transport.
+        args.extend(
+            router_data_plane_args(
+                {
+                    "data_plane": "standalone_router" if router["mode"] == "standalone" else "shared_gateway",
+                    "provenance": {"cluster_server_id": body.get("clusterId")},
+                }
+            )
+        )
+        rendered_docs = documents(await command(args))
+        _reconcile_envoy_ext_proc_transport(rendered_docs)
+        return rendered_docs
 
 
 async def resolve_slice_layout(request, body: dict, parsed: list[dict]) -> dict | None:
@@ -1207,6 +1679,11 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
             raise GuideError(f"{field} must be a mapping.")
     if not re.fullmatch(r"[a-f0-9]{40}", body.get("commit", "")):
         raise GuideError("Pin the catalog commit before generating.")
+    try:
+        explicit_image = validate_container_image_ref(body.get("runtimeImage"), field="runtimeImage")
+    except ValueError as error:
+        raise GuideError(str(error)) from error
+    explicit_override = bool(body.get("runtimeImageOverride")) and bool(explicit_image)
     started = last = time.perf_counter()
     timings: dict[str, float] = {}
 
@@ -1238,6 +1715,8 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
     plan = body.get("sourcePlan") or {}
     if plan.get("workloadPatches") or plan.get("existingModelIntegration") or plan.get("existingPoolIntegration"):
         raise GuideError("Existing-workload mutations require a separate operational workflow.")
+    cluster_vllm_image = resolve_cluster_vllm_image(body["clusterId"])
+    effective_unit_image = explicit_image or cluster_vllm_image
     for selection in units:
         asset = next((item for item in catalog["assets"] if item["path"] == selection.get("path")), None)
         if not asset:
@@ -1245,7 +1724,7 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         selected = {
             **selection,
             "namespace": body["namespace"],
-            "runtimeImage": body.get("runtimeImage"),
+            "runtimeImage": effective_unit_image,
             "variables": (body.get("variables") or {}).get(asset["guide"], selection.get("variables")),
         }
         rendered = await render_unit(root, catalog, selected)
@@ -1284,6 +1763,62 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         raise GuideError("Optimization overrides must be booleans.")
     router_controls(parsed, catalog, overrides)
     engine_controls(parsed, overrides, intent)
+    from llm_d_lens.configuration.guide_composition import (
+        compose_precise_routing,
+        has_precise_router_policy,
+        reconcile_precise_routing,
+    )
+
+    if overrides.get("index") is True and not has_precise_router_policy(parsed):
+        if overrides.get("prefix") is False:
+            raise GuideError("Enable prefix caching before enabling precise prefix-cache routing.")
+        if overrides.get("affinity") is False:
+            raise GuideError("Enable prefix-cache affinity before enabling precise prefix-cache routing.")
+        variant = (body.get("guideSelection") or {}).get("accelerator")
+        precise_candidates = [
+            asset
+            for asset in catalog["assets"]
+            if asset["kind"] == "kustomize"
+            and asset["guide"] == "precise-prefix-cache-routing"
+            and f"/{variant}/" in asset["path"]
+            and re.search(r"/vllm(?:/base)?$", asset["path"])
+        ]
+        precise_donor = next(
+            (item for item in precise_candidates if item["path"].endswith(("/vllm/base", f"/{variant}/vllm"))),
+            precise_candidates[0] if precise_candidates else None,
+        )
+        router_candidates = [
+            asset
+            for asset in catalog["assets"]
+            if asset["kind"] == "values" and asset["guide"] == "precise-prefix-cache-routing"
+        ]
+        router_donor = next(
+            (item for item in router_candidates if item["path"].endswith("/precise-prefix-cache-routing.values.yaml")),
+            router_candidates[0] if router_candidates else None,
+        )
+        if precise_donor is None or router_donor is None:
+            raise GuideError("The pinned source has no precise prefix-cache routing adapter for this accelerator.")
+        rendered_precise = await render_unit(
+            root,
+            catalog,
+            {
+                "path": precise_donor["path"],
+                "namespace": body["namespace"],
+                "runtimeImage": effective_unit_image,
+                "variables": (body.get("variables") or {}).get("precise-prefix-cache-routing"),
+            },
+        )
+        router_values_docs = documents(router_donor["content"])
+        parsed = compose_precise_routing(
+            parsed,
+            rendered_precise["documents"],
+            router_values_docs[0] if router_values_docs else {},
+            model=binding["model"],
+            namespace=body["namespace"],
+        )
+        provenance.append({"path": precise_donor["path"], "checksum": checksum(rendered_precise["content"])})
+        provenance.append({"path": router_donor["path"], "checksum": router_donor["checksum"]})
+        lap("precise_routing")
     if body.get("nativeCpuCacheGiB") is not None:
         from llm_d_lens.configuration.guide_composition import compose_native_cpu_cache
 
@@ -1308,7 +1843,7 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
             {
                 "path": donor["path"],
                 "namespace": body["namespace"],
-                "runtimeImage": body.get("runtimeImage"),
+                "runtimeImage": effective_unit_image,
                 "variables": (body.get("variables") or {}).get("tiered-prefix-cache"),
             },
         )
@@ -1322,12 +1857,30 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         )
         provenance.append({"path": donor["path"], "checksum": checksum(rendered["content"])})
         lap("cpu_cache")
-    bind_model(parsed, binding, body.get("runtimeImage") if body.get("runtimeImageOverride") else None)
+    bind_model(parsed, binding, explicit_image if explicit_override else cluster_vllm_image)
     apply_runtime(parsed, body.get("runtimeConfiguration"), binding["model"])
+    reconcile_precise_routing(parsed, binding["model"])
     slice_layout = await resolve_slice_layout(request, body, parsed)
     lap("slice_layout")
     validate_engine_parameters(parsed)
     parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
+    prefetched_nodes_response: Any | None = None
+    prefetched_node_items: list[dict[str, Any]] | None = None
+    session_id = body.get("clusterSessionId")
+    if session_id:
+        try:
+            prefetched_nodes_response = await run_kubectl(
+                ["get", "nodes", "-o", "json"], timeout=20, cluster_id=session_id
+            )
+            if getattr(prefetched_nodes_response, "ok", False) and getattr(prefetched_nodes_response, "stdout", ""):
+                payload = json.loads(prefetched_nodes_response.stdout)
+                items = payload.get("items") if isinstance(payload, Mapping) else None
+                if isinstance(items, list):
+                    prefetched_node_items = [dict(item) for item in items if isinstance(item, Mapping)]
+        except Exception:
+            logger.debug("Best-effort node discovery skipped during compose", exc_info=True)
+    if prefetched_node_items:
+        _apply_cluster_static_tolerations(parsed, prefetched_node_items)
     base_checksum = checksum(dump(parsed))
     if "finalConfiguration" in body and body["finalConfiguration"] is not None:
         edited = body["finalConfiguration"]
@@ -1336,19 +1889,28 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         parsed = compose_documents([documents(text_input(edited.get("content")))], body["namespace"])
         if not any(doc["kind"] == "Namespace" and doc["metadata"]["name"] == body["namespace"] for doc in parsed):
             raise GuideError("Final YAML must retain the deployment namespace.")
-        bind_model(parsed, binding, body.get("runtimeImage") if body.get("runtimeImageOverride") else None)
+        bind_model(parsed, binding, explicit_image if explicit_override else None)
         validate_engine_parameters(parsed)
         parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
 
     def resolved(text):
-        if re.search(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE", text):
-            raise GuideError("Final YAML contains unresolved source placeholders.")
+        placeholders = re.findall(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE", text)
+        if placeholders:
+            names = ", ".join(dict.fromkeys(placeholders))
+            raise GuideError(f"Final YAML contains unresolved source placeholders: {names}.")
         return text
 
     transform(parsed, resolved)
+    for workload in workload_roles(parsed):
+        for container in workload["pod"].get("containers", []):
+            if container.get("name") == "modelserver":
+                try:
+                    validate_container_image_ref(container.get("image"), field="modelserver.image", allow_empty=False)
+                except ValueError as error:
+                    raise GuideError(str(error)) from error
     resource_references(parsed)
     facts = rendered_optimizations(parsed, catalog["commit"])
-    for identifier in ("prefix", "chunked", "affinity", "load-routing"):
+    for identifier in ("prefix", "chunked", "affinity", "load-routing", "index"):
         if identifier not in overrides:
             continue
         state = next(item["state"] for item in facts["features"] if item["id"] == identifier)
@@ -1359,12 +1921,16 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
             and state in {"configured", "mixed"}
         ):
             raise GuideError(f"{identifier}: final YAML does not match the explicit optimization selection.")
-    hardware = await check_target(request, body, parsed)
+    if "prefetched_nodes" in inspect.signature(check_target).parameters:
+        hardware = await check_target(request, body, parsed, prefetched_nodes=prefetched_nodes_response)
+    else:
+        hardware = await check_target(request, body, parsed)
     lap("resource_check")
     content = dump(parsed)
     validation = {
         "errors": [],
         "warnings": hardware["warnings"],
+        "unmodeled": list(hardware.get("unmodeled") or []),
         "level": "rendered",
         "clusterValidated": False,
         "hardware": hardware,
@@ -1383,8 +1949,21 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
                 cluster_id=body["clusterSessionId"],
             )
             if not result.ok:
-                raise GuideError("Kubernetes admission dry-run failed. Check required CRDs, namespaces and references.")
-            validation.update(clusterValidated=True, level="admission")
+                from .slice_capacity import is_forbidden_result, is_unauthorized_result
+
+                if is_unauthorized_result(result):
+                    raise GuideError("Cluster kubeconfig is unauthorized (401).", 401)
+                if is_forbidden_result(result):
+                    validation["warnings"] = [
+                        *validation["warnings"],
+                        "Cluster admission dry-run skipped (namespace or resource permissions not yet granted).",
+                    ]
+                else:
+                    raise GuideError(
+                        "Kubernetes admission dry-run failed. Check required CRDs, namespaces and references."
+                    )
+            else:
+                validation.update(clusterValidated=True, level="admission")
         lap("admission")
     timing_logger.info(
         "Guide composition units=%s stage_seconds=%s total=%.1fs",

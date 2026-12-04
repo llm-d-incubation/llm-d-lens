@@ -8,16 +8,43 @@ import { profileForKey } from '@repo/shared/hardware/profiles';
 import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
 
 const TOOLS = [{ id: 'aisimulate', label: 'AISimulate' }, { id: 'blis', label: 'BLIS' }];
+const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
+const splitEngineSettings = settings => Object.fromEntries(['native', 'blis'].map(mode => [mode,
+    Object.fromEntries(Object.entries(settings).filter(([key]) => BATCH_SIZE_FIELDS.includes(key) === (mode === 'native'))),
+]));
 const numberOrNull = value => value === '' ? null : Number(value);
 const emptyHardware = { profile_id: '', model: '', nodes: '', devices_per_node: '', fabric: '' };
+const defaultBlisRouterSettings = JSON.stringify({
+        epp_flags: [
+                '--endpoint-selector=llm-d.ai/inference-serving=true',
+                '--endpoint-target-ports=8000',
+                `--config-text=${JSON.stringify({
+                        apiVersion: 'llm-d.ai/v1',
+                        kind: 'EndpointPickerConfig',
+                        plugins: [
+                                { type: 'prefill-filter' },
+                                { type: 'decode-filter' },
+                                { type: 'max-score-picker' },
+                                { type: 'always-disagg-pd-decider' },
+                                { type: 'disagg-profile-handler', parameters: { deciders: { prefill: 'always-disagg-pd-decider' } } },
+                        ],
+                        schedulingProfiles: ['prefill', 'decode'].map(name => ({
+                                name,
+                                plugins: [{ pluginRef: `${name}-filter` }, { pluginRef: 'max-score-picker' }],
+                        })),
+                })}`,
+        ],
+}, null, 2);
 
-function initialEstimateDraft(hasBlis, engineSettings = {}) {
+function initialEstimateDraft(engineSettings = {}, routerSettings = {}) {
+    const managedRouter = Object.keys(routerSettings).some(key => ['endpoint_picker_config', 'epp_flags', 'manifests'].includes(key));
     return {
         engineSettings: JSON.stringify(engineSettings, null, 2),
-        distribution: hasBlis ? 'constant' : 'native_mean', inputTokens: 4000, outputTokens: 1000,
+        blisRouterSettings: managedRouter ? JSON.stringify(routerSettings, null, 2) : defaultBlisRouterSettings,
+        distribution: 'constant', inputTokens: 4000, outputTokens: 1000,
         prefixTokens: 0, includesPrefix: true,
-        loadMode: hasBlis ? 'rate' : 'none', load: hasBlis ? 1 : '',
-        seed: hasBlis ? 42 : '', numRequests: hasBlis ? 100 : '', horizon: hasBlis ? 300 : '',
+        loadMode: 'rate', load: 1,
+        seed: 42, numRequests: 100, horizon: 300,
         deadline: '', timeout: '',
     };
 }
@@ -161,11 +188,11 @@ export function estimateSemanticProblems(effective, selection, draft) {
     if (effective.model.precision || effective.model.quantization) problems.push('AISimulate cannot verify explicit precision or quantization.');
     let settings;
     try { settings = JSON.parse(draft.engineSettings); } catch { settings = null; }
-    if (effective.configuration.engine_version || Object.keys(settings || {}).length || Object.keys(effective.configuration.router_settings || {}).length) problems.push('AISimulate cannot verify explicit engine versions, engine settings or router settings.');
+    if (BATCH_SIZE_FIELDS.some(key => settings?.[key] != null)) problems.push('AISimulate engine replay does not support explicit batch sizes.');
+    if (effective.configuration.engine_version || Object.keys(settings || {}).some(key => !BATCH_SIZE_FIELDS.includes(key)) || Object.keys(effective.configuration.router_settings || {}).length) problems.push('AISimulate cannot verify explicit engine versions, engine settings or router settings.');
     if (effective.configuration.roles.some(role => (role.pp ?? 1) !== 1 || (role.dp ?? 1) !== 1 || role.expert_parallel)) problems.push('AISimulate exact estimates require PP 1, DP 1 and expert parallel disabled.');
-    if (draft.distribution !== 'native_mean' || Number(draft.prefixTokens)) problems.push('AISimulate supports native mean token lengths, not an explicit distribution or shared prefix.');
-    if (draft.loadMode !== 'none' && draft.load !== '') problems.push('AISimulate exact estimates cannot honor a request-rate or concurrency target.');
-    if (['seed', 'numRequests', 'horizon', 'deadline', 'timeout'].some(key => draft[key] !== '' && draft[key] != null)) problems.push('AISimulate cannot honor explicit BLIS run controls.');
+    if (!['native_mean', 'constant'].includes(draft.distribution) || Number(draft.prefixTokens)) problems.push('AISimulate engine replay supports fixed token lengths without shared prefixes.');
+    if (['seed', 'horizon', 'deadline', 'timeout'].some(key => draft[key] !== '' && draft[key] != null)) problems.push('AISimulate cannot honor explicit BLIS run controls.');
     return problems;
 }
 
@@ -196,9 +223,23 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     if (!selection.tools.length) throw new Error('Select at least one estimate tool.');
     if (!effective.hardware.profile_id.trim() || !effective.hardware.model.trim()) throw new Error('Select an accelerator and device model.');
     if (['nodes', 'devices_per_node'].some(key => !Number.isInteger(effective.hardware[key]) || effective.hardware[key] < 1)) throw new Error('Declare a positive whole number of nodes and devices per node.');
-    const engineSettings = mode === 'native_defaults' ? {} : JSON.parse(draft.engineSettings);
-    if (!engineSettings || typeof engineSettings !== 'object' || Array.isArray(engineSettings)) throw new Error('Engine settings must be a JSON object.');
+    const declaredSettings = JSON.parse(draft.engineSettings);
+    if (!declaredSettings || typeof declaredSettings !== 'object' || Array.isArray(declaredSettings)) throw new Error('Engine settings must be a JSON object.');
+    const engineSettings = mode === 'native_defaults'
+        ? Object.fromEntries(Object.entries(declaredSettings).filter(([key, value]) => BATCH_SIZE_FIELDS.includes(key) && value != null))
+        : declaredSettings;
+    for (const key of mode === 'native_defaults' ? [] : BATCH_SIZE_FIELDS) {
+        const value = engineSettings[key];
+        if (value != null && (!Number.isSafeInteger(value) || value < 1)) throw new Error(`${key} must be a positive whole number.`);
+    }
     const configuration = { ...effective.configuration, engine_settings: engineSettings };
+    if (mode === 'deployment_exact' && selection.tools.includes('blis') && configuration.mode === 'disagg' && draft.blisRouterSettings?.trim()) {
+        const routerSettings = JSON.parse(draft.blisRouterSettings);
+        if (!routerSettings || typeof routerSettings !== 'object' || Array.isArray(routerSettings) || !Object.keys(routerSettings).length) {
+            throw new Error('BLIS managed router settings must be a non-empty JSON object.');
+        }
+        configuration.router_settings = routerSettings;
+    }
     const hardware = { ...effective.hardware, fabric: effective.hardware.fabric || null };
     const request = {
         operation: 'estimate', ...selection, model: effective.model, hardware, configuration,
@@ -220,38 +261,51 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     if (mode === 'native_defaults') {
         if (selection.tools.length !== 1 || selection.tools[0] !== 'aisimulate') throw new Error('Native defaults require AISimulate-only selection.');
         request.model = { name: effective.model.name, precision: null, quantization: null };
+        request.hardware.fabric = null;
         request.configuration = {
-            ...configuration, engine_version: null, engine_settings: {}, router_settings: {},
+            ...configuration, engine_version: null, router_settings: {},
             roles: configuration.roles.map(role => ({ ...role, pp: 1, dp: 1, expert_parallel: false })),
         };
-        request.workload = { ...request.workload, distribution: 'native_mean', prefix_tokens: 0, input_includes_prefix: true, request_rate: null, concurrency: null };
-        request.run = Object.fromEntries(Object.keys(request.run).map(key => [key, null]));
+        delete request.configuration.pod_placement;
+        request.workload = { ...request.workload, distribution: 'constant', prefix_tokens: 0, input_includes_prefix: true };
+        request.run = { ...request.run, seed: null, horizon_s: null, request_deadline_s: null, wall_timeout_s: null };
     }
     finite(request);
     return request;
 }
 
-export function buildEstimateRequests(effective, selection, draft) {
+export function buildEstimateRequests(effective, selection, draft, nativeDraft) {
     if (!selection.tools.length) throw new Error('Select at least one estimate tool.');
+    for (const [label, value] of [['Input tokens', draft.inputTokens], ['Output tokens', draft.outputTokens], ['Requests', draft.numRequests]]) {
+        if (!Number.isSafeInteger(Number(value)) || Number(value) < 1) throw new Error(`${label} must be a positive whole number.`);
+    }
+    const load = Number(draft.load);
+    if (draft.loadMode === 'rate' ? !Number.isFinite(load) || load <= 0 : draft.loadMode !== 'concurrency' || !Number.isSafeInteger(load) || load < 1) {
+        throw new Error('Enter a positive request rate or a positive whole number for concurrency.');
+    }
+    if (selection.tools.includes('aisimulate') && Number(draft.numRequests) > 100000) throw new Error('AISimulate supports at most 100,000 requests.');
     return Object.fromEntries(selection.tools.map(tool => [tool, buildEstimateRequest(effective, {
         tools: [tool], runtime_profiles: selection.runtime_profiles?.[tool] ? { [tool]: selection.runtime_profiles[tool] } : {},
-    }, draft, tool === 'aisimulate' ? 'native_defaults' : 'deployment_exact')]));
+    }, tool === 'aisimulate' ? { ...draft, engineSettings: nativeDraft?.engineSettings ?? (selection.tools.includes('blis') ? '{}' : draft.engineSettings) } : draft,
+    tool === 'aisimulate' ? 'native_defaults' : 'deployment_exact')]));
 }
 
 export function EstimateOutcome({ tool, state, result, support, request }) {
     const status = result?.status || state || support?.status || 'not_run';
-    const reason = result?.error || support?.reason;
+    const reason = result?.error || support?.reason || (support && support.status !== 'supported' ? {
+        code: support.status,
+        message: 'The support check did not return a reason for this status.',
+    } : null);
     return <article className="min-w-0 border-t border-theme-border py-3" aria-label={`${tool} estimate result`}>
         <div className="flex flex-wrap items-center gap-2">
             <h4 className="text-sm font-semibold text-theme-text">{TOOLS.find(item => item.id === tool)?.label || tool}</h4>
             <Badge tone={['succeeded', 'supported'].includes(status) ? 'success' : ['failed', 'timed_out', 'unsupported'].includes(status) ? 'danger' : 'neutral'}>{status.replaceAll('_', ' ')}</Badge>
-            {result?.constraint_assessment && result.constraint_assessment !== 'unknown' && <span className="text-xs text-theme-muted">Constraints: {result.constraint_assessment}</span>}
+            {result?.constraint_assessment && !['unknown', 'satisfied'].includes(result.constraint_assessment) && <span className="text-xs text-theme-muted">Constraints: {result.constraint_assessment}</span>}
         </div>
         {reason && <p className="mt-2 break-words text-xs text-theme-muted">{reason.code}: {reason.message}</p>}
         {tool === 'aisimulate' && reason?.code === 'model_backend_unsupported' && request && <p className="mt-2 break-words text-xs text-theme-muted">Model: {request.model.name} · Accelerator: {request.hardware.model} · Engine: {request.configuration.engine} · Serving mode: {request.configuration.mode}</p>}
         {tool === 'blis' && reason?.code === 'runtime_not_configured' && <p role="status" className="mt-2 break-words text-xs text-theme-text">BLIS installation and activation required. Ask your administrator to install and register the managed BLIS runtime, then restart the backend to activate it and check support again. Selecting vLLM does not install BLIS.</p>}
         {result && <>
-            <p className="mt-2 break-all text-xs text-theme-muted">{result.strategy} · {result.runtime_profile || 'default runtime'} · {result.evidence_maturity}</p>
             {result.metrics?.length > 0 && <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs">
                 <thead><tr>{['Metric', 'Value', 'Definition'].map(label => <th key={label} className="border-b border-theme-border p-2 font-medium text-theme-muted">{label}</th>)}</tr></thead>
                 <tbody>{result.metrics.map((metric, index) => <tr key={`${metric.name}-${index}`}>
@@ -269,11 +323,17 @@ export function EstimateOutcome({ tool, state, result, support, request }) {
                 }, null, 2)}</pre>
             </details>
         </>}
+        {request?.workload && <details className="mt-3 text-xs text-theme-muted"><summary className="cursor-pointer">Submitted scenario</summary>
+            <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify({
+                model: request.model, hardware: request.hardware, configuration: request.configuration,
+                workload: request.workload, run: request.run,
+            }, null, 2)}</pre>
+        </details>}
         {[...(support?.warnings || []), ...(result?.warnings || [])].map((warning, index) => <p key={index} className="mt-2 break-words text-xs text-theme-muted">{warning}</p>)}
     </article>;
 }
 
-export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false }) {
+export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false }) {
     const [selection, setSelection] = useState(initialSelection || { tools: ['aisimulate'], runtime_profiles: {} });
     const hasBlis = selection.tools.includes('blis');
     const fieldId = useId();
@@ -303,16 +363,12 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     } catch (failure) { cardError = failure.message; }
     const requestContext = { ...effective, hardware: requestHardware };
     const [drafts, setDrafts] = useState(() => {
-        const settings = initialConfiguration?.configuration?.engine_settings || context.configuration.engine_settings || {};
-        return { native: initialEstimateDraft(false, settings), blis: initialEstimateDraft(true, settings) };
+        const settings = splitEngineSettings(initialConfiguration?.configuration?.engine_settings || context.configuration.engine_settings || {});
+        const router = initialConfiguration?.configuration?.router_settings ?? context.configuration.router_settings ?? {};
+        return { native: { engineSettings: JSON.stringify(settings.native, null, 2) }, blis: initialEstimateDraft(settings.blis, router) };
     });
-    const draftMode = hasBlis ? 'blis' : 'native';
-    const draft = drafts[draftMode];
-    const setDraft = update => setDrafts(current => {
-        const next = update(current[draftMode]);
-        const shared = { engineSettings: next.engineSettings, inputTokens: next.inputTokens, outputTokens: next.outputTokens };
-        return { native: { ...current.native, ...shared }, blis: { ...current.blis, ...shared }, [draftMode]: next };
-    });
+    const draft = drafts.blis;
+    const setDraft = update => setDrafts(current => ({ ...current, blis: update(current.blis) }));
     const [discovery, setDiscovery] = useState([]);
     const [discoveryError, setDiscoveryError] = useState('');
     const [states, setStates] = useState({});
@@ -350,13 +406,13 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             ...current.configuration, ...context.configuration,
             roles: context.configuration.roles.map(role => ({ ...current.configuration.roles.find(item => item.role === role.role), ...role })),
         } }));
-        const engineSettings = JSON.stringify(context.configuration.engine_settings || {}, null, 2);
+        const settings = splitEngineSettings(context.configuration.engine_settings || {});
         setDrafts(current => ({
-            native: { ...current.native, engineSettings },
-            blis: { ...current.blis, engineSettings },
+            native: { ...current.native, engineSettings: JSON.stringify(settings.native, null, 2) },
+            blis: { ...current.blis, engineSettings: JSON.stringify(settings.blis, null, 2) },
         }));
     }, [contextKey]);
-    const requestKey = JSON.stringify({ requestContext, selection, draft, cardMode, cardCount, cardError });
+    const requestKey = JSON.stringify({ requestContext, selection, draft, nativeDraft: drafts.native, cardMode, cardCount, cardError });
     useEffect(() => {
         active.current?.abort();
         active.current = null;
@@ -396,7 +452,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         let requests;
         try {
             if (cardError) throw new Error(cardError);
-            requests = buildEstimateRequests(requestContext, selection, draft);
+            requests = buildEstimateRequests(requestContext, selection, draft, drafts.native);
         }
         catch (failure) { setError(failure.message); return; }
         setLastRequest(requests);
@@ -408,10 +464,15 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         try {
             await Promise.all(Object.entries(requests).map(async ([tool, request]) => {
                 try {
+                    if (tool === 'blis' && request.configuration.mode === 'disagg' && !Object.keys(request.configuration.router_settings || {}).length) {
+                        throw new Error('Enter BLIS managed router settings (JSON) for P/D.');
+                    }
                     const checked = await checkEstimateSupport(request, { signal: controller.signal });
                     if (!current()) return;
-                    setSupport(items => [...items.filter(item => item.tool !== tool), ...checked]);
-                    const status = checked.find(item => item.tool === tool)?.status || 'unknown';
+                    const outcome = checked.find(item => item.tool === tool);
+                    if (!outcome) throw new Error('The support check did not return a result for this tool.');
+                    setSupport(items => [...items.filter(item => item.tool !== tool), outcome]);
+                    const { status } = outcome;
                     setStates(items => ({ ...items, [tool]: status === 'supported' && !probeOnly ? 'running' : status }));
                     if (!probeOnly && status === 'supported') {
                         const batch = await estimateConfiguration(request, { signal: controller.signal });
@@ -453,15 +514,8 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     const hardwareOptions = estimateHardwareOptions(hardwareProfiles, clusterHardware, effective.hardware);
     if (effective.hardware.model && !hardwareOptions.some(item => item.profile_id === effective.hardware.profile_id && item.model === effective.hardware.model)) hardwareOptions.push({ ...effective.hardware, label: effective.hardware.model });
     const hardwareValue = JSON.stringify([effective.hardware.profile_id, effective.hardware.model]);
-    let nativePreview;
-    if (!hasBlis) {
-        try {
-            const request = buildEstimateRequests(requestContext, selection, draft).aisimulate;
-            nativePreview = { model: request.model, configuration: request.configuration };
-        } catch { nativePreview = null; }
-    }
-    return <section className="min-w-0 border-t border-theme-border py-4" aria-label="Exact estimates">
-        <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-sm font-semibold text-theme-text">Exact estimates</h3>
+    return <section className={embedded ? 'min-w-0' : 'min-w-0 border-t border-theme-border py-4'} aria-label={embedded ? 'Estimate performance' : 'Exact estimates'}>
+        <div className="flex flex-wrap items-center justify-between gap-3">{!embedded && <h3 className="text-sm font-semibold text-theme-text">Exact estimates</h3>}
             <div className="flex flex-wrap gap-4">{TOOLS.map(tool => <Checkbox key={tool.id} label={tool.label} checked={selection.tools.includes(tool.id)} disabled={disabled || busy} onChange={event => setSelection(current => selectedEstimateTools(current, tool.id, event.target.checked))} />)}</div>
         </div>
         {discoveryError && <p role="alert" className="mt-3 break-words text-xs text-theme-muted">Tool discovery: {discoveryError}</p>}
@@ -482,33 +536,33 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             </div>
             <div className="min-w-0"><Label htmlFor={`${fieldId}-cardCount`}>Card count</Label><Input id={`${fieldId}-cardCount`} aria-label="Card count" type="number" min="1" step="1" value={cardCount ?? ''} readOnly={cardMode !== 'custom'} disabled={disabled || busy} onChange={event => setCustomCards(event.target.value === '' ? '' : Number(event.target.value))} /></div>
         </div>
-        <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {field(hasBlis ? 'Input tokens' : 'Mean input tokens', 'inputTokens', { type: 'number', min: 1, step: 1 })}{field(hasBlis ? 'Output tokens' : 'Mean output tokens', 'outputTokens', { type: 'number', min: 1, step: 1 })}
-        </div>
         {clusterHardware && <p className="my-2 text-xs text-theme-muted">Cluster hardware is a starting declaration, not a reservation or verified simulator match.</p>}
         {cardError && <p role="status" className="my-2 text-xs text-theme-muted">{cardError}</p>}
-        {hasBlis && <fieldset className="my-4 min-w-0 border-t border-theme-border pt-3"><legend className="text-xs font-semibold text-theme-text">BLIS workload and run controls</legend>
-        <p className="mb-3 text-xs text-theme-muted">Required fields are prefilled with an editable sample workload, not measured traffic.</p>
-        {draft.distribution === 'native_mean' && <p role="status" className="mb-3 text-xs text-theme-muted">BLIS requires an explicit workload distribution and load target. Native mean lengths do not specify a BLIS workload.</p>}
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div><Label htmlFor={`${fieldId}-distribution`} help="Required for BLIS. Constant uses the declared token lengths for every request. Native mean is AISimulate-only.">Distribution (required)</Label><Select id={`${fieldId}-distribution`} aria-label="Distribution" value={draft.distribution} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, distribution: event.target.value }))}><option value="native_mean">Native mean</option><option value="constant">Constant</option></Select></div>
-            <div><Label htmlFor={`${fieldId}-loadMode`} help="Required for BLIS. Choose either a request arrival rate or concurrent clients, never both. Default: 1 request per second.">Load target (required)</Label><Select id={`${fieldId}-loadMode`} aria-label="Load target" value={draft.loadMode} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, loadMode: event.target.value }))}><option value="none">Unspecified</option><option value="rate">Requests / second</option><option value="concurrency">Concurrency</option></Select></div>
-            {draft.loadMode !== 'none' && field(draft.loadMode === 'rate' ? 'Requests / second' : 'Concurrency', 'load', { type: 'number', min: draft.loadMode === 'rate' ? 0.000001 : 1, step: draft.loadMode === 'rate' ? 'any' : 1, required: true, help: draft.loadMode === 'rate' ? 'Required. Requests arriving per simulated second; default 1.' : 'Required. Positive whole number of concurrent clients. Shared prefixes are not supported with concurrency.' })}
-            {field('Requests', 'numRequests', { type: 'number', min: 1, step: 1, required: true, help: 'Required. Maximum number of generated requests; default 100. The run can end earlier at the simulation horizon.' })}
-            {field('Simulation duration (s)', 'horizon', { type: 'number', min: 0.000001, step: 'any', required: true, help: 'Required. Simulated time limit, not real elapsed time; default 300 seconds. Increase it if requests remain unfinished. Microsecond precision.' })}
-        </div>
-            <details className="mt-3 text-xs text-theme-text"><summary className="cursor-pointer">Advanced workload controls (optional)</summary>
-                <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                    {hardwareField('Fabric', 'fabric', { help: 'Hardware declaration. Leave blank unless the selected runtime profile requires a specific interconnect. No fabric is inferred.' })}
+        <fieldset className="my-4 min-w-0 border-t border-theme-border pt-3"><legend className="text-xs font-semibold text-theme-text">Workload</legend>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {field('Input tokens', 'inputTokens', { type: 'number', min: 1, step: 1, required: true })}
+                {field('Output tokens', 'outputTokens', { type: 'number', min: 1, step: 1, required: true })}
+                {field('Requests', 'numRequests', { type: 'number', min: 1, step: 1, required: true, help: 'Number of requests to generate. BLIS may stop earlier at its simulated time limit.' })}
+                <div><Label htmlFor={`${fieldId}-loadMode`}>Load target</Label><Select id={`${fieldId}-loadMode`} aria-label="Load target" value={draft.loadMode} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, loadMode: event.target.value }))}><option value="rate">Requests / second</option><option value="concurrency">Concurrency</option></Select></div>
+                {field(draft.loadMode === 'rate' ? 'Requests / second' : 'Concurrency', 'load', { type: 'number', min: draft.loadMode === 'rate' ? 0.000001 : 1, step: draft.loadMode === 'rate' ? 'any' : 1, required: true })}
+            </div>
+        </fieldset>
+        {hasBlis && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer">Advanced workload controls (optional)</summary>
+            <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {field('Simulation duration (s)', 'horizon', { type: 'number', min: 0.000001, step: 'any', required: true, help: 'Required by BLIS. Simulated time limit, not real elapsed time; default 300 seconds. Increase it if requests remain unfinished. Microsecond precision.' })}
+                    {hardwareField('Fabric', 'fabric', { help: 'BLIS requires a managed fabric for multiple nodes. For a single node, this can be left blank.' })}
                     {field('Wall timeout (s)', 'timeout', { type: 'number', min: 0.001, max: 120, step: 'any', placeholder: 'Server default: 120', help: 'Optional. Real elapsed-time limit for execution, capped at 120 seconds. Blank uses the server limit; it does not change simulated time.' })}
                     {field('Request deadline (s)', 'deadline', { type: 'number', min: 0.000001, step: 'any', placeholder: 'No deadline', help: 'Optional. Per-request simulated timeout. Blank disables request deadlines. Microsecond precision.' })}
                     {field('Prefix tokens', 'prefixTokens', { type: 'number', min: 0, step: 1, help: 'Optional. Shared prompt prefix length; default 0 means no shared prefix. Nonzero prefixes are not supported with concurrency.' })}
-                </div>
-                <Checkbox label="Input tokens include prefix" checked={draft.includesPrefix} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, includesPrefix: event.target.checked }))} />
-            </details>
-        </fieldset>}
+            </div>
+            <Checkbox label="Input tokens include prefix" checked={draft.includesPrefix} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, includesPrefix: event.target.checked }))} />
+        </details>}
+        {selection.tools.includes('aisimulate') && BATCH_SIZE_FIELDS.some(key => JSON.parse(drafts.native.engineSettings)[key] != null) && <div className="my-3 flex flex-wrap items-center gap-2 text-xs text-theme-text">
+            <span>AISimulate engine replay does not support explicit batch sizes.</span>
+            <Button disabled={disabled || busy} onClick={() => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: '{}' } }))}>Clear batch sizes</Button>
+        </div>}
         {hasBlis && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer">BLIS runtime declarations</summary>
-            <div className="my-3 grid gap-3 sm:grid-cols-2">{effective.configuration.roles.map((role, index) => <fieldset key={role.role} className="min-w-0 border-l border-theme-border pl-3">
+            {hasBlis && <><div className="my-3 grid gap-3 sm:grid-cols-2">{effective.configuration.roles.map((role, index) => <fieldset key={role.role} className="min-w-0 border-l border-theme-border pl-3">
                 <legend className="text-xs text-theme-muted">{role.role} · TP {role.tp} · replicas {role.replicas}</legend>
                 <div className="grid grid-cols-2 gap-3">{['pp', 'dp'].map(key => <Label key={key}>{key.toUpperCase()}<Input aria-label={`${role.role} ${key.toUpperCase()}`} type="number" min="1" step="1" value={role[key] ?? 1} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, configuration: { ...current.configuration, roles: current.configuration.roles.map((item, roleIndex) => roleIndex === index ? { ...item, [key]: Number(event.target.value) } : item) } }))} /></Label>)}</div>
                 <Checkbox label={`${role.role} expert parallel`} checked={Boolean(role.expert_parallel)} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, configuration: { ...current.configuration, roles: current.configuration.roles.map((item, roleIndex) => roleIndex === index ? { ...item, expert_parallel: event.target.checked } : item) } }))} />
@@ -516,16 +570,16 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 {['precision', 'quantization'].map(key => <div key={key}><Label>{key}<Input aria-label={key} value={effective.model[key] || ''} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, model: { ...current.model, [key]: event.target.value || null } }))} /></Label></div>)}
                 <div><Label>Engine version<Input aria-label="Engine version" value={effective.configuration.engine_version || ''} disabled={disabled || busy} onChange={event => { editedEngineVersion.current = true; setEffective(current => ({ ...current, configuration: { ...current.configuration, engine_version: event.target.value || null } })); }} /></Label></div>
-            </div>
+            </div></>}
             <Label className="mt-3">Engine settings (JSON)<Textarea aria-label="Engine settings (JSON)" rows={5} value={draft.engineSettings} disabled={disabled || busy} onChange={event => { editedEngineSettings.current = true; setDraft(current => ({ ...current, engineSettings: event.target.value })); }} /></Label>
+            {hasBlis && effective.configuration.mode === 'disagg' && <Label className="mt-3" help="Declare endpoint_picker_config as a path relative to the selected BLIS runtime inputs, or supply epp_flags.">BLIS managed router settings (JSON)<Textarea aria-label="BLIS managed router settings (JSON)" rows={5} value={draft.blisRouterSettings} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, blisRouterSettings: event.target.value }))} /></Label>}
         </details>}
-        {!hasBlis && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer">Effective model and topology</summary><pre className="my-3 overflow-auto whitespace-pre-wrap break-all text-theme-muted">{JSON.stringify(nativePreview, null, 2)}</pre></details>}
         <div className="flex flex-wrap gap-2">
             <Button type="button" variant="secondary" disabled={disabled || busy} onClick={() => run(true)}><Check size={14} aria-hidden="true" />Check support</Button>
             <Button type="button" disabled={disabled || busy} onClick={() => run()}><Play size={14} aria-hidden="true" />Estimate</Button>
             <Button type="button" variant="secondary" disabled={!busy} onClick={cancel}><Square size={14} aria-hidden="true" />Cancel</Button>
         </div>
         {error && <p role="alert" className="mt-3 break-words text-xs text-theme-text">{error}</p>}
-        <div className="mt-3" aria-live="polite" aria-busy={busy}>{selection.tools.map(tool => <EstimateOutcome key={tool} tool={tool} state={states[tool]} support={support.find(item => item.tool === tool)} result={results.find(item => item.tool === tool)} request={lastRequest?.[tool]} />)}</div>
+        <div className={`mt-3 grid gap-3 ${dual ? 'lg:grid-cols-2' : ''}`} aria-live="polite" aria-busy={busy}>{selection.tools.map(tool => <EstimateOutcome key={tool} tool={tool} state={states[tool]} support={support.find(item => item.tool === tool)} result={results.find(item => item.tool === tool)} request={lastRequest?.[tool]} />)}</div>
     </section>;
 }

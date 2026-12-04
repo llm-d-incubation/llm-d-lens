@@ -77,7 +77,6 @@ _PERMISSIONS: tuple[Permission, ...] = (
     _permission("cluster:cluster:update", "Edit clusters"),
     _permission("cluster:cluster:delete", "Delete clusters"),
     _permission("cluster:cluster:grant-access", "Grant cluster access"),
-    _permission("cluster:hf-token:create", "Create the HF_TOKEN Secret"),
     _permission("cluster:hf-token:update", "Rotate the HF_TOKEN Secret"),
     _permission("cluster:node:operate", "Cordon/uncordon nodes"),
     _permission("cluster:session:connect", "Open a cluster session"),
@@ -157,6 +156,11 @@ _PERMISSIONS: tuple[Permission, ...] = (
     _permission("model-service:gateway:manage", "Install/uninstall/reload the shared Edge Envoy data plane"),
     _permission("model-service:router:manage", "Install/uninstall/start/stop a cluster's Agent Router"),
     _permission("usage:report:read", "View model usage across users/groups", READ),
+    # Global model catalog configuration, matching external provider management.
+    _permission("model-catalog:entry:read", "View model catalog", READ),
+    _permission("model-catalog:entry:create", "Add custom models"),
+    _permission("model-catalog:entry:update", "Edit model defaults"),
+    _permission("model-catalog:entry:delete", "Delete custom models"),
     # hardware
     _permission("hardware:profile:read", "View hardware profiles", READ),
     # monitoring

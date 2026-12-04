@@ -33,7 +33,7 @@ from llm_d_lens.deploy.contracts import (
 from llm_d_lens.deploy.data_plane import resolve_data_plane
 from llm_d_lens.deploy.providers.guide_adapter import GuideAdapter, GuideDeploymentArtifact
 from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
-from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image
+from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
 from llm_d_lens.infrastructure.artifacts.store import register_artifacts
 from llm_d_lens.infrastructure.storage.paths import storage_path
 from llm_d_lens.versions import router_chart_version
@@ -58,13 +58,37 @@ def _initial_metadata(request: DeploymentCreateRequest) -> DeploymentMetadata:
     return DeploymentMetadata(description=str(request.provenance.get("description") or "").strip())
 
 
+def _apply_runtime_image_policy(overrides: dict[str, Any], request: DeploymentCreateRequest) -> None:
+    """Resolve runtime.image for deploy-time rendered configs without mutating officialGuide manifests."""
+    if isinstance(overrides.get("officialGuide"), dict):
+        return
+    cluster_vllm_image = resolve_cluster_vllm_image(request.provenance.get("cluster_server_id"))
+    runtime = overrides.get("runtime")
+    if runtime is None:
+        if cluster_vllm_image:
+            overrides["runtime"] = {"image": cluster_vllm_image}
+        return
+    if not isinstance(runtime, dict):
+        return
+    explicit_override = bool(runtime.get("imageOverride") or runtime.get("runtimeImageOverride"))
+    current = runtime.get("image")
+    if isinstance(current, str) and current.strip():
+        runtime["image"] = pin_runtime_image(
+            current,
+            accelerator=overrides.get("hardware_profile"),
+            cluster_vllm_image=cluster_vllm_image,
+            explicit_override=explicit_override,
+        )
+    elif cluster_vllm_image:
+        runtime["image"] = cluster_vllm_image
+
+
 def _with_default_model_secret(
     deployment_policy: dict[str, Any] | None, model_token: str | None, cluster_id: object
 ) -> dict[str, Any] | None:
-    """Fall back to the cluster's wizard-created HF_TOKEN secret when the
-    configuration didn't request one explicitly (see the wizard's mandatory
-    HF_TOKEN secret step in CreateClusterWizard.jsx and
-    llm_d_lens.cluster.service.create_hf_token_secret). Without this, guides
+    """Fall back to the plan's HF_TOKEN Secret when the configuration didn't
+    request one explicitly (see the ``cache.hf-secret`` operation and the
+    cluster's recorded secret coordinates). Without this, guides
     whose ``HF_TOKEN`` env is ``optional: true`` deploy successfully but
     later fail at inference/benchmark time for gated models -- see the
     "warm-up run failed ... llm-d-hf-token" class of bug this fixes.
@@ -332,6 +356,48 @@ def _deployment_not_found(message: str) -> bool:
     return "deployments.apps" in normalized and "not found" in normalized
 
 
+async def _cleanup_failed_deployment(
+    adapter: GuideAdapter,
+    provider_execution: dict[str, Any],
+    provider_artifact: GuideDeploymentArtifact,
+    *,
+    cluster_id: str | None,
+    namespace: str | None,
+) -> dict[str, Any]:
+    """Run adapter cleanup and fall back to Phase-1 in-namespace deletion on 403 namespace delete."""
+    cleanup = await adapter.cleanup(provider_execution, provider_artifact)
+    if not isinstance(cleanup, dict) or cleanup.get("cleaned_up", False):
+        return cleanup
+    if not cluster_id or not namespace:
+        return cleanup
+
+    from llm_d_lens.cluster.service import _is_forbidden_output
+    from llm_d_lens.deploy.orphans import (
+        cleanup_in_namespace_resources,
+        is_deletable_deployment_namespace,
+    )
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    error_text = str(cleanup.get("error") or cleanup.get("output") or "")
+    error_res = CommandResult(argv=("kubectl",), returncode=1, stdout="", stderr=error_text)
+    if not (_is_forbidden_output(error_res) and is_deletable_deployment_namespace(namespace, cluster_id=cluster_id)):
+        return cleanup
+    try:
+        deleted_in_namespace = await cleanup_in_namespace_resources(cluster_id, namespace)
+    except Exception as in_ns_error:
+        return {
+            **cleanup,
+            "in_namespace_cleaned": False,
+            "in_namespace_error": str(in_ns_error),
+        }
+    return {
+        **cleanup,
+        "cleaned_up": False,
+        "in_namespace_cleaned": True,
+        "deleted_in_namespace": deleted_in_namespace,
+    }
+
+
 class DeploymentService(Protocol):
     """Public deploy command and observation boundary."""
 
@@ -394,9 +460,7 @@ class GuideAdapterDeploymentService:
             raise ValueError("Deployment provider does not support prepared plans")
         definition = adapter.discover()
         overrides = self._compatibility_overrides(artifact_input)
-        runtime = overrides.get("runtime")
-        if isinstance(runtime, dict) and isinstance(runtime.get("image"), str):
-            runtime["image"] = pin_runtime_image(runtime["image"])
+        _apply_runtime_image_policy(overrides, request)
         validation = adapter.validate_inputs(
             definition, request.cluster_snapshot.value if request.cluster_snapshot else {}, overrides
         )
@@ -482,15 +546,10 @@ class GuideAdapterDeploymentService:
 
         definition = None if prepared_artifact else adapter.discover()
         overrides = self._compatibility_overrides(artifact_input)
-        # The llm-d model-server image always follows the pinned stack version,
-        # whatever tag a stored configuration carries (custom images are left as-is).
-        runtime_overrides = overrides.get("runtime")
-        if (
-            not prepared_artifact
-            and isinstance(runtime_overrides, dict)
-            and isinstance(runtime_overrides.get("image"), str)
-        ):
-            runtime_overrides["image"] = pin_runtime_image(runtime_overrides["image"])
+        # Apply cluster/profile image policy for deploy-time rendered configs;
+        # immutable pre-rendered officialGuide manifests keep their embedded image.
+        if not prepared_artifact:
+            _apply_runtime_image_policy(overrides, request)
         cluster_snapshot = request.cluster_snapshot.value if request.cluster_snapshot else {}
         validation = None if prepared_artifact else adapter.validate_inputs(definition, cluster_snapshot, overrides)
         if validation is not None and not validation.accepted:
@@ -536,7 +595,11 @@ class GuideAdapterDeploymentService:
             if prepared_context:
                 if data_plane != prepared_context["data_plane"]:
                     raise ValueError("Data plane changed after plan review; prepare a new plan")
-                await adapter.validate_prepared_router(provider_artifact, namespace)
+                await adapter.validate_prepared_router(
+                    provider_artifact,
+                    namespace,
+                    cluster_id=request.provenance.get("cluster_server_id"),
+                )
             if data_plane_warning:
                 logger.warning("Deployment %s: %s", execution_id, data_plane_warning)
             artifact = self._deployment_artifact(request, artifact_input, provider_artifact)
@@ -577,13 +640,51 @@ class GuideAdapterDeploymentService:
                 else:
                     router_crds = await ensure_router_crds(cluster_id)
                     if not router_crds.get("ok"):
-                        raise RuntimeError(
-                            "llm-d router CRDs are not ready "
-                            f"({router_crds.get('message') or 'unknown error'}); "
-                            "install them from the cluster's CRDs action before deploying"
-                        )
+                        from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+                        from llm_d_lens.deploy.capabilities import redact_kubectl_error
+                        from llm_d_lens.infrastructure.kubernetes import scoped_runner
+                        from llm_d_lens.infrastructure.process import CommandResult
+
+                        crd_msg = redact_kubectl_error(str(router_crds.get("message") or "unknown error"))
+
+                        crd_res = CommandResult(argv=("kubectl",), returncode=1, stdout="", stderr=crd_msg)
+                        if _is_unauthorized_output(crd_res):
+                            raise RuntimeError(
+                                "llm-d router CRDs check failed due to unauthorized kubeconfig credentials"
+                            )
+                        router_served = False
+                        if _is_forbidden_output(crd_res):
+                            try:
+                                probe = await scoped_runner(cluster_id).run(
+                                    ["kubectl", "get", "--raw", "/apis/llm-d.ai/v1alpha2"],
+                                    timeout=30,
+                                )
+                                if _is_unauthorized_output(probe):
+                                    raise RuntimeError(
+                                        "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized)"
+                                    )
+                                if probe.returncode == 0 and probe.stdout:
+                                    resources = json.loads(probe.stdout).get("resources") or []
+                                    router_served = any(
+                                        isinstance(item, dict) and item.get("name") == "inferencemodelrewrites"
+                                        for item in resources
+                                    )
+                            except RuntimeError:
+                                raise
+                            except Exception:
+                                router_served = False
+                        if not router_served:
+                            raise RuntimeError(
+                                "llm-d router CRDs are not ready "
+                                f"({crd_msg}); "
+                                "install them from the cluster's CRDs action before deploying"
+                            )
             if prepared_artifact:
-                provider_execution = {"namespace": namespace, "_artifact": provider_artifact}
+                provider_execution = {
+                    "namespace": namespace,
+                    "provenance": dict(request.provenance or {}),
+                    "_artifact": provider_artifact,
+                }
             provider_execution = await adapter.deploy(
                 provider_artifact,
                 {
@@ -598,6 +699,7 @@ class GuideAdapterDeploymentService:
                     "data_plane_warning": data_plane_warning,
                 },
             )
+            provider_execution.setdefault("provenance", dict(request.provenance or {}))
             provider_execution["_artifact"] = provider_artifact
             deployment_snapshot = await adapter.diagnostics(provider_execution)
             self._log_archive.append_snapshot(execution_id, "deployed", deployment_snapshot)
@@ -606,7 +708,17 @@ class GuideAdapterDeploymentService:
                 diagnostics = await adapter.diagnostics(provider_execution)
                 self._log_archive.append_snapshot(execution_id, "readiness_failed", diagnostics)
                 still_deploying = _readiness_is_transient(readiness.reasons, diagnostics)
-                cleanup = None if still_deploying else await adapter.cleanup(provider_execution, provider_artifact)
+                cleanup = (
+                    None
+                    if still_deploying
+                    else await _cleanup_failed_deployment(
+                        adapter,
+                        provider_execution,
+                        provider_artifact,
+                        cluster_id=cluster_id,
+                        namespace=namespace,
+                    )
+                )
                 execution = DeploymentExecution(
                     execution_id=execution_id,
                     request_id=request.request_id,
@@ -665,7 +777,13 @@ class GuideAdapterDeploymentService:
                 try:
                     diagnostics = await adapter.diagnostics(provider_execution)
                     self._log_archive.append_snapshot(execution_id, "create_failed", diagnostics)
-                    cleanup = await adapter.cleanup(provider_execution, provider_artifact)
+                    cleanup = await _cleanup_failed_deployment(
+                        adapter,
+                        provider_execution,
+                        provider_artifact,
+                        cluster_id=request.provenance.get("cluster_server_id"),
+                        namespace=namespace,
+                    )
                 except Exception as cleanup_error:
                     cleanup = {"cleaned_up": False, "error": str(cleanup_error)}
             failed = self._store(
@@ -707,7 +825,13 @@ class GuideAdapterDeploymentService:
         try:
             diagnostics = await adapter.diagnostics(provider_execution)
             self._archive_snapshot(execution.execution_id, "killed", diagnostics)
-            cleanup = await adapter.cleanup(provider_execution, provider_artifact)
+            cleanup = await _cleanup_failed_deployment(
+                adapter,
+                provider_execution,
+                provider_artifact,
+                cluster_id=(execution.provenance or {}).get("cluster_server_id"),
+                namespace=execution.namespace,
+            )
         except Exception as error:
             return self._store(
                 execution.model_copy(
@@ -807,6 +931,150 @@ class GuideAdapterDeploymentService:
         diagnostics = await adapter.diagnostics(provider_execution)
         self._archive_snapshot(execution.execution_id, "cleanup", diagnostics)
         cleanup = await adapter.cleanup(provider_execution, artifact, force=True)
+        cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "") or None
+        if not cleanup.get("cleaned_up", False):
+            from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+            from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error
+            from llm_d_lens.deploy.executions import DeploymentCleanupPermissionDenied
+            from llm_d_lens.deploy.orphans import (
+                is_deletable_deployment_namespace,
+                prepare_deployment_cleanup_handoff,
+            )
+            from llm_d_lens.infrastructure.process import CommandResult
+
+            error_text = str(cleanup.get("error") or cleanup.get("output") or "")
+            error_res = CommandResult(argv=("kubectl",), returncode=1, stdout="", stderr=error_text)
+            if _is_unauthorized_output(error_res):
+                raise DeploymentClusterAuthError(
+                    "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized)."
+                )
+            sanitized_cleanup = {
+                **cleanup,
+                **(
+                    {"error": redact_kubectl_error(str(cleanup["error"]))}
+                    if isinstance(cleanup.get("error"), str)
+                    else {}
+                ),
+                **(
+                    {"output": redact_kubectl_error(str(cleanup["output"]))}
+                    if isinstance(cleanup.get("output"), str)
+                    else {}
+                ),
+            }
+            if (
+                _is_forbidden_output(error_res)
+                and cluster_id
+                and execution.namespace
+                and is_deletable_deployment_namespace(execution.namespace, cluster_id=cluster_id)
+            ):
+                existing_diag = (
+                    execution.diagnostics.value
+                    if execution.diagnostics is not None and isinstance(execution.diagnostics.value, dict)
+                    else {}
+                )
+                existing_cleanup = (
+                    existing_diag.get("cleanup") if isinstance(existing_diag.get("cleanup"), dict) else {}
+                )
+                existing_phase1 = (
+                    existing_cleanup.get("phase1") if isinstance(existing_cleanup.get("phase1"), dict) else None
+                )
+                if (
+                    existing_phase1 is not None
+                    and existing_phase1.get("phase1Completed") is True
+                    and existing_phase1.get("namespace") == execution.namespace
+                    and existing_phase1.get("clusterId") == cluster_id
+                    and isinstance(existing_phase1.get("adminCleanup"), dict)
+                ):
+                    if execution.status not in {
+                        DeploymentStatus.ROLLED_BACK,
+                        DeploymentStatus.CLEANED,
+                        DeploymentStatus.CLEANED_UP,
+                    }:
+                        self._store(
+                            execution.model_copy(
+                                update={
+                                    "status": DeploymentStatus.ROLLED_BACK,
+                                    "endpoint": None,
+                                    "updated_at": datetime.now(UTC),
+                                }
+                            )
+                        )
+                    detail = str(
+                        existing_phase1["adminCleanup"].get("detail")
+                        or "Namespace cleanup requires Orchestration administrator privileges."
+                    )
+                    raise DeploymentCleanupPermissionDenied(detail, payload=existing_phase1)
+                storage_volume_id: str | None = None
+                if execution.configuration_artifacts:
+                    try:
+                        content = json.loads(execution.configuration_artifacts[0].content or "{}")
+                        runtime = content.get("runtime") if isinstance(content, dict) else None
+                        if isinstance(runtime, dict) and isinstance(runtime.get("storageVolumeId"), str):
+                            storage_volume_id = runtime["storageVolumeId"]
+                    except ValueError:
+                        storage_volume_id = None
+                router_rbac = (artifact.deployment_contract or {}).get("routerRbac") or ()
+                handoff = await prepare_deployment_cleanup_handoff(
+                    execution_id=execution.execution_id,
+                    cluster_id=cluster_id,
+                    namespace=execution.namespace,
+                    router_rbac=router_rbac,
+                    storage_volume_id=storage_volume_id,
+                )
+                phase1_completed = handoff.get("phase1Completed") is True
+                self._store(
+                    execution.model_copy(
+                        update={
+                            "status": (
+                                DeploymentStatus.ROLLED_BACK
+                                if phase1_completed
+                                and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+                                else execution.status
+                            ),
+                            "endpoint": None if phase1_completed else execution.endpoint,
+                            "diagnostics": VersionedPayload(
+                                schema_version="deploy-diagnostics.v1",
+                                value={"snapshot": diagnostics, "cleanup": {**sanitized_cleanup, "phase1": handoff}},
+                            ),
+                            "updated_at": datetime.now(UTC),
+                        }
+                    )
+                )
+                raise DeploymentCleanupPermissionDenied(
+                    handoff["adminCleanup"]["detail"],
+                    payload=handoff,
+                )
+        elif cluster_id and execution.namespace:
+            from llm_d_lens.cluster.service import _is_unauthorized_output
+            from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error
+            from llm_d_lens.deploy.orphans import is_deletable_deployment_namespace
+            from llm_d_lens.infrastructure.kubernetes import scoped_runner
+            from llm_d_lens.monitoring.deployment.service import _epp_auth_delegator_binding_name
+
+            if is_deletable_deployment_namespace(execution.namespace, cluster_id=cluster_id):
+                try:
+                    crb_res = await scoped_runner(cluster_id).run(
+                        [
+                            "kubectl",
+                            "delete",
+                            "clusterrolebinding",
+                            _epp_auth_delegator_binding_name(execution.namespace),
+                            "--ignore-not-found=true",
+                        ],
+                        timeout=30,
+                    )
+                    if _is_unauthorized_output(crb_res):
+                        raise DeploymentClusterAuthError(
+                            "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized)."
+                        )
+                except DeploymentClusterAuthError:
+                    raise
+                except Exception as crb_error:
+                    logger.debug(
+                        "Best-effort EPP auth-delegator CRB cleanup failed for %s: %s",
+                        execution.namespace,
+                        redact_kubectl_error(str(crb_error)),
+                    )
         overlay_removed = False
         if cleanup.get("cleaned_up", False) and not preserve_rendered_overlay:
             remove_overlay = getattr(adapter, "remove_rendered_overlay", None)
@@ -868,7 +1136,16 @@ class GuideAdapterDeploymentService:
         if execution.endpoint:
             provider_context["endpoint_url"] = execution.endpoint.url
             provider_context["baseline_endpoint_url"] = execution.endpoint.baseline_url
-        return adapter, artifact, {**provider_context, "namespace": execution.namespace, "_artifact": artifact}
+        return (
+            adapter,
+            artifact,
+            {
+                **provider_context,
+                "namespace": execution.namespace,
+                "provenance": dict(execution.provenance or {}),
+                "_artifact": artifact,
+            },
+        )
 
     async def refresh_diagnostics(self, execution: DeploymentExecution) -> DeploymentExecution:
         if execution.execution_id in _creating_executions:

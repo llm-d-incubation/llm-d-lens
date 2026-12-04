@@ -1,4 +1,4 @@
-"""Opt-in installation of administrator-supplied, digest-locked BLIS artifacts."""
+"""Install and verify a pinned BLIS runtime before the backend starts."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from llm_d_lens.infrastructure.storage.paths import storage_path
 from ..models import Problem
 from . import service
 
-
 def installation_root() -> Path:
     return storage_path("cache", "estimate-tools", "managed-blis-762f1605")
 
@@ -31,15 +30,12 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
         raise ValueError("Managed BLIS installation record must be a regular file")
     try:
         manifest = json.loads(record.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("Managed BLIS installation record must be an object")
+        if manifest.get("schema_version") == "blis-installation.source.v1":
+            raise ValueError("Managed BLIS source installations are unsupported; use a new cache root and locked artifacts")
         profile = service.provisioned_profile(binary=root / "blis", inputs=root / "inputs")
-        expected = {
-            "schema_version": "blis-installation.v1",
-            "profile_id": profile.id,
-            "binary_digest": profile.binary_digest,
-            "inputs_digest": profile.inputs_digest,
-            "execution_verified": True,
-        }
-        if manifest != expected:
+        if manifest != _installation_record(profile):
             raise ValueError("Managed BLIS installation record differs from its lock")
     except (OSError, TypeError, json.JSONDecodeError) as error:
         raise ValueError("Managed BLIS installation record is unreadable or invalid") from error
@@ -47,6 +43,21 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
 
 
 async def install_runtime(binary: Path, inputs: Path, *, root: Path | None = None) -> service.RuntimeProfile:
+    source = service.provisioned_profile(binary=binary.expanduser().absolute(), inputs=inputs.expanduser().absolute())
+    return await _install_profile(source, root)
+
+
+def _installation_record(profile: service.RuntimeProfile) -> dict:
+    return {
+        "schema_version": "blis-installation.v1",
+        "profile_id": profile.id,
+        "binary_digest": profile.binary_digest,
+        "inputs_digest": profile.inputs_digest,
+        "execution_verified": True,
+    }
+
+
+async def _install_profile(source: service.RuntimeProfile, root: Path | None) -> service.RuntimeProfile:
     if os.name != "posix":
         raise ValueError("Managed BLIS execution requires POSIX process groups")
     root = (root or installation_root()).expanduser().absolute()
@@ -54,7 +65,6 @@ async def install_runtime(binary: Path, inputs: Path, *, root: Path | None = Non
         raise ValueError("Installation already exists; use check or select a new cache root")
     if any(parent.is_symlink() for parent in root.parents):
         raise ValueError("Installation must not traverse symlinks")
-    source = service.provisioned_profile(binary=binary.expanduser().absolute(), inputs=inputs.expanduser().absolute())
     available = service.availability(source)
     if not available.available:
         raise ValueError(available.reason.code if available.reason else "runtime_unavailable")
@@ -65,7 +75,7 @@ async def install_runtime(binary: Path, inputs: Path, *, root: Path | None = Non
         shutil.copyfile(source.binary, staging / "blis")
         (staging / "blis").chmod(0o700)
         shutil.copytree(source.inputs, staging / "inputs")
-        profile = service.provisioned_profile(binary=staging / "blis", inputs=staging / "inputs")
+        profile = source.model_copy(update={"binary": staging / "blis", "inputs": staging / "inputs"})
         directory = Path(temporary) / "verification"
         execution = await service._execute_bundle(profile.verified_request, profile, directory, asyncio.Event())
         if isinstance(execution, Problem):
@@ -82,13 +92,7 @@ async def install_runtime(binary: Path, inputs: Path, *, root: Path | None = Non
         if evaluation.status != "succeeded" or evaluation.constraint_assessment != "satisfied":
             code = evaluation.error.code if evaluation.error else evaluation.constraint_assessment
             raise ValueError(f"BLIS installation verification failed: {code}")
-        manifest = {
-            "schema_version": "blis-installation.v1",
-            "profile_id": profile.id,
-            "binary_digest": profile.binary_digest,
-            "inputs_digest": profile.inputs_digest,
-            "execution_verified": True,
-        }
+        manifest = _installation_record(profile)
         (staging / "installation.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if root.exists() or root.is_symlink():
             raise ValueError("Installation destination was created during verification")
@@ -107,11 +111,10 @@ def main() -> int:
     commands.add_parser("check", help="Check the installed runtime record and locked artifacts")
     arguments = parser.parse_args()
     try:
-        profile = (
-            asyncio.run(install_runtime(arguments.binary, arguments.inputs))
-            if arguments.command == "install"
-            else installed_profile()
-        )
+        if arguments.command == "install":
+            profile = asyncio.run(install_runtime(arguments.binary, arguments.inputs))
+        else:
+            profile = installed_profile()
         support = service.availability(profile)
         print(support.model_dump_json(indent=2))
         return 0 if support.available else 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -41,9 +42,15 @@ from llm_d_lens.configuration.manifest_facts import validate_manifest_facts
 from llm_d_lens.configuration.models import ModelSecretConfiguration
 from llm_d_lens.configuration.plan_models import DeploymentRequirements, OptimizationDecision
 from llm_d_lens.deploy.application import deployment_run_manager
+from llm_d_lens.deploy.capabilities import (
+    DeploymentAdminSetupRequiredError,
+    DeploymentCapabilityUnavailableError,
+    DeploymentClusterAuthError,
+)
 from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, RuntimeBinding
-from llm_d_lens.deploy.providers.hardware_profile import cluster_accelerator
+from llm_d_lens.deploy.providers.hardware_profile import cluster_accelerator, resolve_cluster_vllm_image
 from llm_d_lens.deploy.providers.target_node import validate_placement
+from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICEstimateRequest
 from llm_d_lens.estimate_tools.aic.service import AICError, estimate
 from llm_d_lens.estimate_tools.models import BatchResult
@@ -166,6 +173,9 @@ class AgenticDeploymentService:
         profile = request.planning_facts.workload_profile
         if profile and profile.concurrency is not None and profile.request_rate is not None:
             raise ValueError("Both load targets were provided; choose one and clear the other.")
+        from llm_d_lens.model_catalog.service import resolve_deployment_model
+
+        request = resolve_deployment_model(request)
         async with asyncio.timeout(request.execution_policy.max_total_duration_minutes * 60):
             return await self._create(request, on_progress, principal_id=principal_id, principal=principal)
 
@@ -638,25 +648,19 @@ class AgenticDeploymentService:
             raise ValueError("model-cache storage for deployments cannot use dynamic-pvc volumes")
         if not require_model_ready:
             return None
-        from llm_d_lens.deploy.router import _ready_model_cache_entry_exists
+        from llm_d_lens.deploy.router import _ready_model_cache_entry
         from llm_d_lens.model_cache.service import default_service as model_cache_service
 
         entries = await model_cache_service().list(
             cluster_id=cluster_id,
             storage_volume_id=request.storage_volume_id,
         )
-        if not _ready_model_cache_entry_exists(entries, request.model):
+        entry = _ready_model_cache_entry(entries, request.model, request.model_revision)
+        if entry is None:
             raise ValueError("selected model is not ready in the selected model cache storage")
         # Select the exact entry already accepted by the readiness check and
         # preserve its token source.  The old path validated the files but
         # discarded these credentials before building the deployment.
-        expected_model = request.model.strip().lower()
-        entry = next(
-            entry
-            for entry in entries
-            if str(getattr(getattr(entry.source, "huggingface", None), "repo_id", "")).strip().lower() == expected_model
-            and entry.status.value == "ready"
-        )
         token_source = entry.token_source
         # Translate Model Cache's token contract into Configuration's contract
         # at this boundary so downstream deployment code remains provider
@@ -1602,8 +1606,22 @@ class AgenticDeploymentService:
     @staticmethod
     def _refresh_configuration_plan(run: AgenticDeploymentRun) -> None:
         selected = next(item for item in run.candidates if item.id == run.selected_candidate.id)
-        accelerator = cluster_accelerator(run.planning_cluster_snapshot.get("hardware") or {})
-        configuration = build_agentic_configuration(run.request, selected, run.model_secret, accelerator=accelerator)
+        cluster_id = run.request.requirements.cluster_id if run.request.requirements is not None else None
+        if not cluster_id and getattr(run.request, "cluster_session_id", None):
+            with contextlib.suppress(ValueError):
+                cluster_id = require_active_session(run.request.cluster_session_id).server_id
+        cluster_vllm_image = resolve_cluster_vllm_image(cluster_id)
+        accelerator = cluster_accelerator(
+            run.planning_cluster_snapshot.get("hardware") or {},
+            cluster_vllm_image=cluster_vllm_image,
+        )
+        configuration = build_agentic_configuration(
+            run.request,
+            selected,
+            run.model_secret,
+            accelerator=accelerator,
+            cluster_vllm_image=cluster_vllm_image,
+        )
         run.configuration_plan = resolved_plan(run, configuration.model_dump(mode="json"))
 
     async def compare_manual_resources(self, run_id, candidate_id, render):
@@ -1980,6 +1998,7 @@ class AgenticDeploymentService:
         http_request=None,
         source_endpoint: str | None = None,
         approval=None,
+        target_namespace: str | None = None,
     ) -> AgenticDeploymentRun:
         if run_id in self._approving:
             raise ValueError("Deployment approval is already in progress.")
@@ -1999,13 +2018,30 @@ class AgenticDeploymentService:
                     raise ValueError("Choose a reviewed inference Service before deployment.")
                 run.source_endpoint = source_endpoint
                 return await approve_source_plan(
-                    self, run, owner_user_id=owner_user_id, request=http_request, approval=approval
+                    self,
+                    run,
+                    owner_user_id=owner_user_id,
+                    request=http_request,
+                    approval=approval,
+                    target_namespace=target_namespace,
                 )
-            return await self._approve(run_id, owner_user_id=owner_user_id, approval=approval)
+            return await self._approve(
+                run_id,
+                owner_user_id=owner_user_id,
+                approval=approval,
+                target_namespace=target_namespace,
+            )
         finally:
             self._approving.discard(run_id)
 
-    async def _approve(self, run_id: str, *, owner_user_id: str | None = None, approval=None) -> AgenticDeploymentRun:
+    async def _approve(
+        self,
+        run_id: str,
+        *,
+        owner_user_id: str | None = None,
+        approval=None,
+        target_namespace: str | None = None,
+    ) -> AgenticDeploymentRun:
         run = self._runs.get(run_id)
         if run is None:
             raise KeyError("agentic deployment run not found")
@@ -2029,10 +2065,32 @@ class AgenticDeploymentService:
         validate_placement(placement)
         if run.request.placement_node_label:
             nodes = await list_resources("nodes", cluster_id=session.server_id)
+            node_inventory_source = "kubernetes"
+            node_inventory_restricted = False
+            if not nodes:
+                from llm_d_lens.deploy.slice_capacity import (
+                    ClusterInventoryForbiddenError,
+                    fetch_cluster_nodes_and_pods,
+                )
+
+                try:
+                    nodes, _pods, node_inventory_source = await fetch_cluster_nodes_and_pods(session.server_id)
+                except ClusterInventoryAuthError:
+                    raise
+                except ClusterInventoryForbiddenError:
+                    node_inventory_restricted = True
+                except (ValueError, OSError, TimeoutError):
+                    nodes = []
             label = run.request.placement_node_label
-            if not any(
+            has_matching_label = any(
                 (node.get("metadata") or {}).get("labels", {}).get(label["key"]) == label["value"] for node in nodes
-            ):
+            )
+            prometheus_lacks_label_key = (
+                node_inventory_source == "prometheus"
+                and bool(nodes)
+                and not any(label["key"] in ((node.get("metadata") or {}).get("labels") or {}) for node in nodes)
+            )
+            if not has_matching_label and not node_inventory_restricted and not prometheus_lacks_label_key:
                 raise ValueError("selected node label is not present in the cluster")
         selected = next(candidate for candidate in run.candidates if candidate.id == run.selected_candidate.id)
         errors = candidate_requirement_errors(run.request.requirements, selected)
@@ -2094,7 +2152,11 @@ class AgenticDeploymentService:
             )
 
         run.model_secret = model_secret or ModelSecretConfiguration()
-        accelerator = cluster_accelerator(refreshed.cluster_snapshot.get("hardware") or {})
+        cluster_vllm_image = resolve_cluster_vllm_image(session.server_id)
+        accelerator = cluster_accelerator(
+            refreshed.cluster_snapshot.get("hardware") or {},
+            cluster_vllm_image=cluster_vllm_image,
+        )
         if (
             run.configuration_plan is not None
             and run.configuration_plan.validation.get("status") == "resources_checked"
@@ -2102,7 +2164,11 @@ class AgenticDeploymentService:
             configuration = DeployableConfiguration.model_validate(run.configuration_plan.configuration)
         else:
             configuration = build_agentic_configuration(
-                run.request, selected, run.model_secret, accelerator=accelerator
+                run.request,
+                selected,
+                run.model_secret,
+                accelerator=accelerator,
+                cluster_vllm_image=cluster_vllm_image,
             )
         configuration.provenance["cluster_ref"] = {
             "id": session.server_id,
@@ -2131,6 +2197,7 @@ class AgenticDeploymentService:
                         "cluster_session_id": session.id,
                         "deployment_name": run.request.deployment_name,
                         "agentic_deployment_run_id": run.id,
+                        **({"target_namespace": target_namespace} if target_namespace else {}),
                     },
                 ),
                 owner_user_id,
@@ -2138,6 +2205,13 @@ class AgenticDeploymentService:
             )
             if review is not None:
                 return review
+        except (
+            DeploymentAdminSetupRequiredError,
+            DeploymentCapabilityUnavailableError,
+            DeploymentClusterAuthError,
+            ClusterInventoryAuthError,
+        ):
+            raise
         except (Exception, asyncio.CancelledError):
             run.status = AgenticDeploymentStatus.FAILED
             run.error = "Deployment submission did not complete; verify deployment runs before creating a new plan."

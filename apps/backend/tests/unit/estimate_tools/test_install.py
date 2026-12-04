@@ -1,5 +1,6 @@
 """Provisioning is explicit, locked, verified and separate from request handling."""
 
+import json
 import os
 from pathlib import Path
 
@@ -14,6 +15,16 @@ from llm_d_lens.estimate_tools.models import Problem
 def test_missing_installation_is_not_provisioned(tmp_path):
     assert install.installed_profile(tmp_path / "absent") is None
     assert not list(tmp_path.iterdir())
+
+
+def test_legacy_source_installation_is_rejected_without_overwriting(tmp_path):
+    record = tmp_path / "installation.json"
+    manifest = {"schema_version": "blis-installation.source.v1"}
+    record.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="source installations are unsupported"):
+        install.installed_profile(tmp_path)
+    assert json.loads(record.read_text()) == manifest
 
 
 @pytest.mark.asyncio
@@ -37,6 +48,27 @@ async def test_mismatched_runtime_is_not_installed(tmp_path):
     assert not (tmp_path / "runtime").exists()
 
 
+def test_complete_inputs_keep_baseline_binary_lock(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    binary = tmp_path / "blis"
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    monkeypatch.setattr(
+        blis, "tree_digest", lambda _path: "98cf41670c054d2c98a666381dd57826862ea64a7e8e2dd611e34af9fbce2fd1"
+    )
+    binary.write_text("unlocked binary")
+    binary.chmod(0o700)
+
+    profile = blis.provisioned_profile(binary=binary, inputs=inputs)
+
+    assert profile == blis.baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
+    assert profile.disagg_enabled is False
+    assert profile.explicit_placement_enabled is False
+    assert profile.cpu_offload_enabled is False
+    assert blis.availability(profile).reason.code == "binary_digest_mismatch"
+
+
 def test_invalid_installation_record_fails_closed(tmp_path):
     root = tmp_path / "runtime"
     root.mkdir()
@@ -55,6 +87,25 @@ def test_invalid_optional_install_does_not_block_aisimulate(monkeypatch, tmp_pat
     (root / "installation.json").write_text("invalid")
     assert service.default_estimator().profiles == ()
     assert "Ignoring invalid optional managed BLIS" in caplog.text
+
+
+def test_default_estimator_uses_managed_profile_unchanged(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    inputs = tmp_path / "inputs"
+    binary = tmp_path / "blis"
+    profile = blis.baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("LENS_BLIS_BINARY", raising=False)
+    monkeypatch.delenv("LENS_BLIS_INPUTS", raising=False)
+    monkeypatch.setattr(install, "installed_profile", lambda: profile)
+    monkeypatch.setattr(service, "_default", None)
+
+    estimator = service.default_estimator()
+
+    assert estimator.profiles == (profile,)
+    assert estimator.profiles[0].binary == binary
+    assert estimator.profiles[0].cpu_offload_enabled is False
 
 
 @pytest.mark.asyncio

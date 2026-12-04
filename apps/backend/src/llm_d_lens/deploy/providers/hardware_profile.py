@@ -30,7 +30,21 @@ def active_profile(accelerator: str | None = None) -> HardwareProfile | None:
     return resolve_by_accelerator_key(key) if key else None
 
 
-def cluster_accelerator(hardware: dict) -> str:
+def resolve_cluster_vllm_image(cluster_id: str | None) -> str | None:
+    """Return the cluster's configured custom vLLM image, or ``None`` if unset."""
+    if not isinstance(cluster_id, str) or not cluster_id.strip():
+        return None
+    try:
+        from llm_d_lens.cluster import registry as cluster_registry
+
+        cluster = cluster_registry.get_cluster(cluster_id.strip())
+    except Exception:
+        return None
+    value = getattr(cluster, "vllm_image", None) if cluster is not None else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def cluster_accelerator(hardware: dict, *, cluster_vllm_image: str | None = None) -> str:
     """Select the single detected accelerator profile for a deployment."""
     profiles = {
         item.get("id")
@@ -40,7 +54,7 @@ def cluster_accelerator(hardware: dict) -> str:
     if len(profiles) != 1:
         raise ValueError("cluster must report exactly one accelerator profile for deployment")
     accelerator = profiles.pop()
-    if not runtime_image(accelerator=accelerator):
+    if not runtime_image(accelerator=accelerator, cluster_vllm_image=cluster_vllm_image):
         raise ValueError(f"cluster accelerator {accelerator} has no configured runtime image")
     return accelerator
 
@@ -103,12 +117,20 @@ def resource_name(
     return names[0] if len(names) == 1 else None
 
 
-def runtime_image(fallback: str | None = None, *, accelerator: str | None = None) -> str:
-    """The active hardware profile's model-server image (repository and version).
+def runtime_image(
+    fallback: str | None = None,
+    *,
+    accelerator: str | None = None,
+    cluster_vllm_image: str | None = None,
+) -> str:
+    """The effective model-server image: cluster custom vLLM image, else profile default.
 
-    The profile supplies the full image. If it has no image or cannot be resolved,
-    use the caller's fallback, or stay neutral when no fallback was supplied.
+    Priority: cluster custom ``vllm_image`` -> active hardware profile's
+    ``deployment.runtime_image`` -> caller ``fallback`` -> neutral ``""``.
     """
+    custom = cluster_vllm_image.strip() if isinstance(cluster_vllm_image, str) else ""
+    if custom:
+        return custom
     profile = active_profile(accelerator)
     return (profile.deployment.runtime_image if profile else None) or fallback or ""
 
@@ -129,21 +151,36 @@ def validate_runtime_class_policy(policy: dict) -> None:
         raise ValueError("RuntimeClass name is only allowed in named mode")
 
 
-def select_runtime_class(policy: dict, classes: list[dict], *, suggested: str | None = None) -> str | None:
+def select_runtime_class(
+    policy: dict,
+    classes: list[dict],
+    *,
+    suggested: str | None = None,
+    restricted: bool = False,
+) -> str | None:
     validate_runtime_class_policy(policy)
     mode = policy.get("mode", "auto")
     name = policy.get("name")
     available = {item.get("metadata", {}).get("name") for item in classes}
     if mode == "named":
-        if name not in available:
+        if name not in available and not restricted:
             raise ValueError(f"RuntimeClass {name!r} is not available in the target cluster")
         return name
-    return suggested if mode == "auto" and suggested in available else None
+    if mode == "auto" and suggested and (suggested in available or restricted):
+        return suggested
+    return None
 
 
 async def discover_runtime_classes(cluster_id: str) -> dict:
     import json
 
+    from llm_d_lens.deploy.slice_capacity import (
+        ClusterInventoryAuthError,
+        ClusterInventoryForbiddenError,
+        is_forbidden_result,
+        is_unauthorized_result,
+        prometheus_inventory_nodes_and_pods,
+    )
     from llm_d_lens.infrastructure.kubernetes import kubeconfig_environment, scoped_runner
 
     if not cluster_id:
@@ -152,26 +189,69 @@ async def discover_runtime_classes(cluster_id: str) -> dict:
         kubeconfig_environment(cluster_id, strict=True)
     except Exception as error:
         raise ValueError("RuntimeClass discovery requires a resolvable target cluster") from error
-    result = {}
-    for key, resource in (("items", "runtimeclasses.node.k8s.io"), ("nodes", "nodes")):
-        try:
-            response = await scoped_runner(cluster_id).run(["kubectl", "get", resource, "-o", "json"])
-        except Exception as error:
+
+    rc_restricted = False
+    nodes_restricted = False
+    try:
+        rc_response = await scoped_runner(cluster_id).run(
+            ["kubectl", "get", "runtimeclasses.node.k8s.io", "-o", "json"]
+        )
+    except Exception as error:
+        raise ValueError(
+            "Unable to discover runtimeclasses.node.k8s.io in the target cluster; "
+            "check connectivity and read permissions"
+        ) from error
+    if rc_response.returncode:
+        if is_unauthorized_result(rc_response):
+            raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+        if is_forbidden_result(rc_response):
+            rc_restricted = True
+            items: list[dict] = []
+        else:
             raise ValueError(
-                f"Unable to discover {resource} in the target cluster; check connectivity and read permissions"
-            ) from error
-        if response.returncode:
-            raise ValueError(
-                f"Unable to discover {resource} in the target cluster; check connectivity and read permissions"
+                "Unable to discover runtimeclasses.node.k8s.io in the target cluster; "
+                "check connectivity and read permissions"
             )
+    else:
         try:
-            payload = json.loads(response.stdout)
+            payload = json.loads(rc_response.stdout)
             items = payload["items"]
             if not isinstance(items, list):
                 raise ValueError("items is not a list")
         except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"Invalid discovery response for {resource}") from error
-        result[key] = items
+            raise ValueError("Invalid discovery response for runtimeclasses.node.k8s.io") from error
+
+    try:
+        nodes_response = await scoped_runner(cluster_id).run(["kubectl", "get", "nodes", "-o", "json"])
+    except Exception as error:
+        raise ValueError(
+            "Unable to discover nodes in the target cluster; check connectivity and read permissions"
+        ) from error
+    if nodes_response.returncode:
+        if is_unauthorized_result(nodes_response):
+            raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+        if is_forbidden_result(nodes_response):
+            try:
+                nodes, _pods = await prometheus_inventory_nodes_and_pods(cluster_id)
+            except ClusterInventoryForbiddenError:
+                nodes = []
+                nodes_restricted = True
+        else:
+            raise ValueError("Unable to discover nodes in the target cluster; check connectivity and read permissions")
+    else:
+        try:
+            payload = json.loads(nodes_response.stdout)
+            nodes = payload["items"]
+            if not isinstance(nodes, list):
+                raise ValueError("items is not a list")
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Invalid discovery response for nodes") from error
+
+    result: dict = {"items": items, "nodes": nodes}
+    if rc_restricted:
+        result["restricted"] = True
+    if nodes_restricted:
+        result["nodes_restricted"] = True
     return result
 
 
@@ -186,6 +266,8 @@ def prepare_runtime_class_manifest(
     validate_runtime_class_policy(policy)
     classes = capabilities.get("items", [])
     nodes = capabilities.get("nodes", [])
+    rc_restricted = bool(capabilities.get("restricted"))
+    nodes_restricted = bool(capabilities.get("nodes_restricted") or rc_restricted)
     report = {
         "policy": policy,
         "workloads": [],
@@ -217,23 +299,46 @@ def prepare_runtime_class_manifest(
                     selection = {"mode": "named", "name": existing}
                 else:
                     suggested_pod = {**pod}
-                    apply_runtime_class(suggested_pod, accelerator=accelerator, runtime_classes=classes)
+                    apply_runtime_class(
+                        suggested_pod,
+                        accelerator=accelerator,
+                        runtime_classes=classes,
+                        allow_unverified=rc_restricted,
+                    )
                     suggested = suggested_pod.get("runtimeClassName")
-            selected = select_runtime_class(selection, classes, suggested=suggested)
+            selected = select_runtime_class(selection, classes, suggested=suggested, restricted=rc_restricted)
             if selected:
-                runtime = next(item for item in classes if item.get("metadata", {}).get("name") == selected)
-                selector = (runtime.get("scheduling") or {}).get("nodeSelector") or {}
-                pod_selector = pod.get("nodeSelector") or {}
-                if any(key in pod_selector and pod_selector[key] != value for key, value in selector.items()):
-                    raise ValueError(f"RuntimeClass {selected!r} conflicts with the workload node selector")
-                combined = {**pod_selector, **selector}
-                target_node = pod.get("nodeName") or configured_target_node()
-                if not any(
-                    all(node.get("metadata", {}).get("labels", {}).get(key) == value for key, value in combined.items())
-                    and (not target_node or node.get("metadata", {}).get("name") == target_node)
-                    for node in nodes
-                ):
-                    raise ValueError(f"RuntimeClass {selected!r} has no nodes matching the workload placement")
+                runtime = next((item for item in classes if item.get("metadata", {}).get("name") == selected), None)
+                if runtime is None:
+                    warning = (
+                        "RuntimeClass discovery was restricted (403 Forbidden); "
+                        "RuntimeClass existence, nodeSelector constraints, and node matching could not be verified."
+                    )
+                    if warning not in report["warnings"]:
+                        report["warnings"].append(warning)
+                else:
+                    selector = (runtime.get("scheduling") or {}).get("nodeSelector") or {}
+                    pod_selector = pod.get("nodeSelector") or {}
+                    if any(key in pod_selector and pod_selector[key] != value for key, value in selector.items()):
+                        raise ValueError(f"RuntimeClass {selected!r} conflicts with the workload node selector")
+                    combined = {**pod_selector, **selector}
+                    target_node = pod.get("nodeName") or configured_target_node()
+                    if nodes_restricted and not nodes:
+                        warning = (
+                            "Node discovery was restricted (403 Forbidden); "
+                            "matching nodes for RuntimeClass placement could not be verified."
+                        )
+                        if warning not in report["warnings"]:
+                            report["warnings"].append(warning)
+                    elif not any(
+                        all(
+                            node.get("metadata", {}).get("labels", {}).get(key) == value
+                            for key, value in combined.items()
+                        )
+                        and (not target_node or node.get("metadata", {}).get("name") == target_node)
+                        for node in nodes
+                    ):
+                        raise ValueError(f"RuntimeClass {selected!r} has no nodes matching the workload placement")
             if selected != existing:
                 changed = True
                 if selected:
@@ -259,29 +364,39 @@ def apply_runtime_class(
     accelerator: str | None = None,
     access_mode: str | None = None,
     runtime_classes: list[dict] | None = None,
+    allow_unverified: bool = False,
 ) -> None:
+    from llm_d_lens.deploy.providers.shared_memory import _model_container
+
     profile = active_profile(accelerator)
-    if profile is None or pod_spec.get("runtimeClassName") or runtime_classes is None:
+    if profile is None or pod_spec.get("runtimeClassName") or (runtime_classes is None and not allow_unverified):
         return
-    container = next((item for item in pod_spec.get("containers", []) if item.get("name") == "modelserver"), None)
-    if container is None:
+    model_containers = [item for item in pod_spec.get("containers", []) if _model_container(item)]
+    if not model_containers:
         return
-    resources = container.get("resources") or {}
-    resource_keys = {key for section in ("limits", "requests") for key in resources.get(section, {})}
+    resource_keys = {
+        key
+        for container in model_containers
+        for section in ("limits", "requests")
+        for key in (container.get("resources") or {}).get(section, {})
+    }
+    has_claims = any((container.get("resources") or {}).get("claims") for container in model_containers)
     declared_resources = {name for mode in profile.deployment.modes.values() for name in mode.get("resource_names", [])}
     if profile.deployment.resource_name:
         declared_resources.add(profile.deployment.resource_name)
     if resource_keys & declared_resources:
         model = "extended-resource"
-    elif resources.get("claims"):
+    elif has_claims:
         model = "dra"
     else:
         return
     mode = deployment_mode(profile, access_mode, request_model=model)
-    if mode.get("runtime_class_name") and any(
-        item.get("metadata", {}).get("name") == mode["runtime_class_name"] for item in runtime_classes
+    runtime_class_name = mode.get("runtime_class_name")
+    if runtime_class_name and (
+        allow_unverified
+        or any(item.get("metadata", {}).get("name") == runtime_class_name for item in (runtime_classes or []))
     ):
-        pod_spec["runtimeClassName"] = mode["runtime_class_name"]
+        pod_spec["runtimeClassName"] = runtime_class_name
 
 
 def _image_repository(image: str) -> str:
@@ -290,20 +405,46 @@ def _image_repository(image: str) -> str:
     return image.rsplit(":", 1)[0] if ":" in image.rsplit("/", 1)[-1] else image
 
 
-def pin_runtime_image(image: str, *, accelerator: str | None = None) -> str:
-    """Normalize a managed model-server image using profile-owned repositories.
+def pin_runtime_image(
+    image: str,
+    *,
+    accelerator: str | None = None,
+    cluster_vllm_image: str | None = None,
+    explicit_override: bool = False,
+) -> str:
+    """Normalize a managed model-server image using cluster override or profile defaults.
 
-    An explicit accelerator selects the target profile; otherwise use the image's
-    owning profile. Custom images pass through unchanged.
+    Priority:
+    1. ``explicit_override=True`` returns ``image`` unchanged.
+    2. When ``cluster_vllm_image`` is set and matches ``image``, return it unchanged.
+    3. Managed profile repositories resolve to ``cluster_vllm_image`` if set,
+       otherwise the active/owning profile's ``deployment.runtime_image``.
+    4. Custom/unmanaged repositories pass through unchanged.
     """
+    if explicit_override:
+        return image
+    custom_cluster = cluster_vllm_image.strip() if isinstance(cluster_vllm_image, str) else ""
+    if custom_cluster and image == custom_cluster:
+        return image
     repository = _image_repository(image)
+    if not repository:
+        return image
     owners = [
         p
         for p in all_profiles()
-        if repository in {*p.deployment.managed_image_repositories, _image_repository(p.deployment.runtime_image or "")}
+        if repository
+        in {
+            repo
+            for repo in (*p.deployment.managed_image_repositories, _image_repository(p.deployment.runtime_image or ""))
+            if repo
+        }
     ]
-    profile = active_profile(accelerator) if accelerator else (owners[0] if owners else None)
-    return profile.deployment.runtime_image if owners and profile and profile.deployment.runtime_image else image
+    if not owners:
+        return image
+    if custom_cluster:
+        return custom_cluster
+    profile = active_profile(accelerator) if accelerator else owners[0]
+    return profile.deployment.runtime_image if profile and profile.deployment.runtime_image else image
 
 
 def guide_overlays(
@@ -320,6 +461,15 @@ def guide_overlays(
         p.parent for name in ("kustomization.yaml", "kustomization.yml", "Kustomization") for p in base.rglob(name)
     }
     return {str(p.relative_to(base)): p for p in sorted(paths) if p.resolve().is_relative_to(root.resolve())}
+
+
+def split_dra_request_count(total: int, request_count: int, *, label: str = "count") -> int:
+    """Split a total DRA device count evenly across aligned requests in one claim template."""
+    if request_count <= 1:
+        return total
+    if total % request_count != 0:
+        raise ValueError(f"Requested {label}={total} cannot be split evenly across {request_count} DRA device requests")
+    return total // request_count
 
 
 def set_accelerator_request(
@@ -343,8 +493,9 @@ def set_accelerator_request(
         ]
         if not matched:
             raise ValueError("No accelerator request matches the deployment hardware")
+        per_request = split_dra_request_count(count, len(matched), label="tensorParallelSize")
         for request in matched:
-            request["count"] = count
+            request["count"] = per_request
         return
     mode = deployment_mode(profile, access_mode, request_model="extended-resource")
     resources = container.setdefault("resources", {})

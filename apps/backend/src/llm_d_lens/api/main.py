@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from llm_d_lens.agentic.router import router as agentic_deployment_router
 from llm_d_lens.ai_providers.router import router as ai_providers_router
@@ -24,6 +25,7 @@ from llm_d_lens.api.problems import install_problem_handlers
 from llm_d_lens.api.speech_models import router as speech_models_router
 from llm_d_lens.api.web import WebEntryMiddleware
 from llm_d_lens.api.web import router as web_router
+from llm_d_lens.assistant_tools.router import router as assistant_tools_router
 from llm_d_lens.auth.bootstrap import ensure_initial_admin, format_initial_admin_banner
 from llm_d_lens.auth.context import AuthContextMiddleware, require_route_permission
 from llm_d_lens.auth.maintenance import run_maintenance
@@ -42,6 +44,7 @@ from llm_d_lens.configuration import router as configuration_router
 from llm_d_lens.configuration.router import legacy_router as legacy_configuration_router
 from llm_d_lens.dashboard.collector import reset_collector
 from llm_d_lens.dashboard.router import router as dashboard_router
+from llm_d_lens.db.settings import shutdown_embedded_postgres
 from llm_d_lens.db.system_router import router as system_database_router
 from llm_d_lens.deploy.guide_planning import router as guide_planning_router
 from llm_d_lens.deploy.remote_deploy import router as remote_deploy_router
@@ -54,6 +57,7 @@ from llm_d_lens.infrastructure.kubernetes import router as cluster_router
 from llm_d_lens.infrastructure.network import hostinfo as _hostinfo
 from llm_d_lens.mcp.router import router as mcp_router
 from llm_d_lens.model_cache.router import router as model_cache_router
+from llm_d_lens.model_catalog.router import router as model_catalog_router
 from llm_d_lens.model_service.router import admin_router as model_service_admin_router
 from llm_d_lens.model_service.router import internal_router as model_service_internal_router
 from llm_d_lens.model_service.router import public_router as model_service_public_router
@@ -78,26 +82,36 @@ app = FastAPI(
     openapi_url="/api/simulation/openapi.json" if auth_settings.expose_api_docs else None,
     dependencies=[Depends(require_route_permission)],
 )
+
+
+class _ServingPortMiddleware:
+    """Record the port this backend is actually listening on (from the ASGI
+    scope) so Gateway ext_authz can build the exact ``host:port`` a cluster must
+    reach Lens on, without any user-configured or env-var port."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            server = scope.get("server")
+            if server and len(server) > 1:
+                _hostinfo.remember_serving_port(server[1])
+                _hostinfo.remember_serving_tls(scope.get("scheme") == "https")
+        await self.app(scope, receive, send)
+
+
 install_problem_handlers(app)
 app.add_middleware(AuthContextMiddleware)
 app.add_middleware(WebEntryMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=500)
-
-
-@app.middleware("http")
-async def _remember_serving_port(request, call_next):
-    """Record the port this backend is actually listening on (from the ASGI
-    scope) so Gateway ext_authz can build the exact ``host:port`` a cluster must
-    reach Lens on, without any user-configured or env-var port."""
-    server = request.scope.get("server")
-    if server and len(server) > 1:
-        _hostinfo.remember_serving_port(server[1])
-    return await call_next(request)
+app.add_middleware(_ServingPortMiddleware)
 
 
 # Seed the serving port from the server's own launch args so startup/background
 # Gateway reconciles build the right `host:port` before the first request.
 _hostinfo.remember_serving_port(_hostinfo.serving_port_from_argv())
+_hostinfo.remember_serving_tls(_hostinfo.serving_tls_from_argv())
 
 
 @app.exception_handler(ClusterOverviewError)
@@ -317,6 +331,10 @@ async def _auth_shutdown() -> None:
         _welcome_check_task = None
     _welcome_check_stop = None
     reset_collector()
+    try:
+        shutdown_embedded_postgres()
+    except Exception:  # noqa: BLE001 - shutdown must not fail on embedded DB cleanup
+        logger.warning("embedded PostgreSQL did not stop cleanly", exc_info=True)
 
 
 app.include_router(simulation_router)
@@ -335,6 +353,7 @@ app.include_router(configuration_router)
 app.include_router(legacy_configuration_router)
 app.include_router(deploy_router)
 app.include_router(guide_planning_router)
+app.include_router(assistant_tools_router)
 app.include_router(mcp_router)
 app.include_router(playground_router)
 app.include_router(web_router)
@@ -350,6 +369,7 @@ app.include_router(accelerator_router)
 app.include_router(gpu_driver_router)
 app.include_router(storage_router)
 app.include_router(model_cache_router)
+app.include_router(model_catalog_router)
 app.include_router(ai_providers_router)
 app.include_router(model_service_router)
 app.include_router(model_service_admin_router)

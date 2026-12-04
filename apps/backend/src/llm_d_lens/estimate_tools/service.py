@@ -47,11 +47,19 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
             },
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
     )
     readers: list[asyncio.Task] = []
+    diagnostics = bytearray()
+    stderr_reader = None
+    result = None
+
+    async def collect_stderr(process):
+        while chunk := await process.stderr.read(64 * 1024):
+            diagnostics.extend(chunk)
+            del diagnostics[:-8192]
 
     async def collect(process):
         output = bytearray()
@@ -87,7 +95,7 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
 
         drained = asyncio.create_task(discard())
         finished = asyncio.create_task(process.wait())
-        pending = asyncio.gather(drained, finished)
+        pending = asyncio.gather(drained, finished, stderr_reader or collect_stderr(process))
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGTERM)
         try:
@@ -101,6 +109,7 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
 
     try:
         process = await asyncio.shield(launch)
+        stderr_reader = asyncio.create_task(collect_stderr(process))
         reader = asyncio.create_task(collect(process))
         readers.append(reader)
         process.stdin.write(encoded)
@@ -110,7 +119,8 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
         if await process.wait() != 0:
             raise ValueError("AISimulate worker failed")
         result_type = Evaluation if operation == "estimate" else ToolSupport
-        return result_type.model_validate_json(output)
+        result = result_type.model_validate_json(output)
+        return result
     finally:
         cleaning = asyncio.create_task(cleanup())
         interrupted = False
@@ -120,6 +130,13 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
             except asyncio.CancelledError:
                 interrupted = True
         cleaning.result()
+        if diagnostics and (result is None or result.status not in {"succeeded", "supported"}):
+            logging.getLogger(__name__).warning(
+                "AISimulate %s diagnostics (status=%s): %s",
+                operation,
+                result.status if result is not None else "incomplete",
+                diagnostics.decode(errors="replace").rstrip(),
+            )
         if interrupted:
             raise asyncio.CancelledError
 
@@ -177,7 +194,7 @@ async def estimate(
 def _failure(request: EstimateRequest, tool: ToolId, status: ExecutionStatus, code: str, message: str) -> Evaluation:
     return Evaluation(
         tool=tool,
-        strategy="exact" if tool == "blis" else "native_exact",
+        strategy="exact" if tool == "blis" else "engine_replay",
         runtime_profile=request.runtime_profiles.get(tool),
         configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
         status=status,

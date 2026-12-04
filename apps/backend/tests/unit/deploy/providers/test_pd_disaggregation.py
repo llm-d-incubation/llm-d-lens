@@ -358,11 +358,10 @@ async def test_deploy_uses_saved_bundle_when_original_guide_tree_is_missing(tmp_
     assert operations[0] == "copy_secret"
     assert any(command[:2] == ["kubectl", "apply"] for command in bundle_commands)
     assert not any("removed-guide" in " ".join(command) for command in bundle_commands + runner.commands)
-    # Gateway Mode: the saved effective values are merged with the shared-Gateway
-    # values so the deployment's own proxy is disabled.
+    # Saved effective values retain an independent proxy with compatible EPP transport.
     effective = yaml.safe_load(execution["router_effective_values"])
     assert effective["router"]["saved"] is True
-    assert effective["router"]["proxy"]["enabled"] is False
+    assert effective["router"]["proxy"]["enabled"] is True
     assert effective["router"]["epp"]["flags"]["secure-serving"] is False
     assert execution["router_rendered_manifest"].endswith("name: saved-router\n")
 
@@ -448,7 +447,6 @@ async def test_readiness_uses_contract_deployment_names():
 
 
 def test_guide_sources_follow_the_active_accelerator(monkeypatch, tmp_path):
-
     for relative in ("gpu/vllm/base", "xpu/vllm", "xpu/vllm-rdma"):
         overlay = tmp_path / "guides/pd-disaggregation/modelserver" / relative
         overlay.mkdir(parents=True)
@@ -480,3 +478,100 @@ def test_vllm_alias_uses_an_existing_generic_entry(tmp_path, accelerator, varian
         assert "vllm" not in sources
     else:
         assert sources["vllm"] == source_root / expected
+
+
+@pytest.mark.asyncio
+async def test_pd_disaggregation_deploy_wires_post_renderer_for_bundle_and_direct(tmp_path: Path, monkeypatch):
+    import llm_d_lens.deploy.providers.pd_disaggregation as pd
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setattr(deployment_bundle, "prism_temp_root", lambda *args: tmp_path / "post-renderers")
+    base = tmp_path / "guides/recipes/router/base.values.yaml"
+    guide = tmp_path / "guides/pd-disaggregation/router/pd-disaggregation.values.yaml"
+    base.parent.mkdir(parents=True)
+    guide.parent.mkdir(parents=True)
+    base.write_text("router: {}\n", encoding="utf-8")
+    guide.write_text("router: {}\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+
+    helm_commands: list[tuple[str, ...]] = []
+    helm_envs: list[dict[str, str] | None] = []
+
+    async def fake_exec(*command, **kwargs):
+        helm_commands.append(command)
+        helm_envs.append(kwargs.get("env"))
+        proc = Mock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    monkeypatch.setattr(pd.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=True))
+
+    # Direct deploy with __new__-constructed adapter (no _environment attribute set)
+    adapter = PdDisaggregationAdapter.__new__(PdDisaggregationAdapter)
+    adapter._runner = _ReadinessRunner()
+    adapter._namespace_prefix = "llm-d-bench-"
+    adapter._guide_root = tmp_path
+    adapter._helm_path = Path("helm")
+    artifact = GuideDeploymentArtifact("pd-disaggregation", "hash", manifest_ref=str(manifest))
+    await adapter.deploy(
+        artifact,
+        {"namespace": "llm-d-bench-run", "provenance": {"cluster_server_id": "cluster-pd"}},
+    )
+    assert "--post-renderer" in helm_commands[0]
+    deployment_bundle.resolve_helm_rbac_mode.assert_awaited_with(
+        "llm-d-bench-run",
+        cluster_id="cluster-pd",
+        environment=None,
+        kubectl_path=None,
+    )
+
+    # Bundle deploy path
+    bundle_commands: list[list[str]] = []
+
+    async def bundle_runner(command):
+        bundle_commands.append(command)
+        if command[1:3] == ["get", "manifest"]:
+            return 0, "kind: Deployment\n", ""
+        return 0, "kind: Deployment\n", ""
+
+    adapter._bundle_command_runner = bundle_runner
+    values = "router: {}\n"
+    bundle = {
+        "schemaVersion": "guide-deployment-bundle.v1",
+        "guide": "pd-disaggregation",
+        "sourceCommit": "a" * 40,
+        "helm": {
+            "chart": "saved-chart",
+            "version": "v1.0.0",
+            "releaseName": "pd-disaggregation",
+            "values": [
+                {
+                    "name": "router-effective.yaml",
+                    "content": values,
+                    "checksum": f"sha256:{hashlib.sha256(values.encode()).hexdigest()}",
+                }
+            ],
+        },
+        "resources": [],
+    }
+    bundle_artifact = GuideDeploymentArtifact(
+        "pd-disaggregation",
+        "hash",
+        manifest_ref=str(manifest),
+        source_ref="a" * 40,
+        deployment_contract={"deploymentBundle": bundle},
+    )
+    await adapter.deploy(bundle_artifact, {"namespace": "llm-d-bench-run"})
+    upgrade_cmd = next(cmd for cmd in bundle_commands if cmd[1] == "upgrade")
+    assert "--post-renderer" in upgrade_cmd
+
+    # Helm v4 direct deploy wires plugin name + HELM_PLUGINS env
+    helm_commands.clear()
+    helm_envs.clear()
+    monkeypatch.setattr(deployment_bundle, "_helm_major_version", lambda _helm_bin="helm": 4)
+    await adapter.deploy(artifact, {"namespace": "llm-d-bench-run"})
+    assert helm_commands[0][-2:] == ("--post-renderer", "strip-metrics-auth-rbac")
+    assert helm_envs[0] is not None
+    assert "HELM_PLUGINS" in helm_envs[0]

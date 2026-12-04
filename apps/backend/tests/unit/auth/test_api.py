@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from llm_d_lens.api.main import app
@@ -61,21 +62,24 @@ def test_hidden_migrated_routes_participate_in_startup_validation(monkeypatch):
     prefixes = (
         "/api/config",
         "/api/mcp",
+        "/api/assistant/mcp",
         "/api/playground",
         "/api/candidate-",
         "/api/remote-deploy",
         "/api/guide-planning",
     )
     expected = {(entry.method, entry.path) for entry in routes.ROUTE_PERMISSIONS if entry.path.startswith(prefixes)}
-    assert len(expected) == 24
+    assert len(expected) == 27
     assert expected <= routes.app_route_table(app)
     assert routes.validate_route_registry(app) == []
     monkeypatch.setattr(
         routes,
         "ROUTE_PERMISSIONS",
-        tuple(entry for entry in routes.ROUTE_PERMISSIONS if (entry.method, entry.path) != ("POST", "/api/mcp")),
+        tuple(
+            entry for entry in routes.ROUTE_PERMISSIONS if (entry.method, entry.path) != ("POST", "/api/assistant/mcp")
+        ),
     )
-    assert routes.validate_route_registry(app) == ["route not registered: POST /api/mcp"]
+    assert routes.validate_route_registry(app) == ["route not registered: POST /api/assistant/mcp"]
 
 
 def test_session_cookie_max_age_uses_absolute_ttl_not_idle_window():
@@ -123,7 +127,7 @@ def _migrated_routes():
     )
     routes = [(entry.method, entry.path) for entry in ROUTE_PERMISSIONS if entry.path.startswith(prefixes)]
     assert len(routes) >= 16
-    return [*routes, ("POST", "/api/playground/chat"), ("POST", "/api/mcp")]
+    return [*routes, ("POST", "/api/playground/chat"), ("POST", "/api/assistant/mcp")]
 
 
 def test_migrated_business_routes_require_authentication():
@@ -155,7 +159,7 @@ def test_mcp_entry_permission_does_not_grant_target_tool_permission(monkeypatch,
 
     def rpc(client, method, params):
         response = client.post(
-            "/api/mcp",
+            "/api/assistant/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
             headers={"accept": "application/json, text/event-stream", "authorization": "Bearer fixture"},
         )
@@ -163,7 +167,7 @@ def test_mcp_entry_permission_does_not_grant_target_tool_permission(monkeypatch,
         return json.loads(next(EventSource(response).iter_sse()).data)
 
     with _client() as client:
-        assert client.post("/api/mcp", json={}).status_code == 401
+        assert client.post("/api/assistant/mcp", json={}).status_code == 401
         assert rpc(client, "tools/list", {})["result"]["tools"]
         result = rpc(client, "tools/call", {"name": "list_deployments", "arguments": {}})
         body = json.loads(result["result"]["content"][0]["text"])
@@ -278,7 +282,7 @@ def test_authenticated_mcp_browser_session_initializes_and_calls_read_tool():
 
         def rpc(method, params):
             response = client.post(
-                "/api/mcp",
+                "/api/assistant/mcp",
                 json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                 headers={**_csrf_headers(client), "accept": "application/json, text/event-stream"},
             )
@@ -868,3 +872,463 @@ def test_audit_update_events_are_suppressed_for_high_frequency_workloads():
         assert audit_tracks_write(table, "delete")
 
     assert audit_tracks_write("clusters", "update")
+
+
+def _isolate_cluster_storage(monkeypatch, tmp_path):
+    from llm_d_lens.cluster import sessions
+    from llm_d_lens.cluster.settings import ClusterSettings
+
+    settings = ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    monkeypatch.setattr("llm_d_lens.cluster.registry.cluster_settings", settings)
+    monkeypatch.setattr(sessions, "_SESSION_DIRECTORY", settings.session_directory)
+
+
+def _create_draft_cluster(client: TestClient, *, headers: dict[str, str] | None = None):
+    return client.post(
+        "/api/cluster/clusters",
+        data={"name": "route-owner-draft", "draft": "true"},
+        files={
+            "file": (
+                "kubeconfig.yaml",
+                b"apiVersion: v1\nkind: Config\nclusters:\n- name: target\n  cluster:\n    server: https://10.0.0.1:6443\n",
+                "application/yaml",
+            )
+        },
+        headers=headers or {},
+    )
+
+
+def test_create_cluster_route_records_current_user_as_owner(monkeypatch, tmp_path):
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    _isolate_cluster_storage(monkeypatch, tmp_path)
+    with _client() as client:
+        _bootstrap_and_login(client)
+        user_id = client.get("/api/v1/auth/session").json()["userId"]
+        response = _create_draft_cluster(client, headers=_csrf_headers(client))
+        assert response.status_code == 201, response.text
+        cluster_id = response.json()["cluster"]["id"]
+        assert response.json()["cluster"]["draft"] is True
+        assert ClusterDao().get_owner_user_id(cluster_id) == user_id
+
+
+def test_create_cluster_route_leaves_owner_unset_when_auth_is_disabled(monkeypatch, tmp_path):
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    _isolate_cluster_storage(monkeypatch, tmp_path)
+    set_settings_for_testing(AuthSettings(auth_mode="disabled", allow_unauthenticated=True))
+    with _client() as client:
+        response = _create_draft_cluster(client)
+        assert response.status_code == 201, response.text
+        cluster_id = response.json()["cluster"]["id"]
+        assert ClusterDao().get_owner_user_id(cluster_id) is None
+
+
+def test_multi_permission_remediation_route_records_matched_or_compacted_audit_permission(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.auth.contracts import Principal, RoleBinding, ScopeType
+    from llm_d_lens.auth.service import default_service
+    from llm_d_lens.db.dao.audit_log import AuditLogDao
+    from llm_d_lens.db.dao.cluster import ClusterDao
+    from llm_d_lens.model_service import router as ms_router
+
+    _isolate_cluster_storage(monkeypatch, tmp_path)
+    cluster = ClusterDao().create("remediation-test", "", "apiVersion: v1\nkind: Config")
+    expected_tuple = [
+        "model-service:gateway:reconcile",
+        "model-service:gateway:manage",
+        "model-service:member:manage",
+        "model-service:group:manage",
+        "model-service:group:toggle",
+        "model-service:group:remove",
+    ]
+    assert len(" | ".join(expected_tuple)) == 179
+
+    async def fake_create_remediation(cluster_id, **_kwargs):
+        from llm_d_lens.auth.context import current_audit_context
+        from llm_d_lens.auth.records import GroupRecord
+        from llm_d_lens.db.dao.group import GroupDao
+
+        # Trigger both an automatic ORM audit write and verify AuditContext.permission.
+        GroupDao().create(GroupRecord(name=f"remediation-audit-{cluster_id}"))
+        assert current_audit_context().permission == "model-service:group:manage"
+
+        class _Payload:
+            def api_payload(self):
+                return {"clusterId": cluster_id, "mode": "routes", "pendingOperations": []}
+
+        return _Payload()
+
+    monkeypatch.setattr(ms_router._gateway_ops, "create_remediation", AsyncMock(side_effect=fake_create_remediation))
+
+    service = default_service()
+    ops_user = service.create_user(username="ops-user", password=STRONG)
+    viewer_user = service.create_user(username="viewer-user", password=STRONG)
+
+    authorized_principal = Principal(
+        user_id=ops_user.id,
+        username=ops_user.username,
+        bindings=(RoleBinding(role="group-mgr", scope_type=ScopeType.GLOBAL),),
+        role_permissions={"group-mgr": frozenset({"model-service:group:manage"})},
+        role_self_scoped={"group-mgr": frozenset()},
+        authz_version=0,
+    )
+    denied_principal = Principal(
+        user_id=viewer_user.id,
+        username=viewer_user.username,
+        bindings=(RoleBinding(role="viewer", scope_type=ScopeType.GLOBAL),),
+        role_permissions={"viewer": frozenset({"cluster:cluster:read"})},
+        role_self_scoped={"viewer": frozenset()},
+        authz_version=0,
+    )
+
+    active = {"principal": authorized_principal}
+    monkeypatch.setattr(type(service), "validate", lambda _self, _token: active["principal"])
+
+    with _client() as client:
+        ok = client.post(
+            "/api/v1/model-service/admin/gateway/remediation",
+            json={"clusterId": cluster.id, "mode": "routes"},
+            headers={"authorization": "Bearer fixture", "x-request-id": "remed-ok"},
+        )
+        assert ok.status_code == 200, ok.text
+
+        ok_events = AuditLogDao().list(request_id="remed-ok")
+        assert len(ok_events) == 1
+        assert ok_events[0].permission == "model-service:group:manage"
+        assert len(ok_events[0].permission) <= 100
+
+        active["principal"] = denied_principal
+        denied = client.post(
+            "/api/v1/model-service/admin/gateway/remediation",
+            json={"clusterId": cluster.id, "mode": "routes"},
+            headers={"authorization": "Bearer fixture", "x-request-id": "remed-deny"},
+        )
+        assert denied.status_code == 403, denied.text
+
+        deny_events = AuditLogDao().list(request_id="remed-deny", event_type="access_denied")
+        assert len(deny_events) == 1
+        assert deny_events[0].permission == "model-service:gateway:reconcile (+5 more)"
+        assert len(deny_events[0].permission) <= 100
+        assert deny_events[0].detail["requiredPermissions"] == expected_tuple
+
+        # Short tuples (<= 100 chars) preserve existing joined formatting on deny while adding requiredPermissions.
+        short_deny = client.post(
+            "/api/assistant/mcp",
+            json={},
+            headers={"authorization": "Bearer fixture", "x-request-id": "mcp-deny"},
+        )
+        assert short_deny.status_code == 403, short_deny.text
+        mcp_deny_events = AuditLogDao().list(request_id="mcp-deny", event_type="access_denied")
+        assert len(mcp_deny_events) == 1
+        assert mcp_deny_events[0].permission == "mcp:tool:invoke | playground:chat:use"
+        assert mcp_deny_events[0].detail["requiredPermissions"] == ["mcp:tool:invoke", "playground:chat:use"]
+
+
+def test_matrix_artifact_names_with_a_slash_are_routed_through_authorization():
+    with _client() as client:
+        _bootstrap_and_login(client)
+        run_id = "00000000-0000-4000-8000-000000000000"
+        # 404 comes from the handler; an unregistered route would be refused here with 403.
+        assert client.get(f"/api/v1/evaluate/runs/{run_id}/artifacts/matrix-0/config.yaml").status_code == 404
+
+
+def test_auth_middleware_skips_validate_on_ext_authz_and_model_tokens_without_internal_fallback(monkeypatch):
+    import time
+
+    from llm_d_lens.auth.context import _is_ext_authz_path
+    from llm_d_lens.auth.records import UserRecord
+    from llm_d_lens.auth.security import sign_internal
+    from llm_d_lens.auth.service import AuthService
+    from llm_d_lens.db.dao.user import UserDao
+
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize") is True
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize/cluster/c1/v1/chat/completions") is True
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize-evil") is False
+    assert _is_ext_authz_path("/api/v1/internal/model-gateway/authorize2/v1/models") is False
+
+    validate_calls: list[str] = []
+
+    def spy_validate(_self, raw_token: str):
+        validate_calls.append(raw_token)
+
+    monkeypatch.setattr(AuthService, "validate", spy_validate)
+
+    internal_secret = "internal-secret-for-test"  # noqa: S105 - test fixture
+    set_settings_for_testing(
+        AuthSettings(
+            auth_mode="local",
+            internal_auth_secret=internal_secret,
+            auto_seed_admin=False,
+        )
+    )
+    admin = UserDao().create(UserRecord(username="internal-admin", status="active"))
+    ts = int(time.time())
+    protected_path = "/api/v1/users"
+    sig = sign_internal(internal_secret, timestamp=ts, method="GET", path=protected_path, principal_id=admin.id)
+
+    with _client() as client:
+        # 1. ext_authz route skips AuthService.validate even with a session-shaped Bearer token.
+        ext_resp = client.post(
+            "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            headers={"authorization": "Bearer some-session-token", "x-request-id": "req-ext-1"},
+        )
+        assert ext_resp.status_code == 401
+        assert ext_resp.headers.get("x-request-id") == "req-ext-1"
+        assert validate_calls == []
+
+        # 2. Model tokens (lens-mk-* and delegated-run lens-mkrd1.*) skip AuthService.validate
+        #    on protected routes and never fall through to x-prism-internal-* headers.
+        for idx, model_token in enumerate(("lens-mk-test-token", "lens-mkrd1.delegated-test-token"), start=1):
+            protected_resp = client.get(
+                protected_path,
+                headers={
+                    "authorization": f"Bearer {model_token}",
+                    "x-prism-principal-id": admin.id,
+                    "x-prism-internal-ts": str(ts),
+                    "x-prism-internal-sig": sig,
+                    "x-request-id": f"req-mk-{idx}",
+                },
+            )
+            assert protected_resp.status_code == 401
+            assert protected_resp.headers.get("x-request-id") == f"req-mk-{idx}"
+            assert validate_calls == []
+
+            plain_resp = client.get(
+                protected_path,
+                headers={
+                    "authorization": f"Bearer {model_token}",
+                    "x-request-id": f"req-mk-plain-{idx}",
+                },
+            )
+            assert plain_resp.status_code == 401
+            assert plain_resp.headers.get("x-request-id") == f"req-mk-plain-{idx}"
+            assert validate_calls == []
+
+        # 3. Non-model Bearer token still invokes AuthService.validate on sibling non-ext_authz paths.
+        sibling_resp = client.get(
+            "/api/v1/internal/model-gateway/authorize-evil",
+            headers={"authorization": "Bearer real-session-token"},
+        )
+        assert sibling_resp.status_code == 404
+        assert validate_calls == ["real-session-token"]
+
+
+def test_is_ext_authz_path_rejects_traversal_backslash_null_and_encoded_spoofs():
+    from llm_d_lens.auth.context import _is_ext_authz_path, is_ext_authz_path
+
+    assert _is_ext_authz_path is is_ext_authz_path
+    assert is_ext_authz_path("/api/v1/internal/model-gateway/authorize", b"/api/v1/internal/model-gateway/authorize")
+    assert is_ext_authz_path(
+        "/api/v1/internal/model-gateway/authorize/cluster/c1/v1/chat/completions",
+        b"/api/v1/internal/model-gateway/authorize/cluster/c1/v1/chat/completions",
+    )
+
+    for bad_path, bad_raw in (
+        ("/api/v1/internal/model-gateway/authorize/../../users", None),
+        ("/api/v1/internal/model-gateway/authorize/cluster/../users", None),
+        ("/api/v1/internal/model-gateway/authorize\\foo", None),
+        ("/api/v1/internal/model-gateway/authorize\x00/v1/models", None),
+        (
+            "/api/v1/internal/model-gateway/authorize/v1/models",
+            b"/api/v1/internal/model-gateway/authorize/%2e%2e/users",
+        ),
+        (
+            "/api/v1/internal/model-gateway/authorize/v1/models",
+            b"/api/v1/internal/model-gateway/authorize/%2E%2E/users",
+        ),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/%5cfoo"),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/%00foo"),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/\x00foo"),
+        ("/api/v1/internal/model-gateway/authorize/v1/models", b"/api/v1/internal/model-gateway/authorize/../x"),
+    ):
+        assert is_ext_authz_path(bad_path, bad_raw) is False, (bad_path, bad_raw)
+
+
+@pytest.mark.asyncio
+async def test_pure_asgi_auth_middleware_parity_request_id_audit_reset_and_streaming():
+    import httpx
+    from fastapi.responses import StreamingResponse
+
+    from llm_d_lens.auth.context import AuthContextMiddleware, current_audit_context
+
+    mini = FastAPI()
+    mini.add_middleware(AuthContextMiddleware)
+
+    @mini.post("/api/v1/internal/model-gateway/authorize/v1/chat/completions")
+    async def ext_echo(request: Request):
+        assert current_audit_context() is None
+        return {
+            "principal": getattr(request.state, "principal", "unset"),
+            "authMode": getattr(request.state, "auth_mode", None),
+        }
+
+    @mini.get("/api/v1/stream")
+    async def stream_ok():
+        async def gen():
+            yield b"chunk-1\n"
+            yield b"chunk-2\n"
+
+        return StreamingResponse(gen(), media_type="text/plain")
+
+    @mini.get("/api/v1/boom")
+    async def boom():
+        assert current_audit_context() is not None
+        raise RuntimeError("boom")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mini, raise_app_exceptions=False),
+        base_url="http://testserver",
+    ) as client:
+        # Empty x-request-id falls back to x-prism-request-id or UUID hex (case-insensitive header).
+        r1 = await client.post(
+            "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            headers={"X-Request-Id": "", "X-Prism-Request-Id": "prism-fallback-1"},
+        )
+        assert r1.status_code == 200
+        assert r1.headers.get("x-request-id") == "prism-fallback-1"
+        assert r1.json() == {"principal": None, "authMode": "ext_authz"}
+
+        r2 = await client.post(
+            "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+            headers={"x-request-id": ""},
+        )
+        assert r2.status_code == 200
+        assert len(r2.headers.get("x-request-id", "")) == 32
+
+        # Streaming responses pass through with x-request-id preserved.
+        r_stream = await client.get("/api/v1/stream", headers={"x-request-id": "stream-req-1"})
+        assert r_stream.status_code == 200
+        assert r_stream.headers.get("x-request-id") == "stream-req-1"
+        assert r_stream.text == "chunk-1\nchunk-2\n"
+
+        # Unhandled exception still resets AuditContext via finally.
+        r_boom = await client.get("/api/v1/boom", headers={"x-request-id": "boom-1"})
+        assert r_boom.status_code == 500
+        assert current_audit_context() is None
+
+
+@pytest.mark.asyncio
+async def test_web_entry_middleware_bypasses_rate_limit_only_for_ext_authz(tmp_path):
+    import httpx
+
+    from llm_d_lens.api.web import WebEntryMiddleware
+
+    mini = FastAPI()
+    mini.add_middleware(WebEntryMiddleware, frontend_dist=tmp_path, rate_limit=2)
+
+    @mini.post("/api/v1/internal/model-gateway/authorize/v1/chat/completions")
+    async def ext_ok():
+        return {"ok": True}
+
+    @mini.get("/api/v1/users")
+    async def users_ok():
+        return {"ok": True}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mini, client=("192.0.2.99", 12345)),
+        base_url="http://testserver",
+    ) as client:
+        for _ in range(10):
+            res = await client.post("/api/v1/internal/model-gateway/authorize/v1/chat/completions", json={"m": 1})
+            assert res.status_code == 200
+            assert "ratelimit-limit" not in res.headers
+
+        # Encoded traversal falls closed into WebEntryMiddleware's rate limiter.
+        assert (await client.get("/api/v1/internal/model-gateway/authorize/%2e%2e/users")).status_code == 404
+        assert (await client.get("/api/v1/users")).status_code == 200
+        limited = await client.get("/api/v1/users")
+        assert limited.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_serving_port_middleware_records_port_and_tls(monkeypatch):
+    from llm_d_lens.api.main import _ServingPortMiddleware
+    from llm_d_lens.infrastructure.network import hostinfo
+
+    monkeypatch.setattr(hostinfo, "_SERVING_PORT", None)
+    monkeypatch.setattr(hostinfo, "_SERVING_TLS", False)
+    called = False
+
+    async def downstream(_scope, _receive, _send):
+        nonlocal called
+        called = True
+
+    mw = _ServingPortMiddleware(downstream)
+    await mw(
+        {"type": "http", "scheme": "https", "server": ("127.0.0.1", 9443)},
+        lambda: None,
+        lambda _msg: None,
+    )
+    assert called is True
+    assert hostinfo.current_serving_port() == 9443
+    assert hostinfo.current_serving_tls() is True
+
+
+def test_resolve_route_permission_ext_authz_fast_path_and_edge_cases():
+    from llm_d_lens.auth.routes import PUBLIC, resolve_route_permission
+
+    assert resolve_route_permission("POST", "/api/v1/internal/model-gateway/authorize") == (True, PUBLIC)
+    assert resolve_route_permission("GET", "/api/v1/internal/model-gateway/authorize/cluster/c1/v1/models") == (
+        True,
+        PUBLIC,
+    )
+    # Trailing slash without rest does not match authorize/{rest:path} (.+)
+    assert resolve_route_permission("POST", "/api/v1/internal/model-gateway/authorize/") == (False, None)
+    assert resolve_route_permission("OPTIONS", "/api/v1/internal/model-gateway/authorize") == (False, None)
+    assert resolve_route_permission("GET", "/api/v1/internal/model-gateway/authorize-evil") == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_ext_authz_fast_paths_skip_when_root_path_non_empty(tmp_path):
+    from llm_d_lens.api.web import WebEntryMiddleware
+    from llm_d_lens.auth.context import AuthContextMiddleware, is_ext_authz_path
+
+    assert (
+        is_ext_authz_path(
+            "/api/v1/internal/model-gateway/authorize",
+            b"/api/v1/internal/model-gateway/authorize",
+            root_path="/sub",
+        )
+        is False
+    )
+
+    seen_scopes: list[dict] = []
+
+    async def downstream(scope, _receive, send):
+        seen_scopes.append(dict(scope))
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    auth_mw = AuthContextMiddleware(downstream)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+        "raw_path": b"/api/v1/internal/model-gateway/authorize/v1/chat/completions",
+        "root_path": "/sub",
+        "headers": [],
+        "query_string": b"",
+        "client": ("127.0.0.1", 12345),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    sent: list[dict] = []
+
+    async def send(msg):
+        sent.append(msg)
+
+    await auth_mw(dict(scope), receive, send)
+    assert seen_scopes[0].get("state", {}).get("auth_mode") is None
+
+    web_mw = WebEntryMiddleware(downstream, frontend_dist=tmp_path, rate_limit=1)
+    sent.clear()
+    await web_mw(dict(scope), receive, send)
+    start_headers = {k.lower(): v for k, v in sent[0]["headers"]}
+    assert b"ratelimit-limit" in start_headers
+    sent.clear()
+    await web_mw(dict(scope), receive, send)
+    assert sent[0]["status"] == 429

@@ -1,6 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { candidateEvidence, defaultRequirements, DEFAULT_REQUIREMENTS, deploymentPlanningRequest, requirementsFromRun, streamAgenticRecommendation, streamAgenticRefinement } from './agenticDeploymentBackend.js';
+import {
+    candidateEvidence,
+    checkDeploymentPermissions,
+    defaultRequirements,
+    DEFAULT_REQUIREMENTS,
+    deploymentPermissionPayload,
+    deploymentPlanningRequest,
+    formatHandoffNamespace,
+    generateDeploymentBootstrapScript,
+    isDeploymentAdminSetupError,
+    isDeploymentCleanupHandoffError,
+    mergeBootstrapRemediationTargets,
+    parseDeploymentAdminSetupError,
+    parseDeploymentCleanupHandoff,
+    requirementsFromRun,
+    streamAgenticRecommendation,
+    streamAgenticRefinement,
+    verifiedTargetNamespacesMap,
+    verifyDeploymentBootstrap,
+    verifyDeploymentCleanup,
+} from './agenticDeploymentBackend.js';
 
 const draft = { model: 'test/model', clusterId: 'cluster-a', deploymentName: 'test', storageVolumeId: 'cache-a', contextLength: 40960 };
 
@@ -195,4 +215,233 @@ test('explicit method and SLOs survive planning and restoration', () => {
     for (const invalid of [{ tpotMs: '0' }, { plannerPrompt: 'x'.repeat(1801) }]) {
         assert.throws(() => deploymentPlanningRequest(draft, { ...values, ...invalid }, 'session-a', 'agentic'));
     }
+});
+
+test('deploymentPermissionPayload builds expected preflight and verify request fields', () => {
+    const payload = deploymentPermissionPayload({
+        clusterId: 'cluster-1',
+        manifest: 'apiVersion: apps/v1\nkind: Deployment',
+        namespaceLabels: { 'aibom.k8saibom.dev/enabled': 'true' },
+        agenticDeploymentRunId: 'run-42',
+        preparedPlanId: 'plan-99',
+        deploymentName: 'qwen-prod',
+        providerRef: 'optimized-baseline',
+        storageVolumeId: 'vol-1',
+        usesStorage: true,
+        subjectOverride: { kind: 'ServiceAccount', name: 'lens-edit', namespace: 'lens-edit' },
+        expectedDigest: 'abc123',
+    });
+    assert.deepEqual(payload, {
+        cluster_id: 'cluster-1',
+        manifest: 'apiVersion: apps/v1\nkind: Deployment',
+        namespace_labels: { 'aibom.k8saibom.dev/enabled': 'true' },
+        agentic_deployment_run_id: 'run-42',
+        prepared_plan_id: 'plan-99',
+        deployment_name: 'qwen-prod',
+        provider_ref: 'optimized-baseline',
+        storage_volume_id: 'vol-1',
+        uses_storage: true,
+        subject_override: { kind: 'ServiceAccount', name: 'lens-edit', namespace: 'lens-edit' },
+        expected_digest: 'abc123',
+    });
+    assert.equal('prepared_plan_id' in deploymentPermissionPayload({ clusterId: 'cluster-1' }), false);
+});
+
+test('deployment permission and cleanup endpoints POST with CSRF and JSON bodies', async (t) => {
+    const previousDocument = globalThis.document;
+    globalThis.document = { cookie: 'prism_csrf=csrf-token-9' };
+    t.after(() => { globalThis.document = previousDocument; });
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, method: options.method, headers: Object.fromEntries(new Headers(options.headers).entries()), body: JSON.parse(options.body) });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    await checkDeploymentPermissions({ cluster_id: 'c1', uses_storage: true });
+    await generateDeploymentBootstrapScript({ cluster_id: 'c1', namespace: 'llmd-demo' });
+    await verifyDeploymentBootstrap({ cluster_id: 'c1', expected_digest: 'd1' });
+    await verifyDeploymentCleanup('exec/1', { cleanupDigest: 'd2', deleteRecordOnVerify: true, forceDeleteRecord: false });
+
+    assert.deepEqual(calls.map((c) => [c.method, c.url]), [
+        ['POST', '/api/v1/deployments/permission-check'],
+        ['POST', '/api/v1/deployments/permission-remediation'],
+        ['POST', '/api/v1/deployments/admin-handoff/verify'],
+        ['POST', '/api/v1/deployments/executions/exec%2F1/cleanup-verify'],
+    ]);
+    for (const call of calls) {
+        assert.equal(call.headers['x-prism-csrf'], 'csrf-token-9');
+    }
+    assert.deepEqual(calls[3].body, { cleanupDigest: 'd2', deleteRecordOnVerify: true, forceDeleteRecord: false });
+});
+
+test('parseDeploymentCleanupHandoff and setup error helpers match exact 403/409 codes', () => {
+    const cleanupErr = Object.assign(new Error('Orchestration administrator cleanup required'), {
+        status: 409,
+        code: 'deployment_cleanup_permission_denied',
+        body: {
+            status: 409,
+            code: 'deployment_cleanup_permission_denied',
+            executionId: 'exec-1',
+            clusterId: 'c1',
+            namespace: 'llmd-qwen',
+            phase1Completed: true,
+            deletedInNamespace: ['Deployment/qwen'],
+            adminCleanup: {
+                cleanupDigest: 'digest-123',
+                operations: [{ id: 'delete-namespace', kind: 'Namespace', name: 'llmd-qwen' }],
+                completedOperations: ['Deployment/qwen'],
+                script: '#!/usr/bin/env bash\nkubectl delete ns llmd-qwen',
+                scriptFilename: 'cleanup-llmd-qwen.sh',
+                instructions: 'Run as an Orchestration administrator.',
+                marker: { namespace: 'lens-edit', name: 'lens-deploy-cleanup-1', status: 'missing', verified: false },
+                canVerifyMarker: true,
+                confirmRequired: false,
+                warnings: ['CRB remains'],
+                detail: 'Namespace deletion requires Orchestration administrator privileges.',
+            },
+        },
+    });
+    assert.equal(isDeploymentCleanupHandoffError(cleanupErr), true);
+    const parsed = parseDeploymentCleanupHandoff(cleanupErr);
+    assert.equal(parsed.executionId, 'exec-1');
+    assert.equal(parsed.namespace, 'llmd-qwen');
+    assert.equal(parsed.cleanupDigest, 'digest-123');
+    assert.equal(parsed.canVerifyMarker, true);
+    assert.equal(parsed.confirmRequired, false);
+    assert.equal(parsed.scriptFilename, 'cleanup-llmd-qwen.sh');
+    assert.equal(parsed.operations.length, 1);
+    assert.deepEqual(parsed.completedOperations, ['Deployment/qwen']);
+    assert.equal(parsed.status, 'pending_admin_cleanup');
+
+    assert.equal(isDeploymentCleanupHandoffError({ status: 409, code: 'busy' }), false);
+    assert.equal(parseDeploymentCleanupHandoff({ status: 500, code: 'deployment_cleanup_permission_denied' }), null);
+    assert.equal(isDeploymentAdminSetupError({ status: 403, code: 'deployment_admin_setup_required' }), true);
+    assert.equal(isDeploymentAdminSetupError({ status: 409, body: { code: 'deployment_admin_setup_required' } }), true);
+    assert.equal(isDeploymentAdminSetupError({ status: 403, body: { detail: { code: 'deployment_admin_setup_required' } } }), true);
+    assert.equal(isDeploymentAdminSetupError({ status: 403, code: 'forbidden' }), false);
+});
+
+test('catalog deployments send a version and overrides for server resolution', () => {
+    const servingOverrides = { toolCalling: false, toolParser: 'hermes', extra: '' };
+    const request = deploymentPlanningRequest({ ...draft, modelCatalogId: 'custom-1', modelCatalogVersion: 2, servingOverrides, vllmArguments: [{ name: 'tool-call-parser', value: 'old' }] }, DEFAULT_REQUIREMENTS, 'session-a', 'manual');
+    assert.equal(request.model_catalog_id, 'custom-1');
+    assert.equal(request.model_catalog_version, 2);
+    assert.deepEqual(request.serving_overrides, servingOverrides);
+    assert.deepEqual(request.vllm_arguments, []);
+});
+
+test('multi-target deploymentPermissionPayload, verify, remediation, and parsing preserve per-target digests and namespaces', async (t) => {
+    const payload = deploymentPermissionPayload({
+        clusterId: 'c1',
+        expectedDigest: 'combined-should-be-omitted',
+        targets: [
+            {
+                key: 'setup-1:guide',
+                namespace: 'llmd-eval-1',
+                deploymentName: 'eval-a',
+                providerRef: 'optimized-baseline',
+                storageVolumeId: 'vol-1',
+                usesRouter: true,
+                eppServiceAccounts: ['eval-a-epp'],
+                expectedDigest: 'digest-1',
+            },
+            {
+                key: 'setup-1:baseline:direct-vllm',
+                namespace: 'llmd-eval-2',
+                deployment_name: 'eval-b',
+                provider_ref: 'baseline-vllm',
+                uses_storage: false,
+                uses_router: false,
+                expected_digest: 'digest-2',
+            },
+        ],
+    });
+    assert.equal('expected_digest' in payload, false);
+    assert.deepEqual(payload.targets, [
+        {
+            key: 'setup-1:guide',
+            namespace: 'llmd-eval-1',
+            deployment_name: 'eval-a',
+            provider_ref: 'optimized-baseline',
+            storage_volume_id: 'vol-1',
+            uses_storage: true,
+            uses_router: true,
+            epp_service_accounts: ['eval-a-epp'],
+            expected_digest: 'digest-1',
+        },
+        {
+            key: 'setup-1:baseline:direct-vllm',
+            namespace: 'llmd-eval-2',
+            deployment_name: 'eval-b',
+            provider_ref: 'baseline-vllm',
+            uses_storage: false,
+            uses_router: false,
+            expected_digest: 'digest-2',
+        },
+    ]);
+
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, body: JSON.parse(options.body) });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    await generateDeploymentBootstrapScript({
+        cluster_id: 'c1',
+        targets: [
+            { key: 'setup-1:guide', namespace: 'llmd-eval-1', usesRouter: true },
+            { key: 'setup-2:guide', namespace: 'llmd-eval-2', usesRouter: false },
+        ],
+    });
+    await verifyDeploymentBootstrap({
+        cluster_id: 'c1',
+        expected_digest: 'combined-digest',
+        targets: [
+            { key: 'setup-1:guide', namespace: 'llmd-eval-1', bootstrapDigest: 'digest-1', alreadySufficient: false },
+            { key: 'setup-2:guide', namespace: 'llmd-eval-2', bootstrapDigest: null, expectedDigest: 'old-digest', alreadySufficient: true },
+        ],
+    });
+
+    assert.equal(calls[0].url, '/api/v1/deployments/permission-remediation');
+    assert.equal(calls[0].body.targets.length, 2);
+    assert.equal(calls[1].url, '/api/v1/deployments/admin-handoff/verify');
+    assert.equal('expected_digest' in calls[1].body, false);
+    assert.equal(calls[1].body.targets[0].expected_digest, 'digest-1');
+    assert.equal('expected_digest' in calls[1].body.targets[1], false);
+
+    const parsed = parseDeploymentAdminSetupError({
+        status: 409,
+        body: {
+            code: 'deployment_admin_setup_required',
+            detail: 'Setup needed',
+            clusterId: 'c1',
+            namespace: 'llmd-eval-1',
+            namespaces: ['llmd-eval-1', 'llmd-eval-2'],
+            targets: [
+                { key: 'setup-1:guide', namespace: 'llmd-eval-1', sufficient: false },
+                { key: 'setup-2:guide', namespace: 'llmd-eval-2', sufficient: false, expected_digest: 'stale-digest' },
+            ],
+        },
+    });
+    assert.equal(parsed.namespace, 'llmd-eval-1');
+    assert.deepEqual(parsed.namespaces, ['llmd-eval-1', 'llmd-eval-2']);
+    assert.deepEqual(parsed.targetNamespaces, {
+        'setup-1:guide': 'llmd-eval-1',
+        'setup-2:guide': 'llmd-eval-2',
+    });
+    assert.equal(formatHandoffNamespace(parsed), 'llmd-eval-1 (+1 more)');
+    assert.equal(formatHandoffNamespace({ namespace: 'llmd-single' }), 'llmd-single');
+    assert.equal(formatHandoffNamespace(null), '');
+
+    const merged = mergeBootstrapRemediationTargets(parsed.targets, [
+        { key: 'setup-1:guide', namespace: 'llmd-eval-1', bootstrapDigest: 'd1', alreadySufficient: false },
+        { key: 'setup-2:guide', namespace: 'llmd-eval-2', bootstrapDigest: null, alreadySufficient: true },
+    ]);
+    assert.equal(merged[0].bootstrapDigest, 'd1');
+    assert.equal(merged[1].bootstrapDigest, null);
+    assert.equal('expected_digest' in merged[1], false);
+    assert.deepEqual(verifiedTargetNamespacesMap({ targets: merged }), {
+        'setup-1:guide': 'llmd-eval-1',
+        'setup-2:guide': 'llmd-eval-2',
+    });
 });

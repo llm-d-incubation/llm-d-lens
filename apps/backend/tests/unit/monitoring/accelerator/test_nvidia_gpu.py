@@ -132,6 +132,35 @@ async def test_discover_status_reports_absent(monkeypatch):
     assert status.accelerator == "nvidia_gpu"
     assert status.status == "absent"
     assert status.cluster_reachable is True
+    by_name = {c.name: c for c in status.components}
+    assert by_name["prometheus_service_monitor"].status == "missing"
+    assert (by_name["prometheus_service_monitor"].ready, by_name["prometheus_service_monitor"].desired) == (0, 1)
+    assert by_name["grafana_dashboard"].status == "missing"
+    assert (by_name["grafana_dashboard"].ready, by_name["grafana_dashboard"].desired) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_discover_status_resolves_cluster_monitoring_namespace_when_omitted(monkeypatch):
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    _patch(monkeypatch, installed=True, plugin_ready=True)
+    seen_cm_namespaces: list[str | None] = []
+    orig_list = nvidia_gpu.k8s.list_resources
+
+    async def spy_list_resources(resource, **kwargs):
+        if resource == "configmaps":
+            seen_cm_namespaces.append(kwargs.get("namespace"))
+        return await orig_list(resource, **kwargs)
+
+    monkeypatch.setattr(nvidia_gpu.k8s, "list_resources", spy_list_resources)
+    monkeypatch.setattr(
+        cluster_registry,
+        "get_cluster_monitoring_settings",
+        lambda cid: {"monitoring_namespace": "llm-d-monitoring-123454"} if cid == "2790b2ae" else None,
+    )
+    status = await nvidia_gpu.NvidiaGpuProvider().discover_status("dcgm-exporter", "2790b2ae")
+    assert status.status == "ready"
+    assert seen_cm_namespaces == ["llm-d-monitoring-123454"]
 
 
 @pytest.mark.asyncio
@@ -191,3 +220,104 @@ def _always(value):
         return value
 
     return probe
+
+
+def test_render_install_script_recovers_pending_helm_and_uses_cleanup_on_fail(tmp_path):
+    import os
+    import subprocess
+
+    script = nvidia_gpu.NvidiaGpuProvider().render_install_script(
+        namespace="dcgm-exporter",
+        monitoring_namespace="obs-mon",
+        monitoring_release="llmd",
+        existing_monitoring=False,
+    )
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+    assert "--cleanup-on-fail" in script
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm_log = tmp_path / "helm.log"
+    (bin_dir / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (bin_dir / "kubectl").chmod(0o755)
+    (bin_dir / "helm").write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+echo "helm $*" >> {str(helm_log)!r}
+if [[ "$1" == "status" ]]; then
+  printf 'STATUS: pending-upgrade\\n'
+  exit 0
+fi
+if [[ "$1" == "history" ]]; then
+  printf -- '- revision: 1\\n  status: deployed\\n- revision: 2\\n  status: pending-upgrade\\n'
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "helm").chmod(0o755)
+
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+    proc = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    cmds = helm_log.read_text(encoding="utf-8").splitlines()
+    assert any(
+        line.startswith("helm rollback dcgm-exporter 1 --namespace dcgm-exporter --cleanup-on-fail") for line in cmds
+    )
+    rb_idx = next(i for i, line in enumerate(cmds) if line.startswith("helm rollback"))
+    up_idx = next(i for i, line in enumerate(cmds) if line.startswith("helm upgrade --install dcgm-exporter"))
+    assert rb_idx < up_idx
+    assert "--cleanup-on-fail" in cmds[up_idx]
+
+
+def test_nvidia_gpu_install_argv_and_script_include_daemonset_tolerations_and_schedulability_gate(tmp_path):
+    import os
+    import subprocess
+
+    import yaml
+
+    provider = nvidia_gpu.NvidiaGpuProvider()
+    argv = provider.install_argv(
+        AcceleratorInstallRequest(accelerator="nvidia_gpu", namespace="dcgm-exporter"),
+        monitoring_namespace="llm-d-monitoring",
+        monitoring_release="llmd",
+    )
+    assert "tolerations[0].operator=Exists" in argv
+    assert "tolerations[0].effect=NoSchedule" in argv
+
+    script = provider.render_install_script(namespace="dcgm-exporter")
+    assert subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True).returncode == 0
+    assert "check_cluster_schedulability" in script
+
+    values_block = script.split("cat <<'LENS_DCGM_VALUES'")[1].split("LENS_DCGM_VALUES")[0]
+    parsed_vals = yaml.safe_load(values_block.split("\n", 1)[1])
+    assert parsed_vals["tolerations"] == [{"operator": "Exists", "effect": "NoSchedule"}]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm_log = tmp_path / "helm.log"
+    (bin_dir / "kubectl").write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "daemonset" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf 'gpu-1\\tfalse\\tTrue\\tTrue\\tFalse\\tFalse\\tFalse\\tnode.kubernetes.io/disk-pressure=:NoSchedule;\\n'
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bin_dir / "kubectl").chmod(0o755)
+    (bin_dir / "helm").write_text(
+        f'#!/usr/bin/env bash\necho "helm $*" >> {str(helm_log)!r}\nexit 0\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "helm").chmod(0o755)
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+    proc = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True)
+    assert proc.returncode == 1
+    assert "0/1 schedulable healthy nodes" in proc.stderr
+    assert not helm_log.exists()

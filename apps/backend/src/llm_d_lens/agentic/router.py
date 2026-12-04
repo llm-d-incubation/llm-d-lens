@@ -4,15 +4,23 @@ import json
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from llm_d_lens.agentic.public_benchmark_record.access import require_query_access
 from llm_d_lens.agentic.public_benchmark_record.case_retrieval import assert_case_access
+from llm_d_lens.api.problems import problem
 from llm_d_lens.auth.access import current_principal, owner_for_create, visible_cluster_ids
 from llm_d_lens.auth.contracts import Principal
 from llm_d_lens.configuration.decision_engine import optimization_choices
 from llm_d_lens.configuration.plan_models import OptimizationChoice
 from llm_d_lens.core.exceptions import ForbiddenError, UnauthenticatedError
+from llm_d_lens.deploy.capabilities import (
+    DeploymentAdminSetupRequiredError,
+    DeploymentCapabilityUnavailableError,
+    DeploymentClusterAuthError,
+)
+from llm_d_lens.deploy.guide_planning import GuideError
+from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
 
 from .configuration import planning_resource_request
 from .models import (
@@ -150,7 +158,8 @@ async def estimate_agentic_configuration(
         "the P/D decision, then the most checked optimizations, then the load target, then applies "
         "requirements.objective "
         "to the topology: balanced and cost use fewer accelerators, latency prefers wider tensor parallelism and "
-        "throughput prefers more replicas. Manual never selects precise prefix-cache routing. Unknown workload "
+        "throughput prefers more replicas. Manual composes precise prefix-cache routing onto compatible serving "
+        "topologies during source rendering rather than retaining a separate standalone precise seed. Unknown workload "
         "traits remain "
         "unknown; apart from the P/D Auto rule they never exclude a technically compatible combination. "
         "Prefix-affinity routing and CPU KV cache "
@@ -431,7 +440,7 @@ async def approve_agentic_deployment(
     run_id: str,
     request: Request = None,
     approval: AgenticApprovalRequest | None = None,
-) -> AgenticDeploymentRun:
+) -> AgenticDeploymentRun | JSONResponse:
     try:
         run = service.get(run_id)
         if run is not None:
@@ -454,6 +463,7 @@ async def approve_agentic_deployment(
             raise ValueError(
                 "The configuration changed or was not reviewed. Confirm the current checksum before deployment."
             )
+        target_namespace = (approval.namespace.strip() or None) if approval and approval.namespace else None
         if run is not None and run.configuration_plan is not None and run.configuration_plan.source_bundle is not None:
             _optimization_run(run_id, request)
             if approval is None or approval.endpoint not in {
@@ -466,13 +476,32 @@ async def approve_agentic_deployment(
                 http_request=request,
                 source_endpoint=approval.endpoint,
                 approval=approval,
+                target_namespace=target_namespace,
             )
         return await service.approve(
-            run_id, owner_user_id=owner_for_create(current_principal(request)), approval=approval
+            run_id,
+            owner_user_id=owner_for_create(current_principal(request)),
+            approval=approval,
+            target_namespace=target_namespace,
         )
+    except DeploymentAdminSetupRequiredError as error:
+        return JSONResponse(status_code=403, content=error.to_response_payload())
+    except DeploymentCapabilityUnavailableError as error:
+        return problem(503, "Cluster permission check unavailable", str(error), error.code)
+    except GuideError as error:
+        logger.warning("Agentic deployment %s approve rejected (%s): %s", run_id, error.status, error.public_message)
+        raise HTTPException(status_code=error.status, detail=error.public_message) from error
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    except (DeploymentClusterAuthError, ClusterInventoryAuthError) as error:
+        return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
     except ValueError as error:
+        from llm_d_lens.deploy import slice_capacity
+
+        dyn_auth_cls = getattr(slice_capacity, "ClusterInventoryAuthError", None)
+        if dyn_auth_cls is not None and isinstance(error, dyn_auth_cls):
+            return problem(401, "Kubeconfig unauthorized", str(error), "kubeconfig_unauthorized")
+        logger.warning("Agentic deployment %s approve rejected (409): %s", run_id, error)
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 

@@ -3,8 +3,12 @@ title: Deployments
 description: The main deployment run, execution, and case APIs behind Lens Deploy.
 ---
 
+Model selection and per-deployment parameter overrides use the [Model Catalog](/user-guide/model-market). Custom entries and API fields are described in the [catalog API](/api-reference/modules/model-market).
+
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+
+New router deployments resolve to `standalone_router` independently of shared Gateway readiness. Router rendering selects EPP/proxy transport from the cluster provider. Publishing and detaching a Model Service manage routing separately and do not change the recorded deployment data plane. Explicit or recorded legacy Gateway-only configurations remain supported.
 
 ## Reviewed DisaggregatedSet plans
 
@@ -278,8 +282,9 @@ predictions (meeting `ttftMs`/`tpotMs` first, then throughput) and records the r
 `requirements.workload.aicPrefillDecode` and `aicPrefillDecodeReason`; without an AIC
 result P/D stays on. Manual also sets each candidate's `slo_status` from the AIC prediction
 for that exact topology. It ranks candidates by SLA status, then the P/D decision, then
-checked optimizations, keeps SLA misses (ranked last) instead of failing, and never selects
-`precise-prefix-cache-routing`. With a load target, both modes size topologies from AIC
+checked optimizations, keeps SLA misses (ranked last) instead of failing, and composes
+`precise-prefix-cache-routing` onto compatible serving topologies during source rendering
+rather than retaining a standalone precise seed. With a load target, both modes size topologies from AIC
 when it supports the model and hardware.
 
 **`POST /api/agentic-deployments/optimizations/preview`** returns the same
@@ -288,7 +293,10 @@ when it supports the model and hardware.
 `deployment:agentic:read`.
 
 For both modes with structured requirements, planning also expands native CPU
-KV-cache adapters for baseline, precise routing and P/D. Standalone tiered cache
+KV-cache adapters for aggregated baseline and precise routing. P/D automatically
+disables CPU offload: no P/D cache variants are generated, and the plan's cache
+controls are locked off. Explicitly requiring both capabilities is rejected.
+Standalone tiered cache
 is sized through `guideSettings.cacheCpuGiB`; compositions use
 `guideComposition.nativeCpuCacheGiB`. Each serving replica receives at most
 8 GiB; total cache allocation is at most 25% of observed free host memory.
@@ -684,9 +692,9 @@ Shared-memory preparation is recorded under
 `diagnostics.value.snapshot.shared_memory`. The report contains `defaultSizeLimit`
 (`4Gi`), `addedMounts`, per-container `mounts`, `warnings`, and `manifestChecksum`
 for the shared-memory preparation stage (before later placement or tracing).
-Ordinary renders complete missing model-server `/dev/shm` mounts; existing mounts
-and host IPC are retained. Published `officialGuide` manifests are checked without
-shared-memory mutation. Warnings are also logged; invalid or duplicate mount
+Renders, including published `officialGuide` manifests and DisaggregatedSet role
+templates, complete missing model-server `/dev/shm` mounts; existing mounts and
+host IPC are retained. Warnings are also logged; invalid or duplicate mount
 bindings fail rendering. This does not change the supplied Configuration artifact.
 
 `get(execution_id)` returns `DeploymentExecution`, not another status DTO.
@@ -759,6 +767,61 @@ print(sorted(variants))
 ```
 
 ## Backend API
+
+### Deployment verification
+
+| Method and path (under `/api/v1/deployments`) | Permission | Result |
+| --- | --- | --- |
+| `POST /executions/{execution_id}/verifications` | `deployment:execution:connect` | `202`, persisted queued check |
+| `GET /executions/{execution_id}/verifications` | `deployment:run:read` | `{items: [...]}`, newest first, latest 20 |
+| `GET /executions/{execution_id}/verifications/{verification_id}` | `deployment:run:read` | One saved record, `404` if absent |
+
+All three enforce deployment resource scope. POST accepts `checks` (unique nonempty
+subset of `chat`, `prefix_cache`;
+default `["chat"]`) and strict integer `requests` (1–20, default 10). Prefix cache
+requires at least 10 total requests and consumes six of that budget. Invalid bodies
+return `422`; non-ready/model-less deployments or an active check return `409`.
+
+Records include `id`, `execution_id`, `request`, `status`
+(`queued|running|succeeded|failed`), timestamps, `requests_sent`,
+`requests_completed`, `requests_succeeded`, `output_tokens`, `max_output_tokens`,
+and, on completion, `verdict`, `evidence_sufficient` and `checks[].evidence`.
+Attempted requests count before HTTP dispatch; completed counts HTTP responses,
+not successful completions. No model response text or owner identity is exposed.
+Task completion and evidence verdict are separate. KV/rank/routing checks are not
+accepted for new tasks; older records remain readable. Zero or missing cache counters
+stay inconclusive. Observed chat failures are not masked by other transport errors.
+Each request times out after 10 seconds and the whole check after 120 seconds, after
+which it is marked failed and keeps the counters reached so far. Tasks left
+unfinished by a backend restart are marked failed at startup without replay; this
+assumes one Lens backend process, like Lens' other background tasks. Reads have no
+lifecycle side effects.
+The `prefix_cache` check shows that one model server reuses a repeated prompt prefix;
+it does not test llm-d prefix-aware routing. vLLM reports `cached_tokens` only when it
+runs with `--enable-prompt-tokens-details`; without that flag the verdict stays
+`inconclusive`.
+Records live in existing diagnostics JSON, survive stop/clean and disappear with
+execution history. Active checks register as deployment consumers.
+
+```python
+from llm_d_lens.deploy.verification import start_verification, get_verification
+from llm_d_lens.deploy.verification_checks import VerificationRequest
+
+# Inside an authorized async request/task on the Lens host:
+task = start_verification("execution-1", VerificationRequest(checks=["chat"], requests=2))
+saved = get_verification("execution-1", task["id"])  # persisted-only read
+```
+
+Service functions assume the caller has performed resource authorization; the
+public REST routes do so for both Web and MCP. No database migration is needed.
+
+Stop, clean, restart and delete operations check Deploy's registered usage probes
+before changing workloads or removing records. Active evaluation consumers and
+published model-service members block these operations with HTTP `409` and code
+`deployment_in_use`; unpublish members before teardown. Probe failures fail closed.
+Run deletion checks every case before starting cleanup. Python worker callers
+receive `deploy.usage.DeploymentInUseError` (a `ValueError`). These state checks
+do not reserve the deployment atomically against a concurrently starting consumer.
 
 Guide compatibility endpoints keep the `{ "error": "..." }` response shape.
 Expected validation failures retain their actionable message and status.
@@ -881,6 +944,16 @@ reference; listing does not start port-forwards. Use the execution endpoint
 action to obtain a host-reachable URL rather than assuming a persisted
 in-cluster endpoint or old tunnel is reachable.
 
+Execution list/detail REST responses additionally expose `run_id`, `case_id`,
+`ownership` (`self`, `other`, `unknown`) and `capabilities` (`update`, `stop`, `delete`).
+Capabilities are calculated for the authenticated caller using the same RBAC checks
+as writes; they are advisory and writes reauthorize. Owner user/group ids are not
+returned. Detail includes `configuration`, the exact source `DeployableConfiguration`
+selected by that case's `source_configuration_ordinal`, when the source run exists.
+It is the saved configuration, not a reconstruction of live manual scaling.
+The Python `ExecutionContext.api_payload()` remains a neutral runtime projection;
+the REST router adds caller-specific fields.
+
 | Record | Lifecycle states |
 | --- | --- |
 | Run | `queued`, `running`, `succeeded`, `partially_succeeded`, `failed`, `cleaned`, `cancelling`, `cancelled` |
@@ -976,39 +1049,79 @@ displayed count as an editable custom declaration rather than leaving it blank.
 Capacity matching recognizes canonical system aliases through the selected hardware
 profile in every tool mode; PCIe and SXM remain distinct, and request model names are preserved.
 
-AISimulate always uses native defaults in this panel, including dual selection. Its request
-clears precision, quantization, engine version and engine/router settings, uses
-PP 1 and DP 1 with expert parallel disabled, and submits native mean token lengths
-without prefix, load targets or explicit run controls. Model name, accelerator,
-device capacity, TP and replicas remain declared inputs. There is no estimation-mode
-selector or excluded-parameter list. The effective-input preview shows the cleared
-request; this does not verify the full deployment or alter its saved declarations.
-Selecting both tools submits independent single-tool requests: native inputs for
-AISimulate and explicit workload/runtime declarations for BLIS. Each tool's result
-is retained independently. Direct and saved-configuration APIs remain strict;
+AISimulate uses replay-compatible deployment settings in this panel. It clears
+precision, quantization, engine version and router settings, and uses PP 1 and
+DP 1 with expert parallel disabled. Engine settings are omitted except for
+explicit legacy batch fields, which are rejected. The request keeps the model,
+accelerator, device capacity, TP, replicas, and the shared workload without a
+BLIS-specific prefix. This does not verify or change the saved deployment.
+Selecting both tools submits separate requests with the same shared workload
+and retains each result independently. Direct and saved-configuration APIs remain strict;
 this panel does not change their validation or silently normalize API payloads.
 Runtime
 availability is shown only for selected tools, without raw capability JSON.
 For `model_backend_unsupported`, the result identifies the submitted model,
 accelerator, engine and serving mode. Native defaults do not bypass the installed
 AISimulate support matrix. Supported states are green and unsupported states red.
-Unknown constraint assessments are omitted; known assessments remain visible.
+Satisfied and unknown constraint assessments are omitted from result cards.
+Result cards do not show strategy, runtime profile, or evidence maturity labels.
 **Cancel** stays visible, is enabled during support checks and estimation, and
 aborts outstanding requests without discarding completed results.
 
-Selecting BLIS prefills an editable sample workload: constant lengths of 4000
-input and 1000 output tokens, 1 request per second, seed 42, 100 requests and a
-300-second simulated horizon. BLIS requires a constant distribution, one load
-target, seed, request count and simulation duration. The seed is fixed at 42 in the
-panel and has no separate input. **Simulation duration (s)** labels the simulated
-time limit, not real elapsed time. These are UI defaults, not new API
-defaults or measured traffic. Field help describes requirements and units.
+The shared scenario starts with fixed lengths of 4000 input and 1000 output
+tokens, 100 requests, and a load target of 1 request per second. These fields
+stay visible even when only one tool is selected. Each request uses the declared
+token lengths, not a sampled length distribution. Request rate and concurrency
+are mutually exclusive.
+BLIS advanced settings include the seed (42) and simulated duration (300
+seconds), which are not sent to AISimulate. These are editable UI defaults, not
+API defaults or measured traffic. Results sit side by side on wide screens;
+expand **Submitted scenario** to inspect what each tool received. Similar metric
+names do not imply identical measurement windows or populations. **BLIS runtime
+declarations** apply only to BLIS. AISimulate uses its supported replay defaults
+for precision, quantization, engine settings, and parallelism beyond TP.
 Advanced optional controls leave request deadlines disabled, use the server's
 120-second wall-clock limit, and use zero shared-prefix tokens. Fabric and runtime
 declarations must still match the selected profile; defaults do not establish
 support or successful workload completion. Switching tools preserves separate
 BLIS controls without adding them to AISimulate requests. Runtime declarations
 keep the engine-settings editor without a duplicate configuration JSON preview.
+
+AISimulate uses engine replay for aggregated and P/D estimates. Explicit
+`batch_size`, `prefill_batch_size`, and `decode_batch_size` are unsupported;
+Lens does not fall back to analytical estimation or convert them to concurrency.
+Clear any legacy batch settings before running the estimate. The current BLIS
+runtime schedules batches dynamically:
+omission leaves that behavior unchanged, and an explicit fixed batch returns
+`fixed_batch_not_supported`, including when both tools are selected. Fixed batch
+size is not a request concurrency target or a synonym for `max_num_seqs`.
+
+For Manual P/D plans, **Estimate performance** is initially collapsed. BLIS requests
+carry `configuration.pod_placement` from the current source draft, falling back to
+the plan request and then `prefer-same-node`. Supported values are `none`,
+`prefer-same-node`, `same-node`, `balanced` and `spread`. Explicit placement requires
+a runtime advertising that capability. The documented BLIS baseline does not
+support P/D or explicit placement and rejects such requests rather than ignoring
+them. CPU cache is not inferred from the candidate name. AISimulate native-default
+requests clear Pod placement; direct AIC requests with it return
+`placement_not_representable`. Successful simulation is not accuracy calibration.
+
+Manual estimates map an explicit candidate `native_cpu_cache_gib` to
+`configuration.offload`, using a `cpu_dram` tier with
+`bytes = floor(native_cpu_cache_gib * 1024^3)`, `OffloadingConnector`,
+`CPUOffloadingSpec` and LRU. A candidate without CPU cache explicitly clears
+the previous offload declaration. This matches the deployed native
+`cpu_bytes_to_use` value, which BLIS interprets as a per-GPU/TP-rank budget,
+not a per-replica total or a reservation of node RAM. The local experimental
+profile enables aggregated CPU offload; other profiles remain opt-in.
+Manual estimates also clear offload for saved P/D candidates; aggregated candidates
+retain their cache configuration. A direct API request combining P/D with CPU
+offload returns `pd_offload_not_supported` before execution:
+the locked BLIS core does not model NIXL and offloading together through
+`MultiConnector`. Direct API cache declarations are not silently discarded.
+Transfer prices come from the locked BLIS catalog/kernel. Successful execution
+does not prove CPU cache hits or a speedup; those depend on the workload and
+GPU-cache residency. No shared-prefix traffic is inferred from cache capacity.
 
 BLIS requires explicit `block_size`, `max_num_seqs`, `max_num_batched_tokens`
 and `gpu_memory_utilization`.
@@ -1064,6 +1177,11 @@ is retained only in backend logs, not exposed in API results.
     manifest model, topology and runtime arguments; declared hardware and version
     remain assumptions, not cluster measurements.
 
+    Explicit batch sizes in `configuration.engine_settings` return
+    `batch_size_not_supported` for AISimulate. Unknown engine settings also
+    remain unsupported. The direct AIC estimate endpoint rejects the same batch
+    fields if supplied at the top level.
+
     Runtime availability, request support, execution success and constraint
     satisfaction are distinct. Batch outcomes may be `succeeded`, `partial` or
     `failed`; inspect each evaluation's status, structured error, warnings and
@@ -1082,6 +1200,11 @@ is retained only in backend logs, not exposed in API results.
     results use `ToolSupport` and `BatchResult`. `EstimateService` also accepts
     explicit server-owned `blis_profiles` for isolated integrations. Never accept
     executable paths or runtime installation directives from a request.
+
+    Pass batch inputs through `EstimateRequest.configuration.engine_settings`;
+    omitted keys remain omitted from the native call. Direct
+    `AICEstimateRequest` uses optional `batch_size`, `prefill_batch_size` and
+    `decode_batch_size` fields with the same mode restrictions.
 
   </TabItem>
 </Tabs>
@@ -1126,18 +1249,41 @@ AISimulate recommendations, including replica counts outside the ordinary candid
   <TabItem value="rest-api" label="REST API">
     **`POST /api/v1/aic/search`**
 
-    `mean_input_tokens` defaults to `4000` and `mean_output_tokens` to `1000`, matching
-    the AISimulate compatibility API's search/recommend defaults. Supply either positive `target_concurrency` or
-    `target_request_rate` (requests/second), or omit both for fixed-GPU search.
+    Search and recommendation use AISimulate's engine replay Sweeper exclusively;
+    analytical search/recommendation and replica/throughput extrapolation are removed.
+    `mean_input_tokens` defaults to `4000` and `mean_output_tokens` to `1000`.
+    Supply either positive integer `target_concurrency` or positive
+    `target_request_rate` (Poisson arrivals, requests/second). Omitting both runs
+    fixed-budget search at concurrency `1`, not a saturation-capacity prediction.
     Supplying both is rejected with an explanation that this AISimulate API does not support joint
     load targets. Agentic maps `planning_facts.workload_profile.concurrency` and
     `.request_rate` to these fields; QPS and request rate are the same quantity.
 
-    With a load target, `gpu_count` is an acceptance budget, not a native recommend
-    input. Lens scales the recommended worker pools and accepts only configurations
-    within that budget and the TTFT/TPOT targets (native defaults `2000`/`30` ms).
-    Unavailable predictions, insufficient capacity or unmet SLOs return an explicit
-    error instead of silently selecting a prediction without a load target.
+    `gpu_count` bounds the native search space. With a load target, candidates rank
+    by GPU count then replay output throughput; without one they rank by replay
+    output throughput. Only complete replays within the GPU budget and mean
+    TTFT/TPOT limits (defaults `2000`/`30` ms) are accepted. TPOT is not ITL.
+    QPS search additionally requires native goodput of at least the requested QPS.
+    `num_requests` defaults to `32`; concurrency replay uses at least twice the
+    concurrency. `max_evaluations` defaults to `32`, accepts `1` through `256`,
+    and each evaluation has a `20` second limit. Evaluations use one worker.
+    Search explicitly uses the native `random` algorithm with seed `42`, rather
+    than Bayesian optimization. Finite configurations are sampled without
+    replacement; the bounded search does not guarantee exhaustive coverage.
+    A `60` second wall-clock search budget also applies, including during Manual
+    planning. The budget is checked after each candidate: the current evaluation
+    may finish or reach its `20` second limit before search stops and workers are
+    cleaned up. Completed feasible predictions are retained, with a warning when
+    the wall-clock budget is exhausted; this is not a hard HTTP response deadline.
+    No accepted candidate returns an explicit error without analytical fallback;
+    a bounded search failure does not prove that no feasible configuration exists.
+    Responses identify `execution_mode: "engine_replay"` and runtime profile
+    `aisimulate-engine-replay-v1`, report `evaluated_candidates`, and mark
+    `search_complete: false`. Each candidate carries its native `replay_metrics`
+    and `engine_configuration`; reproduce those engine settings with the topology.
+    Percentile SLOs, global optimality and real-world accuracy are not established.
+    The separately named legacy `/experiments` YAML API is unchanged and is not
+    used by estimate or recommendation.
     Agentic forwards that reason to the frontend error alert for request-rate targets.
     When AIC cannot predict a concurrency target, Agentic and Manual planning continue
     with deterministic candidates whose serving replicas are sized from per-replica
@@ -1156,7 +1302,7 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     ```
 
     Use `target_concurrency` instead of `target_request_rate` for a concurrent-request
-    target. Leave both unset to retain the existing fixed-GPU search.
+    target. Leave both unset for fixed-budget replay search at concurrency `1`.
   </TabItem>
 </Tabs>
 
@@ -1169,8 +1315,13 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     Send `model_name`, `scenario` (`inference_scheduling` or `pd_disaggregation`),
     `gpu_count`, `mean_input_tokens`, `mean_output_tokens`, the AIC system/backend/database
     and the topology fields (`tp` and `replicas`, or prefill/decode TP and replicas).
-    Optional `ttft_target_ms` and `tpot_target_ms` retain the constrained experiment path;
-    omit both to estimate the fixed topology without an SLO filter.
+    This endpoint runs engine replay only: analytical estimation and constrained
+    experiment search are no longer used, including when `ttft_target_ms` or
+    `tpot_target_ms` is supplied. These compatibility fields do not filter or resize
+    the deployment. Pipeline parallelism greater than one is rejected.
+    Token lengths are constant. `num_requests` defaults to `32` (maximum `100000`).
+    Supply either integer `target_concurrency` or positive `target_request_rate`
+    (Poisson arrivals, requests/second); omitting both uses concurrency `1`.
 
     ```json
     {
@@ -1187,8 +1338,14 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     }
     ```
 
-    The response includes `mode`, topology fields, `ttft_ms`, `tpot_ms` and
-    `throughput_tokens_per_sec` when measurable. Estimates do not prove SLO compliance.
+    The response includes `execution_mode: "engine_replay"`, `mode`, topology fields,
+    mean `ttft_ms` and `tpot_ms`, and completed output tokens per simulated second
+    as `throughput_tokens_per_sec`. `replay_metrics` includes completion/sample counts
+    and `duration_ms`. Incomplete or invalid replay reports fail without analytical
+    fallback. Estimates do not prove SLO compliance or real-world accuracy.
+    The shared Python estimate uses runtime profile `aisimulate-engine-replay-v1`,
+    accepts workload concurrency/request rate and `run.num_requests`, and rejects
+    the old `aisimulate-native` profile for estimates and recommendations.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1270,7 +1427,7 @@ List the distinct key/value labels on nodes of a cluster the caller can access. 
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
-    from llm_d_bench.deploy.router import list_deployment_node_labels
+    from llm_d_lens.deploy.router import list_deployment_node_labels
 
     labels = await list_deployment_node_labels(cluster_id="cluster-a", request=authenticated_request)
     ```
@@ -1290,11 +1447,11 @@ Conflicting old/new deciders and custom legacy header parameters are rejected.
 Other Router versions and custom image repositories retain their own settings.
 
 The same pure Python transformation is shared by configuration validation and
-`llm_d_bench.deploy.providers.deployment_bundle.install_deployment_bundle`:
+`llm_d_lens.deploy.providers.deployment_bundle.install_deployment_bundle`:
 
 ```python
 import yaml
-from llm_d_bench.configuration.router_compatibility import compatible_router_values
+from llm_d_lens.configuration.router_compatibility import compatible_router_values
 
 values = yaml.safe_load(saved_router_values_yaml)
 effective_values = compatible_router_values(values, chart_version="v0.11.0")
@@ -2016,6 +2173,79 @@ asyncio.run(main())
   </TabItem>
 </Tabs>
 
+### Get or update deployment runtime configuration
+
+Inspect or patch the live model-server `Deployment` or `DisaggregatedSet` workloads for a ready or failed execution. `GET` returns editable startup arguments, literal environment variables, replicas, and tensor parallel size per role (protected `valueFrom` / secret variables are reported by name only). `PATCH` computes a unified diff preview when `dry_run` is `true`, or patches the live Kubernetes workload to trigger an in-place rolling update when `dry_run` is `false`.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/deployments/executions/{execution_id}/runtime-config`**
+
+    **`PATCH /api/v1/deployments/executions/{execution_id}/runtime-config`**
+
+    Request (`PATCH`):
+
+    ```json
+    {
+      "dry_run": true,
+      "workloads": [
+        {
+          "role": "decode",
+          "replicas": 2,
+          "tensor_parallel_size": 2,
+          "args": ["--model", "Qwen/Qwen3-8B", "--max-model-len=16384"],
+          "env": [{"name": "VLLM_LOGGING_LEVEL", "value": "DEBUG"}]
+        }
+      ]
+    }
+    ```
+
+    - Path parameter: `execution_id` (`string`, required)
+    - Body fields: `workloads` (non-empty list of role patches with at least one of `replicas`, `tensor_parallel_size`, `args`, or `env`) and `dry_run` (`boolean`, default `false`).
+    - Protected `valueFrom` environment variables cannot be overwritten and are preserved automatically.
+    - `409` when the execution is not ready or failed; `422` when the workload is unsupported or environment names are invalid/protected; `502` when the live Kubernetes patch fails.
+
+    Success: HTTP `200` with `{ dry_run, has_changes, diff, changes, workloads }` (and `execution` when applied).
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+```python
+import asyncio
+
+from llm_d_lens.deploy.contracts import (
+    DeploymentRuntimeConfigUpdateRequest,
+    EnvVarItem,
+    WorkloadRuntimeUpdate,
+)
+from llm_d_lens.deploy.executions import (
+    get_deployment_runtime_config,
+    update_deployment_runtime_config,
+)
+
+
+async def main() -> None:
+    current = await get_deployment_runtime_config("execution-ready")
+    print(current["workloads"])
+    preview = await update_deployment_runtime_config(
+        "execution-ready",
+        DeploymentRuntimeConfigUpdateRequest(
+            dry_run=True,
+            workloads=[
+                WorkloadRuntimeUpdate(
+                    role="decode",
+                    env=[EnvVarItem(name="VLLM_LOGGING_LEVEL", value="DEBUG")],
+                )
+            ],
+        ),
+    )
+    print(preview["diff"])
+
+
+asyncio.run(main())
+```
+  </TabItem>
+</Tabs>
+
 ### Get execution pod status
 
 Get live pod status for all pods in a deployment execution's namespace.
@@ -2695,7 +2925,7 @@ disabled, subject to authentication/permission checks.
 Authenticated SSH operations require `target.host`, `username`,
 `hostFingerprint` and a nonempty `cards` array of numeric ID strings.
 `port` defaults to 22; `authMethod` defaults to `agent` and also accepts `key`
-or `password`. Agent authentication requires the BFF's `SSH_AUTH_SOCK`.
+or `password`. Agent authentication requires the backend's `SSH_AUTH_SOCK`.
 Key authentication requires a server-side `keyPath` beneath `PRISM_SSH_KEY_DIR`
 (default `$HOME/.ssh`). Password authentication supplies
 `credentials.password` on each request; it is not stored or returned.
@@ -2710,7 +2940,7 @@ and permission errors use the gateway's Problem Details format.
 
 ### Python HTTP client for remote operations
 
-There is **no Python service-layer equivalent** for these Node endpoints.
+There is **no separate Python service-layer client wrapper** for these compatibility HTTP routes.
 The Python tabs below use this HTTP helper instead. The environment variables
 in this example are client inputs, not new Lens server configuration.
 Set them from an authenticated Lens session; never commit their values.
@@ -2761,7 +2991,7 @@ The Python examples demonstrate the complete request assembly.
 }
 ```
 
-Values come from the BFF environment. Repository uses `LLM_D_ROOT`, then
+Values come from the backend environment. Repository uses `LLM_D_ROOT`, then
 `LLM_D_REPOSITORY`, otherwise empty; there is no host-specific default checkout.
 Branch uses `LLM_D_BRANCH`. Proxy fields prefer `HTTP_PROXY`, `HTTPS_PROXY`,
 `NO_PROXY`, then their `LLM_D_` equivalents. Mount fields use
@@ -3515,3 +3745,34 @@ payload = request.model_dump(mode="json")
 For interrupted cleanup, the cancel endpoint accepts the optional `cluster_session_id` query parameter. It must resolve to the original test cluster; a different cluster is rejected with HTTP 409.
 
 `guideComposition.nativeCpuCacheGiB` also supports `pd-disaggregation` with built-in NixlConnector/kv_both on both roles. The adapter emits ordered MultiConnector children and an image-matched capability init container; saved manifests must retain both. `native_cpu_cache_gib` in measured optimization adds P/D variants as well. Missing adapters, mismatched images, missing roles, and modified cache budgets fail validation. Capability checks do not replace workload correctness tests or benchmarks.
+
+`GET /api/guide-planning/catalog?clusterId=...` also returns `rdmaAccelerators`,
+the hardware-profile variant IDs whose RDMA DeviceClass is advertised by that
+cluster. Missing or unavailable discovery returns an empty list. The configuration
+editor uses this only for new P/D defaults when the source offers an RDMA variant;
+saved and explicitly selected variants are retained. This is capability discovery,
+not a network health or deployment-readiness guarantee.
+
+AIC result decoding now normalizes missing optional dataframe values before
+serialization and rejects non-finite or invalid topology counts. Invalid native
+results become handled AIC errors instead of uncaught server errors. The candidate
+compatibility endpoints return curated initialization/dependency messages when
+available; unclassified exception details remain in the backend log.
+
+Experiment names such as `manual` are labels, not serving modes. The adapter identifies aggregated versus P/D results from their topology columns, including exact estimates with latency targets.
+
+## Per-Namespace Permission Preflight & Orchestration Administrator Script Handoff
+
+Non-Admin (`edit`) cluster kubeconfigs use per-namespace SSAR preflight, idempotent bootstrap/cleanup script generation, and verification endpoints before deployment start or after in-namespace deletion:
+
+| Endpoint | Contract |
+| --- | --- |
+| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `missing`, `adminOperations`, `userOperations`, and `warnings`. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
+| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that creates the `Namespace`, namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, optional static `PersistentVolume` and bound `PersistentVolumeClaim`, and `lens-deployment-bootstrap` marker `ConfigMap`. |
+| `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in `<deployment-ns>`, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
+| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that `<deployment-ns>` and its per-namespace `ClusterRoleBinding` have been removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. |
+
+### Handoff Error Responses (`409 Conflict`)
+
+- **`409 cleanup_marker_verification_required`**: Returned by `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` when `forceDeleteRecord` is `true` while `canVerifyMarker` is `true` and marker verification has not passed.
+- **`409 deployment_cleanup_permission_denied`**: Returned by `DELETE /api/v1/deployments/executions/{execution_id}` and `DELETE /api/v1/deployments/runs/{run_id}` after in-namespace resources are deleted if `Namespace` or `ClusterRoleBinding` deletion returns `403 Forbidden`. The RFC-7807 `extra` payload includes top-level `executionId`, `clusterId`, `namespace`, `phase1Completed`, `deletedInNamespace`, and `adminCleanup` (`clusterId`, `namespace`, `cleanupDigest`, `operations`, `completedOperations`, `script`, `scriptFilename`, `filename`, `instructions`, `marker`, `canVerifyMarker`, `confirmRequired`, `warnings`, `detail`) for Phase-2 cleanup handoff.

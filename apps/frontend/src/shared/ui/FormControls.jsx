@@ -13,7 +13,8 @@
 // limitations under the License.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, CircleHelp } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { AlertCircle, AlertTriangle, Check, ChevronDown, CircleHelp } from 'lucide-react';
 import { cn } from '../lib/cn';
 
 const fieldBase =
@@ -79,20 +80,31 @@ export function PickerSelect({ value, onChange, options, placeholder = 'Select',
     );
 }
 
-export function Label({ className, children, help, ...props }) {
+function isStructuredHelp(value) {
+    return Boolean(
+        value
+        && typeof value === 'object'
+        && !Array.isArray(value)
+        && !React.isValidElement(value)
+        && ('text' in value || 'formula' in value)
+    );
+}
+
+export function Label({ className, children, help, helpFormula, ...props }) {
+    const hasHelp = Boolean(help || helpFormula);
     const label = (
         <label
-            className={cn('block text-xs font-semibold text-slate-600 dark:text-slate-400', help ? 'mb-0' : 'mb-1.5', className)}
+            className={cn('block text-xs font-semibold text-slate-600 dark:text-slate-400', hasHelp ? 'mb-0' : 'mb-1.5', className)}
             {...props}
         >
             {children}
         </label>
     );
-    if (!help) return label;
+    if (!hasHelp) return label;
     return (
         <div className="relative mb-1.5 flex items-center gap-1.5">
             {label}
-            <HelpTooltip label={`${typeof children === 'string' ? children : 'Field'} help`}>
+            <HelpTooltip label={`${typeof children === 'string' ? children : 'Field'} help`} formula={helpFormula}>
                 {help}
             </HelpTooltip>
         </div>
@@ -185,21 +197,309 @@ export const Checkbox = React.forwardRef(function Checkbox({ className, label, .
     );
 });
 
-export function HelpTooltip({ label, children, trigger, className, iconSize = 14, tooltipClassName = 'inset-x-0 top-full pt-1' }) {
+export function HelpTooltip({
+    label,
+    children,
+    formula,
+    trigger,
+    className,
+    iconSize = 14,
+    tooltipClassName,
+    align,
+    placement = 'bottom',
+    asSpan = false,
+    nonInteractive = false,
+}) {
     const helpId = React.useId();
+    const useSpanTrigger = Boolean(asSpan || nonInteractive);
+    const structured = isStructuredHelp(children);
+    const body = structured ? children.text : children;
+    const resolvedFormula = formula ?? (structured ? children.formula : undefined);
+    const hasFormula = typeof resolvedFormula === 'string' && resolvedFormula.trim().length > 0;
+    const widthClassName = hasFormula ? 'w-72 max-w-[min(22rem,85vw)]' : 'w-64 max-w-[min(18rem,80vw)]';
+    const positioningClassName = align
+        ? cn(
+            placement === 'top' ? 'bottom-full pb-1.5' : 'top-full pt-1.5',
+            align === 'end' ? 'right-0' : align === 'center' ? 'left-1/2 -translate-x-1/2' : 'left-0',
+            widthClassName,
+            tooltipClassName,
+        )
+        : (tooltipClassName ?? (hasFormula ? 'left-0 top-full pt-1 w-72 max-w-[min(22rem,85vw)]' : 'inset-x-0 top-full pt-1'));
+
     return (
-        <span className={cn('group inline-flex', className)}>
-            {trigger ? React.cloneElement(trigger, { 'aria-describedby': helpId }) : <button type="button" aria-label={label}
-                aria-describedby={helpId}
-                className="inline-flex rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40">
-                <CircleHelp size={iconSize} aria-hidden="true" />
-            </button>}
-            <span className={cn('invisible absolute z-10 group-hover:visible group-focus-within:visible', tooltipClassName)}>
-                <span id={helpId} role="tooltip"
-                    className="block rounded-lg border border-theme-border bg-theme-card p-3 text-xs font-normal leading-relaxed text-theme-text shadow-lg">
-                    {children}
+        <span className={cn('group inline-flex', align && 'relative', className)}>
+            {trigger ? React.cloneElement(trigger, { 'aria-describedby': helpId }) : useSpanTrigger ? (
+                <span
+                    tabIndex={0}
+                    aria-label={label}
+                    aria-describedby={helpId}
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') e.stopPropagation(); }}
+                    className="inline-flex cursor-help rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                >
+                    <CircleHelp size={iconSize} aria-hidden="true" />
+                </span>
+            ) : (
+                <button
+                    type="button"
+                    aria-label={label}
+                    aria-describedby={helpId}
+                    className="inline-flex rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                >
+                    <CircleHelp size={iconSize} aria-hidden="true" />
+                </button>
+            )}
+            <span
+                className={cn(
+                    'invisible pointer-events-none absolute z-50 whitespace-normal group-hover:visible group-focus-within:visible group-hover:pointer-events-auto group-focus-within:pointer-events-auto',
+                    positioningClassName,
+                )}
+            >
+                <span
+                    id={helpId}
+                    role="tooltip"
+                    className="lens-help-tooltip block rounded-lg border border-theme-border bg-theme-card p-3 text-xs font-sans font-normal normal-case tracking-normal leading-relaxed text-left text-theme-text shadow-lg"
+                >
+                    {body}
+                    {hasFormula && (
+                        <span className="lens-help-formula mt-2 block border-t border-theme-border pt-2">
+                            <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-theme-text/70">
+                                Formula
+                            </span>
+                            <code className="block whitespace-pre-wrap break-words rounded border border-theme-border/60 bg-theme-bg/70 px-2 py-1 font-mono text-[11px] leading-snug text-theme-text">
+                                {resolvedFormula}
+                            </code>
+                        </span>
+                    )}
                 </span>
             </span>
         </span>
     );
 }
+
+const ALERT_MAX_LENGTH = 90;
+
+function truncateAlertMessage(raw) {
+    const collapsed = String(raw ?? '').replace(/\s+/g, ' ').trim();
+    if (!collapsed) return '';
+    if (collapsed.length <= ALERT_MAX_LENGTH) return collapsed;
+    return `${collapsed.slice(0, ALERT_MAX_LENGTH - 3).trimEnd()}...`;
+}
+
+/**
+ * Normalize, deduplicate, sort critical-first, and cap chart/panel alert items.
+ * Preserves the first (richer) message on dedup key collision while upgrading severity to 'critical'.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function normalizeChartAlerts(alerts, maxItems = 5) {
+    if (!Array.isArray(alerts) || alerts.length === 0) return [];
+    const limit = Number.isFinite(Number(maxItems)) ? Math.max(0, Math.floor(Number(maxItems))) : 5;
+    if (limit === 0) return [];
+
+    const byKey = new Map();
+    for (let i = 0; i < alerts.length; i += 1) {
+        const item = alerts[i];
+        if (!item || typeof item !== 'object') continue;
+        const severity = item.severity === 'critical' || item.severity === 'warning' ? item.severity : null;
+        if (!severity) continue;
+        const message = truncateAlertMessage(item.message);
+        if (!message) continue;
+        const dedupKey = (typeof item.key === 'string' && item.key.trim())
+            ? item.key.trim()
+            : message.toLowerCase();
+        const existing = byKey.get(dedupKey);
+        if (existing) {
+            if (severity === 'critical' && existing.severity !== 'critical') {
+                existing.severity = 'critical';
+            }
+        } else {
+            byKey.set(dedupKey, { severity, message, key: dedupKey, _idx: i });
+        }
+    }
+
+    const sorted = Array.from(byKey.values()).sort((a, b) => {
+        if (a.severity !== b.severity) return a.severity === 'critical' ? -1 : 1;
+        return a._idx - b._idx;
+    });
+
+    return sorted.slice(0, limit).map(({ severity, message, key }) => ({ severity, message, key }));
+}
+
+function isNodeInside(container, target) {
+    if (!container || !target) return false;
+    if (typeof container.contains === 'function') return container.contains(target);
+    let cur = target;
+    while (cur) {
+        if (cur === container) return true;
+        cur = cur.parentNode || null;
+    }
+    return false;
+}
+
+function computeAlertPopoverStyle(triggerEl, itemCount = 1) {
+    const vw = (typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0)
+        ? window.innerWidth
+        : 1280;
+    const vh = (typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0)
+        ? window.innerHeight
+        : 800;
+    const rect = typeof triggerEl?.getBoundingClientRect === 'function'
+        ? triggerEl.getBoundingClientRect()
+        : { left: 8, right: 28, top: 8, bottom: 28, width: 20, height: 20 };
+    const popWidth = Math.min(288, Math.max(200, vw - 16));
+    const estHeight = Math.min(280, 44 + itemCount * 24);
+    const left = Math.min(Math.max(8, rect.left), Math.max(8, vw - popWidth - 8));
+    const spaceBelow = vh - rect.bottom - 8;
+    const openUp = spaceBelow < estHeight && rect.top > spaceBelow;
+    const top = openUp
+        ? Math.max(8, rect.top - estHeight - 6)
+        : Math.min(Math.max(8, vh - estHeight - 8), rect.bottom + 6);
+    return { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` };
+}
+
+/**
+ * Compact red/amber exclamation icon badge with portal popover listing chart/panel issues.
+ */
+export function AlertTooltip({ alerts, label = 'Chart issues', iconSize = 13, className, maxItems = 5 }) {
+    const items = normalizeChartAlerts(alerts, maxItems);
+    const tipId = React.useId();
+    const triggerRef = useRef(null);
+    const popoverRef = useRef(null);
+    const [hovered, setHovered] = useState(false);
+    const [focused, setFocused] = useState(false);
+    const [pinned, setPinned] = useState(false);
+    const [position, setPosition] = useState(null);
+
+    const open = items.length > 0 && (hovered || focused || pinned);
+    const itemCount = items.length;
+
+    const updatePosition = () => {
+        setPosition(computeAlertPopoverStyle(triggerRef.current, itemCount));
+    };
+
+    useEffect(() => {
+        if (!open) return undefined;
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+
+        const onKeyDown = (event) => {
+            if (event?.key === 'Escape') {
+                setHovered(false);
+                setFocused(false);
+                setPinned(false);
+            }
+        };
+        const onMouseDown = (event) => {
+            const target = event?.target;
+            if (!isNodeInside(triggerRef.current, target) && !isNodeInside(popoverRef.current, target)) {
+                setHovered(false);
+                setFocused(false);
+                setPinned(false);
+            }
+        };
+        const onViewportChange = () => {
+            setPosition(computeAlertPopoverStyle(triggerRef.current, itemCount));
+        };
+
+        window.addEventListener('keydown', onKeyDown);
+        window.addEventListener('mousedown', onMouseDown);
+        window.addEventListener('resize', onViewportChange);
+        window.addEventListener('scroll', onViewportChange, true);
+        return () => {
+            if (typeof window.removeEventListener === 'function') {
+                window.removeEventListener('keydown', onKeyDown);
+                window.removeEventListener('mousedown', onMouseDown);
+                window.removeEventListener('resize', onViewportChange);
+                window.removeEventListener('scroll', onViewportChange, true);
+            }
+        };
+    }, [open, itemCount]);
+
+    if (items.length === 0) return null;
+
+    const topSeverity = items.some((a) => a.severity === 'critical') ? 'critical' : 'warning';
+    const ariaLabel = `${label}: ${items.length} ${topSeverity === 'critical' ? 'critical ' : ''}issue${items.length === 1 ? '' : 's'}`;
+    const canPortal = open && typeof document !== 'undefined' && Boolean(document.body);
+
+    return (
+        <>
+            <button
+                ref={triggerRef}
+                type="button"
+                data-chart-alert={topSeverity}
+                data-chart-alert-count={items.length}
+                aria-label={ariaLabel}
+                aria-expanded={open}
+                aria-describedby={open ? tipId : undefined}
+                onMouseEnter={() => {
+                    updatePosition();
+                    setHovered(true);
+                }}
+                onMouseLeave={() => setHovered(false)}
+                onFocus={() => {
+                    updatePosition();
+                    setFocused(true);
+                }}
+                onBlur={() => setFocused(false)}
+                onClick={(e) => {
+                    e.stopPropagation();
+                    updatePosition();
+                    setPinned((prev) => !prev);
+                }}
+                onKeyDown={(e) => {
+                    if (e.key === 'Escape' && open) {
+                        e.stopPropagation();
+                        setHovered(false);
+                        setFocused(false);
+                        setPinned(false);
+                    }
+                }}
+                className={cn(
+                    'inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2',
+                    topSeverity === 'critical'
+                        ? 'text-rose-600 dark:text-rose-400 bg-rose-500/10 border-rose-500/30 hover:bg-rose-500/20 focus-visible:ring-rose-500/40'
+                        : 'text-amber-600 dark:text-amber-400 bg-amber-500/10 border-amber-500/30 hover:bg-amber-500/20 focus-visible:ring-amber-500/40',
+                    className,
+                )}
+            >
+                {topSeverity === 'critical' ? (
+                    <AlertCircle size={iconSize} aria-hidden="true" />
+                ) : (
+                    <AlertTriangle size={iconSize} aria-hidden="true" />
+                )}
+            </button>
+            {canPortal && createPortal(
+                <div
+                    ref={popoverRef}
+                    id={tipId}
+                    role="tooltip"
+                    data-chart-alert-popover={topSeverity}
+                    style={position || { left: '8px', top: '8px' }}
+                    onMouseEnter={() => setHovered(true)}
+                    onMouseLeave={() => setHovered(false)}
+                    className="fixed z-50 w-72 max-w-[min(22rem,88vw)] rounded-lg border border-theme-border bg-theme-card p-2.5 text-left text-xs text-theme-text shadow-xl"
+                >
+                    <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-theme-muted">
+                        Issues ({items.length})
+                    </div>
+                    <ul className="space-y-1">
+                        {items.map((item) => (
+                            <li key={item.key} className="flex items-start gap-1.5 leading-snug text-theme-text">
+                                <span
+                                    aria-hidden="true"
+                                    className={cn(
+                                        'mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full',
+                                        item.severity === 'critical' ? 'bg-rose-500' : 'bg-amber-500',
+                                    )}
+                                />
+                                <span>{item.message}</span>
+                            </li>
+                        ))}
+                    </ul>
+                </div>,
+                document.body,
+            )}
+        </>
+    );
+}
+
+export const IssueBadge = AlertTooltip;

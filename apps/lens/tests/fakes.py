@@ -72,8 +72,8 @@ class FakeCluster:
         self.server = server
         self.user = user
         self.served = copy.deepcopy(DEFAULT_SERVED)
-        #: {(verb, "plural.group" or "plural")} the user may not do.
-        self.denied: set[tuple[str, str]] = set()
+        #: {(verb, resource[, name])} the user may not do.
+        self.denied: set[tuple[str, ...]] = set()
         self.objects: dict[tuple[str, str, str], dict] = {}
         self.calls: list[list[str]] = []
         self._version = 0
@@ -393,7 +393,12 @@ class FakeCluster:
         for review in json.loads(stdin).get("items", []):
             attributes = review["spec"]["resourceAttributes"]
             resource = attributes["resource"] + (f".{attributes['group']}" if attributes["group"] else "")
-            items.append({**review, "status": {"allowed": (attributes["verb"], resource) not in self.denied}})
+            denied = (attributes["verb"], resource) in self.denied or (
+                attributes["verb"],
+                resource,
+                attributes.get("name"),
+            ) in self.denied
+            items.append({**review, "status": {"allowed": not denied}})
         return _ok(json.dumps({"kind": "List", "items": items}))
 
     def _apply(self, args: list[str], stdin: str) -> Result:

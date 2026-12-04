@@ -5,11 +5,13 @@ See docs/design/auth-rbac-design.md sections 4.2.4-4.2.6.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 
 from llm_d_lens.auth.records import RolePermissionRecord, RoleRecord, UserRoleBindingRecord
-from llm_d_lens.db.dao.base import BaseDao
+from llm_d_lens.db.dao.base import BaseDao, invalidate_model_authz_cache
 from llm_d_lens.db.models.role import RolePermissionRow, RoleRow, UserRoleBindingRow
 
 
@@ -55,12 +57,22 @@ class RoleDao(BaseDao):
             )
             session.add(row)
             session.flush()
-            return _role_to_record(row)
+            created = _role_to_record(row)
+        invalidate_model_authz_cache()
+        return created
 
     def get(self, role_id: str) -> RoleRecord | None:
         with self._read_only() as session:
             row = session.get(RoleRow, role_id)
             return _role_to_record(row) if row else None
+
+    def list_by_ids(self, role_ids: Iterable[str]) -> list[RoleRecord]:
+        ids = list(dict.fromkeys(role_ids))
+        if not ids:
+            return []
+        with self._read_only() as session:
+            stmt = select(RoleRow).where(RoleRow.id.in_(ids))
+            return [_role_to_record(row) for row in session.scalars(stmt)]
 
     def get_by_name(self, name: str) -> RoleRecord | None:
         with self._read_only() as session:
@@ -81,13 +93,19 @@ class RoleDao(BaseDao):
             row.name = record.name
             row.description = record.description
             session.flush()
-            return _role_to_record(row)
+            saved = _role_to_record(row)
+        invalidate_model_authz_cache()
+        return saved
 
     def delete(self, role_id: str) -> None:
+        deleted = False
         with self._transaction() as session:
             row = session.get(RoleRow, role_id)
             if row is not None:
                 session.delete(row)
+                deleted = True
+        if deleted:
+            invalidate_model_authz_cache()
 
 
 class RolePermissionDao(BaseDao):
@@ -97,6 +115,7 @@ class RolePermissionDao(BaseDao):
             session.execute(sa_delete(RolePermissionRow).where(RolePermissionRow.role_id == role_id))
             for permission in sorted(permissions):
                 session.add(RolePermissionRow(role_id=role_id, permission=permission))
+        invalidate_model_authz_cache()
 
     def list_for_role(self, role_id: str) -> list[RolePermissionRecord]:
         with self._read_only() as session:
@@ -124,7 +143,9 @@ class UserRoleBindingDao(BaseDao):
             row = UserRoleBindingRow(**_binding_columns(record))
             session.add(row)
             session.flush()
-            return _binding_to_record(row)
+            created = _binding_to_record(row)
+        invalidate_model_authz_cache()
+        return created
 
     def list_for_user(self, user_id: str) -> list[UserRoleBindingRecord]:
         with self._read_only() as session:
@@ -146,10 +167,14 @@ class UserRoleBindingDao(BaseDao):
             return _binding_to_record(row) if row else None
 
     def delete(self, binding_id: str) -> None:
+        deleted = False
         with self._transaction() as session:
             row = session.get(UserRoleBindingRow, binding_id)
             if row is not None:
                 session.delete(row)
+                deleted = True
+        if deleted:
+            invalidate_model_authz_cache()
 
 
 def _binding_columns(record: UserRoleBindingRecord) -> dict[str, object]:

@@ -11,13 +11,49 @@ you with these pragmas) used exclusively by the test suite.
 
 from __future__ import annotations
 
+import threading
+from typing import Any
+
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from llm_d_lens.db.settings import DatabaseSettings, resolve_database_url
 
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
+_epoch_lock = threading.Lock()
+_model_authz_epoch = 0
+_token_touch_reset_epoch = 0
+
+
+def model_authz_epoch() -> int:
+    """Return the current process-local model-authz cache invalidation epoch."""
+    with _epoch_lock:
+        return _model_authz_epoch
+
+
+def invalidate_model_authz_cache() -> int:
+    """Advance the process-local model-authz epoch."""
+    with _epoch_lock:
+        global _model_authz_epoch
+        _model_authz_epoch += 1
+        return _model_authz_epoch
+
+
+def token_touch_reset_epoch() -> int:
+    """Return the current process-local token-touch coalescer reset epoch."""
+    with _epoch_lock:
+        return _token_touch_reset_epoch
+
+
+def invalidate_token_touch_cache() -> int:
+    """Advance the token-touch coalescer reset epoch."""
+    with _epoch_lock:
+        global _token_touch_reset_epoch
+        _token_touch_reset_epoch += 1
+        return _token_touch_reset_epoch
 
 
 def _is_sqlite(url: str) -> bool:
@@ -27,13 +63,20 @@ def _is_sqlite(url: str) -> bool:
 def build_engine(settings: DatabaseSettings | None = None) -> Engine:
     settings = settings or DatabaseSettings.from_environment()
     url = resolve_database_url(settings)
-    engine = create_engine(
-        url,
-        isolation_level="READ COMMITTED" if not _is_sqlite(url) else "SERIALIZABLE",
-        pool_size=10,
-        max_overflow=5,
-        pool_pre_ping=True,
-    )
+    is_sqlite = _is_sqlite(url)
+    engine_kwargs: dict[str, Any] = {
+        "isolation_level": "SERIALIZABLE" if is_sqlite else "READ COMMITTED",
+        "pool_pre_ping": True,
+    }
+    if is_sqlite:
+        engine_kwargs["connect_args"] = {"check_same_thread": False}
+        if make_url(url).database in (None, "", ":memory:"):
+            engine_kwargs["poolclass"] = StaticPool
+    else:
+        engine_kwargs["pool_size"] = settings.pool_size
+        engine_kwargs["max_overflow"] = settings.max_overflow
+        engine_kwargs["pool_timeout"] = settings.pool_timeout
+    engine = create_engine(url, **engine_kwargs)
     if _is_sqlite(url):
         # SQLite defaults to foreign_keys=OFF and DEFERRED transactions; both
         # need to be corrected for it to be a faithful stand-in for
@@ -69,6 +112,8 @@ def reset_engine_for_testing(engine: Engine) -> None:
     global _engine, _session_factory
     _engine = engine
     _session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    invalidate_model_authz_cache()
+    invalidate_token_touch_cache()
 
 
 def configure_engine(settings: DatabaseSettings) -> Engine:
@@ -88,4 +133,6 @@ def configure_engine(settings: DatabaseSettings) -> Engine:
     _session_factory = sessionmaker(bind=new_engine, expire_on_commit=False)
     if old_engine is not None:
         old_engine.dispose()
+    invalidate_model_authz_cache()
+    invalidate_token_touch_cache()
     return new_engine

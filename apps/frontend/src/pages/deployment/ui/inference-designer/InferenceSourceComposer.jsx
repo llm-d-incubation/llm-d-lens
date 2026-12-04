@@ -13,8 +13,9 @@ import { InferenceRouterParameters } from './InferenceRouterParameters';
 import { supportedVariantValues } from '../../model/inference-designer/capabilityIntent';
 
 /** Edit only the selected node's source-owned fields, without a source browser. */
-export function InferenceSourceComposer({ draft, change, catalog, assetPaths = [], entity, loading, error: catalogError, controlsOnly = false }) {
+export function InferenceSourceComposer({ draft, change, catalog, assetPaths = [], entity, loading, error: catalogError, controlsOnly = false, onBusyChange }) {
     const [previews, setPreviews] = useState([]), [busy, setBusy] = useState(false), [error, setError] = useState('');
+    useEffect(() => { onBusyChange?.(busy); return () => onBusyChange?.(false); }, [busy, onBusyChange]);
     const latest = useRef({ draft, change, catalog });
     useEffect(() => { latest.current = { draft, change, catalog }; });
     const paths = JSON.stringify(controlsOnly ? [] : assetPaths.filter(path => catalog?.assets.some(asset => asset.path === path && asset.kind !== 'values')));
@@ -22,7 +23,10 @@ export function InferenceSourceComposer({ draft, change, catalog, assetPaths = [
     const variables = JSON.stringify(draft.sourcePlan?.variables || draft.sourceVariables);
     const choices = (draft.sourcePlan?.choices || []).filter(choice => choice.guide === entity?.guide || entity?.guide?.startsWith(`${choice.guide}/`));
     const sourceGuide = catalog?.guides.find(guide => guide.id === entity?.guide);
-    const selectors = Object.entries(sourceGuide?.variables || {}).filter(([key, spec]) => spec?.values && !choices.some(choice => choice.key === key) && !['ACCELERATOR_TYPE', 'MONITORING', 'MODEL', 'MODEL_NAME', 'NAMESPACE'].includes(key))
+    const selectors = Object.entries(sourceGuide?.variables || {}).filter(([key, spec]) => spec?.values
+        && !choices.some(choice => choice.key === key)
+        && !['ACCELERATOR_TYPE', 'MONITORING', 'MODEL', 'MODEL_NAME', 'NAMESPACE'].includes(key)
+        && !(/^TPU_/i.test(key) && !/^tpu(?:\/|$)/i.test(draft.accelerator)))
         .map(([key, spec]) => [key, { ...spec, values: supportedVariantValues(sourceGuide.support?.accelerators?.[draft.accelerator], key, spec.values) }]);
     const missing = choices.some(choice => !choice.value?.length);
     useEffect(() => {

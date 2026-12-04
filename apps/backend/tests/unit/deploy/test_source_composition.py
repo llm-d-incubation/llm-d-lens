@@ -790,3 +790,2044 @@ def test_prefix_affinity_insertion_preserves_decode_profile():
         {"pluginRef": "prefix-cache-affinity-filter"} in profile["plugins"]
         for profile in updated["schedulingProfiles"][:2]
     )
+
+
+def test_check_target_handles_403_external_refs_prometheus_fallback_and_401(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import slice_capacity
+
+    parsed = [
+        workload(replicas=1),
+        {
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "route", "namespace": "cache"},
+            "spec": {"parentRefs": [{"kind": "Gateway", "name": "shared-gw", "namespace": "envoy-gateway-system"}]},
+        },
+    ]
+    parsed[0]["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": 2}}
+    parsed[0]["spec"]["template"]["spec"]["nodeSelector"] = {"nvidia.com/gpu.product": "NVIDIA-H100"}
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+
+    inv = PrometheusNodeInventory(
+        reachable=True,
+        all_nodes=[
+            {
+                "name": "gpu-1",
+                "role": "worker",
+                "ready": True,
+                "schedulingDisabled": False,
+                "cpu": 16,
+                "memoryBytes": 64 * 1024 * 1024 * 1024,
+                "gpuByProfile": {"nvidia": 4},
+                "gpuModelsByProfile": {"nvidia": ["NVIDIA-H100"]},
+            }
+        ],
+        allocatable_by_node={
+            "gpu-1": {"cpu": 16, "memoryBytes": 64 * 1024 * 1024 * 1024, "gpuByProfile": {"nvidia": 4}}
+        },
+        allocated_gpu_by_node={"gpu-1": 1},
+    )
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=inv))
+
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert result["available"]["nvidia.com/gpu"] == 3.0
+    assert any("Could not verify external Gateway/shared-gw" in w for w in result["warnings"])
+    assert not any("prometheus" in w.lower() for w in result["warnings"])
+    assert not any("Admission, quota" in w for w in result["warnings"])
+    assert any("synthesized from Prometheus" in item for item in result["unmodeled"])
+    assert sum("prometheus" in item.lower() for item in result["unmodeled"]) == 1
+
+    async def kubectl_not_found(args, **kwargs):
+        if args[1] == "Gateway":
+            return SimpleNamespace(
+                ok=False, stdout="", stderr='gateways.gateway.networking.k8s.io "shared-gw" not found'
+            )
+        return SimpleNamespace(ok=False, stdout="", stderr="is forbidden")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_not_found)
+    with pytest.raises(GuideError, match="unavailable"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    async def kubectl_401(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="error: You must be logged in to the server (Unauthorized)")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_401)
+    with pytest.raises(GuideError) as exc:
+        asyncio.run(composition.check_target(None, body, parsed))
+    assert exc.value.status == 401
+
+
+def test_compose_dry_run_403_warns_without_failing_and_401_raises(source_tree, monkeypatch):
+    async def authorized(request, body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, body):
+        return BINDING
+
+    async def target(request, body, parsed):
+        return {"warnings": [], "level": "device-count", "demand": {}, "available": {}}
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "check_target", target)
+
+    async def dry_run_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="deployments.apps is forbidden")
+
+    monkeypatch.setattr(composition, "run_kubectl", dry_run_403)
+
+    async def run():
+        catalog = await catalog_module.inventory(source_tree)
+        body = {
+            "commit": catalog["commit"],
+            "clusterId": "fixture",
+            "clusterSessionId": "session",
+            "namespace": "cache",
+            "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+            "validateCluster": True,
+        }
+        result = await composition.compose(None, body)
+        assert result["validation"]["clusterValidated"] is False
+        assert any("dry-run skipped" in w for w in result["validation"]["warnings"])
+
+        async def dry_run_401(args, **kwargs):
+            return SimpleNamespace(ok=False, stdout="", stderr="Unauthorized")
+
+        monkeypatch.setattr(composition, "run_kubectl", dry_run_401)
+        with pytest.raises(GuideError) as exc:
+            await composition.compose(None, body)
+        assert exc.value.status == 401
+
+    asyncio.run(run())
+
+
+def test_discover_local_cluster_falls_back_to_prometheus_on_403_and_raises_401(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import guide_sources, slice_capacity
+
+    inv = PrometheusNodeInventory(
+        reachable=True,
+        all_nodes=[
+            {
+                "name": "worker-1",
+                "role": "worker",
+                "version": "v1.32.0",
+                "ready": True,
+                "schedulingDisabled": False,
+                "cpu": 16,
+                "memoryBytes": 64 * 1024 * 1024 * 1024,
+                "gpuByProfile": {"nvidia": 2},
+                "gpuModelsByProfile": {},
+            }
+        ],
+        allocatable_by_node={
+            "worker-1": {"cpu": 16, "memoryBytes": 64 * 1024 * 1024 * 1024, "gpuByProfile": {"nvidia": 2}}
+        },
+        allocated_gpu_by_node={},
+    )
+
+    monkeypatch.setattr(guide_sources, "require_active_session", lambda _sid: SimpleNamespace(server_id="cluster-1"))
+    monkeypatch.setattr(guide_sources, "current_principal", lambda _req: None)
+    monkeypatch.setattr(guide_sources, "require_cluster_access", lambda _p, _c: None)
+    monkeypatch.setattr(guide_sources, "require_internal_permission", lambda _req, _path: asyncio.sleep(0))
+    monkeypatch.setattr(slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=inv))
+
+    async def kubectl_403(argv, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="is forbidden")
+
+    monkeypatch.setattr(guide_sources, "run_kubectl", kubectl_403)
+    profile = asyncio.run(guide_sources.discover_local_cluster(None, "session-1"))
+    assert profile is not None
+    assert profile["version"] == "v1.32.0"
+    assert profile["allocatable"]["accelerators"] == {"nvidia.com/gpu": 2}
+    assert profile["allocatable"]["memoryGiB"] == 64
+    assert profile["deviceClasses"] == []
+    assert profile["deviceClassesVerified"] is False
+
+    async def kubectl_401(argv, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Unauthorized")
+
+    monkeypatch.setattr(guide_sources, "run_kubectl", kubectl_401)
+    with pytest.raises(GuideError) as exc:
+        asyncio.run(guide_sources.discover_local_cluster(None, "session-1"))
+    assert exc.value.status == 401
+
+
+@pytest.mark.parametrize(
+    ("deviceclasses_result", "expected_verified"),
+    [
+        (SimpleNamespace(ok=True, stdout='{"items": []}', stderr=""), True),
+        (
+            SimpleNamespace(
+                ok=False,
+                stdout="",
+                stderr='error: the server doesn\'t have a resource type "deviceclasses"',
+            ),
+            True,
+        ),
+        (
+            SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): deviceclasses is forbidden"),
+            False,
+        ),
+    ],
+)
+def test_discover_local_cluster_device_classes_verification_states(
+    monkeypatch, deviceclasses_result, expected_verified
+):
+    from llm_d_lens.deploy import guide_sources
+
+    async def fake_kubectl(argv, **kwargs):
+        if argv[0] == "version":
+            return SimpleNamespace(ok=True, stdout='{"serverVersion": {"gitVersion": "v1.35.0"}}', stderr="")
+        if argv[:2] == ["get", "nodes"]:
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "worker-1"},
+                                "status": {"allocatable": {"cpu": "16", "memory": "64Gi"}},
+                            }
+                        ]
+                    }
+                ),
+                stderr="",
+            )
+        if argv[:2] == ["get", "deviceclasses.resource.k8s.io"]:
+            return deviceclasses_result
+        return SimpleNamespace(ok=True, stdout='{"items": []}', stderr="")
+
+    monkeypatch.setattr(guide_sources, "run_kubectl", fake_kubectl)
+    profile = asyncio.run(guide_sources.discover_local_cluster(None))
+    assert profile is not None
+    assert profile["deviceClasses"] == []
+    assert profile["deviceClassesVerified"] is expected_verified
+
+
+def test_discover_local_cluster_pure_dra_nodes_200_merges_prometheus_only_on_slices_403(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import guide_sources, slice_capacity
+
+    inv = PrometheusNodeInventory(
+        reachable=True,
+        all_nodes=[
+            {
+                "name": "worker-1",
+                "role": "worker",
+                "version": "v1.35.0",
+                "ready": True,
+                "schedulingDisabled": False,
+                "cpu": 16,
+                "memoryBytes": 64 * 1024 * 1024 * 1024,
+                "gpuByProfile": {"intel-xpu": 4},
+                "gpuModelsByProfile": {},
+            }
+        ],
+        allocatable_by_node={
+            "worker-1": {"cpu": 16, "memoryBytes": 64 * 1024 * 1024 * 1024, "gpuByProfile": {"intel-xpu": 4}}
+        },
+        allocated_gpu_by_node={},
+    )
+    prometheus_calls = 0
+
+    async def fake_fetch_prometheus(_cluster_id):
+        nonlocal prometheus_calls
+        prometheus_calls += 1
+        return inv
+
+    monkeypatch.setattr(guide_sources, "require_active_session", lambda _sid: SimpleNamespace(server_id="cluster-1"))
+    monkeypatch.setattr(guide_sources, "current_principal", lambda _req: None)
+    monkeypatch.setattr(guide_sources, "require_cluster_access", lambda _p, _c: None)
+    monkeypatch.setattr(guide_sources, "require_internal_permission", lambda _req, _path: asyncio.sleep(0))
+    monkeypatch.setattr(slice_capacity, "fetch_prometheus_node_inventory", fake_fetch_prometheus)
+
+    node_payload = {
+        "items": [
+            {
+                "metadata": {"name": "worker-1", "labels": {"topology.kubernetes.io/zone": "az-1"}},
+                "spec": {"taints": [{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}]},
+                "status": {"allocatable": {"cpu": "32", "memory": "128Gi"}},
+            }
+        ]
+    }
+
+    async def kubectl_slices_403(argv, **kwargs):
+        if argv[0] == "version":
+            return SimpleNamespace(ok=True, stdout='{"serverVersion": {"gitVersion": "v1.35.0"}}', stderr="")
+        if argv[:2] == ["get", "nodes"]:
+            return SimpleNamespace(ok=True, stdout=json.dumps(node_payload), stderr="")
+        if argv[:2] == ["get", "deviceclasses.resource.k8s.io"]:
+            return SimpleNamespace(ok=False, stdout="", stderr="deviceclasses.resource.k8s.io is forbidden")
+        if argv[:2] == ["get", "resourceslices.resource.k8s.io"]:
+            return SimpleNamespace(ok=False, stdout="", stderr="resourceslices.resource.k8s.io is forbidden")
+        return SimpleNamespace(ok=True, stdout='{"items": []}', stderr="")
+
+    monkeypatch.setattr(guide_sources, "run_kubectl", kubectl_slices_403)
+    profile = asyncio.run(guide_sources.discover_local_cluster(None, "session-1"))
+    assert profile is not None
+    assert prometheus_calls == 1
+    assert profile["deviceClassesVerified"] is False
+    assert profile["nodes"][0]["labels"] == {"topology.kubernetes.io/zone": "az-1"}
+    assert profile["nodes"][0]["taints"] == [{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}]
+    assert profile["allocatable"]["cpu"] == 32
+    assert profile["allocatable"]["memoryGiB"] == 128
+    assert profile["allocatable"]["accelerators"] == {"gpu.intel.com/i915": 4}
+
+    prometheus_calls = 0
+
+    async def kubectl_slices_404(argv, **kwargs):
+        if argv[:2] == ["get", "resourceslices.resource.k8s.io"]:
+            return SimpleNamespace(
+                ok=False,
+                stdout="",
+                stderr='error: the server doesn\'t have a resource type "resourceslices"',
+            )
+        return await kubectl_slices_403(argv, **kwargs)
+
+    monkeypatch.setattr(guide_sources, "run_kubectl", kubectl_slices_404)
+    profile_404 = asyncio.run(guide_sources.discover_local_cluster(None, "session-1"))
+    assert profile_404 is not None
+    assert prometheus_calls == 0
+    assert profile_404["allocatable"]["accelerators"] == {}
+
+
+def test_discover_remote_environment_device_classes_verification_and_401(monkeypatch, tmp_path):
+    import os
+    import stat
+    import subprocess
+
+    from llm_d_lens.deploy import guide_sources
+
+    kubectl_bin = tmp_path / "kubectl"
+
+    def install_fake_kubectl(deviceclasses_body: str):
+        kubectl_bin.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  "version -o json")\n'
+            '    printf \'{"serverVersion": {"gitVersion": "v1.35.0"}}\\n\'\n'
+            "    exit 0 ;;\n"
+            '  "get nodes -o json")\n'
+            '    printf \'{"items": [{"metadata": {"name": "remote-1"}, "status": {"allocatable": {"cpu": "16", "memory": "64Gi"}}}]}\\n\'\n'
+            "    exit 0 ;;\n"
+            '  "get deviceclasses.resource.k8s.io -o json")\n'
+            f"{deviceclasses_body}\n"
+            "    ;;\n"
+            '  "get resourceslices.resource.k8s.io -o json")\n'
+            "    printf '{\"items\": []}\\n'\n"
+            "    exit 0 ;;\n"
+            "esac\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        kubectl_bin.chmod(kubectl_bin.stat().st_mode | stat.S_IXUSR)
+
+    async def fake_execute(_target, _credentials, command):
+        env = dict(os.environ, PATH=f"{tmp_path}:{os.environ.get('PATH', '')}")
+        completed = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, env=env, check=False)
+        return {"stdout": completed.stdout, "stderr": completed.stderr}
+
+    monkeypatch.setattr(guide_sources, "execute_remote_inspection", fake_execute)
+
+    install_fake_kubectl(
+        '    printf "Error from server (Forbidden): deviceclasses.resource.k8s.io is forbidden\\n" >&2\n    exit 1'
+    )
+    forbidden = asyncio.run(guide_sources.discover_remote_environment("host", {}))
+    assert forbidden["cluster"]["deviceClasses"] == []
+    assert forbidden["cluster"]["deviceClassesVerified"] is False
+
+    install_fake_kubectl(
+        '    printf "error: the server doesn\'t have a resource type \\"deviceclasses\\"\\n" >&2\n    exit 1'
+    )
+    missing_crd = asyncio.run(guide_sources.discover_remote_environment("host", {}))
+    assert missing_crd["cluster"]["deviceClasses"] == []
+    assert missing_crd["cluster"]["deviceClassesVerified"] is True
+
+    install_fake_kubectl(
+        '    printf "Warning: test stderr notice\\n" >&2\n'
+        '    printf \'{"items": [{"metadata": {"name": "gpu.intel.com"}}]}\\n\'\n'
+        "    exit 0"
+    )
+    valid = asyncio.run(guide_sources.discover_remote_environment("host", {}))
+    assert valid["cluster"]["deviceClasses"] == ["gpu.intel.com"]
+    assert valid["cluster"]["deviceClassesVerified"] is True
+
+    install_fake_kubectl(
+        "    printf 'Error from server (Forbidden): deviceclasses.resource.k8s.io is forbidden: "
+        'User "system:anonymous" cannot list resource "deviceclasses" in API group "resource.k8s.io" at the cluster scope\\n\' >&2\n'
+        "    exit 1"
+    )
+    with pytest.raises(GuideError) as exc:
+        asyncio.run(guide_sources.discover_remote_environment("host", {}))
+    assert exc.value.status == 401
+
+
+@pytest.mark.asyncio
+async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
+    from llm_d_lens.model_cache import router as model_cache_router
+    from llm_d_lens.storage import router as storage_router
+
+    async def fake_require_internal(_request, _path):
+        return None
+
+    async def fake_get_entry(entry_id, _request):
+        return {
+            "id": entry_id,
+            "clusterId": "cluster-1",
+            "storageVolumeId": "vol-1",
+            "status": "ready",
+            "nodeProgress": [{"node": "*", "status": "ready"}],
+            "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
+        }
+
+    monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
+    monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
+
+    for volume_payload in (
+        {
+            "id": "vol-1",
+            "clusterId": "cluster-1",
+            "status": "ready",
+            "pvcName": "prism-storage-vol-1",
+            "localDisk": {"hostPath": "/data/models", "namespace": "lens-edit"},
+        },
+        {
+            "id": "vol-1",
+            "clusterId": "cluster-1",
+            "status": "ready",
+            "pvcName": "prism-storage-vol-1",
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        },
+    ):
+
+        async def fake_get_volume(_volume_id, _request, _payload=volume_payload):
+            return _payload
+
+        monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
+        binding = await composition.model_binding(
+            None,
+            {"clusterId": "cluster-1", "namespace": "lens-edit", "modelCacheEntryId": "mc-1"},
+        )
+        assert binding["namespace"] == "lens-edit"
+        assert binding["pvcName"] == "prism-storage-vol-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["standalone", "gateway"])
+async def test_render_router_applies_provider_transport_after_overrides(tmp_path, monkeypatch, mode):
+    from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
+
+    archive = tmp_path / f"llm-d-router-{mode}-1.0.0.tgz"
+    archive.write_bytes(b"tgz")
+    calls = []
+
+    async def fake_chart_archive(chart, version):
+        return archive
+
+    async def fake_command(argv, timeout=90):
+        calls.append(argv)
+        return "kind: Service\nmetadata:\n  name: router\n"
+
+    monkeypatch.setattr(composition, "chart_archive", fake_chart_archive)
+    monkeypatch.setattr(composition, "command", fake_command)
+    catalog = {
+        "assets": [
+            {"path": "router/default.yaml", "kind": "values", "content": "router:\n  replicas: 1\n"},
+            {
+                "path": "router/tls.yaml",
+                "kind": "values",
+                "content": "router:\n  epp:\n    flags:\n      secure-serving: true\n",
+            },
+        ]
+    }
+    base_body = {
+        "namespace": "bench-ns",
+        "router": {"mode": mode, "release": "rel", "values": [{"path": "router/default.yaml"}]},
+    }
+
+    await composition.render_router(catalog, base_body)
+    args_default = calls[-1]
+    assert str(PLAINTEXT_EPP_VALUES_PATH) in args_default
+    expected_transport = args_default[-4:]
+    assert expected_transport[0] == "--set"
+    assert expected_transport[2] == "--set"
+
+    override_values_body = {
+        "namespace": "bench-ns",
+        "router": {"mode": mode, "release": "rel", "values": [{"path": "router/tls.yaml"}]},
+    }
+    await composition.render_router(catalog, override_values_body)
+    assert calls[-1][-4:] == expected_transport
+
+    override_set_body = {
+        **base_body,
+        "router": {**base_body["router"], "set": ["router.epp.flags.secure-serving=true"]},
+    }
+    await composition.render_router(catalog, override_set_body)
+    assert calls[-1][-4:] == expected_transport
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chart_name", ["llm-d-router-standalone", "llm-d-router-gateway"])
+async def test_render_unit_applies_plaintext_epp_ignoring_chart_defaults(tmp_path, monkeypatch, chart_name):
+    from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
+
+    archive = tmp_path / f"{chart_name}-1.0.0.tgz"
+    archive.write_bytes(b"tgz")
+    template_calls = []
+
+    async def fake_chart_archive(chart, version):
+        return archive
+
+    async def fake_command(argv, timeout=90):
+        if argv[:3] == ["helm", "show", "values"]:
+            return "router:\n  epp:\n    flags:\n      secure-serving: true\n"
+        template_calls.append(argv)
+        return composition.dump(
+            [
+                {
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "metadata": {"name": "rel-epp", "namespace": "ns"},
+                    "spec": {
+                        "template": {
+                            "spec": {
+                                "volumes": [{"name": "envoy-cfg", "configMap": {"name": "envoy"}}],
+                                "containers": [
+                                    {"name": "epp", "args": ["--pool-name=p", "--secure-serving=false"]},
+                                    {
+                                        "name": "envoy-proxy",
+                                        "volumeMounts": [{"name": "envoy-cfg", "mountPath": "/etc/envoy"}],
+                                    },
+                                ],
+                            }
+                        }
+                    },
+                },
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": "envoy", "namespace": "ns"},
+                    "data": {
+                        "envoy.yaml": yaml.safe_dump(
+                            {
+                                "static_resources": {
+                                    "clusters": [
+                                        {
+                                            "name": "ext_proc",
+                                            "transport_socket": {"name": "envoy.transport_sockets.tls"},
+                                        }
+                                    ]
+                                }
+                            },
+                            sort_keys=False,
+                        )
+                    },
+                },
+            ]
+        )
+
+    monkeypatch.setattr(composition, "chart_archive", fake_chart_archive)
+    monkeypatch.setattr(composition, "command", fake_command)
+    catalog = {
+        "commit": "a" * 40,
+        "guides": [],
+        "assets": [
+            {
+                "path": f"charts/{chart_name}",
+                "kind": "chart",
+                "guide": "router",
+                "chart": f"oci://ghcr.io/llm-d/charts/{chart_name}",
+                "release": "rel",
+                "version": "v1.0.0",
+                "checksum": "chk",
+            },
+            {
+                "path": "values/tls.yaml",
+                "kind": "values",
+                "content": "router:\n  epp:\n    flags:\n      secure-serving: true\n",
+            },
+        ],
+    }
+
+    # Chart defaults (helm show values) must NOT suppress PLAINTEXT_EPP_VALUES_PATH,
+    # and Envoy ext_proc TLS must be reconciled to plaintext when EPP uses --secure-serving=false.
+    unit = await composition.render_unit(tmp_path, catalog, {"path": f"charts/{chart_name}", "namespace": "ns"})
+    assert str(PLAINTEXT_EPP_VALUES_PATH) in template_calls[-1]
+    envoy_cfg = yaml.safe_load(next(d for d in unit["documents"] if d["kind"] == "ConfigMap")["data"]["envoy.yaml"])
+    assert "transport_socket" not in envoy_cfg["static_resources"]["clusters"][0]
+
+    # Explicit selection["values"], chartValues, or chartSet overrides MUST be respected.
+    await composition.render_unit(
+        tmp_path,
+        catalog,
+        {
+            "path": f"charts/{chart_name}",
+            "namespace": "ns",
+            "values": "router:\n  epp:\n    flags:\n      secure-serving: true\n",
+        },
+    )
+    assert str(PLAINTEXT_EPP_VALUES_PATH) not in template_calls[-1]
+
+    await composition.render_unit(
+        tmp_path,
+        catalog,
+        {"path": f"charts/{chart_name}", "namespace": "ns", "chartValues": ["values/tls.yaml"]},
+    )
+    assert str(PLAINTEXT_EPP_VALUES_PATH) not in template_calls[-1]
+
+    await composition.render_unit(
+        tmp_path,
+        catalog,
+        {"path": f"charts/{chart_name}", "namespace": "ns", "chartSet": ["router.epp.flags.secure-serving=true"]},
+    )
+    assert str(PLAINTEXT_EPP_VALUES_PATH) not in template_calls[-1]
+
+
+@pytest.mark.asyncio
+async def test_render_router_reconciles_envoy_ext_proc_tls_only_when_epp_plaintext(tmp_path, monkeypatch):
+    archive = tmp_path / "llm-d-router-standalone-0.9.0.tgz"
+    archive.write_bytes(b"tgz")
+
+    def make_rendered_manifest(*, epp_flag: str, with_tls: bool) -> str:
+        ext_proc_cluster = {"name": "ext_proc", "type": "STRICT_DNS"}
+        if with_tls:
+            ext_proc_cluster["transport_socket"] = {
+                "name": "envoy.transport_sockets.tls",
+                "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"
+                },
+            }
+            ext_proc_cluster["health_checks"] = [{"timeout": "1s", "tls_options": {"alpn_protocols": ["h2"]}}]
+        other_cluster = {
+            "name": "upstream_tls",
+            "transport_socket": {"name": "envoy.transport_sockets.tls"},
+        }
+        envoy_yaml = yaml.safe_dump(
+            {"static_resources": {"clusters": [ext_proc_cluster, other_cluster]}}, sort_keys=False
+        )
+        docs = [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "rel-epp", "namespace": "ns"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "volumes": [{"name": "envoy-cfg", "configMap": {"name": "envoy"}}],
+                            "containers": [
+                                {"name": "epp", "args": ["--pool-name=p", epp_flag]},
+                                {
+                                    "name": "envoy-proxy",
+                                    "volumeMounts": [{"name": "envoy-cfg", "mountPath": "/etc/envoy"}],
+                                },
+                            ],
+                        }
+                    }
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "envoy", "namespace": "ns"},
+                "data": {"envoy.yaml": envoy_yaml},
+            },
+        ]
+        return composition.dump(docs)
+
+    rendered_text = make_rendered_manifest(epp_flag="--secure-serving=false", with_tls=True)
+
+    async def fake_chart_archive(chart, version):
+        return archive
+
+    async def fake_command(argv, timeout=90):
+        return rendered_text
+
+    monkeypatch.setattr(composition, "chart_archive", fake_chart_archive)
+    monkeypatch.setattr(composition, "command", fake_command)
+    catalog = {"assets": [{"path": "router/default.yaml", "kind": "values", "content": "router: {}\n"}]}
+    body = {
+        "namespace": "ns",
+        "router": {"mode": "standalone", "release": "rel", "values": [{"path": "router/default.yaml"}]},
+    }
+
+    docs = await composition.render_router(catalog, body)
+    envoy_cfg = yaml.safe_load(next(d for d in docs if d["kind"] == "ConfigMap")["data"]["envoy.yaml"])
+    clusters = {c["name"]: c for c in envoy_cfg["static_resources"]["clusters"]}
+    assert "transport_socket" not in clusters["ext_proc"]
+    assert clusters["ext_proc"]["health_checks"] == [{"timeout": "1s"}]
+    assert clusters["upstream_tls"]["transport_socket"] == {"name": "envoy.transport_sockets.tls"}
+
+    # When EPP is explicitly on TLS (--secure-serving=true), Envoy TLS must stay intact.
+    rendered_text = make_rendered_manifest(epp_flag="--secure-serving=true", with_tls=True)
+    docs_tls = await composition.render_router(catalog, body)
+    envoy_tls = yaml.safe_load(next(d for d in docs_tls if d["kind"] == "ConfigMap")["data"]["envoy.yaml"])
+    assert envoy_tls["static_resources"]["clusters"][0]["transport_socket"]["name"] == "envoy.transport_sockets.tls"
+
+    # Already-plaintext Envoy config is a clean no-op preserving raw formatting.
+    rendered_text = make_rendered_manifest(epp_flag="--secure-serving=false", with_tls=False)
+    raw_envoy = yaml.safe_load(rendered_text.split("---\n")[1])["data"]["envoy.yaml"]
+    docs_noop = await composition.render_router(catalog, body)
+    assert next(d for d in docs_noop if d["kind"] == "ConfigMap")["data"]["envoy.yaml"] == raw_envoy
+
+
+def test_guide_planning_image_priority_and_override_preservation():
+    from llm_d_lens.deploy import guide_planning
+    from llm_d_lens.deploy.providers.hardware_profile import runtime_image
+
+    profile_default = runtime_image(accelerator="nvidia")
+    managed_repo = profile_default.rsplit(":", 1)[0]
+    custom_tag = f"{managed_repo}:v0.31.0-custom"
+    cluster_img = "registry.internal:5000/org/vllm:v0.8.5"
+
+    assert (
+        guide_planning.pin_model_server_image(
+            custom_tag,
+            accelerator="nvidia",
+            cluster_vllm_image=cluster_img,
+            explicit_override=True,
+        )
+        == custom_tag
+    )
+
+    doc_override = guide_planning.plan_documents(
+        [workload()],
+        "example/model",
+        {},
+        None,
+        {
+            "accelerator": "nvidia",
+            "runtimeImage": custom_tag,
+            "runtimeImageOverride": True,
+        },
+        cluster_vllm_image=cluster_img,
+    )
+    assert doc_override["documents"][0]["spec"]["template"]["spec"]["containers"][0]["image"] == custom_tag
+
+    doc_cluster = guide_planning.plan_documents(
+        [workload()],
+        "example/model",
+        {},
+        None,
+        {"accelerator": "nvidia"},
+        cluster_vllm_image=cluster_img,
+    )
+    assert doc_cluster["documents"][0]["spec"]["template"]["spec"]["containers"][0]["image"] == cluster_img
+
+    doc_stock_pinned = guide_planning.plan_documents(
+        [workload()],
+        "example/model",
+        {},
+        None,
+        {"accelerator": "nvidia", "runtimeImage": profile_default, "runtimeImageOverride": False},
+        cluster_vllm_image=cluster_img,
+    )
+    assert doc_stock_pinned["documents"][0]["spec"]["template"]["spec"]["containers"][0]["image"] == cluster_img
+
+    doc_profile = guide_planning.plan_documents(
+        [workload()],
+        "example/model",
+        {},
+        None,
+        {"accelerator": "nvidia"},
+    )
+    assert doc_profile["documents"][0]["spec"]["template"]["spec"]["containers"][0]["image"] == profile_default
+
+    with pytest.raises(GuideError):
+        guide_planning.plan_documents(
+            [workload()],
+            "example/model",
+            {},
+            None,
+            {"accelerator": "nvidia", "runtimeImage": "untagged"},
+        )
+
+
+def test_compose_inherits_cluster_vllm_image_and_respects_explicit_override(source_tree, monkeypatch):
+    async def authorized(request, body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, body):
+        return BINDING
+
+    async def target(request, body, parsed):
+        return {"warnings": [], "level": "device-count", "demand": {}, "available": {}}
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "check_target", target)
+    monkeypatch.setattr(
+        composition,
+        "resolve_cluster_vllm_image",
+        lambda cid: "registry.internal:5000/org/vllm:cluster-1" if cid == "cluster-custom" else None,
+    )
+
+    async def run():
+        catalog = await catalog_module.inventory(source_tree)
+        base_body = {
+            "commit": catalog["commit"],
+            "clusterId": "cluster-custom",
+            "namespace": "cache",
+            "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+            "validateCluster": False,
+        }
+        inherited = await composition.compose(None, base_body)
+        inherited_docs = list(yaml.safe_load_all(inherited["files"][0]["content"]))
+        inherited_deploy = next(d for d in inherited_docs if d["kind"] == "Deployment")
+        assert (
+            inherited_deploy["spec"]["template"]["spec"]["containers"][0]["image"]
+            == "registry.internal:5000/org/vllm:cluster-1"
+        )
+
+        overridden = await composition.compose(
+            None,
+            {
+                **base_body,
+                "runtimeImage": "docker.io/vllm/vllm-openai:v0.31.0-manual",
+                "runtimeImageOverride": True,
+            },
+        )
+        overridden_docs = list(yaml.safe_load_all(overridden["files"][0]["content"]))
+        overridden_deploy = next(d for d in overridden_docs if d["kind"] == "Deployment")
+        assert (
+            overridden_deploy["spec"]["template"]["spec"]["containers"][0]["image"]
+            == "docker.io/vllm/vllm-openai:v0.31.0-manual"
+        )
+
+        with pytest.raises(GuideError):
+            await composition.compose(None, {**base_body, "runtimeImage": "invalid image;id"})
+
+        tampered = inherited["files"][0]["content"].replace(
+            "registry.internal:5000/org/vllm:cluster-1",
+            "registry:5000/untagged",
+        )
+        with pytest.raises(GuideError):
+            await composition.compose(
+                None,
+                {
+                    **base_body,
+                    "finalConfiguration": {
+                        "baseChecksum": inherited["compositionChecksum"],
+                        "content": tampered,
+                    },
+                },
+            )
+
+    asyncio.run(run())
+
+
+def test_plan_documents_ignores_smuggled_cluster_vllm_image_and_validates_kwarg():
+    from llm_d_lens.deploy import guide_planning
+    from llm_d_lens.deploy.providers.hardware_profile import runtime_image
+
+    profile_default = runtime_image(accelerator="nvidia")
+    smuggled = guide_planning.plan_documents(
+        [workload()],
+        "example/model",
+        {},
+        None,
+        {"accelerator": "nvidia", "_clusterVllmImage": "-flag;injection"},
+    )
+    assert smuggled["documents"][0]["spec"]["template"]["spec"]["containers"][0]["image"] == profile_default
+
+    with pytest.raises(GuideError):
+        guide_planning.plan_documents(
+            [workload()],
+            "example/model",
+            {},
+            None,
+            {"accelerator": "nvidia"},
+            cluster_vllm_image="-flag;injection",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,secure", [("istio", "false"), ("agentgateway", "false"), ("envoy-ai-gateway", "true"), ("gke", "true")]
+)
+@pytest.mark.parametrize("mode,enabled", [("standalone", "true"), ("gateway", "false")])
+async def test_router_render_manages_both_transport_and_proxy_after_user_overrides(
+    monkeypatch, tmp_path, provider, secure, mode, enabled
+):
+    async def archive(*args):
+        return tmp_path / "router.tgz"
+
+    calls = []
+
+    async def command(args):
+        calls.append(args)
+        return "kind: Service\nmetadata: {name: router}\n"
+
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(composition, "scratch_directory", lambda: nullcontext(tmp_path))
+    monkeypatch.setattr(composition, "chart_archive", archive)
+    monkeypatch.setattr(composition, "command", command)
+    monkeypatch.setattr("llm_d_lens.cluster.registry.get_cluster", lambda _: SimpleNamespace(gateway_provider=provider))
+    result = await composition.render_router(
+        {"assets": [{"path": "router.yaml", "kind": "values", "content": "router: {}"}]},
+        {
+            "namespace": "models",
+            "clusterId": "cluster-a",
+            "router": {
+                "mode": mode,
+                "release": "qwen",
+                "version": "v1.0.0",
+                "values": [{"path": "router.yaml"}],
+                "set": ["router.epp.flags.secure-serving=wrong", "router.proxy.enabled=wrong"],
+            },
+        },
+    )
+    assert result[0]["kind"] == "Service"
+    assert calls[0][-4:] == [
+        "--set",
+        f"router.epp.flags.secure-serving={secure}",
+        "--set",
+        f"router.proxy.enabled={enabled}",
+    ]
+
+
+def test_device_class_403_suppressed_when_profile_matched_accelerator_present(monkeypatch):
+    profile = next(p for p in composition.all_profiles() if p.device_classes)
+    device_class = profile.device_classes[0]
+    parsed = [
+        workload(replicas=1),
+        {
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "accel-devices", "namespace": "cache"},
+            "spec": {
+                "spec": {
+                    "devices": {
+                        "requests": [{"name": "accelerator", "exactly": {"deviceClassName": device_class, "count": 1}}]
+                    }
+                }
+            },
+        },
+    ]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["resourceClaims"] = [{"name": "devices", "resourceClaimTemplateName": "accel-devices"}]
+    pod["containers"][0]["resources"] = {"claims": [{"name": "devices"}]}
+    pod["volumes"] = [{"name": "ext", "secret": {"secretName": "external-secret"}}]
+    pod["nodeSelector"] = {"pool": "accel"}
+
+    overview_calls = 0
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def overview(_):
+        nonlocal overview_calls
+        overview_calls += 1
+        return {
+            "hardware": {
+                "usableGpuCount": 2,
+                "accelerators": [{"id": profile.id, "gpuCount": 4}],
+            }
+        }
+
+    async def kubectl(args, **kwargs):
+        if args[1] in {"DeviceClass", "Secret"}:
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        if args[1] == "nodes":
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "n1", "labels": {"pool": "accel"}},
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "allocatable": {"cpu": "16", "pods": "110"},
+                                },
+                            }
+                        ]
+                    }
+                ),
+            )
+        return SimpleNamespace(ok=True, stdout='{"items":[]}')
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    monkeypatch.setattr("llm_d_lens.cluster.registry.require_cluster", lambda _: SimpleNamespace(id="fixture"))
+    monkeypatch.setattr("llm_d_lens.cluster.service.build_overview", overview)
+
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert overview_calls == 1
+    assert not any("DeviceClass" in w for w in result["warnings"])
+    assert "Could not verify external Secret/external-secret in cache (403 Forbidden)." in result["warnings"]
+    assert "DRA allocation" not in result["unmodeled"]
+    assert (
+        "Admission, quota, competing scheduling and rollout surge are not reserved or simulated" in result["unmodeled"]
+    )
+
+
+@pytest.mark.parametrize("case", ["zero_gpu", "missing_profile", "profile_not_detected", "overview_fails"])
+def test_device_class_403_preserved_when_unverified_or_overview_fails(monkeypatch, case):
+    custom_profile = SimpleNamespace(id="custom-accel", device_classes=("accel.example.com",))
+    monkeypatch.setattr(composition, "all_profiles", lambda: [custom_profile])
+
+    target_dc = "unmapped.example.com" if case == "missing_profile" else "accel.example.com"
+    parsed = [workload(replicas=1)]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["volumes"] = [{"name": "ext", "secret": {"secretName": "external-secret"}}]
+
+    monkeypatch.setattr(
+        composition,
+        "resource_references",
+        lambda _parsed: [
+            {"kind": "DeviceClass", "name": target_dc, "namespace": None},
+            {"kind": "Secret", "name": "external-secret", "namespace": "cache"},
+        ],
+    )
+    monkeypatch.setattr(composition, "accelerator_demand", lambda _parsed: ({}, []))
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl(args, **kwargs):
+        if args[1] in {"DeviceClass", "Secret"}:
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        return SimpleNamespace(ok=True, stdout='{"items":[]}')
+
+    async def overview(_):
+        if case == "overview_fails":
+            raise RuntimeError("overview unavailable")
+        if case == "missing_profile":
+            return {"hardware": {"accelerators": [{"id": "custom-accel", "gpuCount": 4}]}}
+        if case == "profile_not_detected":
+            return {"hardware": {"accelerators": [{"id": "other-accel", "gpuCount": 4}]}}
+        return {"hardware": {"accelerators": [{"id": "custom-accel", "gpuCount": 0}]}}
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    monkeypatch.setattr("llm_d_lens.cluster.registry.require_cluster", lambda _: SimpleNamespace(id="fixture"))
+    monkeypatch.setattr("llm_d_lens.cluster.service.build_overview", overview)
+
+    result = asyncio.run(
+        composition.check_target(None, {"clusterId": "fixture", "clusterSessionId": "session"}, parsed)
+    )
+    assert f"Could not verify external DeviceClass/{target_dc} (403 Forbidden)." in result["warnings"]
+    assert "Could not verify external Secret/external-secret in cache (403 Forbidden)." in result["warnings"]
+
+
+def test_mixed_mapped_and_unmapped_dra_claims_keep_dra_allocation_unmodeled(monkeypatch):
+    profile = next(p for p in composition.all_profiles() if p.device_classes)
+    mapped_dc = profile.device_classes[0]
+    unmapped_dc = "nic.example.com"
+    parsed = [
+        workload(replicas=1),
+        {
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "mixed-devices", "namespace": "cache"},
+            "spec": {
+                "spec": {
+                    "devices": {
+                        "requests": [
+                            {"name": "accelerator", "exactly": {"deviceClassName": mapped_dc, "count": 1}},
+                            {"name": "nic", "exactly": {"deviceClassName": unmapped_dc, "count": 2}},
+                        ]
+                    }
+                }
+            },
+        },
+    ]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["resourceClaims"] = [{"name": "devices", "resourceClaimTemplateName": "mixed-devices"}]
+    pod["containers"][0]["resources"] = {"claims": [{"name": "devices"}]}
+    pod["nodeSelector"] = {"pool": "accel"}
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def overview(_):
+        return {
+            "hardware": {
+                "usableGpuCount": 2,
+                "accelerators": [{"id": profile.id, "gpuCount": 4}],
+            }
+        }
+
+    async def kubectl(args, **kwargs):
+        if args[1] == "DeviceClass":
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        if args[1] == "nodes":
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "n1", "labels": {"pool": "accel"}},
+                                "status": {
+                                    "conditions": [{"type": "Ready", "status": "True"}],
+                                    "allocatable": {"cpu": "16", "pods": "110"},
+                                },
+                            }
+                        ]
+                    }
+                ),
+            )
+        return SimpleNamespace(ok=True, stdout='{"items":[]}')
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    monkeypatch.setattr("llm_d_lens.cluster.registry.require_cluster", lambda _: SimpleNamespace(id="fixture"))
+    monkeypatch.setattr("llm_d_lens.cluster.service.build_overview", overview)
+
+    result = asyncio.run(
+        composition.check_target(None, {"clusterId": "fixture", "clusterSessionId": "session"}, parsed)
+    )
+    assert f"Could not verify external DeviceClass/{mapped_dc} (403 Forbidden)." not in result["warnings"]
+    assert f"Could not verify external DeviceClass/{unmapped_dc} (403 Forbidden)." in result["warnings"]
+    assert "DRA allocation" in result["unmodeled"]
+
+
+def test_unmodeled_and_prometheus_notes_separated_from_warnings_and_propagated_to_compose(source_tree, monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import placement_preflight as preflight_module
+    from llm_d_lens.deploy import slice_capacity
+
+    inv = PrometheusNodeInventory(
+        reachable=True,
+        all_nodes=[
+            {
+                "name": "gpu-1",
+                "role": "worker",
+                "ready": True,
+                "schedulingDisabled": False,
+                "cpu": 16,
+                "memoryBytes": 64 * 1024 * 1024 * 1024,
+                "gpuByProfile": {"nvidia": 4},
+                "gpuModelsByProfile": {"nvidia": ["NVIDIA-H100"]},
+            }
+        ],
+        allocatable_by_node={
+            "gpu-1": {"cpu": 16, "memoryBytes": 64 * 1024 * 1024 * 1024, "gpuByProfile": {"nvidia": 4}}
+        },
+        allocated_gpu_by_node={"gpu-1": 0},
+    )
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=inv))
+
+    # Unconstrained workload with Prometheus fallback -> Prometheus note in unmodeled, NOT warnings.
+    unconstrained_parsed = [workload(replicas=1)]
+    unconstrained_parsed[0]["spec"]["template"]["spec"]["containers"][0]["resources"] = {
+        "limits": {"nvidia.com/gpu": 1}
+    }
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+    unconstrained_result = asyncio.run(composition.check_target(None, body, unconstrained_parsed))
+    assert unconstrained_result["warnings"] == []
+    assert unconstrained_result["unmodeled"] == [
+        "Node capacity derived from Prometheus metrics (cluster-wide Kubernetes read restricted)."
+    ]
+
+    # Constrained workload with placement warnings (str & dict) + duplicate unmodeled entries.
+    constrained_parsed = deepcopy(unconstrained_parsed)
+    constrained_parsed[0]["spec"]["template"]["spec"]["nodeSelector"] = {"nvidia.com/gpu.product": "NVIDIA-H100"}
+    monkeypatch.setattr(
+        preflight_module,
+        "placement_preflight",
+        lambda *_args, **_kwargs: {
+            "status": "pass",
+            "errors": [],
+            "warnings": ["Direct warning", {"message": "Dict warning"}],
+            "unmodeled": [
+                "Node inventory synthesized from Prometheus; node taints and custom labels may be incomplete",
+                "Admission, quota, competing scheduling and rollout surge are not reserved or simulated",
+                "Admission, quota, competing scheduling and rollout surge are not reserved or simulated",
+            ],
+        },
+    )
+    constrained_result = asyncio.run(composition.check_target(None, body, constrained_parsed))
+    assert constrained_result["warnings"] == ["Direct warning", "Dict warning"]
+    assert constrained_result["unmodeled"] == [
+        "Node inventory synthesized from Prometheus; node taints and custom labels may be incomplete",
+        "Admission, quota, competing scheduling and rollout surge are not reserved or simulated",
+    ]
+
+    # compose() propagates hardware["unmodeled"] to validation["unmodeled"] without leaking into warnings.
+    async def authorized(request, req_body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, req_body):
+        return BINDING
+
+    async def target(request, req_body, parsed):
+        return constrained_result
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "check_target", target)
+
+    async def run_compose():
+        catalog = await catalog_module.inventory(source_tree)
+        composed = await composition.compose(
+            None,
+            {
+                "commit": catalog["commit"],
+                "clusterId": "fixture",
+                "clusterSessionId": "session",
+                "namespace": "cache",
+                "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+                "validateCluster": False,
+            },
+        )
+        assert composed["validation"]["warnings"] == ["Direct warning", "Dict warning"]
+        assert composed["validation"]["unmodeled"] == constrained_result["unmodeled"]
+
+    asyncio.run(run_compose())
+
+
+def test_bind_model_strips_hf_secrets_across_non_modelserver_containers_and_syncs_probe_image():
+    serving = workload(
+        [
+            "--kv-events-config",
+            '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5556","topic":"kv@$(POD_IP):$(POD_PORT)@Qwen/Qwen3-32B"}',
+        ]
+    )
+    pod = serving["spec"]["template"]["spec"]
+    pod["containers"][0]["env"] = [
+        {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}}},
+        {"name": "CUSTOM_SECRET", "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "TOKEN"}}},
+        {"name": "VLLM_USE_V1", "value": "1"},
+    ]
+    pod["containers"].append({"name": "envoy-proxy"})
+    pod["initContainers"] = [
+        {
+            "name": "lens-kv-connector-check",
+            "image": "engine:pinned",
+            "env": [
+                {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}}},
+                {"name": "HUGGING_FACE_HUB_TOKEN", "value": "legacy"},
+                {"name": "VLLM_USE_V1", "value": "1"},
+            ],
+        },
+        {"name": "plain-init"},
+    ]
+    router_deploy = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "router-epp", "namespace": "cache"},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "epp",
+                            "image": "router:pinned",
+                            "env": [
+                                {
+                                    "name": "HF_TOKEN",
+                                    "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+                                },
+                            ],
+                        },
+                        {
+                            "name": "vllm-render",
+                            "image": "engine:pinned",
+                            "env": [
+                                {"name": "OTHER_REF", "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token"}}},
+                                {"name": "DO_NOT_TRACK", "value": "1"},
+                            ],
+                        },
+                    ]
+                }
+            },
+        },
+    }
+    lws = {
+        "apiVersion": "leaderworkerset.x-k8s.io/v1",
+        "kind": "LeaderWorkerSet",
+        "metadata": {"name": "workers", "namespace": "cache"},
+        "spec": {
+            "replicas": 1,
+            "leaderWorkerTemplate": {
+                "size": 2,
+                "leaderTemplate": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "coordinator",
+                                "env": [
+                                    {
+                                        "name": "HF_TOKEN",
+                                        "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+                                    }
+                                ],
+                            }
+                        ],
+                        "initContainers": [
+                            {"name": "leader-init", "env": [{"name": "HUGGING_FACE_HUB_TOKEN", "value": "token"}]}
+                        ],
+                    }
+                },
+                "workerTemplate": deepcopy(serving["spec"]["template"]),
+            },
+        },
+    }
+    parsed = [serving, router_deploy, lws]
+
+    composition.bind_model(parsed, BINDING, image="registry.internal:5000/org/vllm:override")
+
+    # modelserver gets image override, /model-cache, offline env, updated kv-events topic, and stripped secrets.
+    ms = pod["containers"][0]
+    assert ms["image"] == "registry.internal:5000/org/vllm:override"
+    assert [item["name"] for item in ms["env"]] == ["VLLM_USE_V1", "HF_HOME", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"]
+    assert any(m["mountPath"] == "/model-cache" for m in ms["volumeMounts"])
+    kv_arg_idx = ms["args"].index("--kv-events-config") + 1
+    assert json.loads(ms["args"][kv_arg_idx])["topic"] == "kv@$(POD_IP):$(POD_PORT)@example/model"
+
+    # initContainer lens-kv-connector-check keeps image synced and non-secret env, without /model-cache mount.
+    probe = pod["initContainers"][0]
+    assert probe["image"] == "registry.internal:5000/org/vllm:override"
+    assert probe["env"] == [{"name": "VLLM_USE_V1", "value": "1"}]
+    assert "volumeMounts" not in probe
+
+    # Unrelated containers without HF env remain untouched (no spurious empty env: []).
+    assert "env" not in pod["containers"][1]
+    assert "env" not in pod["initContainers"][1]
+
+    # Router epp and vllm-render strip HF secrets without mounting /model-cache.
+    epp, render = router_deploy["spec"]["template"]["spec"]["containers"]
+    assert "env" not in epp
+    assert "volumeMounts" not in epp
+    assert "volumes" not in router_deploy["spec"]["template"]["spec"]
+    assert render["env"] == [{"name": "DO_NOT_TRACK", "value": "1"}]
+    assert "volumeMounts" not in render
+
+    # Leader pod containers and initContainers also strip HF secrets.
+    leader_pod = lws["spec"]["leaderWorkerTemplate"]["leaderTemplate"]["spec"]
+    assert "env" not in leader_pod["containers"][0]
+    assert "env" not in leader_pod["initContainers"][0]
+
+    # No Secret/llm-d-hf-token remains referenced anywhere.
+    assert not any(
+        ref["kind"] == "Secret" and ref["name"] == "llm-d-hf-token" for ref in composition.resource_references(parsed)
+    )
+
+
+def test_bind_model_rewrites_embedded_configmap_model_identity_and_preserves_untouched():
+    untouched_envoy = "# keep comment\nstatic_resources:\n  clusters:\n    - name: ext_proc\n"
+    epp_plugins = (
+        "# header comment\n"
+        "apiVersion: llm-d.ai/v1\n"
+        "kind: EndpointPickerConfig\n"
+        "plugins:\n"
+        "  - type: token-producer\n"
+        "    parameters:\n"
+        "      modelName: Qwen/Qwen3-32B\n"
+    )
+    json_cfg = json.dumps({"modelName": "Qwen/Qwen3-32B", "other": 1})
+    parsed = [
+        workload(),
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "epp-config", "namespace": "cache"},
+            "data": {
+                "precise-prefix-cache-routing-plugins.yaml": epp_plugins,
+                "envoy.yaml": untouched_envoy,
+                "extra.json": json_cfg,
+                "notes.txt": "modelName: Qwen/Qwen3-32B\n",
+                "invalid.yaml": "key: [unclosed",
+            },
+        },
+    ]
+
+    composition.bind_model(parsed, BINDING)
+    once = deepcopy(parsed)
+    composition.bind_model(parsed, BINDING)
+    assert parsed == once
+
+    data = parsed[1]["data"]
+    updated_epp = yaml.safe_load(data["precise-prefix-cache-routing-plugins.yaml"])
+    assert updated_epp["plugins"][0]["parameters"]["modelName"] == "example/model"
+    assert json.loads(data["extra.json"]) == {"modelName": "example/model", "other": 1}
+    assert data["envoy.yaml"] == untouched_envoy
+    assert data["notes.txt"] == "modelName: Qwen/Qwen3-32B\n"
+    assert data["invalid.yaml"] == "key: [unclosed"
+
+
+def test_compose_pd_disaggregation_native_cpu_cache_and_precise_router_clears_hf_secret(source_tree, monkeypatch):
+    (source_tree / "guides" / "pd-disaggregation").mkdir(parents=True, exist_ok=True)
+    (source_tree / "guides" / "pd-disaggregation" / "guide.yaml").write_text(
+        yaml.safe_dump({"name": "pd-disaggregation"}), encoding="utf-8"
+    )
+    (source_tree / "guides" / "tiered-prefix-cache").mkdir(parents=True, exist_ok=True)
+    (source_tree / "guides" / "tiered-prefix-cache" / "guide.yaml").write_text(
+        yaml.safe_dump({"name": "tiered-prefix-cache"}), encoding="utf-8"
+    )
+    pd_base = source_tree / "guides" / "pd-disaggregation" / "modelserver" / "xpu" / "vllm" / "base"
+    pd_base.mkdir(parents=True)
+    pd_docs = []
+    for role, kv_role in (("prefill", "kv_producer"), ("decode", "kv_consumer")):
+        doc = workload(
+            [
+                f"--kv-transfer-config={json.dumps({'kv_connector': 'NixlConnector', 'kv_role': kv_role, 'kv_buffer_device': 'cpu'})}",
+            ],
+            name=role,
+            role=role,
+        )
+        doc["spec"]["template"]["spec"]["containers"][0]["env"] = [
+            {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}}},
+            {"name": "VLLM_USE_V1", "value": "1"},
+        ]
+        pd_docs.append(doc)
+    (pd_base / "deployment.yaml").write_text(composition.dump(pd_docs), encoding="utf-8")
+    (pd_base / "kustomization.yaml").write_text(
+        yaml.safe_dump(
+            {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["deployment.yaml"]}
+        ),
+        encoding="utf-8",
+    )
+
+    cpu_donor = (
+        source_tree / "guides" / "tiered-prefix-cache" / "modelserver" / "xpu" / "vllm" / "native" / "cpu" / "base"
+    )
+    cpu_donor.mkdir(parents=True)
+    donor_doc = workload(
+        [
+            "--kv-transfer-config",
+            json.dumps(
+                {
+                    "kv_connector": "OffloadingConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"cpu_bytes_to_use": 1024**3},
+                }
+            ),
+        ],
+        name="decode",
+        role="decode",
+    )
+    (cpu_donor / "deployment.yaml").write_text(composition.dump([donor_doc]), encoding="utf-8")
+    (cpu_donor / "kustomization.yaml").write_text(
+        yaml.safe_dump(
+            {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["deployment.yaml"]}
+        ),
+        encoding="utf-8",
+    )
+    shell.run_sync(["git", "-C", str(source_tree), "add", "."])
+    assert shell.run_sync(
+        [
+            "git",
+            "-C",
+            str(source_tree),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "add pd and native cpu donor",
+        ]
+    ).ok
+
+    async def authorized(request, body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, body):
+        return {**BINDING, "model": "Qwen/Qwen3-0.6B"}
+
+    async def fake_router(catalog, body):
+        return [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "epp-router", "namespace": "cache"},
+                "spec": {
+                    "replicas": 1,
+                    "template": {
+                        "spec": {
+                            "volumes": [{"name": "plugins", "configMap": {"name": "epp-plugins"}}],
+                            "containers": [
+                                {
+                                    "name": "epp",
+                                    "image": "router:pinned",
+                                    "env": [
+                                        {
+                                            "name": "HF_TOKEN",
+                                            "valueFrom": {
+                                                "secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}
+                                            },
+                                        },
+                                        {"name": "NAMESPACE", "value": "cache"},
+                                    ],
+                                }
+                            ],
+                        }
+                    },
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "epp-plugins", "namespace": "cache"},
+                "data": {
+                    "precise-prefix-cache-routing-plugins.yaml": yaml.safe_dump(
+                        {
+                            "apiVersion": "llm-d.ai/v1",
+                            "kind": "EndpointPickerConfig",
+                            "plugins": [
+                                {"type": "token-producer", "parameters": {"modelName": "Qwen/Qwen3-32B"}},
+                                {"type": "prefix-cache-affinity-filter"},
+                            ],
+                            "schedulingProfiles": [
+                                {"name": "default", "plugins": [{"pluginRef": "prefix-cache-affinity-filter"}]}
+                            ],
+                        },
+                        sort_keys=False,
+                    )
+                },
+            },
+        ]
+
+    async def target(request, body, parsed):
+        assert not any(
+            ref["kind"] == "Secret" and ref["name"] == "llm-d-hf-token"
+            for ref in composition.resource_references(parsed)
+        )
+        return {"warnings": [], "level": "device-count", "demand": {}, "available": {}}
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "render_router", fake_router)
+    monkeypatch.setattr(composition, "check_target", target)
+    monkeypatch.setattr(
+        composition, "resolve_cluster_vllm_image", lambda _cid: "registry.internal:5000/org/vllm-xpu:cluster"
+    )
+
+    async def run():
+        catalog = await catalog_module.inventory(source_tree)
+        result = await composition.compose(
+            None,
+            {
+                "commit": catalog["commit"],
+                "clusterId": "fixture",
+                "namespace": "cache",
+                "units": [{"path": "guides/pd-disaggregation/modelserver/xpu/vllm/base"}],
+                "guideSelection": {"accelerator": "xpu"},
+                "nativeCpuCacheGiB": 4,
+                "validateCluster": False,
+            },
+        )
+        docs = list(yaml.safe_load_all(result["files"][0]["content"]))
+        assert not any(
+            ref["kind"] == "Secret" and ref["name"] == "llm-d-hf-token" for ref in composition.resource_references(docs)
+        )
+        for name in ("prefill", "decode"):
+            deploy = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == name)
+            pod = deploy["spec"]["template"]["spec"]
+            ms = pod["containers"][0]
+            probe = pod["initContainers"][0]
+            assert ms["image"] == "registry.internal:5000/org/vllm-xpu:cluster"
+            assert probe["name"] == "lens-kv-connector-check"
+            assert probe["image"] == "registry.internal:5000/org/vllm-xpu:cluster"
+            assert probe["env"] == [{"name": "VLLM_USE_V1", "value": "1"}]
+            assert "volumeMounts" not in probe
+            kv_cfg = json.loads(ms["args"][ms["args"].index("--kv-transfer-config") + 1])
+            assert kv_cfg["kv_connector"] == "MultiConnector"
+            assert kv_cfg["kv_connector_extra_config"]["connectors"][1]["kv_connector"] == "OffloadingConnector"
+        epp_deploy = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "epp-router")
+        epp = epp_deploy["spec"]["template"]["spec"]["containers"][0]
+        assert epp["env"] == [{"name": "NAMESPACE", "value": "cache"}]
+        assert "volumeMounts" not in epp
+        cm = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "epp-plugins")
+        epp_cfg = yaml.safe_load(cm["data"]["precise-prefix-cache-routing-plugins.yaml"])
+        assert epp_cfg["plugins"][0]["parameters"]["modelName"] == "Qwen/Qwen3-0.6B"
+
+    asyncio.run(run())
+
+
+def test_apply_cluster_static_tolerations_covers_lws_leader_and_gpu_vs_non_gpu_workloads():
+    gpu_tol = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    nodes = [
+        {
+            "metadata": {"name": "cpu-1"},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "16"},
+            },
+        },
+        {
+            "metadata": {"name": "gpu-1"},
+            "spec": {
+                "taints": [
+                    {"key": "nvidia.com/gpu", "effect": "NoSchedule"},
+                    {"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
+                ]
+            },
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "True"},
+                    {"type": "DiskPressure", "status": "True"},
+                ],
+                "allocatable": {"nvidia.com/gpu": "4"},
+            },
+        },
+        {
+            "metadata": {"name": "gpu-2"},
+            "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"nvidia.com/gpu": "4"},
+            },
+        },
+    ]
+    lws = {
+        "apiVersion": "leaderworkerset.x-k8s.io/v1",
+        "kind": "LeaderWorkerSet",
+        "metadata": {"name": "pd-lws", "namespace": "cache"},
+        "spec": {
+            "replicas": 1,
+            "leaderWorkerTemplate": {
+                "size": 2,
+                "leaderTemplate": {
+                    "spec": {"containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": 1}}}]}
+                },
+                "workerTemplate": {
+                    "spec": {
+                        "tolerations": [{"key": "user.example/keep", "operator": "Exists", "effect": "NoSchedule"}],
+                        "containers": [{"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": 1}}}],
+                    }
+                },
+            },
+        },
+    }
+    epp = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "epp-router", "namespace": "cache"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    parsed = [lws, epp]
+    composition._apply_cluster_static_tolerations(parsed, nodes)
+
+    leader_tols = lws["spec"]["leaderWorkerTemplate"]["leaderTemplate"]["spec"]["tolerations"]
+    worker_tols = lws["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["tolerations"]
+    assert leader_tols == [gpu_tol]
+    assert worker_tols == [
+        {"key": "user.example/keep", "operator": "Exists", "effect": "NoSchedule"},
+        gpu_tol,
+    ]
+    assert "tolerations" not in epp["spec"]["template"]["spec"]
+
+
+def test_compose_injects_tolerations_before_checksum_reuses_nodes_and_preserves_final_yaml(source_tree, monkeypatch):
+    node_get_calls = 0
+    nodes_payload = {
+        "items": [
+            {
+                "metadata": {"name": "gpu-only-1"},
+                "spec": {"taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}]},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "allocatable": {"nvidia.com/gpu": "4", "cpu": "16", "pods": "110"},
+                },
+            }
+        ]
+    }
+
+    async def authorized(request, body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, body):
+        return BINDING
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def fake_kubectl(args, **kwargs):
+        nonlocal node_get_calls
+        if args[:2] == ["get", "nodes"]:
+            node_get_calls += 1
+            return SimpleNamespace(ok=True, stdout=json.dumps(nodes_payload), stderr="")
+        if args[:2] == ["get", "pods"]:
+            return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", fake_kubectl)
+
+    async def run():
+        catalog = await catalog_module.inventory(source_tree)
+        body = {
+            "commit": catalog["commit"],
+            "clusterId": "fixture",
+            "clusterSessionId": "session",
+            "namespace": "cache",
+            "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+            "validateCluster": False,
+        }
+        result = await composition.compose(None, body)
+        # Reused prefetched nodes between compose() and check_target(): only 1 kubectl get nodes call.
+        assert node_get_calls == 1
+        rendered_docs = list(yaml.safe_load_all(result["files"][0]["content"]))
+        dep = next(d for d in rendered_docs if d["kind"] == "Deployment")
+        assert dep["spec"]["template"]["spec"]["tolerations"] == [
+            {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+        ]
+
+        # User finalConfiguration edits (removing tolerations) are preserved verbatim.
+        edited_yaml = result["files"][0]["content"].replace(
+            "effect: NoSchedule\n        key: nvidia.com/gpu\n        operator: Exists",
+            "effect: PreferNoSchedule\n        key: custom.io/user\n        operator: Exists",
+        )
+        edited_yaml_docs = list(yaml.safe_load_all(result["files"][0]["content"]))
+        for d in edited_yaml_docs:
+            if d["kind"] == "Deployment":
+                d["spec"]["template"]["spec"]["tolerations"] = [
+                    {"key": "custom.io/user", "operator": "Exists", "effect": "PreferNoSchedule"}
+                ]
+        edited_body = {
+            **body,
+            "finalConfiguration": {
+                "baseChecksum": result["compositionChecksum"],
+                "content": yaml.safe_dump_all(edited_yaml_docs, sort_keys=False),
+            },
+        }
+        regenerated = await composition.compose(None, edited_body)
+        regen_docs = list(yaml.safe_load_all(regenerated["files"][0]["content"]))
+        regen_dep = next(d for d in regen_docs if d["kind"] == "Deployment")
+        assert regen_dep["spec"]["template"]["spec"]["tolerations"] == [
+            {"key": "custom.io/user", "operator": "Exists", "effect": "PreferNoSchedule"}
+        ]
+        del edited_yaml
+
+    asyncio.run(run())
+
+
+def test_check_target_fails_fast_when_zero_healthy_schedulable_nodes_remain(monkeypatch):
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    pressured_nodes = [
+        {
+            "metadata": {"name": "node-disk"},
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "True"},
+                    {"type": "DiskPressure", "status": "True"},
+                ],
+                "allocatable": {"nvidia.com/gpu": "4", "pods": "110"},
+            },
+        }
+    ]
+
+    async def kubectl_zero_healthy(args, **kwargs):
+        if args[1] == "nodes":
+            return SimpleNamespace(ok=True, stdout=json.dumps({"items": pressured_nodes}))
+        return SimpleNamespace(ok=True, stdout='{"items":[]}')
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_zero_healthy)
+    parsed = [workload()]
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+    with pytest.raises(GuideError, match="0/1 schedulable healthy nodes available.*DiskPressure=True"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    # Partial pressure (1 healthy + 1 pressured) succeeds.
+    mixed_nodes = [
+        *pressured_nodes,
+        {
+            "metadata": {"name": "node-ok"},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"nvidia.com/gpu": "4", "pods": "110"},
+            },
+        },
+    ]
+
+    async def kubectl_partial(args, **kwargs):
+        if args[1] == "nodes":
+            return SimpleNamespace(ok=True, stdout=json.dumps({"items": mixed_nodes}))
+        return SimpleNamespace(ok=True, stdout='{"items":[]}')
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_partial)
+    res = asyncio.run(composition.check_target(None, body, parsed))
+    assert res["level"] == "device-count"
+
+
+def test_apply_cluster_static_tolerations_supports_dra_profiles_and_cp_plus_gpu_only_workers():
+    intel_tol = {"key": "intel.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    nodes = [
+        {
+            "metadata": {"name": "cp-1"},
+            "spec": {"taints": [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "8"},
+            },
+        },
+        {
+            "metadata": {"name": "xpu-1", "labels": {"intel.feature.node.kubernetes.io/gpu": "true"}},
+            "spec": {"taints": [{"key": "intel.com/gpu", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "32"},
+            },
+        },
+        {
+            "metadata": {"name": "xpu-2", "labels": {"intel.feature.node.kubernetes.io/gpu": "true"}},
+            "spec": {"taints": [{"key": "intel.com/gpu", "effect": "NoSchedule"}]},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"cpu": "32"},
+            },
+        },
+    ]
+    dra_docs = dra_workloads()
+    epp = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "epp-proxy", "namespace": "cache"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    parsed = [*dra_docs, epp]
+    composition._apply_cluster_static_tolerations(parsed, nodes)
+
+    for dep in (dra_docs[0], dra_docs[2], epp):
+        assert dep["spec"]["template"]["spec"]["tolerations"] == [intel_tol]
+
+
+def test_check_target_403_and_prometheus_unavailable_degrades_gracefully_for_gpu_and_constrained_workloads(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import slice_capacity
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    unreachable_inv = PrometheusNodeInventory(reachable=False)
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=unreachable_inv)
+    )
+
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+
+    # Unconstrained NVIDIA GPU demand -> succeeds with available=None, level="unverified".
+    unconstrained = [workload(replicas=1)]
+    unconstrained[0]["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": 2}}
+    result = asyncio.run(composition.check_target(None, body, unconstrained))
+    assert result["demand"] == {"nvidia.com/gpu": 2.0}
+    assert result["available"] is None
+    assert result["level"] == "unverified"
+    assert any("403" in w and "Prometheus" in w and "Kubernetes" in w for w in result["warnings"])
+    assert any("unverified" in note.lower() for note in result["unmodeled"])
+    assert len(result["unmodeled"]) == len(dict.fromkeys(result["unmodeled"]))
+
+    # Constrained Deployment (nodeSelector) -> succeeds via placement_preflight(complete=False).
+    constrained = deepcopy(unconstrained)
+    constrained[0]["spec"]["template"]["spec"]["nodeSelector"] = {"nvidia.com/gpu.product": "NVIDIA-H100"}
+    constrained_result = asyncio.run(composition.check_target(None, body, constrained))
+    assert constrained_result["available"] is None
+    assert constrained_result["level"] == "unverified"
+    assert "Cluster inventory is incomplete or inaccessible" in constrained_result["unmodeled"]
+    assert any("unverified" in note.lower() for note in constrained_result["unmodeled"])
+    assert len(constrained_result["unmodeled"]) == len(dict.fromkeys(constrained_result["unmodeled"]))
+
+    # Constrained DisaggregatedSet -> also succeeds with complete=False unmodeled note.
+    disagg = [
+        {
+            "apiVersion": "llm-d.ai/v1alpha1",
+            "kind": "DisaggregatedSet",
+            "metadata": {"name": "disagg", "namespace": "cache"},
+            "spec": {
+                "slices": 1,
+                "roles": [
+                    {
+                        "name": "decode",
+                        "spec": {
+                            "replicas": 1,
+                            "leaderWorkerTemplate": {
+                                "size": 1,
+                                "workerTemplate": {
+                                    "spec": {
+                                        "containers": [
+                                            {"name": "modelserver", "resources": {"limits": {"nvidia.com/gpu": 2}}}
+                                        ]
+                                    }
+                                },
+                            },
+                        },
+                    }
+                ],
+            },
+        }
+    ]
+    disagg_result = asyncio.run(composition.check_target(None, body, disagg))
+    assert disagg_result["demand"] == {"nvidia.com/gpu": 2.0}
+    assert disagg_result["available"] is None
+    assert disagg_result["level"] == "unverified"
+    assert "Cluster inventory is incomplete or inaccessible" in disagg_result["unmodeled"]
+
+
+@pytest.mark.parametrize(
+    "overview_case",
+    ["raises", "empty", "ambiguous", "missing_usable_gpu", "insufficient_usable_gpu"],
+)
+def test_check_target_403_and_prometheus_unavailable_degrades_cleanly_for_dra(monkeypatch, overview_case):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import slice_capacity
+
+    parsed = dra_workloads()
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    async def overview(_):
+        if overview_case == "raises":
+            raise RuntimeError("overview unavailable")
+        if overview_case == "empty":
+            return {"hardware": {}}
+        if overview_case == "ambiguous":
+            return {
+                "hardware": {
+                    "accelerators": [{"id": "intel-xpu", "gpuCount": 4}, {"id": "nvidia", "gpuCount": 2}],
+                    "usableGpuCount": 4,
+                }
+            }
+        if overview_case == "insufficient_usable_gpu":
+            return {"hardware": {"accelerators": [{"id": "intel-xpu", "gpuCount": 4}], "usableGpuCount": 1}}
+        return {"hardware": {"accelerators": [{"id": "intel-xpu", "gpuCount": 4}], "usableGpuCount": None}}
+
+    unreachable_inv = PrometheusNodeInventory(reachable=False)
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=unreachable_inv)
+    )
+    monkeypatch.setattr("llm_d_lens.cluster.registry.require_cluster", lambda _: SimpleNamespace(id="fixture"))
+    monkeypatch.setattr("llm_d_lens.cluster.service.build_overview", overview)
+
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert result["demand"] == {"dra:intel-xpu": 2}
+    assert result["available"] is None
+    assert result["level"] == "unverified"
+    assert "DRA allocation" in result["unmodeled"]
+    assert any("unverified" in note.lower() for note in result["unmodeled"])
+    assert any("403" in w and "Prometheus" in w for w in result["warnings"])
+
+    # When inventory_source != "unavailable", strict DRA verification remains enforced.
+    async def kubectl_ok(args, **kwargs):
+        return SimpleNamespace(ok=True, stdout='{"items": []}')
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_ok)
+    with pytest.raises((GuideError, RuntimeError)):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+
+def test_check_target_403_fallback_regressions_401_502_insufficient_gpus_and_budget(monkeypatch):
+    from llm_d_lens.cluster.service import PrometheusNodeInventory
+    from llm_d_lens.deploy import slice_capacity
+
+    parsed = [workload(replicas=1)]
+    parsed[0]["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": 2}}
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+
+    # 401 still raises 401.
+    async def kubectl_401(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="error: You must be logged in to the server (Unauthorized)")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_401)
+    with pytest.raises(GuideError) as exc_401:
+        asyncio.run(composition.check_target(None, body, parsed))
+    assert exc_401.value.status == 401
+
+    # Non-403 failure (e.g. API server unreachable) still raises 502.
+    async def kubectl_502(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Unable to connect to the server: dial tcp: i/o timeout")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_502)
+    with pytest.raises(GuideError) as exc_502:
+        asyncio.run(composition.check_target(None, body, parsed))
+    assert exc_502.value.status == 502
+
+    # Mixed 403 on nodes + 502 on pods must NOT mask the 502 as a 403 fallback.
+    async def kubectl_nodes_403_pods_502(args, **kwargs):
+        if args[1] == "nodes":
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        return SimpleNamespace(ok=False, stdout="", stderr="Unable to connect to the server: dial tcp: i/o timeout")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_nodes_403_pods_502)
+    with pytest.raises(GuideError) as exc_mixed:
+        asyncio.run(composition.check_target(None, body, parsed))
+    assert exc_mixed.value.status == 502
+
+    # Reachable Prometheus with insufficient GPUs still raises GuideError.
+    insufficient_inv = PrometheusNodeInventory(
+        reachable=True,
+        all_nodes=[
+            {
+                "name": "gpu-1",
+                "role": "worker",
+                "ready": True,
+                "schedulingDisabled": False,
+                "cpu": 16,
+                "memoryBytes": 64 * 1024 * 1024 * 1024,
+                "gpuByProfile": {"nvidia": 2},
+                "gpuModelsByProfile": {"nvidia": ["NVIDIA-H100"]},
+            }
+        ],
+        allocatable_by_node={
+            "gpu-1": {"cpu": 16, "memoryBytes": 64 * 1024 * 1024 * 1024, "gpuByProfile": {"nvidia": 2}}
+        },
+        allocated_gpu_by_node={"gpu-1": 1},
+    )
+
+    async def kubectl_403(args, **kwargs):
+        return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=insufficient_inv)
+    )
+    with pytest.raises(GuideError, match="only 1 currently available"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    # maxDevices budget violation still raises GuideError even under 403 + Prometheus unavailable.
+    unreachable_inv = PrometheusNodeInventory(reachable=False)
+    monkeypatch.setattr(
+        slice_capacity, "fetch_prometheus_node_inventory", lambda _cid: asyncio.sleep(0, result=unreachable_inv)
+    )
+    budget_body = {**body, "deploymentIntent": {"maxDevices": 1}}
+    with pytest.raises(GuideError, match="above the budget"):
+        asyncio.run(composition.check_target(None, budget_body, parsed))

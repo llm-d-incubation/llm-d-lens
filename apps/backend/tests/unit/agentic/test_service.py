@@ -420,7 +420,9 @@ def test_manual_compares_combinations_with_explicit_objective_and_bounded_cache(
     request = _shared_request(objective=objective, workload={"prefillHeavy": True, "prefixReuse": True})
     run = asyncio.run(service.create(request))
     assert run.selected_candidate.provider_ref == provider
-    assert run.selected_candidate.native_cpu_cache_gib is not None
+    assert run.selected_candidate.native_cpu_cache_gib is None
+    assert all(not item.native_cpu_cache_gib for item in run.candidates if item.prefill_replicas)
+    assert any(item.native_cpu_cache_gib for item in run.candidates if not item.prefill_replicas)
     assert len({item.provider_ref for item in run.candidates}) >= 2
     for candidate in run.candidates:
         cache = candidate.native_cpu_cache_gib or 0
@@ -432,12 +434,12 @@ def test_manual_compares_combinations_with_explicit_objective_and_bounded_cache(
     assert run.configuration_plan.resource_estimate["cpu_cache_gib"] <= 8
     assert (
         next(item for item in run.configuration_plan.decisions if item.capability_id == "external_kv_cache").status
-        == "unknown"
+        == "unsupported"
     )
     assert f"the {objective} preference chooses the topology" in run.decision.rationale
     assert run.request.max_num_seqs == request.max_num_seqs
     body = planning_resource_request(run)
-    assert body["guideComposition"]["nativeCpuCacheGiB"] == run.selected_candidate.native_cpu_cache_gib
+    assert "guideComposition" not in body
 
 
 def test_manual_does_not_confuse_workload_benefit_with_compatibility(monkeypatch):
@@ -551,7 +553,7 @@ def test_disabled_engine_cache_excludes_dependent_optimizations(monkeypatch):
     assert planning_resource_request(run)["optimizationPolicy"]["excluded"] == ["prefix"]
 
 
-def test_agentic_uses_the_same_composition_space_without_claiming_baseline_measurements(monkeypatch):
+def test_agentic_rejects_required_pd_and_cpu_offload(monkeypatch):
     service = _shared_service(monkeypatch)
 
     async def resolve(*_args, **_kwargs):
@@ -561,20 +563,19 @@ def test_agentic_uses_the_same_composition_space_without_claiming_baseline_measu
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
     monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", lambda _id: _FirstCandidateProvider())
-    run = asyncio.run(
-        service.create(
-            _shared_request(
-                mode="agentic",
-                workload={"prefillHeavy": True, "prefixReuse": True},
-                required_features=["pd_disaggregation", "external_kv_cache"],
+    with pytest.raises(ValueError, match="external_kv_cache is required"):
+        asyncio.run(
+            service.create(
+                _shared_request(
+                    mode="agentic",
+                    workload={"prefillHeavy": True, "prefixReuse": True},
+                    required_features=["pd_disaggregation", "external_kv_cache"],
+                )
             )
         )
-    )
-    assert run.selected_candidate.native_cpu_cache_gib == 8
-    assert all(item.native_cpu_cache_gib and item.provider_ref == "pd-disaggregation" for item in run.candidates)
 
 
-def test_manual_required_cache_can_compose_with_pd_without_maximizing_parameters(monkeypatch):
+def test_manual_rejects_required_pd_and_cpu_offload(monkeypatch):
     service = _shared_service(monkeypatch)
 
     async def resolve(*_args, **_kwargs):
@@ -583,22 +584,18 @@ def test_manual_required_cache_can_compose_with_pd_without_maximizing_parameters
         return resolved
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    run = asyncio.run(
-        service.create(
-            _shared_request(
-                workload={"prefillHeavy": True, "prefixReuse": True},
-                required_features=["pd_disaggregation", "external_kv_cache"],
+    with pytest.raises(ValueError, match="external_kv_cache is required"):
+        asyncio.run(
+            service.create(
+                _shared_request(
+                    workload={"prefillHeavy": True, "prefixReuse": True},
+                    required_features=["pd_disaggregation", "external_kv_cache"],
+                )
             )
         )
-    )
-    assert run.selected_candidate.provider_ref == "pd-disaggregation"
-    assert run.selected_candidate.replicas == 1
-    assert run.selected_candidate.tensor_parallel_size == 1
-    assert run.selected_candidate.native_cpu_cache_gib == 8
-    assert run.configuration_plan.configuration["content"]["guideComposition"] == {"nativeCpuCacheGiB": 8}
 
 
-def test_manual_throughput_without_shape_combines_pd_routing_and_cache_with_live_resources(monkeypatch):
+def test_manual_throughput_disables_pd_cache_and_preserves_aggregated_cache(monkeypatch):
     from llm_d_lens.agentic.models import AgenticCandidateSelectionRequest
 
     service = _shared_service(monkeypatch)
@@ -613,30 +610,35 @@ def test_manual_throughput_without_shape_combines_pd_routing_and_cache_with_live
     assert run.request.requirements.workload == {}
     assert run.selected_candidate.prefill_replicas == 1
     assert run.selected_candidate.prefix_routing is True
-    assert run.selected_candidate.native_cpu_cache_gib == 8
+    assert run.selected_candidate.native_cpu_cache_gib is None
     request = planning_resource_request(run)
     assert request["prefixRouting"] is True
-    assert request["guideComposition"] == {"nativeCpuCacheGiB": 8}
+    assert "guideComposition" not in request
     assert request["optimizationPolicy"]["required"] == ["prefix"]
+    aggregated = next(
+        item
+        for item in run.candidates
+        if not item.prefill_replicas and item.native_cpu_cache_gib and item.prefix_routing
+    )
     revised = asyncio.run(
         service.revise_candidate(
             run.id,
             AgenticCandidateSelectionRequest(
-                candidate_id=run.selected_candidate.id,
+                candidate_id=aggregated.id,
                 native_cpu_cache_gib=4,
             ),
         )
     )
     assert revised.selected_candidate.native_cpu_cache_gib == 4
     assert revised.selected_candidate.prefix_routing is True
-    assert revised.selected_candidate.prefill_replicas == 1
-    assert run.selected_candidate.native_cpu_cache_gib == 8
+    assert not revised.selected_candidate.prefill_replicas
+    assert run.selected_candidate.native_cpu_cache_gib is None
     with pytest.raises(ValueError, match="host memory"):
         asyncio.run(
             service.revise_candidate(
                 run.id,
                 AgenticCandidateSelectionRequest(
-                    candidate_id=run.selected_candidate.id,
+                    candidate_id=aggregated.id,
                     native_cpu_cache_gib=17,
                 ),
             )
@@ -3169,3 +3171,133 @@ def test_shared_planning_preserves_percentiles_end_to_end_target_and_preference(
     assert run.request.planner_prompt == "Prefer simpler operations."
     unknown = asyncio.run(service.create(_shared_request(workload={"inputTokens": 1024})))
     assert unknown.request.planning_facts.workload_profile.p95_input_tokens is None
+
+
+def test_approve_threads_target_namespace_and_non_admin_node_label_fallback(monkeypatch):
+    from llm_d_lens.agentic import router
+    from llm_d_lens.agentic.models import AgenticApprovalRequest
+    from llm_d_lens.deploy import slice_capacity
+
+    service = AgenticDeploymentService()
+    session = SimpleNamespace(id="a" * 36, server_id="cluster-a")
+    monkeypatch.setattr("llm_d_lens.agentic.service.require_active_session", lambda _sid: session)
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
+    monkeypatch.setattr(router, "service", service)
+    monkeypatch.setattr(router, "current_principal", lambda _req: None)
+    monkeypatch.setattr(router, "owner_for_create", lambda _p: "owner-1")
+
+    # list_resources("nodes") returns [] on Non-Admin 403
+    async def empty_nodes(*_args, **_kwargs):
+        return []
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.list_resources", empty_nodes)
+
+    captured = {}
+
+    async def fake_start_run(deploy_req, *, owner_user_id=None):
+        captured["request"] = deploy_req
+        captured["owner_user_id"] = owner_user_id
+        return SimpleNamespace(id="deploy-run-nonadmin")
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.deployment_run_manager.start_run", fake_start_run)
+
+    # 1. Prometheus fallback confirms hostname label -> succeeds and threads target_namespace
+    async def prom_nodes(_cid):
+        return (
+            [{"metadata": {"name": "worker-1", "labels": {"kubernetes.io/hostname": "worker-1"}}}],
+            [],
+            "prometheus",
+        )
+
+    monkeypatch.setattr(slice_capacity, "fetch_cluster_nodes_and_pods", prom_nodes)
+    run1 = asyncio.run(
+        service.create(
+            _request(
+                placement_replicas="same-node",
+                placement_node_label={"key": "kubernetes.io/hostname", "value": "worker-1"},
+            )
+        )
+    )
+    approved1 = asyncio.run(
+        router.approve_agentic_deployment(
+            run1.id,
+            request=object(),
+            approval=AgenticApprovalRequest(configuration_checksum="unused", namespace="llmd-nonadmin-1"),
+        )
+    )
+    assert approved1.status == AgenticDeploymentStatus.DEPLOYING
+    assert captured["request"].provenance["target_namespace"] == "llmd-nonadmin-1"
+    assert captured["owner_user_id"] == "owner-1"
+
+    # 2. Prometheus fallback sees hostname mismatch -> rejects with 409
+    run2 = asyncio.run(
+        service.create(
+            _request(
+                placement_replicas="same-node",
+                placement_node_label={"key": "kubernetes.io/hostname", "value": "missing-worker"},
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="selected node label is not present"):
+        asyncio.run(service.approve(run2.id, target_namespace="llmd-nonadmin-2"))
+
+    # 3. 403-restricted without Prometheus node inventory -> skips client-side rejection instead of false 409
+    async def forbidden_inventory(_cid):
+        raise slice_capacity.ClusterInventoryForbiddenError("403 restricted")
+
+    monkeypatch.setattr(slice_capacity, "fetch_cluster_nodes_and_pods", forbidden_inventory)
+    run3 = asyncio.run(
+        service.create(
+            _request(
+                placement_replicas="same-node",
+                placement_node_label={"key": "team.example.io/pool", "value": "gpu-pool"},
+            )
+        )
+    )
+    approved3 = asyncio.run(service.approve(run3.id, target_namespace="llmd-nonadmin-3"))
+    assert approved3.status == AgenticDeploymentStatus.DEPLOYING
+    assert captured["request"].provenance["target_namespace"] == "llmd-nonadmin-3"
+
+    # 4. 401 ClusterInventoryAuthError and DeploymentClusterAuthError return 401 (never swallowed as 409)
+    from fastapi.responses import JSONResponse
+
+    from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError
+
+    async def unauthorized_inventory(_cid):
+        raise slice_capacity.ClusterInventoryAuthError("401 unauthorized kubeconfig")
+
+    monkeypatch.setattr(slice_capacity, "fetch_cluster_nodes_and_pods", unauthorized_inventory)
+    run4 = asyncio.run(
+        service.create(
+            _request(
+                placement_replicas="same-node",
+                placement_node_label={"key": "kubernetes.io/hostname", "value": "worker-1"},
+            )
+        )
+    )
+    resp_inv_401 = asyncio.run(
+        router.approve_agentic_deployment(
+            run4.id,
+            request=object(),
+            approval=AgenticApprovalRequest(configuration_checksum="unused", namespace="llmd-auth-1"),
+        )
+    )
+    assert isinstance(resp_inv_401, JSONResponse)
+    assert resp_inv_401.status_code == 401
+    assert json.loads(resp_inv_401.body)["code"] == "kubeconfig_unauthorized"
+
+    async def start_run_401(*_args, **_kwargs):
+        raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.deployment_run_manager.start_run", start_run_401)
+    run5 = asyncio.run(service.create(_request()))
+    resp_cap_401 = asyncio.run(
+        router.approve_agentic_deployment(
+            run5.id,
+            request=object(),
+            approval=AgenticApprovalRequest(configuration_checksum="unused", namespace="llmd-auth-2"),
+        )
+    )
+    assert isinstance(resp_cap_401, JSONResponse)
+    assert resp_cap_401.status_code == 401
+    assert json.loads(resp_cap_401.body)["code"] == "kubeconfig_unauthorized"

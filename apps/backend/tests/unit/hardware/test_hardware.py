@@ -12,7 +12,7 @@ from llm_d_lens.hardware.errors import (
     HardwareProfileNotFoundError,
     HardwareRegistrationError,
 )
-from llm_d_lens.hardware.models import HardwareProfile
+from llm_d_lens.hardware.models import HardwareProfile, NfdFeatureRule, NfdMatchExpression, NfdMatchFeature
 from llm_d_lens.hardware.providers.intel_xpu import IntelXpuProvider
 from llm_d_lens.hardware.registry import (
     all_profiles,
@@ -68,10 +68,14 @@ def test_bundled_intel_profile_matches_legacy_constants():
     assert profile.deployment.arch == "xpu"
     assert profile.driver is not None
     assert profile.driver.installer == "kustomize"
+    assert profile.driver.rbac == ("namespaced", "cluster")
     dra = profile.driver.mode("dra")
     plugin = profile.driver.mode("plugin")
     assert dra is not None and plugin is not None
-    assert dra.manifest_ref.endswith("ref=gpu-v0.11.0")
+    assert (
+        dra.manifest_ref == "oci://ghcr.io/intel/intel-resource-drivers-for-kubernetes/intel-gpu-resource-driver-chart"
+    )
+    assert dra.chart_version == "0.11.0"
     assert plugin.manifest_ref.endswith("ref=v0.36.0")
     assert plugin.monitoring_flag == "-enable-monitoring"
     assert profile.presence is not None
@@ -81,12 +85,98 @@ def test_bundled_intel_profile_matches_legacy_constants():
     assert profile.telemetry.provider_id == "intel_gpu"
     assert profile.telemetry.allocation_join == "dra"
     assert profile.telemetry.device_metrics["vram"] == "hw_memory_size_bytes"
+    assert (
+        profile.telemetry.device_metrics["memory_read_throughput"]
+        == 'rate(hw_memory_io_bytes_total{network_io_direction="receive"}[5m])'
+    )
+    assert (
+        profile.telemetry.device_metrics["memory_write_throughput"]
+        == 'rate(hw_memory_io_bytes_total{network_io_direction="transmit"}[5m])'
+    )
+    assert profile.telemetry.device_metrics["memory_io_throughput"] == "hw_memory_io_rate_bytes_per_second"
+    assert profile.telemetry.device_metrics["device_info"] == "hw_gpu_info"
+    assert (
+        profile.telemetry.device_metric_sources["memory_io_throughput"].metric == "hw_memory_io_rate_bytes_per_second"
+    )
+    assert profile.telemetry.device_metric_sources["memory_io_throughput"].tile_aggregation == "sum"
     assert profile.telemetry.label_schema["pci"] == "pci_bdf"
+    assert profile.telemetry.label_schema["model"] == "hw_model"
+    assert "name" not in profile.telemetry.label_schema
+    assert profile.planning.model_label_patterns == (
+        {
+            "label_pattern": r"^gpu\.intel\.com/device-id\.0300-e211\.present$",
+            "value": "true",
+            "model": "Intel(R) Arc(TM) Pro B60",
+        },
+    )
+    assert (
+        HardwareProfile.from_dict(profile.to_dict()).planning.model_label_patterns
+        == profile.planning.model_label_patterns
+    )
 
 
 def test_bundled_payloads_validate_against_schema():
     for payload in discovery.bundled_profile_payloads():
         discovery.validate_profile_payload(payload)
+
+
+def test_bundled_nvidia_profile_declares_escalation_rbac():
+    profile = get_profile("nvidia")
+    assert profile.driver is not None
+    assert profile.driver.rbac == ("escalation",)
+    assert HardwareProfile.from_dict(profile.to_dict()).driver.rbac == ("escalation",)
+
+
+def test_nfd_feature_rules_round_trip_manifest_and_intel_compatibility():
+    nvidia = get_profile("nvidia")
+    assert nvidia.driver is not None
+    assert len(nvidia.driver.nfd_feature_rules) == 1
+    rule = nvidia.driver.nfd_feature_rules[0]
+    assert rule.to_manifest() == {
+        "apiVersion": "nfd.k8s-sigs.io/v1alpha1",
+        "kind": "NodeFeatureRule",
+        "metadata": {
+            "name": "lens-nvidia-pci-present",
+            "labels": {"app.kubernetes.io/managed-by": "lens"},
+        },
+        "spec": {
+            "rules": [
+                {
+                    "name": "nvidia-pci-device-present",
+                    "labels": {"feature.node.kubernetes.io/pci-10de.present": "true"},
+                    "matchFeatures": [
+                        {
+                            "feature": "pci.device",
+                            "matchExpressions": {
+                                "vendor": {"op": "In", "value": ["10de"]},
+                                "class": {"op": "In", "value": ["0300", "0302", "0380"]},
+                            },
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    round_tripped = HardwareProfile.from_dict(nvidia.to_dict())
+    assert round_tripped.driver is not None
+    assert round_tripped.driver.nfd_feature_rules == nvidia.driver.nfd_feature_rules
+
+    unary = NfdFeatureRule(
+        name="unary-rule",
+        rule_name="check-exists",
+        labels={"example.io/present": "true"},
+        match_features=(
+            NfdMatchFeature(
+                feature="cpu.cpuid",
+                match_expressions={"AVX2": NfdMatchExpression(op="Exists")},
+            ),
+        ),
+    )
+    assert unary.to_manifest()["spec"]["rules"][0]["matchFeatures"][0]["matchExpressions"]["AVX2"] == {"op": "Exists"}
+
+    intel = get_profile("intel-xpu")
+    assert intel.driver is not None
+    assert intel.driver.nfd_feature_rules == ()
 
 
 def test_node_memory_label_contract_round_trips():
@@ -102,10 +192,20 @@ def test_node_memory_label_contract_round_trips():
     assert get_profile("intel-xpu").planning.node_memory == {}
 
 
+def test_placement_contribution_round_trips_and_is_optional():
+    placement = get_profile("intel-xpu").placement
+    assert placement.root_attribute == "resource.kubernetes.io/pcieRoot"
+    assert placement.nic_driver == "dra.net"
+    assert HardwareProfile.from_dict(get_profile("intel-xpu").to_dict()).placement == placement
+    assert get_profile("nvidia").placement is None
+    assert get_profile("nvidia").to_dict()["placement"] is None
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         {"id": "x"},
+        _payload(placement={"nic_driver": "dra.net"}),
         _payload(request_model="cuda"),
         {**_payload(), "unknown_field": 1},
         _payload(driver={"installer": "apt"}),
@@ -117,6 +217,50 @@ def test_node_memory_label_contract_round_trips():
                     "count_label": "test.example/count",
                     "unit": "unknown",
                 }
+            }
+        ),
+        _payload(planning={"model_label_patterns": [{"label_pattern": "^gpu\\.example/id$"}]}),
+        _payload(
+            driver={
+                "installer": "helm",
+                "nfd_feature_rules": [
+                    {
+                        "name": "INVALID_UPPERCASE",
+                        "rule_name": "r",
+                        "labels": {"a": "b"},
+                        "match_features": [
+                            {"feature": "pci.device", "match_expressions": {"vendor": {"op": "Exists"}}}
+                        ],
+                    }
+                ],
+            }
+        ),
+        _payload(
+            driver={
+                "installer": "helm",
+                "nfd_feature_rules": [
+                    {
+                        "name": "valid-name",
+                        "rule_name": "r",
+                        "labels": {"a": "b"},
+                        "match_features": [{"feature": "pci.device", "match_expressions": {"vendor": {"op": "Bogus"}}}],
+                    }
+                ],
+            }
+        ),
+        _payload(
+            driver={
+                "installer": "helm",
+                "nfd_feature_rules": [
+                    {
+                        "name": "valid-name",
+                        "rule_name": "r",
+                        "labels": {},
+                        "match_features": [
+                            {"feature": "pci.device", "match_expressions": {"vendor": {"op": "Exists"}}}
+                        ],
+                    }
+                ],
             }
         ),
     ],
@@ -208,3 +352,28 @@ def test_capabilities_version_is_stable_across_calls():
     first = TestClient(app).get("/api/v1/hardware/capabilities").json()["version"]
     second = TestClient(app).get("/api/v1/hardware/capabilities").json()["version"]
     assert first == second
+
+
+def test_bundled_nvidia_profile_telemetry_schema_and_pod_metrics():
+    profile = get_profile("nvidia")
+    assert profile is not None and profile.telemetry is not None
+    assert profile.telemetry.label_schema == {
+        "node": "Hostname",
+        "pci": "pci_bus_id",
+        "device": "gpu",
+        "uuid": "UUID",
+        "namespace": "namespace",
+        "pod": "pod",
+        "name": "modelName",
+        "model": "modelName",
+        "fallback_device": "UUID",
+    }
+    assert profile.telemetry.allocation["node_labels"] == [
+        "Hostname",
+        "hostname",
+        "node",
+        "nodename",
+        "k8s_node_name",
+    ]
+    assert profile.telemetry.pod_metrics["gpu_cache_usage"] == "vllm:kv_cache_usage_perc | vllm:gpu_cache_usage_perc"
+    discovery.validate_profile_payload(profile.to_dict())

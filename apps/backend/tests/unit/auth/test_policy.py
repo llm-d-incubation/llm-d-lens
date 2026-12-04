@@ -110,6 +110,29 @@ def test_non_owner_cannot_touch_foreign_deployment():
     assert not authorize(other, "monitoring:deployment:action", resource=resource).allowed
 
 
+def test_execution_capabilities_use_native_rbac_without_exposing_owner_ids():
+    from types import SimpleNamespace
+
+    from llm_d_lens.deploy.router import _execution_payload
+
+    context = SimpleNamespace(
+        run_id="r1",
+        execution_id="e1",
+        case_id="case1",
+        cluster_id="c1",
+        api_payload=lambda: {},
+    )
+    creator = _execution_payload(context, _end_user(), ("u1", None))
+    other = _execution_payload(context, _end_user(user_id="u2"), ("u1", None))
+    maintainer = _execution_payload(context, _maintainer(user_id="u2"), ("u1", None))
+    unknown = _execution_payload(context, _end_user(), (None, None))
+    assert creator["ownership"] == "self" and all(creator["capabilities"].values())
+    assert other["ownership"] == "other" and not any(other["capabilities"].values())
+    assert maintainer["ownership"] == "other" and all(maintainer["capabilities"].values())
+    assert unknown["ownership"] == "unknown" and not any(unknown["capabilities"].values())
+    assert "owner_user_id" not in creator and "owner_group_id" not in creator
+
+
 def test_owner_group_member_can_operate_but_not_delete():
     member = _end_user(groups=frozenset({"g1"}), user_id="u3")
     resource = _deployment(owner="creator", owner_group="g1")
@@ -286,3 +309,45 @@ def test_maintainer_cluster_scope_confers_delete_without_relying_on_retired_shar
     )
     resource = _deployment(cluster="c1", owner="creator")
     assert authorize(grantee, "deployment:execution:delete", resource=resource).allowed
+
+
+def test_casbin_cache_preserves_keymatch_colon_safety_and_hits_cache():
+    from llm_d_lens.auth import casbin_adapter
+
+    casbin_adapter._casbin_enforce_cached.cache_clear()
+    agentic_creator = Principal(
+        user_id="u-agentic",
+        username="u-agentic",
+        bindings=(RoleBinding("agentic-only", ScopeType.CLUSTER, scope_cluster_id="c1"),),
+        role_permissions={"agentic-only": frozenset({"deployment:agentic:create"})},
+        role_self_scoped={},
+    )
+    # keyMatch must NOT treat ":" as a wildcard parameter (unlike keyMatch2).
+    assert casbin_adapter.role_has_permission(agentic_creator, "deployment:agentic:create", domain="c1") is True
+    assert casbin_adapter.role_has_permission(agentic_creator, "deployment:run:create", domain="c1") is False
+
+    # Same role+permissions from another user/domain hits the cache without rebuilding Casbin.
+    before = casbin_adapter._casbin_enforce_cached.cache_info()
+    other_user_same_role = Principal(
+        user_id="u-agentic-2",
+        username="u-agentic-2",
+        bindings=(RoleBinding("agentic-only", ScopeType.CLUSTER, scope_cluster_id="c2"),),
+        role_permissions={"agentic-only": frozenset({"deployment:agentic:create"})},
+        role_self_scoped={},
+    )
+    assert casbin_adapter.role_has_permission(other_user_same_role, "deployment:agentic:create", domain="c2") is True
+    assert casbin_adapter.role_has_permission(other_user_same_role, "deployment:run:create", domain="c2") is False
+    after = casbin_adapter._casbin_enforce_cached.cache_info()
+    assert after.hits == before.hits + 2
+    assert after.misses == before.misses
+
+    # Changing role permissions immediately yields the updated decision (no stale cache).
+    upgraded = Principal(
+        user_id="u-agentic-2",
+        username="u-agentic-2",
+        bindings=(RoleBinding("agentic-only", ScopeType.CLUSTER, scope_cluster_id="c2"),),
+        role_permissions={"agentic-only": frozenset({"deployment:agentic:create", "deployment:run:create"})},
+        role_self_scoped={},
+    )
+    assert casbin_adapter.role_has_permission(upgraded, "deployment:run:create", domain="c2") is True
+    assert casbin_adapter.role_has_permission(upgraded, "deployment:run:create", domain="c1") is False

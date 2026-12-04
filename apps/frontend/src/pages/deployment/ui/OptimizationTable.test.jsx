@@ -50,6 +50,21 @@ test('legacy plans without choices fall back to forbidden features', () => {
     assert.equal(rows.find(row => row.id === 'pd_disaggregation').state, 'Off');
 });
 
+test('P/D automatically disables CPU offload even for a cached legacy candidate', () => {
+    const candidate = { provider_ref: 'pd-disaggregation', prefill_replicas: 1, replicas: 1, native_cpu_cache_gib: 8 };
+    const row = optimizationRows(plan, candidate).find(item => item.id === 'external_kv_cache');
+    assert.equal(row.checked, false);
+    assert.equal(row.toggleable, false);
+    assert.equal(row.configurable, false);
+    assert.equal(row.state, 'Off');
+    assert.deepEqual(row.parameters, []);
+    const html = renderToStaticMarkup(<OptimizationTable plan={plan} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
+    assert.match(html, /automatically disabled for P\/D deployments/);
+    assert.match(html, /<input[^>]*aria-label="Enable KV cache offload"[^>]*disabled=""/);
+    assert.match(html, /<button[^>]*disabled=""[^>]*aria-label="Adjust KV cache offload"|<button[^>]*aria-label="Adjust KV cache offload"[^>]*disabled=""/);
+    assert.equal(optimizationRows(plan, { replicas: 1, native_cpu_cache_gib: 8 }).find(item => item.id === 'external_kv_cache').toggleable, true);
+});
+
 test('the table lists every optimization with a checkbox and explains the ones not applied inline', () => {
     const html = renderToStaticMarkup(<OptimizationTable plan={plan} candidate={{ replicas: 1, tensor_parallel_size: 1 }} onOpen={() => {}} onToggle={async () => true} />);
     const table = html.slice(html.indexOf('<table'), html.indexOf('</table>'));

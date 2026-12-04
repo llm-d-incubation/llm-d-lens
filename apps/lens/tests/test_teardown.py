@@ -54,7 +54,7 @@ def test_an_object_replaced_or_taken_over_is_skipped(llmrepo, cluster):  # noqa:
 
 def test_teardown_checks_delete_permission_before_anything(llmrepo, cluster):  # noqa: F811
     kube = stood_up(llmrepo, cluster)
-    cluster.denied = {("delete", "deployments.apps")}
+    cluster.denied = {("delete", "deployments.apps", "model-a")}
     with pytest.raises(PolicyError, match="nothing was removed"):
         lifecycle.teardown(kube, "team-a", "r1")
     assert inventory.require(kube, "team-a", "r1")["phase"] == "Applied"

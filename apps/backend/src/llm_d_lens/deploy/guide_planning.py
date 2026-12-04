@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import os
 import re
 import time
+from collections.abc import Mapping
 from copy import deepcopy
+from typing import Any
 
 import yaml
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
+from llm_d_lens.cluster.registry import validate_container_image_ref
 from llm_d_lens.configuration.disaggregated_set import (
     apply_disaggregated_set,
     normalize_disaggregated_set,
@@ -23,8 +27,22 @@ from llm_d_lens.configuration.disaggregated_set import (
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
 from llm_d_lens.configuration.optimization_policy import resolve_optimization_policy
 from llm_d_lens.core.exceptions import DomainError
+from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
 from llm_d_lens.hardware.registry import all_profiles
-from llm_d_lens.hardware.resolver import resolve_by_accelerator_key, resolve_by_device_class, resolve_by_resource
+from llm_d_lens.hardware.resolver import (
+    deployment_mode,
+    resolve_by_accelerator_key,
+    resolve_by_device_class,
+    resolve_by_resource,
+)
+from llm_d_lens.infrastructure.kubernetes import (
+    CONTROL_PLANE_TAINT_KEYS,
+    common_cluster_static_tolerations,
+    extract_node_conditions,
+    extract_node_taints,
+    is_kubelet_condition_taint,
+    merge_tolerations,
+)
 from llm_d_lens.versions import router_pd_sidecar_image
 
 from .guide_runtime import apply_runtime_overrides, configure_cpu_cache, configure_model_server, runtime_overrides
@@ -108,6 +126,10 @@ def select_manifest_paths(paths: list[str], guide: str, accelerator: str, model_
 
 def merge_patch(target, patch):
     if isinstance(patch, list):
+        if any(isinstance(item, dict) and item.get("$patch") == "replace" for item in patch):
+            return [
+                deepcopy(item) for item in patch if not (isinstance(item, dict) and item.get("$patch") == "replace")
+            ]
         if not isinstance(target, list) or not all(
             isinstance(item, dict) and isinstance(item.get("name"), str) for item in [*target, *patch]
         ):
@@ -115,7 +137,10 @@ def merge_patch(target, patch):
         result = deepcopy(target)
         for item in patch:
             index = next((index for index, value in enumerate(result) if value["name"] == item["name"]), None)
-            if index is None:
+            if item.get("$patch") == "delete":
+                if index is not None:
+                    result.pop(index)
+            elif index is None:
                 result.append(deepcopy(item))
             else:
                 result[index] = merge_patch(result[index], item)
@@ -308,7 +333,20 @@ def runtime_class_for_accelerator(cluster: dict | None, accelerator: str) -> str
             for key in ("name", "handler")
         ):
             return runtime["name"]
-    return None
+    if cluster.get("runtimeClassesVerified") is not False:
+        return None
+    accelerators = (cluster.get("allocatable") or {}).get("accelerators") or {}
+    if any((resolved := resolve_by_resource(key)) is not None and resolved.id == profile.id for key in accelerators):
+        req_model: str | None = "extended-resource"
+    elif (cluster.get("accelerator") or {}).get("source") == "kubernetes-dra":
+        req_model = "dra"
+    else:
+        req_model = None
+    try:
+        mode = deployment_mode(profile, request_model=req_model)
+    except ValueError:
+        return None
+    return mode.get("runtime_class_name") or None
 
 
 def quantity_number(value) -> float:
@@ -376,24 +414,233 @@ def resource_role(document: dict, fallback="serving") -> str:
     return fallback
 
 
-def pin_model_server_image(image: str) -> str:
-    repository = image.split("@", 1)[0]
-    if ":" in repository.rsplit("/", 1)[-1]:
-        repository = repository.rsplit(":", 1)[0]
-    return next(
-        (
-            profile.deployment.runtime_image
-            for profile in all_profiles()
-            if repository in profile.deployment.managed_image_repositories and profile.deployment.runtime_image
-        ),
+def pin_model_server_image(
+    image: str,
+    *,
+    accelerator: str | None = None,
+    cluster_vllm_image: str | None = None,
+    explicit_override: bool = False,
+) -> str:
+    return pin_runtime_image(
         image,
+        accelerator=accelerator,
+        cluster_vllm_image=cluster_vllm_image,
+        explicit_override=explicit_override,
     )
 
 
+def _planning_pod_specs(documents: list[dict]) -> list[tuple[dict, dict, str]]:
+    """Return ``(document, pod_spec, pod_pointer)`` for all workload pod templates."""
+    targets: list[tuple[dict, dict, str]] = []
+    for document_index, document in enumerate(documents):
+        if not isinstance(document, dict):
+            continue
+        kind = document.get("kind")
+        spec = document.get("spec")
+        if not isinstance(spec, dict):
+            continue
+        if kind in {"Deployment", "StatefulSet"}:
+            pod = (spec.get("template") or {}).get("spec")
+            if isinstance(pod, dict):
+                targets.append((document, pod, f"/documents/{document_index}/spec/template/spec"))
+        elif kind == "LeaderWorkerSet":
+            template = spec.get("leaderWorkerTemplate")
+            if isinstance(template, dict):
+                for key in ("workerTemplate", "leaderTemplate"):
+                    pod = (template.get(key) or {}).get("spec")
+                    if isinstance(pod, dict):
+                        targets.append(
+                            (document, pod, f"/documents/{document_index}/spec/leaderWorkerTemplate/{key}/spec")
+                        )
+        elif kind == "DisaggregatedSet":
+            for role_index, role in enumerate(spec.get("roles") or []):
+                if not isinstance(role, dict):
+                    continue
+                role_spec = role.get("spec")
+                if not isinstance(role_spec, dict):
+                    continue
+                template = role_spec.get("leaderWorkerTemplate")
+                if isinstance(template, dict):
+                    for key in ("workerTemplate", "leaderTemplate"):
+                        pod = (template.get(key) or {}).get("spec")
+                        if isinstance(pod, dict):
+                            targets.append(
+                                (
+                                    document,
+                                    pod,
+                                    f"/documents/{document_index}/spec/roles/{role_index}/spec/leaderWorkerTemplate/{key}/spec",
+                                )
+                            )
+    return targets
+
+
+def _k8s_node_from_cluster_entry(node_entry: Mapping[str, Any]) -> dict[str, Any]:
+    if "metadata" in node_entry or "spec" in node_entry or "status" in node_entry:
+        return dict(node_entry)
+    return {
+        "metadata": {
+            "name": node_entry.get("name"),
+            "labels": node_entry.get("labels") or {},
+        },
+        "spec": {
+            "taints": node_entry.get("taints") or [],
+            "unschedulable": bool(node_entry.get("unschedulable", False)),
+        },
+        "status": {
+            "conditions": node_entry.get("conditions") or [],
+            "allocatable": node_entry.get("allocatable") or {},
+        },
+    }
+
+
+def _pod_accelerator_requirements(
+    document: dict,
+    pod: dict,
+    documents: list[dict],
+) -> tuple[set[str], set[str]]:
+    req_resources: set[str] = set()
+    for container in [*(pod.get("containers") or []), *(pod.get("initContainers") or [])]:
+        if not isinstance(container, Mapping):
+            continue
+        resources = container.get("resources") or {}
+        if not isinstance(resources, Mapping):
+            continue
+        for group in ("limits", "requests"):
+            entries = resources.get(group) or {}
+            if not isinstance(entries, Mapping):
+                continue
+            for key, value in entries.items():
+                if resolve_by_resource(key) and quantity_number(value) > 0:
+                    req_resources.add(str(key))
+
+    dra_drivers: set[str] = set()
+    claims = [
+        doc
+        for doc in documents
+        if isinstance(doc, Mapping) and doc.get("kind") in {"ResourceClaimTemplate", "ResourceClaim"}
+    ]
+    namespace = (document.get("metadata") or {}).get("namespace", "default")
+    for reference in pod.get("resourceClaims") or []:
+        if not isinstance(reference, Mapping):
+            continue
+        claim_name = reference.get("resourceClaimTemplateName") or reference.get("resourceClaimName")
+        if not claim_name:
+            continue
+        claim = next(
+            (
+                item
+                for item in claims
+                if (item.get("metadata") or {}).get("name") == claim_name
+                and (item.get("metadata") or {}).get("namespace", "default") == namespace
+            ),
+            None,
+        )
+        if not claim:
+            continue
+        claim_spec = claim.get("spec") or {}
+        if claim.get("kind") == "ResourceClaimTemplate":
+            claim_spec = claim_spec.get("spec") or {}
+        for req in (claim_spec.get("devices") or {}).get("requests") or []:
+            if not isinstance(req, Mapping):
+                continue
+            choices = [req["exactly"]] if req.get("exactly") else req.get("firstAvailable", [req])
+            for choice in choices:
+                if not isinstance(choice, Mapping):
+                    continue
+                device_class = str(choice.get("deviceClassName") or "")
+                if device_class and resolve_by_device_class(device_class):
+                    dra_drivers.add(device_class)
+    return req_resources, dra_drivers
+
+
+def _prefer_non_control_plane_healthy_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    healthy: list[dict[str, Any]] = []
+    for node in nodes:
+        conds = extract_node_conditions(node)
+        if not conds["ready"] or conds["unschedulable"]:
+            continue
+        if any(conds[f] for f in ("diskPressure", "memoryPressure", "pidPressure", "networkUnavailable")):
+            continue
+        taints = extract_node_taints(node)
+        if any(is_kubelet_condition_taint(t["key"]) for t in taints):
+            continue
+        healthy.append(node)
+    non_cp = [
+        node
+        for node in healthy
+        if not any(
+            t["key"] in CONTROL_PLANE_TAINT_KEYS and t["effect"] in {"NoSchedule", "NoExecute"}
+            for t in extract_node_taints(node)
+        )
+    ]
+    return non_cp if non_cp else healthy
+
+
+def _matching_nodes_for_pod(
+    document: dict,
+    pod: dict,
+    documents: list[dict],
+    k8s_nodes: list[dict[str, Any]],
+    cluster: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    candidates = list(k8s_nodes)
+    node_name = pod.get("nodeName")
+    if node_name:
+        candidates = [n for n in candidates if (n.get("metadata") or {}).get("name") == node_name]
+    node_selector = pod.get("nodeSelector")
+    if isinstance(node_selector, Mapping) and node_selector:
+        candidates = [
+            n
+            for n in candidates
+            if all(((n.get("metadata") or {}).get("labels") or {}).get(k) == v for k, v in node_selector.items())
+        ]
+    req_resources, dra_drivers = _pod_accelerator_requirements(document, pod, documents)
+    if req_resources:
+        candidates = [
+            n
+            for n in candidates
+            if all(
+                quantity_number(((n.get("status") or {}).get("allocatable") or {}).get(key)) > 0
+                for key in req_resources
+            )
+        ]
+    if dra_drivers:
+        dra_profile_ids = {p.id for d in dra_drivers if (p := resolve_by_device_class(d)) is not None}
+        slices = cluster.get("resourceSlices") or []
+        slice_nodes = {
+            s.get("nodeName")
+            for s in slices
+            if isinstance(s, Mapping)
+            and s.get("nodeName")
+            and (
+                s.get("driver") in dra_drivers
+                or (
+                    (slice_profile := resolve_by_device_class(str(s.get("driver") or ""))) is not None
+                    and slice_profile.id in dra_profile_ids
+                )
+            )
+        }
+        if slice_nodes:
+            candidates = [n for n in candidates if (n.get("metadata") or {}).get("name") in slice_nodes]
+    return _prefer_non_control_plane_healthy_nodes(candidates)
+
+
 def plan_documents(
-    documents: list[dict], model: str, machine: dict, cluster: dict | None, requested: dict | None = None
+    documents: list[dict],
+    model: str,
+    machine: dict,
+    cluster: dict | None,
+    requested: dict | None = None,
+    *,
+    cluster_vllm_image: str | None = None,
 ) -> dict:
     requested = requested or {}
+    try:
+        requested_image = validate_container_image_ref(requested.get("runtimeImage"), field="runtimeImage")
+        effective_cluster_image = validate_container_image_ref(cluster_vllm_image, field="vllmImage")
+    except ValueError as error:
+        raise GuideError(str(error)) from error
+    explicit_override = bool(requested.get("runtimeImageOverride")) and bool(requested_image)
     patches, warnings, errors = [], [], []
     settings = {}
     try:
@@ -402,6 +649,16 @@ def plan_documents(
         logger.warning("Invalid Guide settings", exc_info=True)
         errors.append("Invalid Guide settings; check cacheCpuGiB, rdmaNicCount and routerValues.")
     profile = profile_for_key(requested.get("accelerator", ""))
+    if explicit_override:
+        resolved_model_image = requested_image
+    elif requested_image:
+        resolved_model_image = pin_model_server_image(
+            requested_image,
+            accelerator=requested.get("accelerator"),
+            cluster_vllm_image=effective_cluster_image,
+        )
+    else:
+        resolved_model_image = effective_cluster_image or (profile.deployment.runtime_image if profile else None)
     workloads = workload_roles(documents)
     cluster_accel = (cluster or {}).get("accelerator") or {}
     machine_accel = machine.get("accelerator") or {}
@@ -474,6 +731,7 @@ def plan_documents(
     def selected_value(role, suffix, flat):
         return float(requested.get(role + suffix) or (requested.get(flat) if role == "serving" or not dual else 0) or 0)
 
+    unverified_device_classes: set[str] = set()
     for document_index, document in enumerate(documents):
         if document.get("kind") != "ResourceClaimTemplate":
             continue
@@ -483,6 +741,40 @@ def plan_documents(
         name = document.get("metadata", {}).get("name", document_index)
         if not requests:
             errors.append(f"ResourceClaimTemplate {name} has no DRA device requests.")
+        # A template may split one role's devices into several aligned groups (for example two
+        # "gpu-N + nic-N" groups that each share a PCIe root). Distribute counts evenly across groups.
+        accelerator_requests = [
+            request
+            for request in requests
+            if request.get("exactly") and resolve_by_device_class(request["exactly"].get("deviceClassName", ""))
+        ]
+        nic_claim_requests = [
+            request
+            for request in requests
+            if profile
+            and request.get("exactly")
+            and request["exactly"].get("deviceClassName", "") == profile.dranet_device_class
+        ]
+        request_share = 0
+        if tp > 0 and len(accelerator_requests) > 1:
+            if int(tp) % len(accelerator_requests):
+                errors.append(
+                    f"Requested TP={int(tp)} cannot be split evenly across the {len(accelerator_requests)} "
+                    f"accelerator requests of ResourceClaimTemplate {name}."
+                )
+            else:
+                request_share = int(tp) // len(accelerator_requests)
+        nic_request_share = None
+        if "rdmaNicCount" in settings and len(nic_claim_requests) > 1:
+            requested_nics = int(settings["rdmaNicCount"])
+            if requested_nics % len(nic_claim_requests):
+                errors.append(
+                    f"Requested rdmaNicCount={requested_nics} cannot be split evenly across the "
+                    f"{len(nic_claim_requests)} NIC requests of ResourceClaimTemplate {name}."
+                )
+            else:
+                nic_request_share = requested_nics // len(nic_claim_requests)
+        template_accelerators = 0
         for request_index, request in enumerate(requests):
             exactly = request.get("exactly")
             if not exactly:
@@ -490,29 +782,38 @@ def plan_documents(
                 continue
             device_class = exactly.get("deviceClassName", "")
             pointer = f"/documents/{document_index}/spec/spec/devices/requests/{request_index}/exactly"
-            if cluster and device_class and device_class not in cluster.get("deviceClasses", []):
-                errors.append(f"DRA device class {device_class} is not available in the selected cluster.")
+            if cluster and device_class and device_class not in (cluster.get("deviceClasses") or []):
+                if cluster.get("deviceClassesVerified") is not False:
+                    errors.append(f"DRA device class {device_class} is not available in the selected cluster.")
+                elif device_class not in unverified_device_classes:
+                    unverified_device_classes.add(device_class)
+                    warnings.append(
+                        f"Could not verify DRA device class {device_class} in the selected cluster "
+                        "(cluster-scoped DeviceClass read returned 403 Forbidden)."
+                    )
             if profile and device_class == profile.dranet_device_class:
                 nic_requests += 1
-                if "rdmaNicCount" in settings:
+                if "rdmaNicCount" in settings and (nic_request_share is not None or len(nic_claim_requests) <= 1):
                     replace(
                         exactly,
                         "count",
-                        settings["rdmaNicCount"],
+                        nic_request_share if nic_request_share is not None else settings["rdmaNicCount"],
                         pointer + "/count",
                         "apply requested NIC count independently of GPU topology",
                     )
             if not resolve_by_device_class(device_class):
                 continue
-            if tp > 0:
+            if tp > 0 and (request_share or len(accelerator_requests) <= 1):
                 replace(
                     exactly,
                     "count",
-                    int(tp),
+                    request_share or int(tp),
                     pointer + "/count",
                     "match accelerator claim to requested tensor parallel size",
                 )
-            claims[role] = max(claims.get(role, 0), tp or exactly.get("count", 0))
+            template_accelerators += (
+                exactly.get("count", 0) if len(accelerator_requests) > 1 else (tp or exactly.get("count", 0))
+            )
             if devices:
                 deployment = profile.deployment if profile else None
                 if (
@@ -534,6 +835,8 @@ def plan_documents(
                     pointer + "/selectors",
                     "restrict allocation to configured devices present in the selected cluster",
                 )
+        if template_accelerators:
+            claims[role] = max(claims.get(role, 0), template_accelerators)
 
     for workload in workloads:
         spec = workload["spec"]
@@ -565,12 +868,11 @@ def plan_documents(
         for container_index, container in enumerate(pod.get("containers", [])):
             container_pointer = pod_pointer + f"/containers/{container_index}"
             if container.get("name") == "modelserver":
-                image = requested.get("runtimeImage") or (profile.deployment.runtime_image if profile else None)
-                if image:
+                if resolved_model_image:
                     replace(
                         container,
                         "image",
-                        pin_model_server_image(image),
+                        resolved_model_image,
                         container_pointer + "/image",
                         "apply selected runtime image",
                     )
@@ -843,11 +1145,13 @@ def plan_documents(
         warnings.append(model_estimate["assumption"])
     runtime_class = runtime_class_for_accelerator(cluster, requested.get("accelerator", ""))
     if runtime_class:
+        applied_runtime_class = False
         for workload in workloads:
             pod = workload["pod"]
             if pod.get("runtimeClassName"):
                 continue
             pod["runtimeClassName"] = runtime_class
+            applied_runtime_class = True
             patches.append(
                 {
                     "op": "add",
@@ -858,6 +1162,30 @@ def plan_documents(
                     ),
                 }
             )
+        if applied_runtime_class and cluster and cluster.get("runtimeClassesVerified") is False:
+            warnings.append(
+                f"Could not verify RuntimeClass {runtime_class} in the selected cluster "
+                "(cluster-scoped RuntimeClass read returned 403 Forbidden); applied profile default unverified."
+            )
+    if cluster and cluster.get("nodes"):
+        k8s_nodes = [_k8s_node_from_cluster_entry(node) for node in cluster["nodes"] if isinstance(node, Mapping)]
+        for document, pod, pod_pointer in _planning_pod_specs(documents):
+            matching_nodes = _matching_nodes_for_pod(document, pod, documents, k8s_nodes, cluster)
+            auto_tolerations = common_cluster_static_tolerations(matching_nodes, include_control_plane_baseline=False)
+            if not auto_tolerations:
+                continue
+            raw_existing = pod.get("tolerations")
+            existing = raw_existing if isinstance(raw_existing, list) else []
+            baseline_existing = merge_tolerations(existing)
+            merged_tolerations = merge_tolerations(existing, auto_tolerations)
+            if len(merged_tolerations) > len(baseline_existing):
+                replace(
+                    pod,
+                    "tolerations",
+                    merged_tolerations,
+                    pod_pointer + "/tolerations",
+                    "tolerate static node taints on matching healthy cluster nodes",
+                )
     demand = validate_manifest_capacity(documents, available, basis, errors)
     if cluster and not cluster.get("preflightPassed"):
         errors.append("Kubernetes preflight did not pass.")
@@ -1005,12 +1333,29 @@ async def source_preview(request: Request, body: dict):
     from .source_composition import render_unit, rendered_optimizations
 
     async def preview():
+        from llm_d_lens.cluster.sessions import require_active_session
+
         if not re.fullmatch(r"[a-f0-9]{40}", body.get("commit", "")):
             raise GuideError("Pin the catalog commit before previewing.")
         root, inventory = await authorized_inventory(request, body)
         if not isinstance(body.get("unit"), dict):
             raise GuideError("Select a source unit.")
-        rendered = await render_unit(root, inventory, body["unit"])
+        unit = dict(body["unit"])
+        try:
+            explicit_unit_image = validate_container_image_ref(unit.get("runtimeImage"), field="runtimeImage")
+        except ValueError as error:
+            raise GuideError(str(error)) from error
+        if explicit_unit_image:
+            unit["runtimeImage"] = explicit_unit_image
+        else:
+            cluster_id = str(body.get("clusterId") or "").strip() or None
+            if not cluster_id and body.get("clusterSessionId"):
+                with contextlib.suppress(ValueError):
+                    cluster_id = require_active_session(body["clusterSessionId"]).server_id
+            cluster_vllm_image = resolve_cluster_vllm_image(cluster_id)
+            if cluster_vllm_image:
+                unit["runtimeImage"] = cluster_vllm_image
+        rendered = await render_unit(root, inventory, unit)
         return {**rendered, "optimizations": rendered_optimizations(rendered["documents"], inventory["commit"])}
 
     return await source_response(preview())
@@ -1040,14 +1385,20 @@ async def source_compose(request: Request, body: dict):
 
 @router.get("/catalog")
 async def catalog(request: Request):
-    from .guide_sources import catalog_from_paths, load_guide_paths
+    from .guide_sources import catalog_from_paths, load_guide_paths, rdma_accelerators
 
     try:
         source = await load_guide_paths(request, dict(request.query_params))
+        try:
+            rdma = await rdma_accelerators(str(request.query_params.get("clusterId") or ""))
+        except (OSError, ValueError, TimeoutError):
+            logger.warning("RDMA discovery unavailable for Guide defaults", exc_info=True)
+            rdma = []
         return {
             "repository": os.environ.get("LLM_D_GUIDES_REPOSITORY", "llm-d/llm-d"),
             "ref": source["ref"],
             "guides": catalog_from_paths(source["paths"]),
+            "rdmaAccelerators": rdma,
         }
     except DomainError:
         raise
@@ -1335,6 +1686,7 @@ async def plan_resources(request: Request, body: dict):
         mode = mode if mode in {"auto", "required", "disabled"} else "auto"
         session_id = str(body.get("clusterSessionId") or "").strip()
         session = await validate_planning_session(request, session_id) if session_id else None
+        cluster_vllm_image = resolve_cluster_vllm_image(session.server_id if session is not None else None)
         remote = (
             await discover_remote_environment(environment.get("target"), environment.get("credentials"))
             if environment.get("mode") == "remote"
@@ -1357,14 +1709,17 @@ async def plan_resources(request: Request, body: dict):
                 "No accessible Kubernetes cluster was found in the selected machine's current kubectl context"
             )
         resolved = resolve_accelerator_variant(accelerator, detected_cluster)
-        body = dict(body, guide=guide, accelerator=resolved, modelServer=model_server)
+        body = {k: v for k, v in body.items() if k != "_clusterVllmImage"}
+        body.update(guide=guide, accelerator=resolved, modelServer=model_server)
         manifest = await measure("guide_source", load_selected_manifests(request, body))
         machine = remote["machine"] if remote else await machine_profile(not detected_cluster)
         if (detected_cluster or {}).get("accelerator"):
             machine = dict(machine, accelerator=detected_cluster["accelerator"])
         render_started = time.monotonic()
         documents = [document for document in yaml.safe_load_all(manifest["rendered"]) if document]
-        planned = plan_documents(documents, model, machine, detected_cluster, body)
+        planned = plan_documents(
+            documents, model, machine, detected_cluster, body, cluster_vllm_image=cluster_vllm_image
+        )
         try:
             body, optimization_decisions = resolve_optimization_policy(body, planned["documents"])
         except ValueError as error:

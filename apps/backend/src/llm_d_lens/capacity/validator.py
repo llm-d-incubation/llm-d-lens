@@ -223,7 +223,14 @@ def evaluate_capacity(params: ValidationParams) -> CapacityEvaluationResult:
     messages = validate_vllm_params(params)
 
     for msg in messages:
-        if "DEPLOYMENT WILL FAIL:" in msg or "invalid for" in msg or "exceeds model limit" in msg:
+        if (
+            "DEPLOYMENT WILL FAIL:" in msg
+            or "invalid for" in msg
+            or "exceeds model limit" in msg
+            or "Model requires " in msg
+            or "Available KV cache:" in msg
+            or "Suggestion:" in msg
+        ):
             # Clean msg prefix
             clean = msg.split(": ", 1)[-1]
             rejection_reasons.append(clean)

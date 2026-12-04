@@ -1,4 +1,4 @@
-from llm_d_lens.deploy.placement_preflight import max_feasible_slices, placement_preflight, slice_capacity
+from llm_d_lens.deploy.placement_preflight import max_feasible_slices, node_matches, placement_preflight, slice_capacity
 
 
 def node(name, domain, devices):
@@ -132,3 +132,73 @@ def test_runtime_class_constraints_and_overhead_are_included():
     assert "RuntimeClass scheduling and overhead" not in report["unmodeled"]
     report = placement_preflight([workload], [node("a", "a", 20)], [], runtime_classes=[])
     assert any(item["code"] == "RUNTIMECLASS_UNAVAILABLE" for item in report["errors"])
+
+
+def test_placement_preflight_records_prometheus_inventory_source_as_unmodeled():
+    report = placement_preflight(
+        [document(1)],
+        [node("a", "a", 6)],
+        [],
+        inventory_source="prometheus",
+    )
+    assert report["modeledConstraints"] == "pass"
+    assert report["status"] == "pass"
+    assert (
+        "Node inventory synthesized from Prometheus; node taints and custom labels may be incomplete"
+        in report["unmodeled"]
+    )
+
+
+def test_node_matches_rejects_pressure_conditions_and_condition_taints():
+    for pressure_type in ("DiskPressure", "MemoryPressure", "PIDPressure", "NetworkUnavailable"):
+        pressured_node = {
+            "metadata": {"name": "n1"},
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "True"},
+                    {"type": pressure_type, "status": "True"},
+                ]
+            },
+        }
+        assert node_matches({"tolerations": [{"operator": "Exists"}]}, pressured_node) is False
+
+    taint_pressured_node = {
+        "metadata": {"name": "n2"},
+        "spec": {"taints": [{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"}]},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+    assert node_matches({"tolerations": [{"operator": "Exists"}]}, taint_pressured_node) is False
+
+
+def test_placement_preflight_enriches_no_node_fits_pod_with_blocker_details():
+    nodes = [
+        {
+            "metadata": {"name": "n-disk", "labels": {"example.com/fabric": "a"}},
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "True"},
+                    {"type": "DiskPressure", "status": "True"},
+                ],
+                "allocatable": {"example.com/device": 8, "pods": 100},
+            },
+        },
+        {
+            "metadata": {"name": "n-tainted", "labels": {"example.com/fabric": "b"}},
+            "spec": {
+                "unschedulable": True,
+                "taints": [{"key": "nvidia.com/gpu", "effect": "NoSchedule"}],
+            },
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "allocatable": {"example.com/device": 8, "pods": 100},
+            },
+        },
+    ]
+    report = placement_preflight([document(1)], nodes, [])
+    assert report["status"] == "fail"
+    no_fit_errors = [err for err in report["errors"] if err["code"] == "NO_NODE_FITS_POD"]
+    assert no_fit_errors
+    message = no_fit_errors[0]["message"]
+    assert "n-disk: DiskPressure=True" in message
+    assert "n-tainted: cordoned" in message
+    assert "untolerated taint nvidia.com/gpu:NoSchedule" in message

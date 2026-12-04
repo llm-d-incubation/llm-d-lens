@@ -7,6 +7,20 @@ from typing import Any
 from llm_d_lens.configuration.disaggregated_set import resource_requests, workload_pods
 from llm_d_lens.deploy.slice_capacity import _quantity_map
 from llm_d_lens.deploy.slice_capacity import slice_capacity as slice_capacity
+from llm_d_lens.infrastructure.kubernetes import extract_node_conditions, extract_node_taints
+
+_PRESSURE_LABELS = (
+    ("diskPressure", "DiskPressure"),
+    ("memoryPressure", "MemoryPressure"),
+    ("pidPressure", "PIDPressure"),
+    ("networkUnavailable", "NetworkUnavailable"),
+)
+
+PREFLIGHT_UNMODELED_DISCLAIMER = (
+    "Admission, quota, competing scheduling and rollout surge are not reserved or simulated"
+)
+PREFLIGHT_UNMODELED_DRA = "DRA allocation"
+PREFLIGHT_UNMODELED_VOLUME = "Volume placement and availability"
 
 
 def max_feasible_slices(capacity: dict[str, Any], policy: dict | None) -> int | None:
@@ -42,19 +56,10 @@ def _expression_matches(expression: dict, labels: dict) -> bool:
     raise ValueError(f"Unsupported node affinity operator: {operator}")
 
 
-def node_matches(pod: dict, node: dict) -> bool:
-    metadata, spec = node.get("metadata", {}), node.get("spec", {})
-    labels = metadata.get("labels", {})
-    if spec.get("unschedulable") or not any(
-        condition.get("type") == "Ready" and condition.get("status") == "True"
-        for condition in node.get("status", {}).get("conditions", [])
-    ):
-        return False
-    if pod.get("nodeName") and pod["nodeName"] != metadata.get("name"):
-        return False
-    if any(labels.get(key) != value for key, value in pod.get("nodeSelector", {}).items()):
-        return False
-    for taint in spec.get("taints", []):
+def _untolerated_blocking_taints(pod: dict, node: dict) -> list[dict[str, str]]:
+    untolerated: list[dict[str, str]] = []
+    tolerations = pod.get("tolerations", [])
+    for taint in extract_node_taints(node):
         if taint.get("effect") not in {"NoSchedule", "NoExecute"}:
             continue
         if not any(
@@ -66,9 +71,44 @@ def node_matches(pod: dict, node: dict) -> bool:
                 and toleration.get("key") == taint.get("key")
                 and toleration.get("value", "") == taint.get("value", "")
             )
-            for toleration in pod.get("tolerations", [])
+            for toleration in tolerations
         ):
-            return False
+            untolerated.append(taint)
+    return untolerated
+
+
+def _node_blocker_details(pod: dict, nodes: list[dict]) -> list[str]:
+    details: list[str] = []
+    for index, node in enumerate(nodes):
+        name = str((node.get("metadata") or {}).get("name") or f"node-{index}")
+        conds = extract_node_conditions(node)
+        reasons: list[str] = []
+        if not conds["ready"]:
+            reasons.append("NotReady")
+        if conds["unschedulable"]:
+            reasons.append("cordoned")
+        for field_name, cond_label in _PRESSURE_LABELS:
+            if conds[field_name]:
+                reasons.append(f"{cond_label}=True")
+        for taint in _untolerated_blocking_taints(pod, node):
+            reasons.append(f"untolerated taint {taint['key']}:{taint['effect']}")
+        if reasons:
+            details.append(f"{name}: {', '.join(reasons)}")
+    return details
+
+
+def node_matches(pod: dict, node: dict) -> bool:
+    metadata = node.get("metadata", {})
+    labels = metadata.get("labels", {})
+    conds = extract_node_conditions(node)
+    if conds["unschedulable"] or not conds["ready"] or any(conds[field_name] for field_name, _ in _PRESSURE_LABELS):
+        return False
+    if pod.get("nodeName") and pod["nodeName"] != metadata.get("name"):
+        return False
+    if any(labels.get(key) != value for key, value in pod.get("nodeSelector", {}).items()):
+        return False
+    if _untolerated_blocking_taints(pod, node):
+        return False
     required = pod.get("affinity", {}).get("nodeAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
     if required is not None:
         return any(
@@ -91,11 +131,15 @@ def placement_preflight(
     complete: bool = True,
     runtime_classes: list[dict] | None = None,
     search_limit: int = 20000,
+    inventory_source: str = "kubernetes",
 ) -> dict[str, Any]:
     errors, warnings, unmodeled = [], [], set()
     report = {"status": "unknown", "errors": errors, "warnings": warnings, "unmodeled": [], "assignments": []}
+    if inventory_source == "prometheus":
+        unmodeled.add("Node inventory synthesized from Prometheus; node taints and custom labels may be incomplete")
     if not complete:
-        report["unmodeled"] = ["Cluster inventory is incomplete or inaccessible"]
+        unmodeled.add("Cluster inventory is incomplete or inaccessible")
+        report["unmodeled"] = sorted(unmodeled)
         return report
     demands = workload_pods(documents)
     classes = {item["metadata"]["name"]: item for item in runtime_classes or []}
@@ -147,14 +191,14 @@ def placement_preflight(
         pod = item["pod"]
         affinity = pod.get("affinity", {})
         for condition, reason in (
-            (pod.get("resourceClaims"), "DRA allocation"),
+            (pod.get("resourceClaims"), PREFLIGHT_UNMODELED_DRA),
             (pod.get("runtimeClassName") and runtime_classes is None, "RuntimeClass scheduling and overhead"),
             (affinity.get("podAffinity") or affinity.get("podAntiAffinity"), "Pod affinity and anti-affinity"),
             (pod.get("topologySpreadConstraints"), "Topology spread constraints"),
             (pod.get("schedulingGates"), "Scheduling gates"),
             (
                 any("persistentVolumeClaim" in volume or "hostPath" in volume for volume in pod.get("volumes", [])),
-                "Volume placement and availability",
+                PREFLIGHT_UNMODELED_VOLUME,
             ),
             (
                 any(
@@ -188,13 +232,19 @@ def placement_preflight(
                 eligible.append(name)
         candidates.append(eligible)
         if not eligible:
+            blocker_details = _node_blocker_details(pod, nodes)
+            message = (
+                f"No eligible node can fit this Pod's requests ({'; '.join(blocker_details)})."
+                if blocker_details
+                else "No eligible node can fit this Pod's requests."
+            )
             errors.append(
                 {
                     "code": "NO_NODE_FITS_POD",
                     "role": item["role"],
                     "slice": item["slice"],
                     "field": "disaggregatedSet",
-                    "message": "No eligible node can fit this Pod's requests.",
+                    "message": message,
                 }
             )
         if topology:
@@ -290,7 +340,7 @@ def placement_preflight(
                 "message": "No placement satisfies the modeled node capacity and Slice domain constraints.",
             }
         )
-    unmodeled.add("Admission, quota, competing scheduling and rollout surge are not reserved or simulated")
+    unmodeled.add(PREFLIGHT_UNMODELED_DISCLAIMER)
     report["unmodeled"] = sorted(unmodeled)
     report["modeledConstraints"] = "pass" if found else "unknown" if exhausted else "fail"
     report["status"] = report["modeledConstraints"]

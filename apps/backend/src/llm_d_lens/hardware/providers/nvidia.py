@@ -20,6 +20,14 @@ from llm_d_lens.infrastructure.process import CommandTimeoutError
 
 from ..models import HardwareProfile
 from ..registry import get_profile
+from ..service import (
+    NfdAccessError,
+    NfdPermissionError,
+    NfdState,
+    NfdUnauthorizedError,
+    apply_nfd_feature_rules,
+    detect_nfd_state,
+)
 from ..version import access_mode_version_message, server_kubernetes_version
 
 if TYPE_CHECKING:
@@ -33,6 +41,13 @@ _RELEASE_NAME = "nvidia-device-plugin"
 _DRA_RELEASE_NAME = "nvidia-dra-driver-gpu"
 _DEFAULT_NAMESPACE = "kube-system"
 _DRA_NAMESPACE = "nvidia-dra-driver-gpu"
+#: The chart's concrete DaemonSet names, used by operation readiness waits.
+NVIDIA_PLUGIN_DAEMONSET = "nvidia-device-plugin"
+NVIDIA_DRA_DAEMONSET = "nvidia-dra-driver-gpu-kubelet-plugin"
+NVIDIA_PLUGIN_NAMESPACE = _DEFAULT_NAMESPACE
+NVIDIA_DRA_NAMESPACE = _DRA_NAMESPACE
+NVIDIA_PLUGIN_RELEASE = _RELEASE_NAME
+NVIDIA_DRA_RELEASE = _DRA_RELEASE_NAME
 _APPLY_TIMEOUT_SECONDS = 180.0
 _HARDWARE_CHECK_TIMEOUT_SECONDS = 90.0
 _HARDWARE_CHECK_POLL_INTERVAL_SECONDS = 5.0
@@ -137,7 +152,8 @@ class NvidiaProvider:
             await k8s.cluster_info(cluster_id)
         except FileNotFoundError as error:
             raise GpuDriverError(str(error), status_code=400) from error
-        unsupported = access_mode_version_message(profile(), access_mode, await server_kubernetes_version(cluster_id))
+        version = await server_kubernetes_version(cluster_id)
+        unsupported = access_mode_version_message(profile(), access_mode, version.version)
         if unsupported:
             return GpuDriverStatusResponse(
                 access_mode=access_mode, installed=False, ready=False, cluster_reachable=True, message=unsupported
@@ -176,7 +192,8 @@ class NvidiaProvider:
         driver = profile().driver
         if driver.installer != "helm":
             raise GpuDriverError(f"unsupported installer {driver.installer!r} for NVIDIA")
-        unsupported = access_mode_version_message(profile(), access_mode, await server_kubernetes_version(cluster_id))
+        version = await server_kubernetes_version(cluster_id)
+        unsupported = access_mode_version_message(profile(), access_mode, version.version)
         if unsupported:
             raise GpuDriverError(unsupported, status_code=422)
         mode = driver.mode(access_mode)
@@ -211,8 +228,60 @@ class NvidiaProvider:
         # without which the plugin container cannot see NVML and fails with
         # "invalid device discovery strategy".
         options = dict(mode.options or {})
+        feature_rules = tuple(rule.to_manifest() for rule in driver.nfd_feature_rules)
+        runner = k8s.scoped_runner(cluster_id)
+        try:
+            await k8s.ensure_cluster_schedulable(runner=runner, cluster_id=cluster_id)
+        except k8s.ClusterUnschedulableError as error:
+            raise GpuDriverError(str(error), status_code=422) from error
+        nfd_state: NfdState | None = None
+        if options.get("nfd_enabled") or feature_rules:
+            try:
+                nfd_state = await detect_nfd_state(
+                    runner,
+                    release_name=release,
+                    release_namespace=namespace,
+                )
+                if nfd_state.external_nfd and feature_rules:
+                    await apply_nfd_feature_rules(runner, feature_rules)
+            except NfdUnauthorizedError as error:
+                raise GpuDriverError(str(error), status_code=401) from error
+            except NfdPermissionError as error:
+                raise GpuDriverError(str(error), status_code=403) from error
+            except NfdAccessError as error:
+                raise GpuDriverError(str(error), status_code=502) from error
+        if access_mode == "dra":
+            argv += [
+                "--set",
+                "kubeletPlugin.tolerations[0].operator=Exists",
+                "--set",
+                "kubeletPlugin.tolerations[0].effect=NoSchedule",
+                "--set",
+                "controller.tolerations[0].key=node-role.kubernetes.io/control-plane",
+                "--set",
+                "controller.tolerations[0].operator=Exists",
+                "--set",
+                "controller.tolerations[1].key=node-role.kubernetes.io/master",
+                "--set",
+                "controller.tolerations[1].operator=Exists",
+            ]
+        else:
+            argv += [
+                "--set",
+                "tolerations[0].operator=Exists",
+                "--set",
+                "tolerations[0].effect=NoSchedule",
+            ]
+            if options.get("nfd_enabled"):
+                argv += [
+                    "--set",
+                    "nfd.worker.tolerations[0].operator=Exists",
+                    "--set",
+                    "nfd.worker.tolerations[0].effect=NoSchedule",
+                ]
         if options.get("nfd_enabled"):
-            argv += ["--set", "nfd.enabled=true"]
+            nfd_enabled_value = "false" if (nfd_state is not None and nfd_state.external_nfd) else "true"
+            argv += ["--set", f"nfd.enabled={nfd_enabled_value}"]
         if options.get("gfd_enabled"):
             argv += ["--set", "gfd.enabled=true"]
         if options.get("device_plugin_all_nodes"):
@@ -220,8 +289,9 @@ class NvidiaProvider:
         runtime_class = options.get("runtime_class_name")
         if runtime_class:
             argv += ["--set", f"runtimeClassName={runtime_class}"]
+        await k8s.recover_pending_helm_release(runner, release, namespace)
         try:
-            result = await k8s.scoped_runner(cluster_id).run(argv, timeout=_APPLY_TIMEOUT_SECONDS)
+            result = await runner.run(argv, timeout=_APPLY_TIMEOUT_SECONDS)
         except (CommandTimeoutError, TimeoutError) as error:
             raise GpuDriverError(
                 f"NVIDIA {access_mode} install timed out after {_APPLY_TIMEOUT_SECONDS:.0f}s "

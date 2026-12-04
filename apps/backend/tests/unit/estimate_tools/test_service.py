@@ -263,6 +263,31 @@ async def test_real_aisimulate_worker_preserves_unsupported_semantics():
 
 
 @pytest.mark.asyncio
+async def test_real_worker_logs_bounded_stderr(monkeypatch, caplog):
+    import sys
+
+    from llm_d_lens.infrastructure.process import spawn
+
+    async def launch(*args, **kwargs):
+        return await spawn(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdin.read(); sys.stderr.write('discard-me' + 'x' * 262144 + 'native detail'); sys.exit(1)",
+            ],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(service, "spawn", launch)
+    async with asyncio.timeout(5):
+        with pytest.raises(ValueError, match="AISimulate worker failed"):
+            await service._isolated_aisimulate(EstimateRequest.model_validate(payload()), "estimate")
+    assert "native detail" in caplog.text
+    assert "discard-me" not in caplog.text
+    assert len(caplog.records[-1].message) < 8300
+
+
+@pytest.mark.asyncio
 async def test_real_worker_cancellation_reaps_process_group(monkeypatch):
     import signal
     import sys

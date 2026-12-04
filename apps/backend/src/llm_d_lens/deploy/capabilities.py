@@ -2,6 +2,27 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import logging
+import re
+import shlex
+import threading
+import time
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
+
+import yaml
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+from llm_d_lens.infrastructure.kubernetes import scoped_runner
+from llm_d_lens.infrastructure.process import CommandResult
+
+logger = logging.getLogger(__name__)
+
 
 def shared_prefix_routing_workload(*, full: bool = False) -> dict:
     """Fresh routing-comparison workload; provider goals and baselines stay local."""
@@ -327,3 +348,2686 @@ def provider_capability(provider: str) -> dict | None:
 def provider_supports(provider: str, capability: str) -> bool:
     """Return a boolean capability without exposing the mutable registry entry."""
     return bool(_PROVIDER_CAPABILITIES.get(provider, {}).get(capability, False))
+
+
+# ---------------------------------------------------------------------------
+# Per-namespace SSAR preflight, subject detection & Orchestration Administrator Bootstrap Script
+# ---------------------------------------------------------------------------
+
+BOOTSTRAP_MARKER_NAME = "lens-deployment-bootstrap"
+DEPLOY_ROLE_NAME = "lens-deployment-operator"
+PROTECTED_NAMESPACES = frozenset(
+    {
+        "default",
+        "kube-system",
+        "kube-public",
+        "kube-node-lease",
+        "istio-system",
+        "envoy-gateway-system",
+        "envoy-ai-gateway-system",
+        "agentgateway-system",
+        "lens-edit",
+        "llm-d-monitoring",
+        "llm-d-bench-storage",
+    }
+)
+
+_SSAR_CHUNK_SIZE = 50
+_SSAR_TIMEOUT_SECONDS = 30.0
+_DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
+_SUBJECT_NAME_RE = re.compile(r"^[A-Za-z0-9._:@/+=-]{1,253}$")
+_K8S_LABEL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$")
+_K8S_LABEL_PREFIX_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_SA_PREFIX = "system:serviceaccount:"
+_REDACT_BEARER_RE = re.compile(r"(?i)bearer\s+\S+")
+_REDACT_KEY_VALUE_RE = re.compile(r"(?i)(token|password|secret|authorization|client-key-data)\s*[:=]\s*\S+")
+_REDACT_KUBECONFIG_FLAG_RE = re.compile(r"--kubeconfig(?:=|\s+)\S+")
+_REDACT_KUBECONFIG_PATH_RE = re.compile(r"(?:/[^\s'\":]+)+\.kubeconfig\b")
+
+
+def redact_kubectl_error(text: str) -> str:
+    """Strip kubeconfig paths, flags, tokens, and bearer credentials from kubectl diagnostics."""
+    try:
+        from llm_d_lens.deploy import slice_capacity as _slice_capacity
+    except Exception:
+        _slice_capacity = None
+    delegate = getattr(_slice_capacity, "redact_kubectl_error", None) if _slice_capacity is not None else None
+    cleaned = str(delegate(text)) if callable(delegate) else (text or "")
+    cleaned = _REDACT_BEARER_RE.sub("Bearer <redacted>", cleaned)
+    cleaned = _REDACT_KEY_VALUE_RE.sub(r"\1=<redacted>", cleaned)
+    cleaned = _REDACT_KUBECONFIG_FLAG_RE.sub("--kubeconfig=<redacted>", cleaned)
+    return _REDACT_KUBECONFIG_PATH_RE.sub("<kubeconfig>", cleaned)
+
+
+_DEFAULT_EPP_SERVICE_ACCOUNTS: dict[str, tuple[str, ...]] = {
+    "optimized-baseline": ("optimized-baseline-epp",),
+    "pd-disaggregation": ("pd-disaggregation-epp",),
+    "precise-prefix-cache-routing": ("precise-prefix-cache-routing-epp",),
+    "tiered-prefix-cache": ("tiered-prefix-cache-epp",),
+}
+
+_VERIFIED_BINDING_TTL_SECONDS = 3600.0
+_VERIFIED_BINDINGS_LOCK = threading.Lock()
+_VERIFIED_NAMESPACES: dict[tuple[str, str, str, str], tuple[str, float]] = {}
+
+
+class DeploymentCapabilityValidationError(ValueError):
+    """Raised when deployment permission preflight inputs fail validation."""
+
+    def __init__(self, message: str, *, code: str = "invalid_deployment_request", status_code: int = 422) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+class DeploymentClusterAuthError(ValueError):
+    """Raised when the cluster kubeconfig fails authentication (401)."""
+
+    code = "kubeconfig_unauthorized"
+    status_code = 401
+
+
+class DeploymentCapabilityUnavailableError(RuntimeError):
+    """Raised when SSAR or cluster discovery cannot answer."""
+
+    code = "deployment_preflight_unavailable"
+    status_code = 503
+
+
+class DeploymentAdminSetupRequiredError(Exception):
+    """Raised when deployment requires Orchestration administrator namespace bootstrap."""
+
+    code = "deployment_admin_setup_required"
+    status_code = 403
+
+    def __init__(self, report: dict[str, Any], message: str | None = None) -> None:
+        self.report = dict(report)
+        namespace = self.report.get("namespace")
+        namespaces = self.report.get("namespaces")
+        if isinstance(namespaces, list) and len(namespaces) > 1:
+            default_message = (
+                f"Deployment namespaces ({len(namespaces)}: {', '.join(str(ns) for ns in namespaces)}) "
+                "require Orchestration administrator bootstrap."
+            )
+        elif namespace:
+            default_message = f"Deployment namespace {namespace} requires Orchestration administrator bootstrap."
+        else:
+            default_message = "Deployment requires Orchestration administrator bootstrap."
+        super().__init__(message or default_message)
+
+    def to_response_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            **self.report,
+            "code": self.code,
+            "detail": str(self),
+        }
+        targets = self.report.get("targets")
+        if isinstance(targets, list) and targets:
+            if "namespaces" not in payload:
+                payload["namespaces"] = [
+                    str(item["namespace"]) for item in targets if isinstance(item, Mapping) and item.get("namespace")
+                ]
+            if "target_namespaces" not in payload:
+                payload["target_namespaces"] = {
+                    str(item["key"]): str(item["namespace"])
+                    for item in targets
+                    if isinstance(item, Mapping) and item.get("key") and item.get("namespace")
+                }
+        return payload
+
+
+class DeploymentPermissionTarget(BaseModel):
+    """Per-target permission check / bootstrap / verification specification."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    key: str
+    namespace: str | None = None
+    deployment_name: str | None = Field(
+        default=None, validation_alias=AliasChoices("deployment_name", "deploymentName")
+    )
+    provider_ref: str | None = Field(default=None, validation_alias=AliasChoices("provider_ref", "providerRef"))
+    prepared_plan_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("prepared_plan_id", "preparedPlanId")
+    )
+    prepared_request_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("prepared_request_id", "preparedRequestId")
+    )
+    uses_storage: bool = Field(default=False, validation_alias=AliasChoices("uses_storage", "usesStorage"))
+    storage_volume_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("storage_volume_id", "storageVolumeId")
+    )
+    uses_lws: bool = Field(default=False, validation_alias=AliasChoices("uses_lws", "usesLws"))
+    uses_router: bool = Field(default=True, validation_alias=AliasChoices("uses_router", "usesRouter"))
+    epp_service_accounts: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("epp_service_accounts", "eppServiceAccounts"),
+    )
+    manifest: str | None = None
+    namespace_labels: dict[str, Any] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("namespace_labels", "namespaceLabels"),
+    )
+    expected_digest: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("expected_digest", "expectedDigest", "bootstrap_digest", "bootstrapDigest"),
+    )
+
+
+class DeploymentPermissionCheckRequest(BaseModel):
+    """Input payload for deployment permission preflight and bootstrap script rendering."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    cluster_id: str = Field(min_length=1, validation_alias=AliasChoices("cluster_id", "clusterId"))
+    namespace: str | None = None
+    deployment_name: str | None = Field(
+        default=None, validation_alias=AliasChoices("deployment_name", "deploymentName")
+    )
+    provider_ref: str | None = Field(default=None, validation_alias=AliasChoices("provider_ref", "providerRef"))
+    agentic_deployment_run_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("agentic_deployment_run_id", "agenticDeploymentRunId", "agentic_run_id"),
+    )
+    prepared_plan_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("prepared_plan_id", "preparedPlanId")
+    )
+    prepared_request_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("prepared_request_id", "preparedRequestId")
+    )
+    uses_storage: bool = Field(default=False, validation_alias=AliasChoices("uses_storage", "usesStorage"))
+    storage_volume_id: str | None = Field(
+        default=None, validation_alias=AliasChoices("storage_volume_id", "storageVolumeId")
+    )
+    uses_lws: bool = Field(default=False, validation_alias=AliasChoices("uses_lws", "usesLws"))
+    uses_router: bool = Field(default=True, validation_alias=AliasChoices("uses_router", "usesRouter"))
+    epp_service_accounts: list[str] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("epp_service_accounts", "eppServiceAccounts"),
+    )
+    subject_override: dict[str, Any] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("subject_override", "subjectOverride"),
+    )
+    manifest: str | None = None
+    namespace_labels: dict[str, Any] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("namespace_labels", "namespaceLabels"),
+    )
+    targets: list[DeploymentPermissionTarget] | None = Field(default=None, max_length=256)
+
+
+class DeploymentBootstrapVerifyRequest(DeploymentPermissionCheckRequest):
+    """Input payload for verifying an Orchestration administrator namespace bootstrap."""
+
+    expected_digest: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("expected_digest", "expectedDigest", "bootstrap_digest", "bootstrapDigest"),
+    )
+
+
+def _single_line_text(value: Any, field: str, *, code: str = "invalid_deployment_request") -> str:
+    if not isinstance(value, str) or not value.strip() or any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise DeploymentCapabilityValidationError(f"{field} must be a non-empty single-line string", code=code)
+    return value.strip()
+
+
+def _namespace_prefix() -> str:
+    from llm_d_lens.deploy.orphans import namespace_prefix
+
+    return namespace_prefix()
+
+
+def _protected_namespaces(cluster_id: str | None = None) -> frozenset[str]:
+    from llm_d_lens.cluster import registry as cluster_registry
+    from llm_d_lens.cluster.remediation import PROTECTED_NAMESPACES as _CLUSTER_PROTECTED_NAMESPACES
+
+    protected = set(PROTECTED_NAMESPACES) | set(_CLUSTER_PROTECTED_NAMESPACES)
+    if cluster_id:
+        clean_id = cluster_id.strip()
+        if clean_id:
+            protected.add(f"llm-d-bench-storage-{clean_id}")
+        cluster = cluster_registry.get_cluster(cluster_id)
+        if cluster is not None:
+            for attr in ("hf_token_secret_namespace", "gateway_namespace"):
+                value = getattr(cluster, attr, None)
+                if isinstance(value, str) and value.strip():
+                    protected.add(value.strip())
+        try:
+            kubeconfig_ns = cluster_registry.cluster_kubeconfig_namespace(cluster_id)
+        except Exception:
+            kubeconfig_ns = None
+        if isinstance(kubeconfig_ns, str) and kubeconfig_ns.strip():
+            protected.add(kubeconfig_ns.strip())
+        try:
+            from llm_d_lens.storage.store import default_store
+
+            for volume in default_store().list():
+                if getattr(volume, "cluster_id", None) != cluster_id:
+                    continue
+                for spec_attr in ("local_disk", "nfs", "dynamic_pvc"):
+                    spec = getattr(volume, spec_attr, None)
+                    spec_ns = getattr(spec, "namespace", None) if spec is not None else None
+                    if isinstance(spec_ns, str) and spec_ns.strip():
+                        protected.add(spec_ns.strip())
+        except Exception:
+            logger.debug("Skipping storage volume namespace lookup during protected namespace check", exc_info=True)
+    return frozenset(protected)
+
+
+def _active_execution_namespaces() -> set[str]:
+    from llm_d_lens.deploy.contracts import DeploymentStatus
+    from llm_d_lens.deploy.executions import _get_store
+
+    store = _get_store()
+    return {
+        execution.namespace
+        for execution in store.list_executions()
+        if execution.namespace and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+    }
+
+
+def _ensure_namespace_not_owned(namespace: str) -> None:
+    from llm_d_lens.deploy.contracts import DeploymentStatus
+    from llm_d_lens.deploy.executions import _get_store
+
+    store = _get_store()
+    active_owner = next(
+        (
+            execution
+            for execution in store.list_executions()
+            if execution.namespace == namespace
+            and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+        ),
+        None,
+    )
+    if active_owner is not None:
+        raise DeploymentCapabilityValidationError(
+            f"namespace {namespace!r} is already used by an active deployment ({active_owner.execution_id})",
+            code="namespace_in_use",
+            status_code=409,
+        )
+
+
+def _resolve_target_namespace_for_entry(
+    cluster_id: str,
+    target: DeploymentPermissionTarget,
+    *,
+    existing_namespaces: Sequence[str] | set[str] | frozenset[str] = (),
+    prefix: str | None = None,
+) -> str:
+    """Resolve and strictly validate a single target entry's deployment namespace."""
+    active_prefix = prefix or _namespace_prefix()
+    if target.namespace is not None and any(ch in target.namespace for ch in ("\r", "\n", "\x00")):
+        raise DeploymentCapabilityValidationError(
+            "namespace must be a non-empty single-line string",
+            code="invalid_namespace",
+        )
+    if target.namespace is not None and target.namespace.strip():
+        validated_ns = validate_deployment_namespace(target.namespace, cluster_id=cluster_id, prefix=active_prefix)
+        _ensure_namespace_not_owned(validated_ns)
+        if validated_ns in existing_namespaces:
+            raise DeploymentCapabilityValidationError(
+                f"duplicate target namespace {validated_ns!r}",
+                code="duplicate_namespace",
+                status_code=422,
+            )
+        return validated_ns
+
+    seed_source = target.key or target.prepared_plan_id or target.deployment_name or target.provider_ref or "deployment"
+    slug = re.sub(r"[^a-z0-9-]+", "-", seed_source.lower()).strip("-") or "deploy"
+    digest = hashlib.sha256(
+        json.dumps(
+            {
+                "cluster_id": cluster_id,
+                "target_key": target.key,
+                "prepared_plan_id": target.prepared_plan_id,
+                "deployment_name": target.deployment_name,
+                "provider_ref": target.provider_ref,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:8]
+    reserved = set(existing_namespaces) | _active_execution_namespaces() | _protected_namespaces(cluster_id)
+    attempt = 1
+    while True:
+        suffix = "" if attempt == 1 else f"-{attempt}"
+        max_slug = max(1, 63 - len(active_prefix) - len(digest) - len(suffix) - 1)
+        trimmed_slug = slug[:max_slug].rstrip("-") or "d"
+        candidate = f"{active_prefix}{trimmed_slug}-{digest}{suffix}"
+        if candidate not in reserved:
+            return validate_deployment_namespace(candidate, cluster_id=cluster_id, prefix=active_prefix)
+        attempt += 1
+
+
+def validate_dns1123_label(value: Any, field: str, *, code: str = "invalid_namespace") -> str:
+    text = _single_line_text(value, field, code=code)
+    if len(text) > 63 or not _DNS1123_LABEL_RE.fullmatch(text):
+        raise DeploymentCapabilityValidationError(
+            f"{field} must be a valid DNS-1123 label (lowercase alphanumeric and '-', max 63 chars)",
+            code=code,
+        )
+    return text
+
+
+def validate_deployment_namespace(
+    namespace: Any,
+    *,
+    cluster_id: str | None = None,
+    prefix: str | None = None,
+) -> str:
+    """Validate that a target deployment namespace is DNS-1123 safe, prefixed, and non-protected."""
+    text = validate_dns1123_label(namespace, "namespace", code="invalid_namespace")
+    if text in _protected_namespaces(cluster_id):
+        raise DeploymentCapabilityValidationError(
+            f"namespace {text!r} is protected and cannot be used for a deployment",
+            code="protected_namespace",
+        )
+    active_prefix = prefix or _namespace_prefix()
+    if text == active_prefix or not text.startswith(active_prefix):
+        raise DeploymentCapabilityValidationError(
+            f"namespace {text!r} must start with the configured deployment prefix {active_prefix!r}",
+            code="invalid_namespace",
+        )
+    return text
+
+
+def validate_namespace_labels(labels: Mapping[str, Any] | None) -> dict[str, str]:
+    """Validate Kubernetes Namespace metadata labels strictly."""
+    if labels is None:
+        return {}
+    if not isinstance(labels, Mapping):
+        raise DeploymentCapabilityValidationError("namespace_labels must be a mapping", code="invalid_labels")
+    validated: dict[str, str] = {}
+    for raw_key, raw_value in labels.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_value, str):
+            raise DeploymentCapabilityValidationError(
+                "namespace_labels keys and values must be strings", code="invalid_labels"
+            )
+        if any(ch in raw_key or ch in raw_value for ch in ("\r", "\n", "\x00")):
+            raise DeploymentCapabilityValidationError(
+                "namespace_labels must not contain control characters", code="invalid_labels"
+            )
+        key = raw_key.strip()
+        value = raw_value.strip()
+        if "/" in key:
+            prefix_part, name_part = key.split("/", 1)
+            if (
+                not prefix_part
+                or len(prefix_part) > 253
+                or not _K8S_LABEL_PREFIX_RE.fullmatch(prefix_part)
+                or not name_part
+                or len(name_part) > 63
+                or not _K8S_LABEL_SEGMENT_RE.fullmatch(name_part)
+            ):
+                raise DeploymentCapabilityValidationError(
+                    f"invalid Kubernetes label key {key!r}", code="invalid_labels"
+                )
+        elif not key or len(key) > 63 or not _K8S_LABEL_SEGMENT_RE.fullmatch(key):
+            raise DeploymentCapabilityValidationError(f"invalid Kubernetes label key {key!r}", code="invalid_labels")
+        if len(value) > 63 or (value and not _K8S_LABEL_SEGMENT_RE.fullmatch(value)):
+            raise DeploymentCapabilityValidationError(
+                f"invalid Kubernetes label value for {key!r}", code="invalid_labels"
+            )
+        validated[key] = value
+    return validated
+
+
+def validate_subject_override(override: Mapping[str, Any] | None) -> dict[str, str] | None:
+    """Validate an explicit RBAC subject override (ServiceAccount, User, or Group)."""
+    if override is None:
+        return None
+    if not isinstance(override, Mapping):
+        raise DeploymentCapabilityValidationError("subjectOverride must be an object", code="invalid_subject")
+    kind = _single_line_text(override.get("kind"), "subjectOverride.kind", code="invalid_subject")
+    if kind not in {"ServiceAccount", "User", "Group"}:
+        raise DeploymentCapabilityValidationError(
+            "subjectOverride.kind must be ServiceAccount, User, or Group",
+            code="invalid_subject",
+        )
+    raw_name = override.get("name")
+    name = _single_line_text(raw_name, "subjectOverride.name", code="invalid_subject")
+    if any(ch.isspace() or ch in {"'", '"', "`", "$", "\\"} for ch in name):
+        raise DeploymentCapabilityValidationError(
+            "subjectOverride.name contains unsupported characters", code="invalid_subject"
+        )
+    raw_ns = override.get("namespace")
+    if kind == "ServiceAccount":
+        sa_name = validate_dns1123_label(name, "subjectOverride.name", code="invalid_subject")
+        sa_ns = validate_dns1123_label(raw_ns, "subjectOverride.namespace", code="invalid_subject")
+        return {
+            "kind": "ServiceAccount",
+            "name": sa_name,
+            "namespace": sa_ns,
+            "subject": f"{_SA_PREFIX}{sa_ns}:{sa_name}",
+        }
+    if raw_ns is not None and str(raw_ns).strip():
+        raise DeploymentCapabilityValidationError(
+            f"subjectOverride.namespace is only valid for ServiceAccount, not {kind}",
+            code="invalid_subject",
+        )
+    if not _SUBJECT_NAME_RE.fullmatch(name):
+        raise DeploymentCapabilityValidationError(
+            "subjectOverride.name is not a valid Kubernetes subject", code="invalid_subject"
+        )
+    return {"kind": kind, "name": name, "namespace": "", "subject": name}
+
+
+def resolve_target_namespace(request: DeploymentPermissionCheckRequest, *, prefix: str | None = None) -> str:
+    """Resolve and strictly validate the target deployment namespace."""
+    active_prefix = prefix or _namespace_prefix()
+    if request.namespace is not None and request.namespace.strip():
+        return validate_deployment_namespace(request.namespace, cluster_id=request.cluster_id, prefix=active_prefix)
+    seed_source = (
+        request.agentic_deployment_run_id
+        or request.prepared_plan_id
+        or request.deployment_name
+        or request.provider_ref
+        or "deployment"
+    )
+    slug = re.sub(r"[^a-z0-9-]+", "-", seed_source.lower()).strip("-") or "deploy"
+    digest = hashlib.sha256(
+        json.dumps(
+            {
+                "cluster_id": request.cluster_id,
+                "agentic_deployment_run_id": request.agentic_deployment_run_id,
+                "prepared_plan_id": request.prepared_plan_id,
+                "deployment_name": request.deployment_name,
+                "provider_ref": request.provider_ref,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:8]
+    max_slug = max(1, 63 - len(active_prefix) - len(digest) - 1)
+    trimmed_slug = slug[:max_slug].rstrip("-") or "d"
+    candidate = f"{active_prefix}{trimmed_slug}-{digest}"
+    return validate_deployment_namespace(candidate, cluster_id=request.cluster_id, prefix=active_prefix)
+
+
+def _pod_specs_from_doc(doc: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    specs: list[Mapping[str, Any]] = []
+    kind = doc.get("kind")
+    spec = doc.get("spec")
+    if not isinstance(spec, Mapping):
+        return specs
+    if kind == "Pod":
+        specs.append(spec)
+    elif kind in {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job"}:
+        template = spec.get("template")
+        if isinstance(template, Mapping) and isinstance(template.get("spec"), Mapping):
+            specs.append(template["spec"])
+    elif kind == "LeaderWorkerSet":
+        lwt = spec.get("leaderWorkerTemplate")
+        if isinstance(lwt, Mapping):
+            for key in ("leaderTemplate", "workerTemplate"):
+                tpl = lwt.get(key)
+                if isinstance(tpl, Mapping) and isinstance(tpl.get("spec"), Mapping):
+                    specs.append(tpl["spec"])
+    elif kind == "DisaggregatedSet":
+        for role in spec.get("roles") or ():
+            if not isinstance(role, Mapping):
+                continue
+            role_spec = role.get("spec")
+            if not isinstance(role_spec, Mapping):
+                continue
+            lwt = role_spec.get("leaderWorkerTemplate")
+            if isinstance(lwt, Mapping):
+                for key in ("leaderTemplate", "workerTemplate"):
+                    tpl = lwt.get(key)
+                    if isinstance(tpl, Mapping) and isinstance(tpl.get("spec"), Mapping):
+                        specs.append(tpl["spec"])
+    return specs
+
+
+def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
+    """Extract EPP ServiceAccounts and CRD/storage usage from a rendered manifest."""
+    if manifest is None or not manifest.strip():
+        return {"epp_service_accounts": [], "uses_lws": False, "uses_router": False, "uses_storage": False}
+    try:
+        documents = [doc for doc in yaml.safe_load_all(manifest) if doc is not None]
+    except yaml.YAMLError as error:
+        raise DeploymentCapabilityValidationError(
+            f"manifest is not valid YAML: {error}", code="invalid_manifest"
+        ) from error
+    epp_sas: list[str] = []
+    uses_lws = False
+    uses_router = False
+    uses_storage = False
+    for doc in documents:
+        if not isinstance(doc, Mapping):
+            raise DeploymentCapabilityValidationError(
+                "manifest documents must be YAML mappings", code="invalid_manifest"
+            )
+        kind = str(doc.get("kind") or "")
+        if kind in {"LeaderWorkerSet", "DisaggregatedSet"}:
+            uses_lws = True
+        if kind in {"InferencePool", "InferenceObjective", "InferenceModelRewrite", "HTTPRoute", "ReferenceGrant"}:
+            uses_router = True
+        if kind == "PersistentVolumeClaim":
+            uses_storage = True
+        for pod in _pod_specs_from_doc(doc):
+            containers = pod.get("containers") or ()
+            if isinstance(containers, list) and any(
+                isinstance(container, Mapping) and container.get("name") == "epp" for container in containers
+            ):
+                uses_router = True
+                sa_name = pod.get("serviceAccountName") or pod.get("serviceAccount")
+                if isinstance(sa_name, str) and sa_name.strip():
+                    epp_sas.append(sa_name.strip())
+            for volume in pod.get("volumes") or ():
+                if isinstance(volume, Mapping) and isinstance(volume.get("persistentVolumeClaim"), Mapping):
+                    uses_storage = True
+    return {
+        "epp_service_accounts": list(dict.fromkeys(epp_sas)),
+        "uses_lws": uses_lws,
+        "uses_router": uses_router,
+        "uses_storage": uses_storage,
+    }
+
+
+def _resolve_epp_service_accounts(
+    request: DeploymentPermissionCheckRequest | DeploymentPermissionTarget,
+    manifest_hints: Mapping[str, Any],
+    *,
+    uses_router: bool,
+) -> list[str]:
+    if not uses_router:
+        return []
+    candidates: list[str] = []
+    for item in request.epp_service_accounts:
+        candidates.append(validate_dns1123_label(item, "epp_service_accounts[]", code="invalid_subject"))
+    for item in manifest_hints.get("epp_service_accounts") or ():
+        candidates.append(validate_dns1123_label(item, "manifest EPP serviceAccountName", code="invalid_manifest"))
+    if not candidates and request.provider_ref:
+        candidates.extend(_DEFAULT_EPP_SERVICE_ACCOUNTS.get(request.provider_ref, ()))
+    if not candidates:
+        candidates.append("gaie-inference-scheduling-epp")
+    return list(dict.fromkeys(candidates))
+
+
+def _identity_from_username(username: str, *, source: str) -> dict[str, Any]:
+    cleaned = username.strip()
+    if cleaned.startswith(_SA_PREFIX):
+        rest = cleaned[len(_SA_PREFIX) :]
+        if ":" in rest:
+            sa_ns, sa_name = rest.split(":", 1)
+            if _DNS1123_LABEL_RE.fullmatch(sa_ns) and _DNS1123_LABEL_RE.fullmatch(sa_name):
+                return {
+                    "kind": "ServiceAccount",
+                    "name": sa_name,
+                    "namespace": sa_ns,
+                    "subject": cleaned,
+                    "source": source,
+                    "overrideRequired": False,
+                }
+    if cleaned and _SUBJECT_NAME_RE.fullmatch(cleaned):
+        return {
+            "kind": "User",
+            "name": cleaned,
+            "namespace": None,
+            "subject": cleaned,
+            "source": source,
+            "overrideRequired": False,
+        }
+    return {
+        "kind": "unknown",
+        "name": None,
+        "namespace": None,
+        "subject": None,
+        "source": "none",
+        "overrideRequired": True,
+    }
+
+
+def _identity_from_jwt_token(token: str) -> dict[str, Any] | None:
+    parts = token.strip().split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    sub = payload.get("sub")
+    if isinstance(sub, str) and sub.strip():
+        parsed = _identity_from_username(sub, source="kubeconfig")
+        if not parsed["overrideRequired"]:
+            return parsed
+    k8s_claims = payload.get("kubernetes.io/serviceaccount")
+    if isinstance(k8s_claims, Mapping):
+        sa_ns = k8s_claims.get("namespace")
+        sa_name = k8s_claims.get("name")
+        if (
+            isinstance(sa_ns, str)
+            and isinstance(sa_name, str)
+            and _DNS1123_LABEL_RE.fullmatch(sa_ns)
+            and _DNS1123_LABEL_RE.fullmatch(sa_name)
+        ):
+            return {
+                "kind": "ServiceAccount",
+                "name": sa_name,
+                "namespace": sa_ns,
+                "subject": f"{_SA_PREFIX}{sa_ns}:{sa_name}",
+                "source": "kubeconfig",
+                "overrideRequired": False,
+            }
+    ns_claim = payload.get("kubernetes.io/serviceaccount/namespace")
+    name_claim = payload.get("kubernetes.io/serviceaccount/service-account.name")
+    if (
+        isinstance(ns_claim, str)
+        and isinstance(name_claim, str)
+        and _DNS1123_LABEL_RE.fullmatch(ns_claim)
+        and _DNS1123_LABEL_RE.fullmatch(name_claim)
+    ):
+        return {
+            "kind": "ServiceAccount",
+            "name": name_claim,
+            "namespace": ns_claim,
+            "subject": f"{_SA_PREFIX}{ns_claim}:{name_claim}",
+            "source": "kubeconfig",
+            "overrideRequired": False,
+        }
+    return None
+
+
+def _identity_from_kubeconfig(cluster_id: str) -> dict[str, Any] | None:
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    raw = cluster_registry.read_kubeconfig(cluster_id)
+    if not raw:
+        return None
+    try:
+        parsed = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    current_context = parsed.get("current-context")
+    user_ref: str | None = None
+    for entry in parsed.get("contexts") or ():
+        if isinstance(entry, Mapping) and (not current_context or entry.get("name") == current_context):
+            ctx = entry.get("context")
+            if isinstance(ctx, Mapping) and isinstance(ctx.get("user"), str):
+                user_ref = ctx["user"]
+                break
+    for entry in parsed.get("users") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        if user_ref and entry.get("name") != user_ref:
+            continue
+        user_obj = entry.get("user")
+        if isinstance(user_obj, Mapping):
+            token = user_obj.get("token")
+            if isinstance(token, str) and token.strip():
+                jwt_identity = _identity_from_jwt_token(token)
+                if jwt_identity is not None:
+                    return jwt_identity
+            username = user_obj.get("username")
+            if isinstance(username, str) and username.strip():
+                ident = _identity_from_username(username, source="kubeconfig")
+                if not ident["overrideRequired"]:
+                    return ident
+        name = entry.get("name")
+        if isinstance(name, str) and name.startswith(_SA_PREFIX):
+            ident = _identity_from_username(name, source="kubeconfig")
+            if not ident["overrideRequired"]:
+                return ident
+    return None
+
+
+async def detect_kubeconfig_identity(
+    cluster_id: str,
+    subject_override: Mapping[str, Any] | None = None,
+    *,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Auto-detect the Kubernetes subject via SelfSubjectReview -> whoami -> kubeconfig."""
+    override = validate_subject_override(subject_override)
+    if override is not None:
+        return {
+            "kind": override["kind"],
+            "name": override["name"],
+            "namespace": override["namespace"] or None,
+            "subject": override["subject"],
+            "source": "override",
+            "overrideRequired": False,
+        }
+
+    active_runner = runner if runner is not None else scoped_runner(cluster_id)
+    from llm_d_lens.cluster.service import _is_unauthorized_output
+
+    ssr_body = json.dumps({"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"})
+    try:
+        ssr = await active_runner.run(["kubectl", "create", "-o", "json", "-f", "-"], input=ssr_body, timeout=15)
+    except (FileNotFoundError, TimeoutError, OSError):
+        ssr = None
+    if isinstance(ssr, CommandResult):
+        if _is_unauthorized_output(ssr):
+            raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
+        if ssr.returncode == 0 and ssr.stdout:
+            try:
+                payload = json.loads(ssr.stdout)
+                username = ((payload.get("status") or {}).get("userInfo") or {}).get("username")
+                if isinstance(username, str) and username.strip() and username.strip() != "system:anonymous":
+                    ident = _identity_from_username(username, source="self_subject_review")
+                    if not ident["overrideRequired"]:
+                        return ident
+            except (ValueError, AttributeError):
+                pass
+
+    try:
+        whoami = await active_runner.run(["kubectl", "auth", "whoami", "-o", "json"], timeout=15)
+    except (FileNotFoundError, TimeoutError, OSError):
+        whoami = None
+    if isinstance(whoami, CommandResult):
+        if _is_unauthorized_output(whoami):
+            raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
+        if whoami.returncode == 0 and whoami.stdout:
+            try:
+                payload = json.loads(whoami.stdout)
+                username = ((payload.get("status") or {}).get("userInfo") or {}).get("username")
+                if isinstance(username, str) and username.strip() and username.strip() != "system:anonymous":
+                    ident = _identity_from_username(username, source="whoami")
+                    if not ident["overrideRequired"]:
+                        return ident
+            except (ValueError, AttributeError):
+                pass
+
+    from_kubeconfig = _identity_from_kubeconfig(cluster_id)
+    if from_kubeconfig is not None:
+        return from_kubeconfig
+
+    return {
+        "kind": "unknown",
+        "name": None,
+        "namespace": None,
+        "subject": None,
+        "source": "none",
+        "overrideRequired": True,
+    }
+
+
+def _ssar_key(
+    verb: str, api_group: str, resource: str, namespace: str | None = None, name: str | None = None
+) -> tuple[str, ...]:
+    return (verb, api_group, resource, namespace or "", name or "")
+
+
+def _ssar_item(key: tuple[str, ...]) -> dict[str, Any]:
+    verb, api_group, resource, namespace, name = key
+    attrs: dict[str, Any] = {"verb": verb, "group": api_group, "resource": resource}
+    if namespace:
+        attrs["namespace"] = namespace
+    if name:
+        attrs["name"] = name
+    return {
+        "apiVersion": "authorization.k8s.io/v1",
+        "kind": "SelfSubjectAccessReview",
+        "spec": {"resourceAttributes": attrs},
+    }
+
+
+def _ssar_key_from_doc(doc: Any) -> tuple[str, ...]:
+    if not isinstance(doc, Mapping):
+        raise DeploymentCapabilityUnavailableError("SelfSubjectAccessReview response item is not an object")
+    attrs = (doc.get("spec") or {}).get("resourceAttributes")
+    if not isinstance(attrs, Mapping):
+        raise DeploymentCapabilityUnavailableError("SelfSubjectAccessReview response missing resourceAttributes")
+    verb = attrs.get("verb")
+    resource = attrs.get("resource")
+    if not isinstance(verb, str) or not isinstance(resource, str):
+        raise DeploymentCapabilityUnavailableError("SelfSubjectAccessReview resourceAttributes incomplete")
+    return (
+        verb,
+        str(attrs.get("group") or ""),
+        resource,
+        str(attrs.get("namespace") or ""),
+        str(attrs.get("name") or ""),
+    )
+
+
+def _parse_ssar_docs(stdout: str) -> list[dict[str, Any]]:
+    text = (stdout or "").strip()
+    if not text:
+        raise DeploymentCapabilityUnavailableError("SelfSubjectAccessReview returned empty output")
+    decoder = json.JSONDecoder()
+    docs: list[dict[str, Any]] = []
+    pos = 0
+    while pos < len(text):
+        try:
+            value, pos = decoder.raw_decode(text, pos)
+        except ValueError as error:
+            raise DeploymentCapabilityUnavailableError("SelfSubjectAccessReview returned invalid JSON") from error
+        if isinstance(value, Mapping) and str(value.get("kind", "")).endswith("List"):
+            items = value.get("items")
+            if not isinstance(items, list):
+                raise DeploymentCapabilityUnavailableError("SelfSubjectAccessReview List missing items")
+            docs.extend(dict(item) for item in items if isinstance(item, Mapping))
+        elif isinstance(value, Mapping):
+            docs.append(dict(value))
+        else:
+            raise DeploymentCapabilityUnavailableError("SelfSubjectAccessReview returned unexpected JSON")
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return docs
+
+
+async def _run_ssar_checks(
+    keys: Sequence[tuple[str, ...]],
+    *,
+    runner: Any,
+) -> dict[tuple[str, ...], bool]:
+    if not keys:
+        return {}
+    from llm_d_lens.cluster.service import _is_unauthorized_output
+
+    answers: dict[tuple[str, ...], bool] = {}
+    unique_keys = list(dict.fromkeys(keys))
+    for start in range(0, len(unique_keys), _SSAR_CHUNK_SIZE):
+        chunk = unique_keys[start : start + _SSAR_CHUNK_SIZE]
+        body = json.dumps({"apiVersion": "v1", "kind": "List", "items": [_ssar_item(k) for k in chunk]})
+        try:
+            result = await runner.run(
+                ["kubectl", "create", "-o", "json", "-f", "-"],
+                input=body,
+                timeout=_SSAR_TIMEOUT_SECONDS,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            raise DeploymentCapabilityUnavailableError(
+                f"SSAR check failed: {redact_kubectl_error(str(error))}"
+            ) from error
+        if not isinstance(result, CommandResult):
+            raise DeploymentCapabilityUnavailableError("SSAR runner returned invalid result")
+        if _is_unauthorized_output(result):
+            raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
+        if result.returncode != 0:
+            detail = redact_kubectl_error((result.stderr or result.stdout or "kubectl failed").strip())
+            raise DeploymentCapabilityUnavailableError(f"SSAR check failed: {detail[:300]}")
+        docs = _parse_ssar_docs(result.stdout or "")
+        if len(docs) != len(chunk):
+            raise DeploymentCapabilityUnavailableError(
+                f"SSAR check returned {len(docs)} answers for {len(chunk)} reviews"
+            )
+        expected = set(chunk)
+        seen: set[tuple[str, ...]] = set()
+        for doc in docs:
+            key = _ssar_key_from_doc(doc)
+            if key in seen or key not in expected:
+                raise DeploymentCapabilityUnavailableError("SSAR check returned duplicate or unexpected answer")
+            allowed = (doc.get("status") or {}).get("allowed")
+            if not isinstance(allowed, bool):
+                raise DeploymentCapabilityUnavailableError("SSAR response missing boolean allowed status")
+            seen.add(key)
+            answers[key] = allowed
+        if seen != expected:
+            raise DeploymentCapabilityUnavailableError("SSAR response omitted one or more requested checks")
+    return answers
+
+
+async def read_bootstrap_marker(
+    cluster_id: str,
+    namespace: str,
+    *,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Read ConfigMap/lens-deployment-bootstrap in ``namespace`` cleanly."""
+    from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+
+    try:
+        active_runner = runner if runner is not None else scoped_runner(cluster_id)
+        result = await active_runner.run(
+            [
+                "kubectl",
+                "get",
+                "configmap",
+                BOOTSTRAP_MARKER_NAME,
+                "--namespace",
+                namespace,
+                "--ignore-not-found=true",
+                "-o",
+                "json",
+            ],
+            timeout=15,
+        )
+    except (FileNotFoundError, TimeoutError, OSError, ValueError):
+        return {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": "missing",
+            "verified": False,
+        }
+    if not isinstance(result, CommandResult):
+        return {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": "missing",
+            "verified": False,
+        }
+    if _is_unauthorized_output(result):
+        raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
+    if result.returncode != 0:
+        status = "unconfirmed" if _is_forbidden_output(result) else "missing"
+        return {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": status,
+            "verified": False,
+        }
+    text = (result.stdout or "").strip()
+    if not text:
+        return {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": "missing",
+            "verified": False,
+        }
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": "missing",
+            "verified": False,
+        }
+    if not isinstance(payload, Mapping):
+        return {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": "missing",
+            "verified": False,
+        }
+    data = payload.get("data")
+    if not isinstance(data, Mapping):
+        data = {}
+    marker_cluster = data.get("clusterId")
+    marker_namespace = data.get("namespace")
+    marker_status = data.get("status") if isinstance(data.get("status"), str) else ""
+    bootstrap_digest = data.get("bootstrapDigest") if isinstance(data.get("bootstrapDigest"), str) else None
+    epp_auth_delegator = data.get("eppAuthDelegator") if isinstance(data.get("eppAuthDelegator"), str) else None
+    epp_subject_scope = data.get("eppSubjectScope") if isinstance(data.get("eppSubjectScope"), str) else None
+    prepared_request = data.get("preparedRequest") if isinstance(data.get("preparedRequest"), str) else None
+    subject_kind = data.get("subjectKind") if isinstance(data.get("subjectKind"), str) else None
+    subject_name = data.get("subjectName") if isinstance(data.get("subjectName"), str) else None
+    completed_at = data.get("completedAt") if isinstance(data.get("completedAt"), str) else None
+    epp_sas = (
+        [item for item in data["eppServiceAccounts"].split(",") if item]
+        if isinstance(data.get("eppServiceAccounts"), str)
+        else []
+    )
+    cluster_mismatch = marker_cluster is not None and (
+        not isinstance(marker_cluster, str)
+        or (bool(cluster_id) and bool(marker_cluster) and marker_cluster != cluster_id)
+    )
+    namespace_mismatch = marker_namespace is not None and (
+        not isinstance(marker_namespace, str) or (bool(marker_namespace) and marker_namespace != namespace)
+    )
+    if cluster_mismatch or namespace_mismatch:
+        return {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": "stale",
+            "verified": False,
+            "bootstrapDigest": bootstrap_digest,
+        }
+    present = marker_status == "completed"
+    return {
+        "namespace": namespace,
+        "name": BOOTSTRAP_MARKER_NAME,
+        "present": present,
+        "status": "completed" if present else (marker_status or "missing"),
+        "verified": present,
+        "bootstrapDigest": bootstrap_digest,
+        "eppAuthDelegator": epp_auth_delegator,
+        "eppSubjectScope": epp_subject_scope,
+        "eppServiceAccounts": epp_sas,
+        "preparedRequest": prepared_request,
+        "subjectKind": subject_kind,
+        "subjectName": subject_name,
+        "completedAt": completed_at,
+    }
+
+
+async def is_bootstrap_marker_present(cluster_id: str, namespace: str, *, runner: Any = None) -> bool:
+    """Return True when ConfigMap/lens-deployment-bootstrap is completed in ``namespace``."""
+    marker = await read_bootstrap_marker(cluster_id, namespace, runner=runner)
+    return bool(marker.get("present"))
+
+
+async def _namespace_exists(cluster_id: str, namespace: str, *, runner: Any) -> bool:
+    from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+
+    try:
+        res = await runner.run(
+            ["kubectl", "get", "namespace", namespace, "--ignore-not-found=true", "-o", "json"],
+            timeout=15,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        return False
+    if isinstance(res, CommandResult):
+        if _is_unauthorized_output(res):
+            raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
+        if res.returncode == 0:
+            return bool((res.stdout or "").strip())
+        if _is_forbidden_output(res):
+            # Non-Admin may lack cluster-wide get namespace while having namespace-scoped RBAC.
+            try:
+                sa_res = await runner.run(
+                    ["kubectl", "get", "serviceaccounts", "--namespace", namespace, "-o", "name"],
+                    timeout=15,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                return False
+            if isinstance(sa_res, CommandResult):
+                if _is_unauthorized_output(sa_res):
+                    raise DeploymentClusterAuthError(
+                        "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized)."
+                    )
+                if sa_res.returncode == 0:
+                    return True
+    return False
+
+
+async def _resolve_satellite_storage(
+    cluster_id: str,
+    storage_volume_id: str | None,
+    namespace: str,
+    *,
+    runner: Any,
+) -> dict[str, Any] | None:
+    if not storage_volume_id or not storage_volume_id.strip():
+        return None
+    from llm_d_lens.cluster.service import _is_unauthorized_output
+    from llm_d_lens.storage.contracts import StorageVolumeKind
+    from llm_d_lens.storage.service import (
+        _pvc_name,
+        _satellite_pv_manifest,
+        _satellite_pvc_manifest,
+        get_ready_volume,
+    )
+
+    try:
+        volume = await get_ready_volume(storage_volume_id.strip(), cluster_id=cluster_id)
+    except Exception:
+        return None
+    if volume.kind not in {StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS}:
+        return None
+    pvc_name = _pvc_name(volume)
+    pvc_bound = False
+    try:
+        pvc_res = await runner.run(
+            ["kubectl", "get", "pvc", pvc_name, "--namespace", namespace, "--ignore-not-found=true", "-o", "json"],
+            timeout=15,
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        pvc_res = None
+    if isinstance(pvc_res, CommandResult):
+        if _is_unauthorized_output(pvc_res):
+            raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
+        if pvc_res.returncode == 0 and (pvc_res.stdout or "").strip():
+            try:
+                pvc_doc = json.loads(pvc_res.stdout)
+                pvc_bound = (pvc_doc.get("status") or {}).get("phase") == "Bound"
+            except ValueError:
+                pvc_bound = False
+    return {
+        "volumeId": volume.id,
+        "pvcName": pvc_name,
+        "pvcBound": pvc_bound,
+        "pvManifest": _satellite_pv_manifest(volume, namespace=namespace),
+        "pvcManifest": _satellite_pvc_manifest(volume, namespace=namespace),
+    }
+
+
+def _ssar_operation_specs(
+    *,
+    namespace: str,
+    uses_storage: bool,
+    uses_router: bool,
+    uses_lws: bool,
+    namespace_exists: bool,
+    marker: Mapping[str, Any],
+    epp_service_accounts: Sequence[str],
+    satellite_storage: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    ns_verbs = ("get", "list", "create", "update", "patch", "delete")
+    ns_resources: list[tuple[str, str, tuple[str, ...]]] = [
+        ("apps", "deployments", ns_verbs),
+        ("", "services", ns_verbs),
+        ("", "configmaps", ns_verbs),
+        ("", "secrets", ns_verbs),
+        ("", "serviceaccounts", ns_verbs),
+        ("", "pods", ("get", "list", "delete")),
+        ("monitoring.coreos.com", "servicemonitors", ns_verbs),
+        ("monitoring.coreos.com", "podmonitors", ns_verbs),
+        ("rbac.authorization.k8s.io", "roles", ns_verbs),
+        ("rbac.authorization.k8s.io", "rolebindings", ns_verbs),
+    ]
+    if uses_storage:
+        ns_resources.append(("", "persistentvolumeclaims", ns_verbs))
+    if uses_router:
+        ns_resources.extend(
+            [
+                ("inference.networking.k8s.io", "inferencepools", ns_verbs),
+                ("gateway.networking.k8s.io", "referencegrants", ns_verbs),
+                ("gateway.networking.k8s.io", "httproutes", ns_verbs),
+                ("llm-d.ai", "inferencemodelrewrites", ns_verbs),
+            ]
+        )
+    if uses_lws:
+        ns_resources.extend(
+            [
+                ("leaderworkerset.x-k8s.io", "leaderworkersets", ns_verbs),
+                ("disaggregatedset.x-k8s.io", "disaggregatedsets", ns_verbs),
+            ]
+        )
+
+    operations: list[dict[str, Any]] = [
+        {
+            "id": "deploy.namespace",
+            "step": 1,
+            "title": f"Create namespace {namespace}",
+            "required": not namespace_exists and not bool(marker.get("present")),
+            "keys": [_ssar_key("create", "", "namespaces")],
+        },
+        {
+            "id": "deploy.rbac",
+            "step": 2,
+            "title": f"Grant deployment RBAC in namespace {namespace}",
+            "required": True,
+            "keys": [
+                _ssar_key(verb, group, resource, namespace) for group, resource, verbs in ns_resources for verb in verbs
+            ],
+        },
+    ]
+    if uses_router:
+        marker_epp_applied = bool(marker.get("present")) and marker.get("eppAuthDelegator") == "applied"
+        marker_sas = set(marker.get("eppServiceAccounts") or ())
+        marker_ns_wide = marker.get("eppSubjectScope") == "namespace_serviceaccounts"
+        all_epp_covered = marker_epp_applied and (
+            marker_ns_wide or not marker_sas or set(epp_service_accounts).issubset(marker_sas)
+        )
+        operations.append(
+            {
+                "id": "deploy.epp_auth_delegator",
+                "step": 3,
+                "title": f"Grant EPP system:auth-delegator binding for {namespace}",
+                "required": not all_epp_covered,
+                "keys": [_ssar_key("create", "rbac.authorization.k8s.io", "clusterrolebindings")],
+            }
+        )
+    if satellite_storage is not None:
+        operations.append(
+            {
+                "id": "deploy.satellite_storage",
+                "step": 4,
+                "title": f"Bind Model Cache storage PV/PVC in {namespace}",
+                "required": not bool(satellite_storage.get("pvcBound")),
+                "keys": [_ssar_key("create", "", "persistentvolumes")],
+            }
+        )
+    return operations
+
+
+def _rule_dict(key: tuple[str, ...]) -> dict[str, Any]:
+    verb, api_group, resource, namespace, name = key
+    entry: dict[str, Any] = {
+        "verb": verb,
+        "apiGroup": api_group,
+        "resource": resource,
+        "scope": "namespace" if namespace else "cluster",
+    }
+    if namespace:
+        entry["namespace"] = namespace
+    if name:
+        entry["name"] = name
+    return entry
+
+
+def _evaluate_ssar_operations(
+    op_specs: Sequence[Mapping[str, Any]],
+    answers: Mapping[tuple[str, ...], bool],
+    *,
+    op_id_prefix: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    admin_operations: list[dict[str, Any]] = []
+    user_operations: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    for spec in op_specs:
+        op_id = f"{op_id_prefix}{spec['id']}" if op_id_prefix else spec["id"]
+        denied_rules = [_rule_dict(key) for key in spec["keys"] if answers.get(key) is False]
+        if spec["required"] and denied_rules:
+            admin_operations.append(
+                {
+                    "id": op_id,
+                    "step": spec["step"],
+                    "title": spec["title"],
+                    "executor": "admin",
+                    "missing": denied_rules,
+                }
+            )
+            for rule in denied_rules:
+                missing.append({"operationId": op_id, **rule})
+        else:
+            user_operations.append(
+                {
+                    "id": op_id,
+                    "step": spec["step"],
+                    "title": spec["title"],
+                    "executor": "user",
+                }
+            )
+    return admin_operations, user_operations, missing
+
+
+def _resolve_multi_target_entries(
+    cluster_id: str,
+    targets: Sequence[DeploymentPermissionTarget],
+    *,
+    prefix: str | None = None,
+) -> list[tuple[str, DeploymentPermissionTarget, str]]:
+    """Validate target keys/namespaces and resolve each entry's deployment namespace."""
+    active_prefix = prefix or _namespace_prefix()
+    seen_keys: set[str] = set()
+    clean_keys: list[str] = []
+    for target in targets:
+        clean_key = _single_line_text(target.key, "targets[].key", code="invalid_target")
+        if clean_key in seen_keys:
+            raise DeploymentCapabilityValidationError(
+                f"duplicate target key {clean_key!r}",
+                code="duplicate_target_key",
+                status_code=422,
+            )
+        seen_keys.add(clean_key)
+        clean_keys.append(clean_key)
+
+    explicit_namespaces: set[str] = set()
+    resolved_explicit: dict[int, str] = {}
+    for idx, target in enumerate(targets):
+        if target.namespace is not None and any(ch in target.namespace for ch in ("\r", "\n", "\x00")):
+            raise DeploymentCapabilityValidationError(
+                "namespace must be a non-empty single-line string",
+                code="invalid_namespace",
+            )
+        if target.namespace is not None and target.namespace.strip():
+            ns = _resolve_target_namespace_for_entry(
+                cluster_id,
+                target,
+                existing_namespaces=explicit_namespaces,
+                prefix=active_prefix,
+            )
+            explicit_namespaces.add(ns)
+            resolved_explicit[idx] = ns
+
+    assigned_namespaces: set[str] = set(explicit_namespaces)
+    resolved: list[tuple[str, DeploymentPermissionTarget, str]] = []
+    for idx, (clean_key, target) in enumerate(zip(clean_keys, targets, strict=True)):
+        if idx in resolved_explicit:
+            ns = resolved_explicit[idx]
+        else:
+            ns = _resolve_target_namespace_for_entry(
+                cluster_id,
+                target,
+                existing_namespaces=assigned_namespaces,
+                prefix=active_prefix,
+            )
+            assigned_namespaces.add(ns)
+        resolved.append((clean_key, target, ns))
+    return resolved
+
+
+async def _check_multi_target_deployment_permissions(
+    request: DeploymentPermissionCheckRequest,
+    *,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Evaluate batched per-namespace SSAR permissions across multiple targets."""
+    from llm_d_lens.cluster import registry as cluster_registry
+    from llm_d_lens.cluster.egress import EgressBlockedError, validate_stored_cluster_egress
+
+    cluster_id = _single_line_text(request.cluster_id, "cluster_id")
+    if runner is None:
+        try:
+            validate_stored_cluster_egress(cluster_id)
+        except EgressBlockedError as error:
+            raise DeploymentCapabilityValidationError(str(error), code="kubeconfig_egress_blocked") from error
+
+    targets = request.targets or []
+    resolved_targets = _resolve_multi_target_entries(cluster_id, targets)
+
+    prepared_specs: list[dict[str, Any]] = []
+    for clean_key, target, namespace in resolved_targets:
+        labels = validate_namespace_labels(target.namespace_labels)
+        manifest_hints = _parse_manifest_hints(target.manifest)
+        uses_storage = bool(target.uses_storage or target.storage_volume_id or manifest_hints["uses_storage"])
+        uses_lws = bool(target.uses_lws or manifest_hints["uses_lws"])
+        uses_router = bool(target.uses_router or manifest_hints["uses_router"])
+        epp_service_accounts = _resolve_epp_service_accounts(target, manifest_hints, uses_router=uses_router)
+        prepared_specs.append(
+            {
+                "key": clean_key,
+                "target": target,
+                "namespace": namespace,
+                "labels": labels,
+                "uses_storage": uses_storage,
+                "uses_lws": uses_lws,
+                "uses_router": uses_router,
+                "epp_service_accounts": epp_service_accounts,
+            }
+        )
+
+    active_runner = runner if runner is not None else scoped_runner(cluster_id)
+    identity = await detect_kubeconfig_identity(
+        cluster_id,
+        subject_override=request.subject_override,
+        runner=active_runner,
+    )
+
+    all_keys: list[tuple[str, ...]] = []
+    for entry in prepared_specs:
+        namespace = entry["namespace"]
+        target = entry["target"]
+        ns_exists = await _namespace_exists(cluster_id, namespace, runner=active_runner)
+        marker = (
+            await read_bootstrap_marker(cluster_id, namespace, runner=active_runner)
+            if ns_exists
+            else {
+                "namespace": namespace,
+                "name": BOOTSTRAP_MARKER_NAME,
+                "present": False,
+                "status": "missing",
+                "verified": False,
+            }
+        )
+        satellite_storage = await _resolve_satellite_storage(
+            cluster_id, target.storage_volume_id, namespace, runner=active_runner
+        )
+        op_specs = _ssar_operation_specs(
+            namespace=namespace,
+            uses_storage=entry["uses_storage"],
+            uses_router=entry["uses_router"],
+            uses_lws=entry["uses_lws"],
+            namespace_exists=ns_exists,
+            marker=marker,
+            epp_service_accounts=entry["epp_service_accounts"],
+            satellite_storage=satellite_storage,
+        )
+        entry["ns_exists"] = ns_exists
+        entry["marker"] = marker
+        entry["satellite_storage"] = satellite_storage
+        entry["op_specs"] = op_specs
+        for spec in op_specs:
+            all_keys.extend(spec["keys"])
+
+    cluster = cluster_registry.get_cluster(request.cluster_id)
+    hf_secret_key: tuple[str, ...] | None = None
+    if cluster is not None and cluster.hf_token_secret_namespace and cluster.hf_token_secret_name:
+        hf_secret_key = _ssar_key("get", "", "secrets", cluster.hf_token_secret_namespace, cluster.hf_token_secret_name)
+    if hf_secret_key is not None:
+        all_keys.append(hf_secret_key)
+
+    answers = await _run_ssar_checks(all_keys, runner=active_runner)
+
+    multi = len(prepared_specs) > 1
+    aggregated_admin_ops: list[dict[str, Any]] = []
+    aggregated_user_ops: list[dict[str, Any]] = []
+    aggregated_missing: list[dict[str, Any]] = []
+    target_reports: list[dict[str, Any]] = []
+
+    for entry in prepared_specs:
+        target = entry["target"]
+        namespace = entry["namespace"]
+        t_admin_ops, t_user_ops, t_missing = _evaluate_ssar_operations(entry["op_specs"], answers)
+        t_sufficient = len(t_admin_ops) == 0
+        target_reports.append(
+            {
+                "key": entry["key"],
+                "namespace": namespace,
+                "providerRef": target.provider_ref,
+                "deploymentName": target.deployment_name,
+                "preparedPlanId": target.prepared_plan_id,
+                "preparedRequestId": target.prepared_request_id,
+                "storageVolumeId": target.storage_volume_id,
+                "usesStorage": entry["uses_storage"],
+                "usesLws": entry["uses_lws"],
+                "usesRouter": entry["uses_router"],
+                "eppServiceAccounts": entry["epp_service_accounts"],
+                "namespaceLabels": entry["labels"],
+                "satelliteStorage": entry["satellite_storage"],
+                "sufficient": t_sufficient,
+                "status": "sufficient" if t_sufficient else "admin_required",
+                "namespaceExists": entry["ns_exists"],
+                "adminOperations": t_admin_ops,
+                "userOperations": t_user_ops,
+                "missing": t_missing,
+                "marker": entry["marker"],
+            }
+        )
+        agg_admin, agg_user, agg_missing = _evaluate_ssar_operations(
+            entry["op_specs"],
+            answers,
+            op_id_prefix=f"{namespace}:" if multi else "",
+        )
+        aggregated_admin_ops.extend(agg_admin)
+        aggregated_user_ops.extend(agg_user)
+        aggregated_missing.extend(agg_missing)
+
+    warnings: list[str] = []
+    if hf_secret_key is not None and answers.get(hf_secret_key) is False:
+        warnings.append(
+            f"The kubeconfig cannot read source HF_TOKEN Secret "
+            f"{cluster.hf_token_secret_namespace}/{cluster.hf_token_secret_name}; "
+            "public models work, while gated models require Secret read access or a per-deployment token."
+        )
+    if identity.get("overrideRequired") and aggregated_admin_ops:
+        warnings.append(
+            "Kubernetes identity could not be auto-detected from this kubeconfig; "
+            "specify a ServiceAccount or User/Group subject before generating the Orchestration administrator script."
+        )
+    warnings = list(dict.fromkeys(warnings))
+
+    sufficient = all(item["sufficient"] for item in target_reports)
+    if len(target_reports) == 1:
+        marker_summary = target_reports[0]["marker"]
+    else:
+        all_present = all(bool(item["marker"].get("present")) for item in target_reports)
+        any_stale = any(item["marker"].get("status") == "stale" for item in target_reports)
+        marker_summary = {
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": all_present,
+            "status": "stale" if any_stale else ("completed" if all_present else "missing"),
+            "verified": all(bool(item["marker"].get("verified")) for item in target_reports),
+        }
+
+    return {
+        "status": "sufficient" if sufficient else "admin_required",
+        "sufficient": sufficient,
+        "canCreateNamespaces": bool(answers.get(_ssar_key("create", "", "namespaces"))),
+        "clusterId": request.cluster_id,
+        "namespace": target_reports[0]["namespace"],
+        "namespaces": [item["namespace"] for item in target_reports],
+        "target_namespaces": {item["key"]: item["namespace"] for item in target_reports},
+        "namespaceExists": all(item["namespaceExists"] for item in target_reports),
+        "namespaceLabels": target_reports[0]["namespaceLabels"],
+        "identity": identity,
+        "adminOperations": aggregated_admin_ops,
+        "userOperations": aggregated_user_ops,
+        "missing": aggregated_missing,
+        "warnings": warnings,
+        "marker": marker_summary,
+        "eppServiceAccounts": target_reports[0]["eppServiceAccounts"],
+        "usesStorage": any(item["usesStorage"] for item in target_reports),
+        "usesLws": any(item["usesLws"] for item in target_reports),
+        "usesRouter": any(item["usesRouter"] for item in target_reports),
+        "satelliteStorage": target_reports[0]["satelliteStorage"],
+        "targets": target_reports,
+        "checkedAt": datetime.now(UTC).isoformat(),
+    }
+
+
+async def check_deployment_permissions(
+    request: DeploymentPermissionCheckRequest,
+    *,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Evaluate per-namespace SSAR permissions for one or more deployment targets."""
+    if request.targets:
+        return await _check_multi_target_deployment_permissions(request, runner=runner)
+
+    from llm_d_lens.cluster import registry as cluster_registry
+    from llm_d_lens.cluster.egress import EgressBlockedError, validate_stored_cluster_egress
+
+    cluster_id = _single_line_text(request.cluster_id, "cluster_id")
+    if runner is None:
+        try:
+            validate_stored_cluster_egress(cluster_id)
+        except EgressBlockedError as error:
+            raise DeploymentCapabilityValidationError(str(error), code="kubeconfig_egress_blocked") from error
+
+    namespace = resolve_target_namespace(request)
+    _ensure_namespace_not_owned(namespace)
+    labels = validate_namespace_labels(request.namespace_labels)
+    manifest_hints = _parse_manifest_hints(request.manifest)
+    uses_storage = bool(request.uses_storage or request.storage_volume_id or manifest_hints["uses_storage"])
+    uses_lws = bool(request.uses_lws or manifest_hints["uses_lws"])
+    uses_router = bool(request.uses_router or manifest_hints["uses_router"])
+    epp_service_accounts = _resolve_epp_service_accounts(request, manifest_hints, uses_router=uses_router)
+
+    active_runner = runner if runner is not None else scoped_runner(cluster_id)
+    identity = await detect_kubeconfig_identity(
+        cluster_id,
+        subject_override=request.subject_override,
+        runner=active_runner,
+    )
+    ns_exists = await _namespace_exists(cluster_id, namespace, runner=active_runner)
+    marker = (
+        await read_bootstrap_marker(cluster_id, namespace, runner=active_runner)
+        if ns_exists
+        else {
+            "namespace": namespace,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": False,
+            "status": "missing",
+            "verified": False,
+        }
+    )
+    satellite_storage = await _resolve_satellite_storage(
+        cluster_id, request.storage_volume_id, namespace, runner=active_runner
+    )
+    op_specs = _ssar_operation_specs(
+        namespace=namespace,
+        uses_storage=uses_storage,
+        uses_router=uses_router,
+        uses_lws=uses_lws,
+        namespace_exists=ns_exists,
+        marker=marker,
+        epp_service_accounts=epp_service_accounts,
+        satellite_storage=satellite_storage,
+    )
+
+    cluster = cluster_registry.get_cluster(request.cluster_id)
+    hf_secret_key: tuple[str, ...] | None = None
+    if cluster is not None and cluster.hf_token_secret_namespace and cluster.hf_token_secret_name:
+        hf_secret_key = _ssar_key("get", "", "secrets", cluster.hf_token_secret_namespace, cluster.hf_token_secret_name)
+
+    all_keys = [key for spec in op_specs for key in spec["keys"]]
+    if hf_secret_key is not None:
+        all_keys.append(hf_secret_key)
+
+    answers = await _run_ssar_checks(all_keys, runner=active_runner)
+    admin_operations, user_operations, missing = _evaluate_ssar_operations(op_specs, answers)
+
+    warnings: list[str] = []
+    if hf_secret_key is not None and answers.get(hf_secret_key) is False:
+        warnings.append(
+            f"The kubeconfig cannot read source HF_TOKEN Secret "
+            f"{cluster.hf_token_secret_namespace}/{cluster.hf_token_secret_name}; "
+            "public models work, while gated models require Secret read access or a per-deployment token."
+        )
+    if identity.get("overrideRequired") and admin_operations:
+        warnings.append(
+            "Kubernetes identity could not be auto-detected from this kubeconfig; "
+            "specify a ServiceAccount or User/Group subject before generating the Orchestration administrator script."
+        )
+
+    sufficient = len(admin_operations) == 0
+    return {
+        "status": "sufficient" if sufficient else "admin_required",
+        "sufficient": sufficient,
+        "canCreateNamespaces": bool(answers.get(_ssar_key("create", "", "namespaces"))),
+        "clusterId": request.cluster_id,
+        "namespace": namespace,
+        "namespaceExists": ns_exists,
+        "namespaceLabels": labels,
+        "identity": identity,
+        "adminOperations": admin_operations,
+        "userOperations": user_operations,
+        "missing": missing,
+        "warnings": warnings,
+        "marker": marker,
+        "eppServiceAccounts": epp_service_accounts,
+        "usesStorage": uses_storage,
+        "usesLws": uses_lws,
+        "usesRouter": uses_router,
+        "satelliteStorage": satellite_storage,
+        "checkedAt": datetime.now(UTC).isoformat(),
+    }
+
+
+def _sanitize_cluster_label(cluster_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", cluster_id).strip(".-_")[:63].strip(".-_")
+    if cleaned and _K8S_LABEL_SEGMENT_RE.fullmatch(cleaned):
+        return cleaned
+    return hashlib.sha256(cluster_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _unique_heredoc_delimiter(base: str, content: str) -> str:
+    candidate = base
+    suffix = 0
+    lines = set(content.splitlines())
+    while candidate in lines:
+        suffix += 1
+        candidate = f"{base}_{suffix}"
+    return candidate
+
+
+def _assert_no_secret_leak(script: str) -> None:
+    forbidden_patterns = (
+        r"(?im)^\s*kind:\s*Secret\b",
+        r"\bHF_TOKEN\b",
+        r"(?i)\bbearer\s+[A-Za-z0-9._-]{10,}",
+        r"(?i)client-key-data\s*:",
+    )
+    for pattern in forbidden_patterns:
+        if re.search(pattern, script):
+            raise DeploymentCapabilityValidationError(
+                "Rendered Orchestration administrator bootstrap script failed secret-leak safety check",
+                code="script_validation_failed",
+            )
+
+
+def _deployment_role_manifest(namespace: str) -> dict[str, Any]:
+    return {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": DEPLOY_ROLE_NAME,
+            "namespace": namespace,
+            "labels": {"app.kubernetes.io/managed-by": "lens"},
+        },
+        "rules": [
+            {
+                "apiGroups": [""],
+                "resources": [
+                    "configmaps",
+                    "endpoints",
+                    "events",
+                    "persistentvolumeclaims",
+                    "pods",
+                    "pods/exec",
+                    "pods/log",
+                    "pods/portforward",
+                    "secrets",
+                    "serviceaccounts",
+                    "services",
+                ],
+                "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+            },
+            {
+                "apiGroups": ["apps", "batch", "policy", "networking.k8s.io", "discovery.k8s.io"],
+                "resources": ["*"],
+                "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+            },
+            {
+                "apiGroups": ["rbac.authorization.k8s.io"],
+                "resources": ["roles", "rolebindings"],
+                "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+            },
+            {
+                "apiGroups": [
+                    "inference.networking.k8s.io",
+                    "inference.networking.x-k8s.io",
+                    "gateway.networking.k8s.io",
+                    "llm-d.ai",
+                    "leaderworkerset.x-k8s.io",
+                    "disaggregatedset.x-k8s.io",
+                    "resource.k8s.io",
+                    "monitoring.coreos.com",
+                    "keda.sh",
+                    "autoscaling",
+                    "coordination.k8s.io",
+                ],
+                "resources": ["*"],
+                "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"],
+            },
+        ],
+    }
+
+
+def _deployment_role_binding_manifest(namespace: str, identity: Mapping[str, Any]) -> dict[str, Any]:
+    kind = str(identity["kind"])
+    subject: dict[str, Any] = {"kind": kind, "name": str(identity["name"])}
+    if kind == "ServiceAccount":
+        subject["namespace"] = str(identity["namespace"])
+    else:
+        subject["apiGroup"] = "rbac.authorization.k8s.io"
+    return {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {
+            "name": DEPLOY_ROLE_NAME,
+            "namespace": namespace,
+            "labels": {"app.kubernetes.io/managed-by": "lens"},
+        },
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": DEPLOY_ROLE_NAME,
+        },
+        "subjects": [subject],
+    }
+
+
+def _epp_auth_delegator_crb_manifest(namespace: str, service_accounts: Sequence[str]) -> dict[str, Any]:
+    from llm_d_lens.monitoring.deployment.service import AUTH_DELEGATOR_ROLE, _epp_auth_delegator_binding_name
+
+    subjects: list[dict[str, Any]] = [
+        {"kind": "ServiceAccount", "name": sa_name, "namespace": namespace} for sa_name in service_accounts
+    ]
+    subjects.append(
+        {
+            "kind": "Group",
+            "apiGroup": "rbac.authorization.k8s.io",
+            "name": f"system:serviceaccounts:{namespace}",
+        }
+    )
+    return {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRoleBinding",
+        "metadata": {
+            "name": _epp_auth_delegator_binding_name(namespace),
+            "labels": {
+                "app.kubernetes.io/managed-by": "llm-d-prism",
+                "llm-d-prism.io/monitoring": "deployment",
+                "llm-d-prism.io/namespace": namespace,
+            },
+        },
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": AUTH_DELEGATOR_ROLE,
+        },
+        "subjects": subjects,
+    }
+
+
+def _validate_bootstrap_identity(identity: Mapping[str, Any]) -> dict[str, str]:
+    if identity.get("overrideRequired") or identity.get("kind") not in {"ServiceAccount", "User", "Group"}:
+        raise DeploymentCapabilityValidationError(
+            "Kubernetes identity is unknown; provide subjectOverride to render the bootstrap script.",
+            code="subject_required",
+        )
+    validated_identity = validate_subject_override(
+        {
+            "kind": identity.get("kind"),
+            "name": identity.get("name"),
+            "namespace": identity.get("namespace"),
+        }
+    )
+    assert validated_identity is not None
+    return validated_identity
+
+
+def _build_target_bootstrap_spec(
+    *,
+    clean_cluster_id: str,
+    validated_identity: Mapping[str, str],
+    namespace: str,
+    namespace_labels: Mapping[str, str] | None = None,
+    epp_service_accounts: Sequence[str] = (),
+    uses_router: bool = True,
+    uses_lws: bool = False,
+    uses_storage: bool = False,
+    satellite_storage: Mapping[str, Any] | None = None,
+    prepared_request_id: str | None = None,
+) -> dict[str, Any]:
+    validated_ns = validate_deployment_namespace(namespace, cluster_id=clean_cluster_id)
+    validated_labels = validate_namespace_labels(namespace_labels)
+    validated_sas = [
+        validate_dns1123_label(sa, "epp_service_accounts[]", code="invalid_subject") for sa in epp_service_accounts
+    ]
+    clean_prepared_req = (
+        _single_line_text(prepared_request_id, "prepared_request_id", code="invalid_labels")
+        if prepared_request_id
+        else ""
+    )
+    if clean_prepared_req:
+        if len(clean_prepared_req) > 63 or not _K8S_LABEL_SEGMENT_RE.fullmatch(clean_prepared_req):
+            raise DeploymentCapabilityValidationError(
+                "prepared_request_id must be a valid Kubernetes label value (max 63 chars)",
+                code="invalid_labels",
+            )
+        validated_labels.setdefault("lens.io/prepared-request", clean_prepared_req)
+
+    canonical_payload = {
+        "clusterId": clean_cluster_id,
+        "namespace": validated_ns,
+        "namespaceLabels": validated_labels,
+        "subject": validated_identity["subject"],
+        "eppServiceAccounts": validated_sas,
+        "usesRouter": uses_router,
+        "usesLws": uses_lws,
+        "usesStorage": uses_storage,
+        "satelliteVolumeId": (satellite_storage or {}).get("volumeId"),
+        "preparedRequest": clean_prepared_req,
+    }
+    bootstrap_digest = hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    ns_manifest = {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": validated_ns,
+            "labels": {
+                "app.kubernetes.io/managed-by": "lens",
+                **validated_labels,
+            },
+        },
+    }
+    ns_yaml = yaml.safe_dump(ns_manifest, sort_keys=False)
+    rbac_yaml = yaml.safe_dump_all(
+        [
+            _deployment_role_manifest(validated_ns),
+            _deployment_role_binding_manifest(validated_ns, validated_identity),
+        ],
+        sort_keys=False,
+    )
+    epp_yaml = (
+        yaml.safe_dump(_epp_auth_delegator_crb_manifest(validated_ns, validated_sas), sort_keys=False)
+        if uses_router
+        else None
+    )
+    storage_yaml = (
+        yaml.safe_dump_all([satellite_storage["pvManifest"], satellite_storage["pvcManifest"]], sort_keys=False)
+        if satellite_storage is not None
+        else None
+    )
+    return {
+        "namespace": validated_ns,
+        "bootstrapDigest": bootstrap_digest,
+        "validatedSas": validated_sas,
+        "preparedRequestId": clean_prepared_req,
+        "usesRouter": uses_router,
+        "satelliteStorage": satellite_storage,
+        "nsYaml": ns_yaml,
+        "rbacYaml": rbac_yaml,
+        "eppYaml": epp_yaml,
+        "storageYaml": storage_yaml,
+    }
+
+
+def _append_target_bootstrap_commands(
+    lines: list[str],
+    spec: Mapping[str, Any],
+    *,
+    delim_suffix: str = "",
+) -> None:
+    validated_ns = spec["namespace"]
+    bootstrap_digest = spec["bootstrapDigest"]
+    validated_sas = spec["validatedSas"]
+    clean_prepared_req = spec["preparedRequestId"]
+    uses_router = bool(spec["usesRouter"])
+    satellite_storage = spec["satelliteStorage"]
+
+    lines.extend(
+        [
+            f"TARGET_NAMESPACE={shlex.quote(validated_ns)}",
+            f"BOOTSTRAP_DIGEST={shlex.quote(bootstrap_digest)}",
+            f"BOOTSTRAP_DIGEST16={shlex.quote(bootstrap_digest[:16])}",
+            f"EPP_AUTH_DELEGATOR={shlex.quote('applied' if uses_router else 'not_required')}",
+            f"EPP_SUBJECT_SCOPE={shlex.quote('namespace_serviceaccounts' if uses_router else 'none')}",
+            f"EPP_SERVICE_ACCOUNTS={shlex.quote(','.join(validated_sas))}",
+            f"SATELLITE_STORAGE={shlex.quote('applied' if satellite_storage else 'not_required')}",
+            f"PREPARED_REQUEST={shlex.quote(clean_prepared_req)}",
+            "",
+        ]
+    )
+
+    ns_delim = _unique_heredoc_delimiter(f"LENS_NS{delim_suffix}_EOF", spec["nsYaml"])
+    lines.extend(
+        [
+            "# Step 1: Ensure dedicated deployment Namespace exists",
+            f"kubectl apply -f - <<'{ns_delim}'",
+            spec["nsYaml"].rstrip("\n"),
+            ns_delim,
+            "",
+        ]
+    )
+
+    rbac_delim = _unique_heredoc_delimiter(f"LENS_RBAC{delim_suffix}_EOF", spec["rbacYaml"])
+    lines.extend(
+        [
+            "# Step 2: Grant namespace-scoped deployment RBAC to the Lens kubeconfig identity",
+            f"kubectl apply -f - <<'{rbac_delim}'",
+            spec["rbacYaml"].rstrip("\n"),
+            rbac_delim,
+            "",
+        ]
+    )
+
+    if spec["eppYaml"] is not None:
+        epp_delim = _unique_heredoc_delimiter(f"LENS_EPP{delim_suffix}_EOF", spec["eppYaml"])
+        lines.extend(
+            [
+                "# Step 3: Authorize EPP ServiceAccount(s) for authenticated /metrics TokenReview/SAR",
+                f"kubectl apply -f - <<'{epp_delim}'",
+                spec["eppYaml"].rstrip("\n"),
+                epp_delim,
+                "",
+            ]
+        )
+
+    if spec["storageYaml"] is not None:
+        storage_delim = _unique_heredoc_delimiter(f"LENS_STORAGE{delim_suffix}_EOF", spec["storageYaml"])
+        lines.extend(
+            [
+                "# Step 4: Bind static Model Cache storage PV/PVC in the deployment namespace",
+                f"kubectl apply -f - <<'{storage_delim}'",
+                spec["storageYaml"].rstrip("\n"),
+                storage_delim,
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "# Step 5: Record non-secret completion marker ConfigMap in the deployment namespace",
+            'COMPLETED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"',
+            'kubectl create configmap "$MARKER_NAME" \\',
+            '  --namespace "$TARGET_NAMESPACE" \\',
+            '  --from-literal="clusterId=$CLUSTER_ID" \\',
+            '  --from-literal="namespace=$TARGET_NAMESPACE" \\',
+            '  --from-literal="bootstrapDigest=$BOOTSTRAP_DIGEST" \\',
+            '  --from-literal="subjectKind=$SUBJECT_KIND" \\',
+            '  --from-literal="subjectName=$SUBJECT_NAME" \\',
+            '  --from-literal="eppAuthDelegator=$EPP_AUTH_DELEGATOR" \\',
+            '  --from-literal="eppSubjectScope=$EPP_SUBJECT_SCOPE" \\',
+            '  --from-literal="eppServiceAccounts=$EPP_SERVICE_ACCOUNTS" \\',
+            '  --from-literal="satelliteStorage=$SATELLITE_STORAGE" \\',
+            '  --from-literal="preparedRequest=$PREPARED_REQUEST" \\',
+            '  --from-literal="status=completed" \\',
+            '  --from-literal="completedAt=$COMPLETED_AT" \\',
+            "  --dry-run=client -o yaml | \\",
+            "kubectl label --local -f - \\",
+            '  "app.kubernetes.io/managed-by=lens" \\',
+            '  "lens.llm-d.ai/cluster=$CLUSTER_LABEL" \\',
+            '  "lens.llm-d.ai/bootstrap-digest=$BOOTSTRAP_DIGEST16" \\',
+            "  --overwrite -o yaml | \\",
+            'kubectl apply --namespace "$TARGET_NAMESPACE" -f - >/dev/null',
+            "",
+            "printf 'Lens deployment namespace %s bootstrapped (digest %s)\\n' "
+            '"$TARGET_NAMESPACE" "$BOOTSTRAP_DIGEST"',
+            "",
+        ]
+    )
+
+
+def render_deployment_bootstrap_script(
+    *,
+    cluster_id: str,
+    namespace: str,
+    identity: Mapping[str, Any],
+    namespace_labels: Mapping[str, str] | None = None,
+    epp_service_accounts: Sequence[str] = (),
+    uses_router: bool = True,
+    uses_lws: bool = False,
+    uses_storage: bool = False,
+    satellite_storage: Mapping[str, Any] | None = None,
+    prepared_request_id: str | None = None,
+    admin_operations: Sequence[str] = (),
+    warnings: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Render a self-contained, idempotent bash Orchestration administrator bootstrap script for ``namespace``."""
+    clean_cluster_id = _single_line_text(cluster_id, "cluster_id")
+    validated_identity = _validate_bootstrap_identity(identity)
+    spec = _build_target_bootstrap_spec(
+        clean_cluster_id=clean_cluster_id,
+        validated_identity=validated_identity,
+        namespace=namespace,
+        namespace_labels=namespace_labels,
+        epp_service_accounts=epp_service_accounts,
+        uses_router=uses_router,
+        uses_lws=uses_lws,
+        uses_storage=uses_storage,
+        satellite_storage=satellite_storage,
+        prepared_request_id=prepared_request_id,
+    )
+    validated_ns = spec["namespace"]
+    bootstrap_digest = spec["bootstrapDigest"]
+    validated_sas = spec["validatedSas"]
+
+    lines: list[str] = [
+        "#!/usr/bin/env bash",
+        "# Lens Orchestration administrator deployment namespace bootstrap script.",
+        f"# cluster: {clean_cluster_id}",
+        f"# namespace: {validated_ns}",
+        f"# bootstrapDigest: {bootstrap_digest}",
+        "#",
+        "# Run once with an Orchestration administrator kubeconfig. Idempotent and secret-free.",
+        "",
+        "set -euo pipefail",
+        "set -f",
+        "umask 077",
+        "",
+        f"CLUSTER_ID={shlex.quote(clean_cluster_id)}",
+        f"CLUSTER_LABEL={shlex.quote(_sanitize_cluster_label(clean_cluster_id))}",
+        f"MARKER_NAME={shlex.quote(BOOTSTRAP_MARKER_NAME)}",
+        f"SUBJECT_KIND={shlex.quote(validated_identity['kind'])}",
+        f"SUBJECT_NAME={shlex.quote(validated_identity['subject'])}",
+    ]
+    _append_target_bootstrap_commands(lines, spec)
+
+    script = "\n".join(lines)
+    _assert_no_secret_leak(script)
+    filename = f"lens-deploy-bootstrap-{validated_ns}.sh"
+    return {
+        "filename": filename,
+        "scriptFilename": filename,
+        "script": script,
+        "instructions": (
+            f"Ask an Orchestration administrator to run this idempotent script once for namespace {validated_ns}, "
+            "then click Re-check & Deploy in Lens."
+        ),
+        "bootstrapDigest": bootstrap_digest,
+        "digest": bootstrap_digest,
+        "namespace": validated_ns,
+        "clusterId": cluster_id,
+        "identity": dict(identity),
+        "adminOperations": list(admin_operations),
+        "marker": {
+            "namespace": validated_ns,
+            "name": BOOTSTRAP_MARKER_NAME,
+            "bootstrapDigest": bootstrap_digest,
+        },
+        "eppServiceAccounts": validated_sas,
+        "warnings": list(warnings),
+    }
+
+
+def _resolve_prepared_plan_request_id(
+    plan_id: str,
+    *,
+    cluster_id: str,
+    namespace: str,
+    owner_user_id: str | None = None,
+) -> str | None:
+    from llm_d_lens.db.dao.deployment_plan import DeploymentPlanDao
+
+    plan = DeploymentPlanDao().get(plan_id)
+    if plan is None or plan.cluster_id != cluster_id or plan.owner_user_id != owner_user_id:
+        return None
+    for entry in (plan.payload or {}).get("artifacts") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        if (entry.get("context") or {}).get("namespace") != namespace:
+            continue
+        prepared_ns = (entry.get("artifact") or {}).get("deployment_contract", {}).get("preparedNamespace")
+        label_req = ((prepared_ns or {}).get("metadata") or {}).get("labels", {}).get("lens.io/prepared-request")
+        if isinstance(label_req, str) and label_req.strip():
+            return label_req.strip()
+    return None
+
+
+def _render_multi_target_bootstrap_script(
+    request: DeploymentPermissionCheckRequest,
+    report: Mapping[str, Any],
+    *,
+    owner_user_id: str | None = None,
+) -> dict[str, Any]:
+    """Render one combined idempotent bash script across multiple permission targets."""
+    clean_cluster_id = _single_line_text(report["clusterId"], "cluster_id")
+    identity = report["identity"]
+    validated_identity = _validate_bootstrap_identity(identity)
+
+    target_reports = list(report.get("targets") or ())
+    request_targets = list(request.targets or ())
+    targets_by_key = {t.key.strip(): t for t in request_targets}
+
+    pending_keys = {
+        item["key"]
+        for item in target_reports
+        if not item.get("sufficient") or (item.get("marker") or {}).get("status") == "stale"
+    }
+    render_keys = pending_keys if pending_keys else {item["key"] for item in target_reports}
+
+    rendered_specs: list[dict[str, Any]] = []
+    target_entries: list[dict[str, Any]] = []
+
+    for t_report in target_reports:
+        key = t_report["key"]
+        req_target = targets_by_key.get(key)
+        ns = t_report["namespace"]
+        if key not in render_keys:
+            target_entries.append(
+                {
+                    "key": key,
+                    "namespace": ns,
+                    "bootstrapDigest": None,
+                    "alreadySufficient": True,
+                    "preparedPlanId": t_report.get("preparedPlanId"),
+                    "preparedRequestId": None,
+                    "eppServiceAccounts": list(t_report.get("eppServiceAccounts") or ()),
+                    "marker": t_report.get("marker"),
+                }
+            )
+            continue
+
+        prepared_req = req_target.prepared_request_id if req_target is not None else None
+        prepared_plan_id = req_target.prepared_plan_id if req_target is not None else t_report.get("preparedPlanId")
+        if not prepared_req and prepared_plan_id:
+            prepared_req = (
+                _resolve_prepared_plan_request_id(
+                    prepared_plan_id,
+                    cluster_id=clean_cluster_id,
+                    namespace=ns,
+                    owner_user_id=owner_user_id,
+                )
+                or prepared_plan_id
+            )
+
+        spec = _build_target_bootstrap_spec(
+            clean_cluster_id=clean_cluster_id,
+            validated_identity=validated_identity,
+            namespace=ns,
+            namespace_labels=t_report.get("namespaceLabels"),
+            epp_service_accounts=t_report.get("eppServiceAccounts") or (),
+            uses_router=bool(t_report.get("usesRouter")),
+            uses_lws=bool(t_report.get("usesLws")),
+            uses_storage=bool(t_report.get("usesStorage")),
+            satellite_storage=t_report.get("satelliteStorage"),
+            prepared_request_id=prepared_req,
+        )
+        rendered_specs.append(spec)
+        target_entries.append(
+            {
+                "key": key,
+                "namespace": ns,
+                "bootstrapDigest": spec["bootstrapDigest"],
+                "alreadySufficient": False,
+                "preparedPlanId": prepared_plan_id,
+                "preparedRequestId": spec["preparedRequestId"] or None,
+                "eppServiceAccounts": list(spec["validatedSas"]),
+                "marker": {
+                    "namespace": ns,
+                    "name": BOOTSTRAP_MARKER_NAME,
+                    "bootstrapDigest": spec["bootstrapDigest"],
+                },
+            }
+        )
+
+    rendered_count = len(rendered_specs)
+    if rendered_count == 1:
+        combined_digest = rendered_specs[0]["bootstrapDigest"]
+        filename = f"lens-deploy-bootstrap-{rendered_specs[0]['namespace']}.sh"
+        ns_header = f"# namespace: {rendered_specs[0]['namespace']}"
+        instructions = (
+            f"Ask an Orchestration administrator to run this idempotent script once for namespace "
+            f"{rendered_specs[0]['namespace']}, then re-check in Lens."
+        )
+    else:
+        combined_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "clusterId": clean_cluster_id,
+                    "targets": [(spec["namespace"], spec["bootstrapDigest"]) for spec in rendered_specs],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        filename = f"lens-deploy-bootstrap-batch-{combined_digest[:8]}.sh"
+        ns_list = ", ".join(spec["namespace"] for spec in rendered_specs)
+        ns_header = f"# namespaces: {ns_list}"
+        instructions = (
+            f"Ask an Orchestration administrator to run this idempotent script once for {rendered_count} namespaces "
+            f"({ns_list}), then re-check in Lens."
+        )
+
+    lines: list[str] = [
+        "#!/usr/bin/env bash",
+        "# Lens Orchestration administrator deployment namespace bootstrap script.",
+        f"# cluster: {clean_cluster_id}",
+        ns_header,
+        f"# bootstrapDigest: {combined_digest}",
+        "#",
+        "# Run once with an Orchestration administrator kubeconfig. Idempotent and secret-free.",
+        "",
+        "set -euo pipefail",
+        "set -f",
+        "umask 077",
+        "",
+        f"CLUSTER_ID={shlex.quote(clean_cluster_id)}",
+        f"CLUSTER_LABEL={shlex.quote(_sanitize_cluster_label(clean_cluster_id))}",
+        f"MARKER_NAME={shlex.quote(BOOTSTRAP_MARKER_NAME)}",
+        f"SUBJECT_KIND={shlex.quote(validated_identity['kind'])}",
+        f"SUBJECT_NAME={shlex.quote(validated_identity['subject'])}",
+    ]
+    if rendered_count == 1:
+        _append_target_bootstrap_commands(lines, rendered_specs[0])
+    else:
+        lines.append("")
+        for idx, spec in enumerate(rendered_specs, start=1):
+            lines.append(f"# === Target {idx}/{rendered_count}: {spec['namespace']} ===")
+            _append_target_bootstrap_commands(lines, spec, delim_suffix=f"_{idx}")
+
+    script = "\n".join(lines)
+    _assert_no_secret_leak(script)
+    primary_ns = rendered_specs[0]["namespace"] if rendered_specs else report["namespace"]
+    return {
+        "filename": filename,
+        "scriptFilename": filename,
+        "script": script,
+        "instructions": instructions,
+        "bootstrapDigest": combined_digest,
+        "digest": combined_digest,
+        "namespace": primary_ns,
+        "namespaces": [item["namespace"] for item in target_entries],
+        "target_namespaces": {item["key"]: item["namespace"] for item in target_entries},
+        "clusterId": report["clusterId"],
+        "identity": dict(identity),
+        "adminOperations": [item["id"] for item in report["adminOperations"]],
+        "marker": (
+            target_entries[0]["marker"]
+            if len(target_entries) == 1
+            else {
+                "namespace": primary_ns,
+                "name": BOOTSTRAP_MARKER_NAME,
+                "bootstrapDigest": combined_digest,
+            }
+        ),
+        "eppServiceAccounts": list(report.get("eppServiceAccounts") or ()),
+        "warnings": list(report["warnings"]),
+        "targets": target_entries,
+    }
+
+
+async def generate_deployment_bootstrap_script(
+    request: DeploymentPermissionCheckRequest,
+    *,
+    owner_user_id: str | None = None,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Run SSAR preflight and render the Orchestration administrator bootstrap script for target namespace(s)."""
+    report = await check_deployment_permissions(request, runner=runner)
+    if request.targets:
+        return _render_multi_target_bootstrap_script(request, report, owner_user_id=owner_user_id)
+    prepared_req = request.prepared_request_id
+    if not prepared_req and request.prepared_plan_id:
+        prepared_req = (
+            _resolve_prepared_plan_request_id(
+                request.prepared_plan_id,
+                cluster_id=report["clusterId"],
+                namespace=report["namespace"],
+                owner_user_id=owner_user_id,
+            )
+            or request.prepared_plan_id
+        )
+    return render_deployment_bootstrap_script(
+        cluster_id=report["clusterId"],
+        namespace=report["namespace"],
+        identity=report["identity"],
+        namespace_labels=report.get("namespaceLabels"),
+        epp_service_accounts=report.get("eppServiceAccounts") or (),
+        uses_router=bool(report.get("usesRouter")),
+        uses_lws=bool(report.get("usesLws")),
+        uses_storage=bool(report.get("usesStorage")),
+        satellite_storage=report.get("satelliteStorage"),
+        prepared_request_id=prepared_req,
+        admin_operations=[item["id"] for item in report["adminOperations"]],
+        warnings=report["warnings"],
+    )
+
+
+def _prune_verified_bindings_locked(now: float) -> None:
+    expired = [key for key, (_ns, expires_at) in _VERIFIED_NAMESPACES.items() if expires_at <= now]
+    for key in expired:
+        _VERIFIED_NAMESPACES.pop(key, None)
+
+
+def record_verified_namespace(
+    cluster_id: str,
+    namespace: str,
+    *,
+    owner_user_id: str | None = None,
+    agentic_deployment_run_id: str | None = None,
+    deployment_name: str | None = None,
+    prepared_plan_id: str | None = None,
+    ttl_seconds: float = _VERIFIED_BINDING_TTL_SECONDS,
+) -> None:
+    """Record a verified target namespace for consumption on run start."""
+    validated_ns = validate_deployment_namespace(namespace, cluster_id=cluster_id)
+    owner_scope = owner_user_id or ""
+    expires_at = time.monotonic() + max(ttl_seconds, 1.0)
+    with _VERIFIED_BINDINGS_LOCK:
+        _prune_verified_bindings_locked(time.monotonic())
+        if agentic_deployment_run_id:
+            _VERIFIED_NAMESPACES[(owner_scope, cluster_id, "agentic_run", agentic_deployment_run_id)] = (
+                validated_ns,
+                expires_at,
+            )
+        if prepared_plan_id:
+            _VERIFIED_NAMESPACES[(owner_scope, cluster_id, "prepared_plan", prepared_plan_id)] = (
+                validated_ns,
+                expires_at,
+            )
+        if deployment_name:
+            _VERIFIED_NAMESPACES[(owner_scope, cluster_id, "deployment_name", deployment_name)] = (
+                validated_ns,
+                expires_at,
+            )
+
+
+def _verified_namespace_keys(
+    cluster_id: str,
+    *,
+    owner_user_id: str | None = None,
+    agentic_deployment_run_id: str | None = None,
+    deployment_name: str | None = None,
+    prepared_plan_id: str | None = None,
+) -> list[tuple[str, str, str, str]]:
+    if not cluster_id:
+        return []
+    owner_scope = owner_user_id or ""
+    keys: list[tuple[str, str, str, str]] = []
+    if prepared_plan_id:
+        keys.append((owner_scope, cluster_id, "prepared_plan", prepared_plan_id))
+    if agentic_deployment_run_id:
+        keys.append((owner_scope, cluster_id, "agentic_run", agentic_deployment_run_id))
+    if deployment_name:
+        keys.append((owner_scope, cluster_id, "deployment_name", deployment_name))
+    return keys
+
+
+def peek_verified_namespace(
+    cluster_id: str,
+    *,
+    owner_user_id: str | None = None,
+    agentic_deployment_run_id: str | None = None,
+    deployment_name: str | None = None,
+    prepared_plan_id: str | None = None,
+) -> str | None:
+    """Return the verified target namespace without popping it."""
+    keys = _verified_namespace_keys(
+        cluster_id,
+        owner_user_id=owner_user_id,
+        agentic_deployment_run_id=agentic_deployment_run_id,
+        deployment_name=deployment_name,
+        prepared_plan_id=prepared_plan_id,
+    )
+    if not keys:
+        return None
+    now = time.monotonic()
+    with _VERIFIED_BINDINGS_LOCK:
+        _prune_verified_bindings_locked(now)
+        for key in keys:
+            entry = _VERIFIED_NAMESPACES.get(key)
+            if entry is not None:
+                return entry[0]
+    return None
+
+
+def consume_verified_namespace(
+    cluster_id: str,
+    *,
+    owner_user_id: str | None = None,
+    agentic_deployment_run_id: str | None = None,
+    deployment_name: str | None = None,
+    prepared_plan_id: str | None = None,
+) -> str | None:
+    """Pop and return the verified target namespace for a single-case run start."""
+    keys = _verified_namespace_keys(
+        cluster_id,
+        owner_user_id=owner_user_id,
+        agentic_deployment_run_id=agentic_deployment_run_id,
+        deployment_name=deployment_name,
+        prepared_plan_id=prepared_plan_id,
+    )
+    if not keys:
+        return None
+    now = time.monotonic()
+    with _VERIFIED_BINDINGS_LOCK:
+        _prune_verified_bindings_locked(now)
+        matched_ns: str | None = None
+        for key in keys:
+            entry = _VERIFIED_NAMESPACES.pop(key, None)
+            if entry is not None and matched_ns is None:
+                matched_ns = entry[0]
+        if matched_ns is not None:
+            for key in keys:
+                entry = _VERIFIED_NAMESPACES.get(key)
+                if entry is not None and entry[0] == matched_ns:
+                    _VERIFIED_NAMESPACES.pop(key, None)
+        return matched_ns
+
+
+def clear_verified_namespaces() -> None:
+    """Clear in-memory verified namespace bindings (for unit tests)."""
+    with _VERIFIED_BINDINGS_LOCK:
+        _VERIFIED_NAMESPACES.clear()
+
+
+def _validate_expected_digest(raw_digest: str | None) -> str | None:
+    if raw_digest is None or not raw_digest.strip():
+        return None
+    cleaned = _single_line_text(raw_digest, "expectedDigest", code="invalid_digest")
+    if not _DIGEST_RE.fullmatch(cleaned):
+        raise DeploymentCapabilityValidationError(
+            "expectedDigest must be a valid 64-char SHA-256 hex digest", code="invalid_digest"
+        )
+    return cleaned
+
+
+def _evaluate_bootstrap_target_verification(
+    t_report: Mapping[str, Any],
+    *,
+    expected_digest: str | None,
+) -> tuple[bool, str, dict[str, Any], list[str]]:
+    namespace = str(t_report["namespace"])
+    marker = dict(t_report["marker"])
+    extra_warnings: list[str] = []
+
+    stale_marker = marker.get("status") == "stale"
+    if expected_digest is not None and marker.get("present"):
+        observed_digest = marker.get("bootstrapDigest")
+        if not isinstance(observed_digest, str) or observed_digest != expected_digest:
+            stale_marker = True
+            marker["status"] = "stale"
+            marker["verified"] = False
+            extra_warnings.append(
+                f"The cluster's bootstrap marker digest for {namespace} does not match the current deployment "
+                "specification; re-generate and run the latest Orchestration administrator bootstrap script."
+            )
+
+    marker_ok = True
+    if expected_digest is not None:
+        marker_ok = bool(marker.get("present")) and not stale_marker
+    elif marker.get("status") == "unconfirmed":
+        marker_ok = bool(t_report["sufficient"])
+
+    verified = bool(t_report["sufficient"]) and marker_ok and not stale_marker
+    if verified:
+        status = "verified"
+    elif stale_marker:
+        status = "stale"
+    else:
+        status = "pending"
+    return verified, status, marker, extra_warnings
+
+
+async def _verify_multi_target_deployment_bootstrap(
+    request: DeploymentBootstrapVerifyRequest,
+    *,
+    owner_user_id: str | None = None,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Re-check live SSAR and completion markers across multiple bootstrap targets."""
+    _single_line_text(request.cluster_id, "cluster_id")
+    targets = list(request.targets or ())
+    top_expected = _validate_expected_digest(request.expected_digest)
+    expected_by_idx: list[str | None] = []
+    for target in targets:
+        t_expected = _validate_expected_digest(target.expected_digest)
+        if t_expected is None and len(targets) == 1:
+            t_expected = top_expected
+        expected_by_idx.append(t_expected)
+
+    report = await check_deployment_permissions(request, runner=runner)
+    target_reports = list(report.get("targets") or ())
+    targets_by_key = {t.key.strip(): t for t in targets}
+    dep_name_counts = Counter(
+        t.deployment_name.strip() for t in targets if isinstance(t.deployment_name, str) and t.deployment_name.strip()
+    )
+
+    warnings = list(report["warnings"])
+    target_results: list[dict[str, Any]] = []
+    for idx, t_report in enumerate(target_reports):
+        key = t_report["key"]
+        req_target = targets_by_key[key]
+        ns = t_report["namespace"]
+        t_verified, t_status, t_marker, t_warnings = _evaluate_bootstrap_target_verification(
+            t_report,
+            expected_digest=expected_by_idx[idx],
+        )
+        warnings.extend(t_warnings)
+        if t_verified:
+            raw_dep_name = (
+                req_target.deployment_name.strip()
+                if isinstance(req_target.deployment_name, str) and req_target.deployment_name.strip()
+                else None
+            )
+            unique_dep_name = (
+                raw_dep_name if (raw_dep_name is not None and dep_name_counts[raw_dep_name] == 1) else None
+            )
+            record_verified_namespace(
+                report["clusterId"],
+                ns,
+                owner_user_id=owner_user_id,
+                agentic_deployment_run_id=request.agentic_deployment_run_id if len(targets) == 1 else None,
+                deployment_name=unique_dep_name,
+                prepared_plan_id=req_target.prepared_plan_id,
+            )
+        target_results.append(
+            {
+                "key": key,
+                "namespace": ns,
+                "verified": t_verified,
+                "sufficient": bool(t_report["sufficient"]),
+                "status": t_status,
+                "bootstrapDigest": t_marker.get("bootstrapDigest"),
+                "marker": t_marker,
+                "remainingOperations": list(t_report["adminOperations"]),
+                "missing": list(t_report["missing"]),
+                "preparedPlanId": t_report.get("preparedPlanId"),
+                "deploymentName": t_report.get("deploymentName"),
+                "providerRef": t_report.get("providerRef"),
+            }
+        )
+
+    warnings = list(dict.fromkeys(warnings))
+    verified = all(item["verified"] for item in target_results)
+    if verified:
+        status = "verified"
+        message = (
+            f"Deployment namespace {target_results[0]['namespace']} is verified and ready."
+            if len(target_results) == 1
+            else f"All {len(target_results)} deployment namespaces are verified and ready."
+        )
+    elif any(item["status"] == "stale" for item in target_results):
+        status = "stale"
+        stale_namespaces = ", ".join(item["namespace"] for item in target_results if item["status"] == "stale")
+        message = f"Bootstrap marker for namespace {stale_namespaces} is stale."
+    elif any(item["verified"] for item in target_results):
+        status = "partial"
+        verified_count = sum(1 for item in target_results if item["verified"])
+        pending_namespaces = ", ".join(item["namespace"] for item in target_results if not item["verified"])
+        message = (
+            f"{verified_count} of {len(target_results)} namespaces verified; "
+            f"remaining namespaces require Orchestration administrator bootstrap: {pending_namespaces}."
+        )
+    else:
+        status = "pending"
+        message = (
+            f"Namespace {target_results[0]['namespace']} still requires Orchestration administrator bootstrap "
+            "before deployment."
+            if len(target_results) == 1
+            else (
+                f"{len(target_results)} namespaces still require Orchestration administrator "
+                "bootstrap before deployment."
+            )
+        )
+
+    if len(target_results) == 1:
+        top_marker = target_results[0]["marker"]
+    else:
+        all_present = all(bool(item["marker"].get("present")) for item in target_results)
+        any_stale = any(item["status"] == "stale" for item in target_results)
+        top_marker = {
+            "name": BOOTSTRAP_MARKER_NAME,
+            "present": all_present,
+            "status": "stale" if any_stale else ("completed" if all_present else status),
+            "verified": verified,
+        }
+
+    return {
+        "verified": verified,
+        "sufficient": bool(report["sufficient"]),
+        "status": status,
+        "clusterId": report["clusterId"],
+        "namespace": report["namespace"],
+        "namespaces": [item["namespace"] for item in target_results],
+        "target_namespaces": {item["key"]: item["namespace"] for item in target_results},
+        "identity": report["identity"],
+        "marker": top_marker,
+        "remainingOperations": list(report["adminOperations"]),
+        "missing": report["missing"],
+        "warnings": warnings,
+        "message": message,
+        "targets": target_results,
+    }
+
+
+async def verify_deployment_bootstrap(
+    request: DeploymentBootstrapVerifyRequest,
+    *,
+    owner_user_id: str | None = None,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Re-check live SSAR and completion marker after Orchestration administrator bootstrap."""
+    if request.targets:
+        return await _verify_multi_target_deployment_bootstrap(
+            request,
+            owner_user_id=owner_user_id,
+            runner=runner,
+        )
+
+    _single_line_text(request.cluster_id, "cluster_id")
+    cleaned_expected = _validate_expected_digest(request.expected_digest)
+
+    report = await check_deployment_permissions(request, runner=runner)
+    remaining = list(report["adminOperations"])
+    verified, status, marker, extra_warnings = _evaluate_bootstrap_target_verification(
+        report,
+        expected_digest=cleaned_expected,
+    )
+    warnings = list(report["warnings"])
+    for warning in extra_warnings:
+        if "does not match the current deployment specification" in warning:
+            warnings.append(
+                "The cluster's bootstrap marker digest does not match the current deployment specification; "
+                "re-generate and run the latest Orchestration administrator bootstrap script."
+            )
+        else:
+            warnings.append(warning)
+
+    if verified:
+        record_verified_namespace(
+            report["clusterId"],
+            report["namespace"],
+            owner_user_id=owner_user_id,
+            agentic_deployment_run_id=request.agentic_deployment_run_id,
+            deployment_name=request.deployment_name,
+            prepared_plan_id=request.prepared_plan_id,
+        )
+        message = f"Deployment namespace {report['namespace']} is verified and ready."
+    elif status == "stale":
+        message = f"Bootstrap marker for namespace {report['namespace']} is stale."
+    else:
+        message = (
+            f"Namespace {report['namespace']} still requires Orchestration administrator bootstrap before deployment."
+        )
+
+    return {
+        "verified": verified,
+        "sufficient": bool(report["sufficient"]),
+        "status": status,
+        "clusterId": report["clusterId"],
+        "namespace": report["namespace"],
+        "identity": report["identity"],
+        "marker": marker,
+        "remainingOperations": remaining,
+        "missing": report["missing"],
+        "warnings": warnings,
+        "message": message,
+    }

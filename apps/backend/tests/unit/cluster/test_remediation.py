@@ -1,0 +1,3526 @@
+"""Admin operation script rendering and chart-source resolution."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from llm_d_lens.cluster.operations import (
+    ApplyOptions,
+    ChartCRDSource,
+    Operation,
+    OperationApply,
+    OperationRequirement,
+    OperationWait,
+    build_operations,
+)
+from llm_d_lens.cluster.plan import normalize_plan, plan_hash, plan_hash16
+from llm_d_lens.cluster.remediation import (
+    PROTECTED_NAMESPACES,
+    AdminScriptSourceUnavailableError,
+    AdminScriptValidationError,
+    CleanupOperation,
+    ResolvedChartCRDs,
+    cleanup_cluster_label_value,
+    cleanup_digest,
+    cleanup_marker_name,
+    render_admin_cleanup_script,
+    render_admin_operations_script,
+    resolve_chart_crds,
+    validate_crd_yaml,
+    validate_field_manager,
+)
+
+CLUSTER_ID = "0123456789abcdef"
+
+
+def _plan(**overrides):
+    data = {
+        "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        "accelerators": [],
+        "storage": {"kind": "none"},
+        "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},
+        "modelCache": {"enabled": False},
+        "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+        "runtime": {"inotifyEnabled": False},
+    }
+    data.update(overrides)
+    return normalize_plan(data, cluster_id=CLUSTER_ID)
+
+
+def _operations(plan):
+    return build_operations(plan, cluster_id=CLUSTER_ID)
+
+
+def _render(plan, operation_ids, *, resolver=None):
+    operations = _operations(plan)
+    return render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=operation_ids,
+        resolver=resolver,
+    )
+
+
+def _custom_operation(operation_id: str, *, apply: OperationApply, depends_on=()) -> Operation:
+    return Operation(
+        id=operation_id,
+        step="custom",
+        title=operation_id,
+        scope="cluster",
+        namespace=None,
+        apply=apply,
+        requirement=OperationRequirement(checks=()),
+        depends_on=depends_on,
+    )
+
+
+def _fake_resolver(_source):
+    return ResolvedChartCRDs(
+        yaml="apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: widgets.example.io\n",
+        digest="sha256:" + "a" * 64,
+    )
+
+
+def test_manifests_render_with_wait_and_completion_marker():
+    plan = _plan()
+
+    generated = _render(plan, ["gateway.manifests"])
+
+    assert "set -euo pipefail" in generated.script
+    assert "umask 077" in generated.script
+    assert "base64 -d >" in generated.script
+    assert 'kubectl apply --namespace lens-gateway -f "${LENS_YAML_' in generated.script
+    assert "kubectl wait --for=condition=Programmed gateway/lens-gateway" in generated.script
+    assert "--timeout=300s" in generated.script
+    assert "AddressNotAssigned" not in generated.script
+    assert "append_done gateway.manifests" in generated.script
+    assert "trap 'write_marker partial || true' ERR" in generated.script
+    assert generated.script.rindex("write_marker complete") > generated.script.rindex("append_done gateway.manifests")
+    assert generated.marker == {
+        "namespace": "default",
+        "name": f"lens-admin-handoff-{plan_hash16(plan)}",
+    }
+    assert generated.plan_hash == plan_hash(plan)
+    assert generated.admin_operations == ("gateway.manifests",)
+    assert f"PLAN_HASH16={plan_hash16(plan)}" in generated.script
+    assert 'lens.llm-d.ai/plan-hash: "$PLAN_HASH16"' in generated.script
+    assert 'planHash: "$PLAN_HASH"' in generated.script
+    assert len(plan_hash16(plan)) <= 63
+
+
+def test_helm_uses_values_stdin_and_never_set():
+    plan = _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}])
+
+    generated = _render(plan, ["accelerator.nvidia.plugin.0"])
+
+    assert "helm upgrade --install nvidia-device-plugin" in generated.script
+    assert '--values "${LENS_STDIN_' in generated.script
+    assert "LENS_STDIN_" in generated.script
+    assert "base64 -d >" in generated.script
+    assert "--set" not in generated.script
+    assert "kubectl rollout status daemonset/nvidia-device-plugin --namespace kube-system" in generated.script
+
+
+def test_command_operations_use_quoted_argv():
+    plan = _plan(accelerators=[{"vendor": "intel", "mode": "dra"}])
+
+    generated = _render(plan, ["accelerator.nfd"])
+
+    assert "kubectl apply -k 'https://github.com/intel/intel-device-plugins-for-kubernetes" in generated.script
+    assert "kubectl wait --for=condition=Established crd/nodefeaturerules.nfd.k8s-sigs.io" in generated.script
+
+
+def test_manifests_from_chart_embeds_crds_and_never_helm_pull():
+    plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
+
+    generated = _render(plan, ["lws.namespace", "lws.crds"], resolver=_fake_resolver)
+
+    assert "helm pull" not in generated.script
+    assert "kubectl apply --server-side --force-conflicts --field-manager=lens" in generated.script
+    assert "base64 -d >" in generated.script
+    assert "# source: oci://registry.k8s.io/lws/charts/lws@" in generated.script
+    assert generated.source_digests["lws.crds"] == "sha256:" + "a" * 64
+
+
+def test_apply_options_wait_kinds_and_delete_before_apply():
+    operation = _custom_operation(
+        "custom.manifests",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": "widgets", "namespace": "team-a"},
+                    "data": {"key": "value"},
+                },
+            ),
+            namespace="team-a",
+            apply_options=ApplyOptions(
+                server_side=True,
+                force_conflicts=True,
+                timeout_seconds=42,
+            ),
+            wait=(
+                OperationWait(kind="rollout", target="deployment/widgets", namespace="team-a", timeout_seconds=30),
+                OperationWait(kind="pvc-bound", target="pvc/cache", namespace="team-a", timeout_seconds=31),
+                OperationWait(kind="crd-established", target="crd/widgets.example.io", timeout_seconds=32),
+                OperationWait(kind="job-complete", target="job/import", namespace="team-a", timeout_seconds=33),
+                OperationWait(kind="gateway-programmed", target="gateway/main", namespace="team-a", timeout_seconds=34),
+                OperationWait(kind="helm", target="widget-release", namespace="team-a", timeout_seconds=34),
+                OperationWait(kind="node-label", target="example.io/gpu=true", timeout_seconds=35),
+                OperationWait(kind="driver-status", target="a=b;c=d", timeout_seconds=36),
+            ),
+        ),
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[operation],
+        admin_operation_ids=[operation.id],
+    )
+
+    script = generated.script
+    assert "--server-side --force-conflicts --timeout=42s" in script
+    assert "kubectl rollout status deployment/widgets --namespace team-a --timeout=30s" in script
+    assert "kubectl wait --for='jsonpath={.status.phase}=Bound' pvc/cache" in script
+    assert "kubectl wait --for=condition=Established crd/widgets.example.io" in script
+    assert "kubectl wait --for=condition=Complete job/import" in script
+    assert "kubectl wait --for=condition=Programmed gateway/main" in script
+    assert "helm status widget-release --namespace team-a" in script
+    assert "kubectl get nodes -l example.io/gpu=true -o name" in script
+    assert "kubectl get daemonsets --all-namespaces -l a=b" in script
+    assert "kubectl get daemonsets --all-namespaces -l c=d" in script
+
+
+def test_driver_status_and_skip_if_driver_ready_support_profile_matchers():
+    operation = _custom_operation(
+        "accelerator.intel.dra.0",
+        apply=OperationApply(
+            kind="helm",
+            argv=(
+                "helm",
+                "upgrade",
+                "--install",
+                "intel-gpu-resource-driver",
+                "oci://ghcr.io/intel/intel-resource-drivers-for-kubernetes/intel-gpu-resource-driver-chart",
+                "--namespace",
+                "intel-gpu-resource-driver",
+                "--create-namespace",
+                "--version",
+                "0.11.0",
+                "--values",
+                "-",
+            ),
+            stdin="kubeletPlugin:\n  privileged: true\n",
+            namespace="intel-gpu-resource-driver",
+            wait=(
+                OperationWait(
+                    kind="rollout",
+                    target="daemonset/intel-gpu-resource-driver-kubelet-plugin",
+                    namespace="intel-gpu-resource-driver",
+                ),
+            ),
+            skip_if_driver_ready=(
+                "name_contains=intel-gpu-resource-driver;"
+                "namespace=intel-gpu-resource-driver;"
+                "label=app.kubernetes.io/name=intel-gpu-resource-driver"
+            ),
+        ),
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[operation],
+        admin_operation_ids=[operation.id],
+    )
+
+    script = generated.script
+    assert 'index(tolower($1), "intel-gpu-resource-driver")>0' in script
+    assert "kubectl get daemonsets --namespace intel-gpu-resource-driver " in script
+    assert "kubectl get daemonsets --all-namespaces -l app.kubernetes.io/name=intel-gpu-resource-driver " in script
+    assert "Driver already ready for %s; skipping install." in script
+    assert "append_done accelerator.intel.dra.0" in script
+
+
+def test_delete_before_apply_is_rejected_for_admin_operations():
+    operation = _custom_operation(
+        "custom.delete",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {"name": "widgets"},
+                },
+            ),
+            apply_options=ApplyOptions(delete_before_apply=True),
+        ),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[operation],
+            admin_operation_ids=[operation.id],
+        )
+
+
+def test_dependencies_must_be_rendered_before_dependents():
+    first = _custom_operation("first", apply=OperationApply(kind="command", argv=("true",)))
+    second = _custom_operation(
+        "second",
+        apply=OperationApply(kind="command", argv=("true",)),
+        depends_on=("first",),
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[first, second],
+        admin_operation_ids=["first", "second"],
+    )
+    assert generated.script.index("operation: first") < generated.script.index("operation: second")
+
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[second, first],
+            admin_operation_ids=["first", "second"],
+        )
+
+
+def test_user_secret_lens_and_handoff_identity_objects_are_rejected():
+    for operation_id, kind in (
+        ("secret.write", "Secret"),
+        ("sa.write", "ServiceAccount"),
+        ("role.write", "ClusterRole"),
+        ("binding.write", "ClusterRoleBinding"),
+    ):
+        operation = _custom_operation(
+            operation_id,
+            apply=OperationApply(
+                kind="manifests",
+                manifests=({"apiVersion": "v1", "kind": kind, "metadata": {"name": "x"}},),
+            ),
+        )
+        with pytest.raises(AdminScriptValidationError):
+            render_admin_operations_script(
+                cluster_id=CLUSTER_ID,
+                plan=_plan(),
+                operations=[operation],
+                admin_operation_ids=[operation.id],
+            )
+
+    lens = _custom_operation("lens.op", apply=OperationApply(kind="lens"))
+    lens = Operation(
+        id=lens.id,
+        step=lens.step,
+        title=lens.title,
+        scope=lens.scope,
+        namespace=lens.namespace,
+        apply=lens.apply,
+        requirement=lens.requirement,
+        executor="lens",
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[lens],
+            admin_operation_ids=[lens.id],
+        )
+
+
+def test_command_values_are_quoted_and_newlines_are_rejected():
+    operation = _custom_operation(
+        "command.quoted",
+        apply=OperationApply(kind="command", argv=("printf", "%s", "a b; $(rm -rf /)")),
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[operation],
+        admin_operation_ids=[operation.id],
+    )
+    assert "'a b; $(rm -rf /)'" in generated.script
+
+    invalid = _custom_operation(
+        "command.invalid",
+        apply=OperationApply(kind="command", argv=("printf", "line\nbreak")),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[invalid],
+            admin_operation_ids=[invalid.id],
+        )
+
+
+@pytest.mark.parametrize("flag", ["--set", "--set=", "--set-string", "--set-file", "--set-literal"])
+def test_helm_set_variants_are_rejected(flag):
+    helm = _custom_operation(
+        "helm.set",
+        apply=OperationApply(kind="helm", argv=("helm", "upgrade", "--install", "x", flag, "a=b")),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[helm],
+            admin_operation_ids=[helm.id],
+        )
+
+
+def _chart_archive(base: Path, *, files: dict[str, str]) -> Path:
+    source = base / "source"
+    for relative, content in files.items():
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    archive = base / "lws.tgz"
+    with tarfile.open(archive, "w:gz") as handle:
+        for path in sorted(source.rglob("*")):
+            handle.add(path, arcname=str(path.relative_to(source)))
+    return archive
+
+
+def _patch_helm_pull(monkeypatch, archive: Path):
+    def fake_pull(_source, destination):
+        copied = destination / "lws.tgz"
+        copied.write_bytes(archive.read_bytes())
+        return copied
+
+    monkeypatch.setattr("llm_d_lens.cluster.remediation._helm_pull", fake_pull)
+
+
+def _fake_execution_bin(bindir: Path) -> Path:
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+case "$1" in
+  apply)
+    file=""
+    previous=""
+    for argument in "$@"; do
+      if [[ "$previous" == "-f" ]]; then file="$argument"; fi
+      previous="$argument"
+    done
+    if [[ -z "$file" || "$file" == "-" ]]; then
+      cat > "${MARKER_STDIN:-/dev/null}"
+      exit 0
+    fi
+    [[ -f "$file" ]] && printf 'yes' >"$RECORD_DIR/exists"
+    stat -c '%a' "$file" >"$RECORD_DIR/mode"
+    cp "$file" "$RECORD_DIR/content"
+    printf '%s' "$file" >"$RECORD_DIR/path"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+"""
+    )
+    kubectl.chmod(0o755)
+    helm = bindir / "helm"
+    helm.write_text(
+        """#!/usr/bin/env bash
+set -e
+previous=""
+for argument in "$@"; do
+  if [[ "$previous" == "--values" ]]; then
+    [[ -f "$argument" ]] && printf 'yes' >"$RECORD_DIR/exists"
+    stat -c '%a' "$argument" >"$RECORD_DIR/mode"
+    cp "$argument" "$RECORD_DIR/content"
+    printf '%s' "$argument" >"$RECORD_DIR/path"
+  fi
+  previous="$argument"
+done
+exit 0
+"""
+    )
+    helm.chmod(0o755)
+    return bindir
+
+
+def _run_admin_script(tmp_path: Path, script_text: str) -> tuple[subprocess.CompletedProcess, Path]:
+    bindir = _fake_execution_bin(tmp_path / "bin")
+    record = tmp_path / "record"
+    record.mkdir()
+    marker = tmp_path / "marker.yaml"
+    script = tmp_path / "admin.sh"
+    script.write_text(script_text)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "MARKER_CAPTURE": str(marker),
+        "MARKER_STDIN": str(marker),
+        "RECORD_DIR": str(record),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=15)
+    return result, record
+
+
+def test_manifest_temp_file_is_created_0600_and_applied(tmp_path):
+    generated = _render(_plan(), ["gateway.manifests"])
+
+    result, record = _run_admin_script(tmp_path, generated.script)
+
+    assert result.returncode == 0, result.stderr
+    assert (record / "exists").read_text() == "yes"
+    assert (record / "mode").read_text().strip() == "600"
+    assert "kind: GatewayClass" in (record / "content").read_text()
+    assert not Path((record / "path").read_text()).exists()
+
+
+def test_helm_stdin_temp_file_is_created_0600_and_passed_to_helm(tmp_path):
+    generated = _render(
+        _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}]),
+        ["accelerator.nvidia.plugin.0"],
+    )
+
+    result, record = _run_admin_script(tmp_path, generated.script)
+
+    assert result.returncode == 0, result.stderr
+    assert (record / "exists").read_text() == "yes"
+    assert (record / "mode").read_text().strip() == "600"
+    assert "nfd:" in (record / "content").read_text()
+    assert not Path((record / "path").read_text()).exists()
+
+
+def test_chart_source_downloads_verifies_caches_and_embed_crds(tmp_path, monkeypatch):
+    archive = _chart_archive(
+        tmp_path,
+        files={"lws/crds/leaderworkersets.yaml": "kind: CustomResourceDefinition\nmetadata:\n  name: lws\n"},
+    )
+    _patch_helm_pull(monkeypatch, archive)
+    source = ChartCRDSource(oci_ref="oci://registry.k8s.io/lws/charts/lws", version="v1.0.0")
+
+    first = resolve_chart_crds(source, cache_root=tmp_path / "cache")
+    digest = first.digest
+    assert digest.startswith("sha256:")
+    assert "kind: CustomResourceDefinition" in first.yaml
+
+    def fail_pull(_source, _destination):
+        raise AssertionError("cached chart must not be downloaded again")
+
+    monkeypatch.setattr("llm_d_lens.cluster.remediation._helm_pull", fail_pull)
+    second = resolve_chart_crds(source, cache_root=tmp_path / "cache")
+    assert second == first
+
+
+def test_crd_only_rejects_non_crd_and_list(tmp_path, monkeypatch):
+    plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
+    non_crd = ResolvedChartCRDs(
+        yaml="apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: not-a-crd\n",
+        digest="sha256:" + "b" * 64,
+    )
+    with pytest.raises(AdminScriptSourceUnavailableError):
+        _render(plan, ["lws.namespace", "lws.crds"], resolver=lambda _source: non_crd)
+
+    listed = ResolvedChartCRDs(
+        yaml=(
+            "apiVersion: v1\nkind: List\nitems:\n"
+            "  - apiVersion: apiextensions.k8s.io/v1\n"
+            "    kind: CustomResourceDefinition\n    metadata:\n      name: nested\n"
+        ),
+        digest="sha256:" + "c" * 64,
+    )
+    with pytest.raises(AdminScriptSourceUnavailableError):
+        _render(plan, ["lws.namespace", "lws.crds"], resolver=lambda _source: listed)
+
+
+def test_normal_manifest_list_recurses_and_rejects_forbidden_items():
+    operation = _custom_operation(
+        "list.manifests",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "v1",
+                    "kind": "List",
+                    "items": [{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "token"}}],
+                },
+            ),
+        ),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[operation],
+            admin_operation_ids=[operation.id],
+        )
+
+
+def test_admin_dependency_on_non_admin_is_rejected():
+    user = _custom_operation("user.op", apply=OperationApply(kind="command", argv=("true",)))
+    admin = _custom_operation(
+        "admin.op",
+        apply=OperationApply(kind="command", argv=("true",)),
+        depends_on=("user.op",),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[user, admin],
+            admin_operation_ids=["admin.op"],
+        )
+
+
+def test_chart_yaml_delimiter_cannot_escape_base64_block():
+    from llm_d_lens.cluster.remediation import _heredoc_name
+
+    malicious = "LENS_BASE64_86A1A717F12F"
+    plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
+    generated = _render(
+        plan,
+        ["lws.namespace", "lws.crds"],
+        resolver=lambda _source: ResolvedChartCRDs(
+            yaml=(
+                "apiVersion: apiextensions.k8s.io/v1\n"
+                "kind: CustomResourceDefinition\n"
+                "metadata:\n  name: widgets.example.io\n"
+                "  annotations:\n    description: |\n"
+                f"      {malicious}\n"
+            ),
+            digest="sha256:" + "d" * 64,
+        ),
+    )
+
+    delimiter = _heredoc_name("LENS_BASE64", "lws.crds")
+    assert generated.script.count(delimiter) == 2
+    assert malicious not in generated.script
+
+
+def test_source_parse_error_is_fail_closed():
+    plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
+    with pytest.raises(AdminScriptSourceUnavailableError):
+        _render(
+            plan,
+            ["lws.namespace", "lws.crds"],
+            resolver=lambda _source: ResolvedChartCRDs(
+                yaml="not: [valid",
+                digest="sha256:" + "e" * 64,
+            ),
+        )
+
+
+def test_node_label_timeout_writes_partial_marker(tmp_path):
+    operation = _custom_operation(
+        "wait.node",
+        apply=OperationApply(
+            kind="command",
+            argv=("true",),
+            wait=(OperationWait(kind="node-label", target="example.io/gpu=true", timeout_seconds=1),),
+        ),
+    )
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[operation],
+        admin_operation_ids=[operation.id],
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    marker = tmp_path / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "apply" ]]; then cat >> "$MARKER_CAPTURE"; echo >> "$MARKER_CAPTURE"; exit 0; fi\n'
+        'if [[ "$1" == "get" ]]; then exit 0; fi\n'
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+    sleep = bindir / "sleep"
+    sleep.write_text("#!/usr/bin/env bash\n/bin/sleep 0.2\n")
+    sleep.chmod(0o755)
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script)
+    env = {
+        **__import__("os").environ,
+        "PATH": f"{bindir}:{__import__('os').environ['PATH']}",
+        "MARKER_CAPTURE": str(marker),
+    }
+    result = __import__("subprocess").run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=10)
+
+    assert result.returncode != 0
+    assert "Timed out waiting for the node label" in result.stderr
+    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "complete"' not in marker.read_text()
+
+
+def test_chart_pull_oserror_fail_closed(tmp_path, monkeypatch):
+    def fail_pull(_source, _destination):
+        raise FileNotFoundError("helm unavailable")
+
+    monkeypatch.setattr("llm_d_lens.cluster.remediation._helm_pull", fail_pull)
+    with pytest.raises(AdminScriptSourceUnavailableError):
+        resolve_chart_crds(
+            ChartCRDSource(oci_ref="oci://registry.k8s.io/lws/charts/lws", version="v1.0.3"),
+            cache_root=tmp_path / "cache",
+        )
+
+
+def test_chart_crds_invalid_utf8_fail_closed(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    crd = source / "lws" / "crds" / "bad.yaml"
+    crd.parent.mkdir(parents=True)
+    crd.write_bytes(b"\xff\xfe\x00bad")
+    archive = tmp_path / "bad.tgz"
+    with tarfile.open(archive, "w:gz") as handle:
+        for path in sorted(source.rglob("*")):
+            handle.add(path, arcname=str(path.relative_to(source)))
+    _patch_helm_pull(monkeypatch, archive)
+
+    with pytest.raises(AdminScriptSourceUnavailableError):
+        resolve_chart_crds(
+            ChartCRDSource(oci_ref="oci://registry.k8s.io/lws/charts/lws", version="v1.0.2"),
+            cache_root=tmp_path / "cache",
+        )
+
+
+def test_chart_source_digest_mismatch_and_missing_subdir_fail_closed(tmp_path, monkeypatch):
+    archive = _chart_archive(
+        tmp_path,
+        files={"lws/crds/leaderworkersets.yaml": "kind: CustomResourceDefinition\nmetadata:\n  name: lws\n"},
+    )
+    _patch_helm_pull(monkeypatch, archive)
+    source = ChartCRDSource(
+        oci_ref="oci://registry.k8s.io/lws/charts/lws",
+        version="v1.0.0",
+        digest="sha256:" + "0" * 64,
+    )
+    with pytest.raises(AdminScriptSourceUnavailableError):
+        resolve_chart_crds(source, cache_root=tmp_path / "cache")
+
+    empty_base = tmp_path / "empty"
+    empty_base.mkdir()
+    empty_archive = _chart_archive(empty_base, files={"lws/Chart.yaml": "name: lws\n"})
+    _patch_helm_pull(monkeypatch, empty_archive)
+    with pytest.raises(AdminScriptSourceUnavailableError):
+        resolve_chart_crds(
+            ChartCRDSource(oci_ref="oci://registry.k8s.io/lws/charts/lws", version="v1.0.1"),
+            cache_root=tmp_path / "cache-2",
+        )
+
+
+def test_script_has_no_handoff_identity_or_user_secret():
+    plan = _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}])
+    operations = _operations(plan)
+    admin_ids = [
+        operation.id for operation in operations if operation.id in {"gateway.manifests", "accelerator.nvidia.plugin.0"}
+    ]
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+    )
+
+    assert "cache.hf-secret" not in generated.script
+    assert "HF_TOKEN" not in generated.script
+    assert "kind: ServiceAccount" not in generated.script
+    assert "kind: ClusterRole" not in generated.script
+    assert "kind: ClusterRoleBinding" not in generated.script
+    assert "KUBECONFIG" not in generated.script
+
+
+def test_istio_gateway_wait_is_300s_and_falls_back_to_nodeport(tmp_path):
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": "lens-gateway",
+            "name": "lens-gateway",
+        }
+    )
+    generated = _render(plan, ["gateway.crds", "gateway.provider.0", "gateway.manifests"])
+
+    script = generated.script
+    assert "gw_deadline=$((SECONDS + 300))" in script
+    assert "gw_slice=$(( gw_remaining < 15 ? gw_remaining : 15 ))" in script
+    assert "kubectl wait --for=condition=Programmed gateway/lens-gateway" in script
+    assert 'gw_reason="$(kubectl get gateway/lens-gateway' in script
+    assert '"AddressNotAssigned"' in script
+    assert "retrying with NodePort" in script
+    assert "kind: ConfigMap" in script
+    assert "type: NodePort" in script
+    assert "kubectl patch gateway/lens-gateway" in script
+    # A failed fallback still leaves partial state for a safe rerun.
+    assert "trap 'write_marker partial || true' ERR" in script
+    script_path = tmp_path / "istio-admin.sh"
+    script_path.write_text(script)
+    syntax = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_cleanup_marker_name_dns1123_and_long_id_fallback():
+    assert cleanup_marker_name("1234abcd") == "lens-admin-cleanup-1234abcd"
+    long_or_upper = cleanup_marker_name("Cluster_Upper_" + "x" * 50)
+    assert long_or_upper.startswith("lens-admin-cleanup-")
+    assert len(long_or_upper) <= 63
+    assert long_or_upper == long_or_upper.lower()
+
+
+def test_cleanup_digest_deterministic_over_required_ops_only():
+    op_a = CleanupOperation(
+        id="gateway.namespace",
+        title="Delete gw",
+        kind="namespace",
+        name="lens-gateway-1234abcd",
+        required=True,
+    )
+    op_b = CleanupOperation(
+        id="hf-secret.secret",
+        title="Delete secret",
+        kind="secret",
+        name="hf-token",
+        namespace="lens-edit",
+        required=True,
+    )
+    op_opt = CleanupOperation(
+        id="handoff.marker",
+        title="Delete handoff marker",
+        kind="configmap",
+        name="lens-admin-handoff-1234",
+        namespace="lens-edit",
+        required=False,
+    )
+
+    d1 = cleanup_digest("1234abcd", [op_a, op_b, op_opt])
+    d2 = cleanup_digest("1234abcd", [op_b, op_a])
+    assert d1 == d2
+    assert len(d1) == 64
+    assert d1 != cleanup_digest("different", [op_a, op_b])
+    assert d1 != cleanup_digest("1234abcd", [op_a])
+
+
+def test_render_admin_cleanup_script_orders_namespaced_before_namespace_and_writes_marker_last(tmp_path):
+    ops = [
+        CleanupOperation(
+            id="gateway.namespace",
+            title="Delete Gateway namespace",
+            kind="namespace",
+            name="lens-gateway-1234abcd",
+            required=True,
+        ),
+        CleanupOperation(
+            id="gateway.resource",
+            title="Delete shared Gateway",
+            kind="gateway.gateway.networking.k8s.io",
+            name="lens-inference-gateway",
+            namespace="shared-gw",
+            required=True,
+        ),
+        CleanupOperation(
+            id="inotify.daemonset",
+            title="Delete sysctl DaemonSet",
+            kind="daemonset.apps",
+            name="lens-node-sysctl",
+            namespace="shared-gw",
+            required=False,
+        ),
+        CleanupOperation(
+            id="handoff.marker",
+            title="Delete provisioning handoff marker",
+            kind="configmap",
+            name="lens-admin-handoff-abcd",
+            namespace="lens-edit",
+            required=False,
+        ),
+    ]
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=ops,
+        marker_namespace="lens-edit",
+        protected_namespaces=("lens-edit",),
+    )
+
+    script = rendered.script
+    assert rendered.filename == "lens-admin-cleanup-1234abcd.sh"
+    assert rendered.can_verify_marker is True
+    assert "set -euo pipefail" in script
+    assert "umask 077" in script
+    assert "--ignore-not-found=true" in script
+    assert "if kubectl get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then" in script
+    assert script.index("kubectl delete gateway.gateway.networking.k8s.io") < script.index(
+        "kubectl delete namespace lens-gateway-1234abcd"
+    )
+    assert script.index("kubectl delete daemonset.apps lens-node-sysctl") < script.index(
+        "kubectl delete namespace lens-gateway-1234abcd"
+    )
+    assert script.rindex("write_marker completed") > script.rindex("kubectl delete namespace lens-gateway-1234abcd")
+
+    # Execute the rendered script against a fake kubectl binary: CRD missing
+    # skips the CRD delete without failing, and marker ConfigMap is written last.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "kubectl.log"
+    marker = tmp_path / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "%s\\n" "$*" >> "$KUBECTL_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 1; fi\n'
+        'if [[ "$1" == "apply" ]]; then cat > "$MARKER_OUT"; fi\n'
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+    script_path = tmp_path / rendered.filename
+    script_path.write_text(script)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(log),
+        "MARKER_OUT": str(marker),
+    }
+    res = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr
+    calls = log.read_text().splitlines()
+    assert not any("gateway.gateway.networking.k8s.io" in line and line.startswith("delete") for line in calls)
+    assert any("delete namespace lens-gateway-1234abcd --ignore-not-found=true" in line for line in calls)
+    marker_text = marker.read_text()
+    assert 'clusterId: "1234abcd"' in marker_text
+    assert f'cleanupDigest: "{rendered.cleanup_digest}"' in marker_text
+    assert 'status: "completed"' in marker_text
+    assert "gateway.namespace" in marker_text
+
+
+@pytest.mark.parametrize(
+    "blocked_ns",
+    [
+        *sorted(PROTECTED_NAMESPACES),
+        "lens-gateway",
+        "lens-monitoring",
+        "llm-d-bench-storage",
+        "lens-storage",
+        "lens-edit",
+    ],
+)
+def test_render_admin_cleanup_script_rejects_protected_and_marker_namespaces(blocked_ns):
+    op = CleanupOperation(
+        id="bad.ns",
+        title="Delete protected namespace",
+        kind="namespace",
+        name=blocked_ns,
+        required=True,
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_cleanup_script(
+            cluster_id="1234abcd",
+            operations=[op],
+            marker_namespace="lens-edit",
+        )
+
+
+def test_render_admin_cleanup_script_allows_cluster_scoped_lens_monitoring_namespace():
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[
+            CleanupOperation(
+                id="monitoring.namespace",
+                title="Delete cluster monitoring namespace",
+                kind="namespace",
+                name="lens-monitoring-1234abcd",
+                required=True,
+            )
+        ],
+        marker_namespace="lens-edit",
+    )
+    assert "kubectl delete namespace lens-monitoring-1234abcd --ignore-not-found=true" in rendered.script
+
+
+def test_render_admin_cleanup_script_rejects_injection_invalid_names_and_unsupported_kinds():
+    bad_ops = [
+        CleanupOperation(id="bad.kind", title="Bad", kind="deployment", name="foo", namespace="ns"),
+        CleanupOperation(id="bad.inj", title="Bad", kind="secret", name="foo; $(id)", namespace="ns"),
+        CleanupOperation(id="bad.nl", title="Bad", kind="secret", name="foo\nbar", namespace="ns"),
+        CleanupOperation(id="bad.long", title="Bad", kind="namespace", name="a" * 64),
+        CleanupOperation(id="bad.ns", title="Bad", kind="namespace", name="valid-ns", namespace="extra"),
+        CleanupOperation(id="bad.no_ns", title="Bad", kind="secret", name="foo", namespace=None),
+    ]
+    for op in bad_ops:
+        with pytest.raises(AdminScriptValidationError):
+            render_admin_cleanup_script(cluster_id="1234abcd", operations=[op], marker_namespace="lens-edit")
+
+
+def test_render_admin_cleanup_script_without_marker_namespace_emits_warning_and_omits_marker():
+    op = CleanupOperation(
+        id="gateway.namespace",
+        title="Delete Gateway namespace",
+        kind="namespace",
+        name="lens-gateway-1234abcd",
+        required=True,
+    )
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[op],
+        marker_namespace=None,
+    )
+    assert rendered.can_verify_marker is False
+    assert rendered.marker == {"namespace": None, "name": "lens-admin-cleanup-1234abcd"}
+    assert rendered.warnings
+    assert "write_marker" not in rendered.script
+    assert "MARKER_YAML" not in rendered.script
+
+
+def test_cleanup_marker_label_value_handles_long_and_trailing_punctuation_cluster_ids():
+    assert cleanup_cluster_label_value("1234abcd") == "1234abcd"
+    for bad_id in ("a" * 65, "cluster-trailing-"):
+        label = cleanup_cluster_label_value(bad_id)
+        assert len(label) == 16
+        assert label.isalnum()
+        rendered = render_admin_cleanup_script(
+            cluster_id=bad_id,
+            operations=[
+                CleanupOperation(
+                    id="gateway.namespace",
+                    title="Delete gw ns",
+                    kind="namespace",
+                    name="lens-gateway-abc",
+                    required=True,
+                )
+            ],
+            marker_namespace="lens-edit",
+        )
+        assert f"CLUSTER_ID={bad_id}" in rendered.script
+        assert f"CLUSTER_LABEL={label}" in rendered.script
+        assert 'lens.llm-d.ai/cleanup-cluster: "$CLUSTER_LABEL"' in rendered.script
+        assert 'clusterId: "$CLUSTER_ID"' in rendered.script
+
+
+def test_render_admin_script_includes_gateway_authz_without_requiring_gateway_manifests_as_admin(monkeypatch):
+    import base64
+    import re
+
+    from llm_d_lens.cluster.remediation import _heredoc_name
+    from llm_d_lens.infrastructure.network import hostinfo
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE", raising=False)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": "lens-gateway",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+            "authzHost": "10.0.0.5",
+        }
+    )
+    # gateway.manifests is intentionally omitted from admin_operation_ids (simulating user-owned)
+    # while gateway.authz is admin-owned and depends on gateway.namespace, gateway.crds, gateway.provider.0.
+    generated = _render(
+        plan,
+        ["gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.authz"],
+    )
+
+    assert "gateway.authz" in generated.admin_operations
+    assert "append_done gateway.authz" in generated.script
+    assert "Apply the Gateway ext_authz resources" in generated.script
+    delimiter = _heredoc_name("LENS_BASE64", "gateway.authz")
+    match = re.search(rf"<<'{delimiter}'\n([A-Za-z0-9+/=\n]+)\n{delimiter}", generated.script)
+    assert match is not None
+    decoded = base64.b64decode(match.group(1)).decode("utf-8")
+    assert "kind: EnvoyFilter" in decoded
+    assert "kind: DestinationRule" in decoded
+    assert "idleTimeout: 90s" in decoded
+    assert "insecureSkipVerify" not in decoded
+    assert "kind: Service" in decoded
+    assert "kind: Endpoints" in decoded
+
+
+def test_render_admin_cleanup_script_guards_istio_destinationrule_with_crd_check():
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=[
+            CleanupOperation(
+                id="gateway.authz_tls_dr",
+                title="Delete Istio DestinationRule shared-gw/lens-authz-tls",
+                kind="destinationrule.networking.istio.io",
+                name="lens-authz-tls",
+                namespace="shared-gw",
+                required=False,
+            )
+        ],
+        marker_namespace="lens-edit",
+    )
+    assert "if kubectl get crd destinationrules.networking.istio.io >/dev/null 2>&1; then" in rendered.script
+    assert (
+        "kubectl delete destinationrule.networking.istio.io lens-authz-tls --namespace shared-gw --ignore-not-found=true"
+        in rendered.script
+    )
+
+
+def test_command_bash_s_uses_single_quoted_heredoc_and_falls_back_on_delimiter_or_cr(tmp_path):
+    from llm_d_lens.cluster.remediation import _heredoc_name, _render_command
+
+    op_id = "monitoring.stack"
+    delimiter = _heredoc_name("LENS_SCRIPT", op_id)
+    script_body = 'set -euo pipefail\necho "$HOME" literal\n'
+    rendered = _render_command(
+        OperationApply(kind="command", argv=("bash", "-s"), stdin=script_body),
+        op_id,
+    )
+    rendered_text = "\n".join(rendered)
+    assert f"bash -s <<'{delimiter}'" in rendered_text
+    assert "base64 -d" not in rendered_text
+
+    # Single-quoted heredoc executes safely without expanding $HOME inside stdin.
+    capture = tmp_path / "out.txt"
+    proc = subprocess.run(
+        ["bash", "-c", rendered_text.replace("bash -s", f"cat > {capture}")],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert proc.returncode == 0
+    assert "$HOME" in capture.read_text()
+
+    # Fallback to base64 if delimiter appears as a line or stdin contains CR.
+    for unsafe_stdin in (f"echo ok\n{delimiter}\necho done\n", "echo ok\r\n"):
+        fallback = "\n".join(
+            _render_command(
+                OperationApply(kind="command", argv=("bash", "-s"), stdin=unsafe_stdin),
+                op_id,
+            )
+        )
+        assert "base64 -d >" in fallback
+        assert f"<<'{delimiter}'" not in fallback
+
+
+def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkeypatch, tmp_path):
+    from llm_d_lens.monitoring.cluster_stack import service as cluster_stack_service
+
+    seen_calls: list[dict] = []
+
+    def fake_snippet(*, monitoring_namespace: str = "llm-d-monitoring", emit_marker_vars: bool = True) -> list[str]:
+        seen_calls.append({"monitoring_namespace": monitoring_namespace, "emit_marker_vars": emit_marker_vars})
+        return [
+            'MONITORING_PROMETHEUS_NODE_PORT="30900"',
+            'MONITORING_GRAFANA_NODE_PORT="30300"',
+            'MONITORING_HOST="10.0.0.42"',
+        ]
+
+    monkeypatch.setattr(cluster_stack_service, "render_nodeport_discovery_snippet", fake_snippet, raising=False)
+    plan = _plan(monitoring={"mode": "managed", "namespace": "obs-mon"})
+    mon_op = _custom_operation(
+        "monitoring.stack",
+        apply=OperationApply(
+            kind="command",
+            argv=("bash", "-s"),
+            stdin="echo installing monitoring\n",
+            namespace="obs-mon",
+        ),
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=[mon_op],
+        admin_operation_ids=["monitoring.stack"],
+    )
+
+    assert seen_calls == [{"monitoring_namespace": "obs-mon", "emit_marker_vars": True}]
+    assert generated.script.rindex("write_marker complete") > generated.script.rindex(
+        'MONITORING_PROMETHEUS_NODE_PORT="30900"'
+    )
+    assert generated.script.rindex('MONITORING_PROMETHEUS_NODE_PORT="30900"') > generated.script.rindex(
+        "append_done monitoring.stack"
+    )
+
+    result, _record = _run_admin_script(tmp_path, generated.script)
+    assert result.returncode == 0, result.stderr
+    marker_text = (tmp_path / "marker.yaml").read_text()
+    assert 'prometheusNodePort: "30900"' in marker_text
+    assert 'grafanaNodePort: "30300"' in marker_text
+    assert 'monitoringHost: "10.0.0.42"' in marker_text
+
+
+def test_render_admin_cleanup_script_orders_helm_rbac_and_namespace_and_validates_cluster_scoped(tmp_path):
+    ops = [
+        CleanupOperation(
+            id="monitoring.namespace",
+            title="Delete monitoring namespace",
+            kind="namespace",
+            name="llm-d-monitoring",
+            required=True,
+        ),
+        CleanupOperation(
+            id="monitoring.rbac.role",
+            title="Delete ClusterRole",
+            kind="clusterrole",
+            name="llm-d-prism-metrics-reader",
+            required=True,
+        ),
+        CleanupOperation(
+            id="monitoring.rbac.binding",
+            title="Delete ClusterRoleBinding",
+            kind="clusterrolebinding",
+            name="llm-d-prism-metrics-reader",
+            required=True,
+        ),
+        CleanupOperation(
+            id="monitoring.release.llmd",
+            title="Uninstall llmd release",
+            kind="helm_release",
+            name="llmd",
+            namespace="llm-d-monitoring",
+            required=True,
+        ),
+    ]
+    rendered = render_admin_cleanup_script(
+        cluster_id="1234abcd",
+        operations=ops,
+        marker_namespace="lens-edit",
+    )
+    script = rendered.script
+    assert [op.kind for op in rendered.operations] == [
+        "helm_release",
+        "clusterrole",
+        "clusterrolebinding",
+        "namespace",
+    ]
+    assert (
+        "if command -v helm >/dev/null 2>&1 && helm status llmd --namespace llm-d-monitoring >/dev/null 2>&1; then"
+        in script
+    )
+    assert "helm uninstall llmd --namespace llm-d-monitoring" in script
+    assert "--ignore-not-found" not in script.split("helm uninstall")[1].splitlines()[0]
+    assert script.index("helm uninstall llmd --namespace llm-d-monitoring") < script.index(
+        "kubectl delete clusterrolebinding llm-d-prism-metrics-reader --ignore-not-found=true"
+    )
+    assert script.index("kubectl delete clusterrole llm-d-prism-metrics-reader --ignore-not-found=true") < script.index(
+        "kubectl delete namespace llm-d-monitoring --ignore-not-found=true"
+    )
+
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_cleanup_script(
+            cluster_id="1234abcd",
+            operations=[
+                CleanupOperation(
+                    id="bad.cr",
+                    title="Bad ClusterRole",
+                    kind="clusterrole",
+                    name="llm-d-prism-metrics-reader",
+                    namespace="default",
+                )
+            ],
+            marker_namespace="lens-edit",
+        )
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "cmd.log"
+    marker = tmp_path / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "kubectl %s\\n" "$*" >> "$CMD_LOG"\n'
+        'if [[ "$1" == "apply" ]]; then cat > "$MARKER_CAPTURE"; fi\n'
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+    helm = bindir / "helm"
+    helm.write_text('#!/usr/bin/env bash\nset -e\nprintf "helm %s\\n" "$*" >> "$CMD_LOG"\nexit 0\n')
+    helm.chmod(0o755)
+    script_path = tmp_path / "cleanup.sh"
+    script_path.write_text(script)
+    proc = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "CMD_LOG": str(log),
+            "MARKER_CAPTURE": str(marker),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cmds = log.read_text().splitlines()
+    assert cmds[0] == "helm status llmd --namespace llm-d-monitoring"
+    assert cmds[1] == "helm uninstall llmd --namespace llm-d-monitoring"
+    assert "kubectl delete clusterrolebinding llm-d-prism-metrics-reader --ignore-not-found=true" in cmds
+    assert "kubectl delete clusterrole llm-d-prism-metrics-reader --ignore-not-found=true" in cmds
+    assert "kubectl delete namespace llm-d-monitoring --ignore-not-found=true" in cmds
+
+
+def test_completed_operation_ids_allows_completed_upstream_and_rejects_uncompleted_or_out_of_order():
+    plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
+    operations = _operations(plan)
+
+    # Without completed_operation_ids, lws.crds alone fails because lws.namespace is not in admin_operation_ids.
+    with pytest.raises(AdminScriptValidationError, match="depends on non-admin operation 'lws.namespace'"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=operations,
+            admin_operation_ids=["lws.crds"],
+            resolver=_fake_resolver,
+        )
+
+    # When lws.namespace is already completed (e.g. user_done before runtime 403 on lws.crds),
+    # rendering lws.crds alone succeeds and omits lws.namespace from the script.
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=["lws.crds"],
+        completed_operation_ids=("lws.namespace",),
+        resolver=_fake_resolver,
+    )
+    assert generated.admin_operations == ("lws.crds",)
+    assert "# operation: lws.crds" in generated.script
+    assert "# operation: lws.namespace" not in generated.script
+
+    # Unrelated completed_operation_ids do NOT satisfy an uncompleted non-admin dependency.
+    with pytest.raises(AdminScriptValidationError, match="depends on non-admin operation 'lws.namespace'"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=operations,
+            admin_operation_ids=["lws.crds"],
+            completed_operation_ids=("gateway.manifests",),
+            resolver=_fake_resolver,
+        )
+
+    # Out-of-order admin dependencies are still rejected even if listed in completed_operation_ids.
+    first = _custom_operation("first", apply=OperationApply(kind="command", argv=("true",)))
+    second = _custom_operation(
+        "second",
+        apply=OperationApply(kind="command", argv=("true",)),
+        depends_on=("first",),
+    )
+    with pytest.raises(AdminScriptValidationError, match="ordered before dependency 'first'"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[second, first],
+            admin_operation_ids=["first", "second"],
+            completed_operation_ids=["first"],
+        )
+
+
+def test_validate_crd_yaml_and_validate_field_manager_enforce_strict_contracts():
+    valid_crd_yaml = (
+        "apiVersion: apiextensions.k8s.io/v1\n"
+        "kind: CustomResourceDefinition\n"
+        "metadata:\n"
+        "  name: leaderworkersets.leaderworkerset.x-k8s.io\n"
+        "---\n"
+        "apiVersion: apiextensions.k8s.io/v1\n"
+        "kind: CustomResourceDefinition\n"
+        "metadata:\n"
+        "  name: disaggregatedsets.disaggregatedset.x-k8s.io\n"
+    )
+    validate_crd_yaml(valid_crd_yaml, "lws.crds")
+
+    for bad_yaml in (
+        "",
+        "   \n---\n",
+        "not: [valid",
+        "- item1\n- item2\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n",
+        "apiVersion: v1\nkind: Secret\nmetadata:\n  name: sec\n",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: cr\n",
+        "apiVersion: apiextensions.k8s.io/v1beta1\nkind: CustomResourceDefinition\nmetadata:\n  name: old.io\n",
+        (
+            "apiVersion: v1\nkind: List\nitems:\n"
+            "  - apiVersion: apiextensions.k8s.io/v1\n"
+            "    kind: CustomResourceDefinition\n"
+            "    metadata:\n      name: nested.io\n"
+        ),
+    ):
+        with pytest.raises(AdminScriptValidationError):
+            validate_crd_yaml(bad_yaml, "lws.crds")
+
+    assert validate_field_manager("lens") == "lens"
+    assert validate_field_manager("lens.crd-manager_1") == "lens.crd-manager_1"
+
+    for bad_manager in (
+        "",
+        "   ",
+        "--kubeconfig=/tmp/evil",
+        "-f",
+        "lens manager",
+        "lens=evil",
+        "lens/evil",
+        "lens\nevil",
+        "lens\x00evil",
+        "a" * 129,
+    ):
+        with pytest.raises(AdminScriptValidationError):
+            validate_field_manager(bad_manager)
+
+    for bad_source in (
+        ChartCRDSource(oci_ref="--post-renderer=/bin/sh", version="1.0.0"),
+        ChartCRDSource(oci_ref="oci://registry.k8s.io/lws/charts/lws", version="--help"),
+        ChartCRDSource(oci_ref="oci://registry.k8s.io/lws/charts/lws", version="1.0.0", subdir="../outside"),
+        ChartCRDSource(oci_ref="oci://registry.k8s.io/lws/charts/lws", version="1.0.0", subdir="/etc"),
+    ):
+        with pytest.raises(AdminScriptSourceUnavailableError):
+            resolve_chart_crds(bad_source)
+
+
+def test_render_admin_cleanup_script_allows_cluster_storage_namespace_and_role_kinds():
+    ops = [
+        CleanupOperation(
+            id="storage.namespace",
+            title="Delete cluster storage namespace",
+            kind="namespace",
+            name="lens-storage-283db094",
+            required=True,
+        ),
+        CleanupOperation(
+            id="storage.rolebinding",
+            title="Delete storage operator RoleBinding",
+            kind="rolebinding",
+            name="lens-storage-operator",
+            namespace="lens-storage-283db094",
+            required=True,
+        ),
+        CleanupOperation(
+            id="storage.role",
+            title="Delete storage operator Role",
+            kind="role",
+            name="lens-storage-operator",
+            namespace="lens-storage-283db094",
+            required=True,
+        ),
+    ]
+    rendered = render_admin_cleanup_script(
+        cluster_id="283db094",
+        operations=ops,
+        marker_namespace="team-inference",
+    )
+    script = rendered.script
+    idx_rb = script.index("kubectl delete rolebinding lens-storage-operator --namespace lens-storage-283db094")
+    idx_role = script.index("kubectl delete role lens-storage-operator --namespace lens-storage-283db094")
+    idx_ns = script.index("kubectl delete namespace lens-storage-283db094 --ignore-not-found=true")
+    assert idx_rb < idx_ns
+    assert idx_role < idx_ns
+
+
+def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and_unknown(tmp_path):
+    import yaml
+
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _plan(
+        storage={
+            "kind": "local-disk",
+            "hostPath": "/data/models",
+            "capacity": "50Gi",
+            "purposes": ["model-cache"],
+        },
+        handoff={"namespace": "team-inference"},
+    )
+    storage_ns = f"lens-storage-{CLUSTER_ID}"
+    assert plan.storage.namespace == storage_ns
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+
+    # 1. ServiceAccount subject with storage.namespace in admin_operation_ids
+    sa_rendered = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=("storage.namespace", "storage.pv", "storage.pvc"),
+        storage_rbac_namespace=storage_ns,
+        storage_rbac_subject={"kind": "ServiceAccount", "name": "runner-sa", "namespace": "team-inference"},
+    )
+    assert sa_rendered.warnings == ()
+    assert sa_rendered.admin_operations == ("storage.namespace", "storage.pv", "storage.pvc")
+    ns_done_idx = sa_rendered.script.index("append_done storage.namespace")
+    rbac_idx = sa_rendered.script.index(f"# storage RBAC: lens-storage-operator in {storage_ns}")
+    pvc_idx = sa_rendered.script.index("# operation: storage.pvc")
+    assert ns_done_idx < rbac_idx < pvc_idx
+    assert "ClusterRole" not in sa_rendered.script
+
+    # Execute against fake kubectl to verify decoded YAML manifests
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    applied_dir = tmp_path / "applied"
+    applied_dir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 1; fi\n'
+        'if [[ "$1" == "apply" ]]; then\n'
+        '  file=""\n'
+        "  while (($#)); do\n"
+        '    if [[ "$1" == "-f" ]]; then file="$2"; shift 2; continue; fi\n'
+        "    shift\n"
+        "  done\n"
+        '  if [[ "$file" == "-" ]]; then cat > "$APPLIED_DIR/marker.yaml";\n'
+        '  elif [[ -n "$file" ]]; then cp "$file" "$APPLIED_DIR/$(basename "$file")"; fi\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+    script_path = tmp_path / sa_rendered.filename
+    script_path.write_text(sa_rendered.script)
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "APPLIED_DIR": str(applied_dir)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    docs = []
+    for yaml_file in sorted(applied_dir.glob("manifests-*.yaml")):
+        docs.extend(doc for doc in yaml.safe_load_all(yaml_file.read_text()) if doc)
+    kinds = [(doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace")) for doc in docs]
+    assert ("Role", "lens-storage-operator", storage_ns) in kinds
+    assert ("RoleBinding", "lens-storage-operator", storage_ns) in kinds
+    rb_doc = next(doc for doc in docs if doc["kind"] == "RoleBinding")
+    assert rb_doc["subjects"] == [{"kind": "ServiceAccount", "name": "runner-sa", "namespace": "team-inference"}]
+
+    # 2. Existing namespace (no storage.namespace op) + User / Group subjects
+    existing_plan = _plan(
+        storage={
+            "kind": "local-disk",
+            "namespace": "team-storage",
+            "namespaceMode": "existing",
+            "hostPath": "/data/models",
+            "capacity": "50Gi",
+        },
+        handoff={"namespace": "team-inference"},
+    )
+    existing_ops = build_operations(existing_plan, cluster_id=CLUSTER_ID)
+    for subj in (
+        {"kind": "User", "name": "alice@example.com"},
+        {"kind": "Group", "name": "oidc:ml-platform"},
+    ):
+        ug_rendered = render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=existing_plan,
+            operations=existing_ops,
+            admin_operation_ids=("storage.pv", "storage.pvc"),
+            storage_rbac_namespace="team-storage",
+            storage_rbac_subject=subj,
+        )
+        assert (
+            "kubectl get namespace -- team-storage >/dev/null 2>&1 || kubectl create namespace -- team-storage"
+            in ug_rendered.script
+        )
+        assert ug_rendered.script.index("# storage RBAC: lens-storage-operator in team-storage") < (
+            ug_rendered.script.index("# operation: storage.pvc")
+        )
+
+    # 3. Unknown subject emits Role only + commented rolebinding guidance + warning
+    unknown_rendered = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=("storage.namespace", "storage.pv", "storage.pvc"),
+        storage_rbac_namespace=storage_ns,
+        storage_rbac_subject={"kind": "unknown", "overrideRequired": True},
+    )
+    assert any("lens-storage-operator" in w and "without a RoleBinding" in w for w in unknown_rendered.warnings)
+    assert (
+        f"# kubectl -n {storage_ns} create rolebinding lens-storage-operator --role=lens-storage-operator"
+        in unknown_rendered.script
+    )
+
+    # 4. Invalid namespace or subject fails closed with AdminScriptValidationError
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=operations,
+            admin_operation_ids=("storage.namespace", "storage.pv", "storage.pvc"),
+            storage_rbac_namespace="Bad_NS",
+            storage_rbac_subject={"kind": "User", "name": "alice"},
+        )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=operations,
+            admin_operation_ids=("storage.namespace", "storage.pv", "storage.pvc"),
+            storage_rbac_namespace=storage_ns,
+            storage_rbac_subject={"kind": "User", "name": "bad; $(id)"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_chart_provider", "admin_ids"),
+    [
+        (
+            "istio",
+            "istio",
+            ["gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.manifests", "gateway.ipp"],
+        ),
+        (
+            "gke",
+            "gke",
+            ["gateway.namespace", "gateway.manifests", "gateway.ipp"],
+        ),
+    ],
+)
+def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
+    tmp_path,
+    provider,
+    expected_chart_provider,
+    admin_ids,
+):
+    import yaml
+
+    from llm_d_lens.cluster.remediation import _heredoc_name
+    from llm_d_lens.versions import (
+        gateway_provider_version,
+        inference_payload_processor_chart,
+        inference_payload_processor_version,
+    )
+
+    plan = _plan(
+        gateway={
+            "provider": provider,
+            "namespace": "lens-gateway",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+        }
+    )
+    generated = _render(plan, admin_ids)
+
+    script = generated.script
+    delimiter = _heredoc_name("LENS_SCRIPT", "gateway.ipp")
+    assert f"bash -s <<'{delimiter}'" in script
+    ipp_section = script.split("# operation: gateway.ipp", 1)[1].split("append_done gateway.ipp", 1)[0]
+    assert "--set" not in ipp_section
+    assert "--create-namespace" not in ipp_section
+    assert "kubectl rollout status deployment/lens-ipp --namespace lens-gateway --timeout=180s" in ipp_section
+    assert "append_done gateway.ipp" in script
+    assert script.index("# operation: gateway.manifests") < script.index("# operation: gateway.ipp")
+
+    syntax = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    record = tmp_path / "record"
+    record.mkdir()
+    cmd_log = tmp_path / "commands.log"
+    marker = tmp_path / "marker.yaml"
+
+    istioctl = bindir / "istioctl"
+    istio_ver = gateway_provider_version("istio")
+    istioctl.write_text(
+        f'#!/usr/bin/env bash\nif [[ "$1" == "version" ]]; then echo "client version: {istio_ver}"; fi\nexit 0\n'
+    )
+    istioctl.chmod(0o755)
+
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "kubectl %s\\n" "$*" >> "$CMD_LOG"\n'
+        'if [[ "$1" == "apply" ]]; then\n'
+        '  prev=""\n'
+        '  for arg in "$@"; do\n'
+        '    if [[ "$prev" == "-f" && "$arg" == "-" ]]; then cat > "$MARKER_OUT"; fi\n'
+        '    prev="$arg"\n'
+        "  done\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+
+    helm = bindir / "helm"
+    helm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "helm %s\\n" "$*" >> "$CMD_LOG"\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "--values" ]]; then\n'
+        '    stat -c "%a" "$arg" > "$RECORD_DIR/mode"\n'
+        '    cp "$arg" "$RECORD_DIR/values.yaml"\n'
+        '    printf "%s" "$arg" > "$RECORD_DIR/values_path"\n'
+        "  fi\n"
+        '  prev="$arg"\n'
+        "done\n"
+        "exit 0\n"
+    )
+    helm.chmod(0o755)
+
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(script)
+    isolated_home = tmp_path / "home"
+    isolated_home.mkdir()
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "HOME": str(isolated_home),
+            "XDG_CACHE_HOME": str(isolated_home / ".cache"),
+            "LENS_CACHE_DIR": "",
+            "CMD_LOG": str(cmd_log),
+            "MARKER_OUT": str(marker),
+            "RECORD_DIR": str(record),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (record / "mode").read_text().strip() == "600"
+    assert yaml.safe_load((record / "values.yaml").read_text()) == {
+        "payloadProcessor": {"name": "lens-ipp"},
+        "provider": {"name": expected_chart_provider},
+        "inferenceGateway": {"name": "lens-gateway"},
+    }
+    assert not Path((record / "values_path").read_text()).exists()
+
+    cmds = cmd_log.read_text()
+    assert (
+        f"helm upgrade --install lens-ipp {inference_payload_processor_chart()} "
+        f"--namespace lens-gateway --version {inference_payload_processor_version()} "
+        "--values "
+    ) in cmds
+    assert "kubectl patch deploy lens-ipp -n lens-gateway --type=strategic -p " in cmds
+    assert "kubectl rollout status deployment/lens-ipp -n lens-gateway --timeout=180s" in cmds or (
+        "kubectl rollout status deployment/lens-ipp --namespace lens-gateway --timeout=180s" in cmds
+    )
+    assert "gateway.ipp" in marker.read_text()
+
+
+def _run_nvidia_nfd_remediation_scenario(
+    tmp_path: Path,
+    *,
+    deployments_tsv: str = "",
+    daemonsets_tsv: str = "",
+    driver_ready: bool = False,
+    crd_present: bool = True,
+    scan_exit: int = 0,
+    crd_exit: int = 0,
+):
+    import yaml
+
+    plan = _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}])
+    generated = _render(plan, ["accelerator.nvidia.plugin.0"])
+    assert "--set" not in generated.script
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    record = tmp_path / "record"
+    record.mkdir()
+    cmd_log = tmp_path / "commands.log"
+    marker = tmp_path / "marker.yaml"
+
+    (tmp_path / "deploy.tsv").write_text(deployments_tsv)
+    (tmp_path / "ds.tsv").write_text(daemonsets_tsv)
+    ready_tsv = "nvidia-device-plugin\t1\t1\n" if driver_ready else ""
+    (tmp_path / "ready.tsv").write_text(ready_tsv)
+
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "kubectl %s\\n" "$*" >> "$CMD_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "deployments" ]]; then\n'
+        f"  if (( {scan_exit} != 0 )); then echo 'Forbidden' >&2; exit {scan_exit}; fi\n"
+        '  cat "$DEPLOY_TSV"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "daemonsets" ]]; then\n'
+        '  if [[ "$*" == *"--all-namespaces"* && "$*" == *"spec.replicas"* ]]; then\n'
+        f"    if (( {scan_exit} != 0 )); then echo 'Forbidden' >&2; exit {scan_exit}; fi\n"
+        '    cat "$DS_TSV"\n'
+        "  else\n"
+        '    cat "$READY_TSV"\n'
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "customresourcedefinitions.apiextensions.k8s.io" ]]; then\n'
+        f"  if (( {crd_exit} != 0 )); then echo 'Forbidden' >&2; exit {crd_exit}; fi\n"
+        f"  if (( {1 if crd_present else 0} )); then echo 'customresourcedefinition.apiextensions.k8s.io/nodefeaturerules.nfd.k8s-sigs.io'; fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "apply" ]]; then\n'
+        '  file=""\n'
+        '  prev=""\n'
+        '  for arg in "$@"; do\n'
+        '    if [[ "$prev" == "-f" ]]; then file="$arg"; fi\n'
+        '    prev="$arg"\n'
+        "  done\n"
+        '  if [[ "$file" == "-" ]]; then cat >> "$MARKER_OUT"; echo >> "$MARKER_OUT"; exit 0; fi\n'
+        '  stat -c "%a" "$file" > "$RECORD_DIR/rule_mode"\n'
+        '  cp "$file" "$RECORD_DIR/rule.yaml"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+
+    helm = bindir / "helm"
+    helm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "helm %s\\n" "$*" >> "$CMD_LOG"\n'
+        "idx=0\n"
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "--values" ]]; then\n'
+        "    idx=$((idx + 1))\n"
+        '    stat -c "%a" "$arg" > "$RECORD_DIR/values_${idx}_mode"\n'
+        '    cp "$arg" "$RECORD_DIR/values_${idx}.yaml"\n'
+        "  fi\n"
+        '  prev="$arg"\n'
+        "done\n"
+        'printf "%s" "$idx" > "$RECORD_DIR/values_count"\n'
+        "exit 0\n"
+    )
+    helm.chmod(0o755)
+
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "CMD_LOG": str(cmd_log),
+            "MARKER_OUT": str(marker),
+            "RECORD_DIR": str(record),
+            "DEPLOY_TSV": str(tmp_path / "deploy.tsv"),
+            "DS_TSV": str(tmp_path / "ds.tsv"),
+            "READY_TSV": str(tmp_path / "ready.tsv"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    merged_values = {}
+    if (record / "values_count").exists():
+        count = int((record / "values_count").read_text())
+        for idx in range(1, count + 1):
+            merged_values.update(yaml.safe_load((record / f"values_{idx}.yaml").read_text()) or {})
+    return res, record, marker, merged_values, cmd_log.read_text() if cmd_log.exists() else ""
+
+
+def test_nvidia_admin_script_nfd_coexistence_bare_and_standalone(tmp_path):
+    import yaml
+
+    # (a) Bare cluster
+    bare_dir = tmp_path / "bare"
+    bare_dir.mkdir()
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(bare_dir)
+    assert res.returncode == 0, res.stderr
+    assert (record / "values_count").read_text() == "1"
+    assert merged == {
+        "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
+        "nfd": {
+            "enabled": True,
+            "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+        },
+        "gfd": {"enabled": True},
+        "runtimeClassName": "nvidia",
+    }
+    assert not (record / "rule.yaml").exists()
+
+    # (b) Standalone NFD (node-feature-discovery/nfd-master with app=nfd) + CRD
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    standalone_row = "node-feature-discovery\tnfd-master\t1\t\t\tnfd\t\t\t\t\t\n"
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(ext_dir, deployments_tsv=standalone_row)
+    assert res.returncode == 0, res.stderr
+    assert (record / "rule_mode").read_text().strip() == "600"
+    rule_doc = yaml.safe_load((record / "rule.yaml").read_text())
+    assert rule_doc["metadata"]["name"] == "lens-nvidia-pci-present"
+    assert "0302" in rule_doc["spec"]["rules"][0]["matchFeatures"][0]["matchExpressions"]["class"]["value"]
+    assert (record / "values_count").read_text() == "2"
+    assert (record / "values_2_mode").read_text().strip() == "600"
+    assert merged["nfd"] == {"enabled": False}
+    assert merged["gfd"] == {"enabled": True}
+
+
+def test_nvidia_admin_script_nfd_coexistence_no_crd_dual_bundled_and_fail_closed(tmp_path):
+    # (b2) Standalone NFD without CRD: warns, skips apply, still passes disable values.
+    no_crd_dir = tmp_path / "nocrd"
+    no_crd_dir.mkdir()
+    standalone_row = "node-feature-discovery\tnfd-master\t1\t\t\tnfd\t\t\t\t\t\n"
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        no_crd_dir, deployments_tsv=standalone_row, crd_present=False
+    )
+    assert res.returncode == 0, res.stderr
+    assert not (record / "rule.yaml").exists()
+    assert "nodefeaturerules.nfd.k8s-sigs.io" in res.stderr
+    assert merged["nfd"] == {"enabled": False}
+
+    # (c) Dual-NFD with ready plugin DaemonSet: bypasses skip_if_driver_ready!
+    dual_dir = tmp_path / "dual"
+    dual_dir.mkdir()
+    bundled_row = (
+        "kube-system\tnvidia-device-plugin-node-feature-discovery-master\t1\t\t\t\t\t\t\tnvidia-device-plugin\t\n"
+    )
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        dual_dir, deployments_tsv=standalone_row + bundled_row, driver_ready=True
+    )
+    assert res.returncode == 0, res.stderr
+    assert (record / "rule.yaml").exists()
+    assert merged["nfd"] == {"enabled": False}
+
+    # (d) Bundled-only NFD: skips when ready; keeps nfd.enabled=true when not ready.
+    bun_ready_dir = tmp_path / "bun-ready"
+    bun_ready_dir.mkdir()
+    res, record, _, _, cmds = _run_nvidia_nfd_remediation_scenario(
+        bun_ready_dir, deployments_tsv=bundled_row, driver_ready=True
+    )
+    assert res.returncode == 0, res.stderr
+    assert "helm upgrade" not in cmds
+
+    bun_unready_dir = tmp_path / "bun-unready"
+    bun_unready_dir.mkdir()
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        bun_unready_dir, deployments_tsv=bundled_row, driver_ready=False
+    )
+    assert res.returncode == 0, res.stderr
+    assert (record / "values_count").read_text() == "1"
+    assert merged["nfd"] == {
+        "enabled": True,
+        "worker": {"tolerations": [{"operator": "Exists", "effect": "NoSchedule"}]},
+    }
+
+    # (e) Scaled-to-0 external ignored + explicit Helm marker overrides name prefix
+    prec_dir = tmp_path / "prec"
+    prec_dir.mkdir()
+    scaled_zero = "node-feature-discovery\tnfd-master\t0\t\t\tnfd\t\t\t\t\t\n"
+    other_release = "kube-system\tnvidia-device-plugin-extra-nfd-master\t1\t\t\t\t\t\t\tother-release\t\n"
+    res, record, _, merged, _ = _run_nvidia_nfd_remediation_scenario(
+        prec_dir, deployments_tsv=scaled_zero + other_release
+    )
+    assert res.returncode == 0, res.stderr
+    assert (record / "rule.yaml").exists()
+    assert merged["nfd"] == {"enabled": False}
+
+    # (f) Fail-closed on 403 during NFD scan or CRD probe
+    err_dir = tmp_path / "err"
+    err_dir.mkdir()
+    res, _, marker, _, _ = _run_nvidia_nfd_remediation_scenario(err_dir, scan_exit=1)
+    assert res.returncode != 0
+    assert 'status: "partial"' in marker.read_text()
+
+    crd_err_dir = tmp_path / "crd-err"
+    crd_err_dir.mkdir()
+    res, _, marker, _, _ = _run_nvidia_nfd_remediation_scenario(crd_err_dir, deployments_tsv=standalone_row, crd_exit=1)
+    assert res.returncode != 0
+    assert 'status: "partial"' in marker.read_text()
+
+
+def _render_gateway_manifests_only(plan):
+    operations = _operations(plan)
+    gw_op = next(op for op in operations if op.id == "gateway.manifests")
+    return render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=["gateway.manifests"],
+        completed_operation_ids=gw_op.depends_on,
+    )
+
+
+def test_gateway_programmed_wait_supports_all_providers_and_respects_service_type(tmp_path, monkeypatch):
+    monkeypatch.delenv("LENS_GATEWAY_SERVICE_TYPE", raising=False)
+
+    # Envoy AI Gateway (default + LoadBalancer with explicit port)
+    envoy_default = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    assert "kind: EnvoyProxy" in envoy_default.script
+    assert "name: lens-gateway-proxy" in envoy_default.script
+    assert '"group":"gateway.envoyproxy.io","kind":"EnvoyProxy","name":"lens-gateway-proxy"' in envoy_default.script
+    assert "gateway.envoyproxy.io/owning-gateway-name=lens-gateway" in envoy_default.script
+    assert "--namespace envoy-gateway-system" in envoy_default.script
+
+    envoy_lb = _render_gateway_manifests_only(
+        _plan(
+            gateway={
+                "provider": "envoy-ai-gateway",
+                "namespace": "lens-gateway",
+                "name": "lens-gateway",
+                "serviceType": "LoadBalancer",
+                "port": 30080,
+            }
+        )
+    )
+    assert "nodePort: 30080" in envoy_lb.script
+    assert "type: NodePort" in envoy_lb.script
+
+    # Agentgateway (default + LoadBalancer with explicit port)
+    agw_default = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "agentgateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    assert "apiVersion: agentgateway.dev/v1alpha1" in agw_default.script
+    assert "kind: AgentgatewayParameters" in agw_default.script
+    assert "name: lens-gateway-params" in agw_default.script
+    assert (
+        '"group":"agentgateway.dev","kind":"AgentgatewayParameters","name":"lens-gateway-params"' in agw_default.script
+    )
+
+    agw_lb = _render_gateway_manifests_only(
+        _plan(
+            gateway={
+                "provider": "agentgateway",
+                "namespace": "lens-gateway",
+                "name": "lens-gateway",
+                "serviceType": "LoadBalancer",
+                "port": 30081,
+            }
+        )
+    )
+    assert "nodePort: 30081" in agw_lb.script
+    assert "type: NodePort" in agw_lb.script
+
+    # GKE never gets NodePort fallback
+    gke_script = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"})
+    ).script
+    assert "AddressNotAssigned" not in gke_script
+    assert "LENS_GATEWAY_NODEPORT" not in gke_script
+
+    # Explicit NodePort or ClusterIP skips NodePort fallback for all NodePort-capable providers
+    for provider in ("istio", "envoy-ai-gateway", "agentgateway"):
+        for service_type in ("NodePort", "ClusterIP"):
+            generated = _render_gateway_manifests_only(
+                _plan(
+                    gateway={
+                        "provider": provider,
+                        "namespace": "lens-gateway",
+                        "name": "lens-gateway",
+                        "serviceType": service_type,
+                    }
+                )
+            )
+            assert "AddressNotAssigned" not in generated.script
+            assert "LENS_GATEWAY_NODEPORT" not in generated.script
+            script_file = tmp_path / f"{provider}-{service_type}.sh"
+            script_file.write_text(generated.script)
+            syntax = subprocess.run(["bash", "-n", str(script_file)], capture_output=True, text=True, check=False)
+            assert syntax.returncode == 0, syntax.stderr
+
+    for idx, text in enumerate((envoy_default.script, envoy_lb.script, agw_default.script, agw_lb.script)):
+        script_file = tmp_path / f"gw-{idx}.sh"
+        script_file.write_text(text)
+        syntax = subprocess.run(["bash", "-n", str(script_file)], capture_output=True, text=True, check=False)
+        assert syntax.returncode == 0, syntax.stderr
+
+
+def test_gateway_programmed_wait_rejects_oversized_fallback_resource_name():
+    long_name = "a" * 250
+    operation = _custom_operation(
+        "gateway.manifests",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "GatewayClass",
+                    "metadata": {"name": "istio"},
+                    "spec": {"controllerName": "istio.io/gateway-controller"},
+                },
+            ),
+            namespace="lens-gateway",
+            wait=(
+                OperationWait(
+                    kind="gateway-programmed",
+                    target=f"gateway/{long_name}",
+                    namespace="lens-gateway",
+                    timeout_seconds=30,
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(AdminScriptValidationError, match="DNS-1123 subdomain"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[operation],
+            admin_operation_ids=[operation.id],
+        )
+
+
+def test_gateway_fallback_helpers_handle_malformed_metadata_and_invalid_names():
+    from llm_d_lens.cluster.remediation import gateway_manifest_service_config, gateway_nodeport_fallback_spec
+
+    for provider, kind in (
+        ("istio", "ConfigMap"),
+        ("envoy-ai-gateway", "EnvoyProxy"),
+        ("agentgateway", "AgentgatewayParameters"),
+    ):
+        manifests = (
+            {
+                "kind": "Gateway",
+                "spec": {"infrastructure": {"parametersRef": {"kind": kind, "name": "gw-ref"}}},
+            },
+            {"kind": kind, "metadata": ["not-a-mapping"]},
+        )
+        assert gateway_manifest_service_config(manifests, provider) == (None, None)
+
+    for bad_name, bad_ns in (
+        ("a" * 60, "lens-gateway"),
+        ("--flag", "lens-gateway"),
+        ("lens-gateway", "--flag"),
+    ):
+        with pytest.raises(AdminScriptValidationError):
+            gateway_nodeport_fallback_spec("istio", bad_name, bad_ns)
+
+
+def _run_gateway_wait_bash_scenario(
+    tmp_path: Path,
+    script_text: str,
+    *,
+    scenario: str,
+    gateway_reason: str = "AddressNotAssigned",
+    gateway_message: str = "no address",
+    gateway_accepted: str = "True",
+    svc_type: str = "LoadBalancer",
+    svc_ingress: str = "",
+    fast_sleep: bool = True,
+) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    import sys
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker_file = tmp_path / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+state = Path(os.environ["STATE_DIR"])
+with (state / "calls.jsonl").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+
+cmd = args[0] if args else ""
+if cmd == "apply":
+    file_arg = args[args.index("-f") + 1] if "-f" in args else "-"
+    content = sys.stdin.read() if file_arg == "-" else Path(file_arg).read_text()
+    if "lens-admin-handoff-" in content:
+        Path(os.environ["MARKER_FILE"]).write_text(content)
+    else:
+        idx = len(list(state.glob("apply_*.yaml")))
+        (state / f"apply_{{idx}}.yaml").write_text(content)
+    sys.exit(0)
+
+if cmd == "patch":
+    (state / "patched").write_text("1")
+    with (state / "patches.jsonl").open("a") as p:
+        p.write(json.dumps(args) + "\\n")
+    sys.exit(0)
+
+if cmd == "wait":
+    if os.environ["SCENARIO"] == "working_lb":
+        sys.exit(0)
+    if os.environ["SCENARIO"] == "always_fail":
+        sys.exit(1)
+    if (state / "patched").exists():
+        sys.exit(0)
+    sys.exit(1)
+
+if cmd == "get":
+    res = args[1] if len(args) > 1 else ""
+    out = args[args.index("-o") + 1] if "-o" in args else ""
+    if res.startswith("gateway/"):
+        if "Programmed" in out and ".reason" in out:
+            print(os.environ["GW_REASON"])
+        elif "Programmed" in out and ".message" in out:
+            print(os.environ["GW_MESSAGE"])
+        elif "Accepted" in out:
+            print(os.environ["GW_ACCEPTED"])
+        sys.exit(0)
+    if res == "svc":
+        if ".spec.type" in out:
+            print(os.environ["SVC_TYPE"])
+        elif ".loadBalancer.ingress" in out:
+            print(os.environ["SVC_INGRESS"])
+        sys.exit(0)
+    sys.exit(0)
+
+sys.exit(0)
+"""
+    )
+    kubectl.chmod(0o755)
+    if fast_sleep:
+        sleep = bindir / "sleep"
+        sleep.write_text("#!/usr/bin/env bash\n/bin/sleep 0.02\n")
+        sleep.chmod(0o755)
+    script = tmp_path / "admin.sh"
+    script.write_text(script_text)
+    syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "STATE_DIR": str(state_dir),
+        "MARKER_FILE": str(marker_file),
+        "SCENARIO": scenario,
+        "GW_REASON": gateway_reason,
+        "GW_MESSAGE": gateway_message,
+        "GW_ACCEPTED": gateway_accepted,
+        "SVC_TYPE": svc_type,
+        "SVC_INGRESS": svc_ingress,
+    }
+    res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=15)
+    return res, state_dir, marker_file
+
+
+def test_gateway_wait_bash_working_loadbalancer(tmp_path):
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(tmp_path, generated.script, scenario="working_lb")
+    assert res.returncode == 0, res.stderr
+    assert not (state / "patched").exists()
+    assert len(list(state.glob("apply_*.yaml"))) == 1
+    assert 'status: "complete"' in marker.read_text()
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_kind", "expected_name"),
+    [
+        ("istio", "ConfigMap", "lens-gateway-config"),
+        ("envoy-ai-gateway", "EnvoyProxy", "lens-gateway-proxy"),
+        ("agentgateway", "AgentgatewayParameters", "lens-gateway-params"),
+    ],
+)
+def test_gateway_wait_bash_address_not_assigned_fallback(tmp_path, provider, expected_kind, expected_name):
+    import yaml
+
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(
+        tmp_path,
+        generated.script,
+        scenario="fallback",
+        gateway_reason="AddressNotAssigned",
+    )
+    assert res.returncode == 0, res.stderr
+    assert (state / "patched").exists()
+    fallback_doc = yaml.safe_load((state / "apply_1.yaml").read_text())
+    assert fallback_doc["kind"] == expected_kind
+    assert fallback_doc["metadata"]["name"] == expected_name
+    assert 'status: "complete"' in marker.read_text()
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_kind", "expected_svc_ns"),
+    [
+        ("istio", "ConfigMap", "lens-gateway"),
+        ("envoy-ai-gateway", "EnvoyProxy", "envoy-gateway-system"),
+        ("agentgateway", "AgentgatewayParameters", "lens-gateway"),
+    ],
+)
+def test_gateway_wait_bash_pending_loadbalancer_service_fallback(tmp_path, provider, expected_kind, expected_svc_ns):
+    import json
+
+    import yaml
+
+    generated = _render_gateway_manifests_only(
+        _plan(gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"})
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(
+        tmp_path,
+        generated.script,
+        scenario="fallback",
+        gateway_reason="Pending",
+        gateway_accepted="True",
+        svc_type="LoadBalancer",
+        svc_ingress="[]",
+    )
+    assert res.returncode == 0, res.stderr
+    assert (state / "patched").exists()
+    calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines()]
+    svc_gets = [c for c in calls if c[:2] == ["get", "svc"]]
+    assert len(svc_gets) == 4  # 2 checks x (type + ingress)
+    assert expected_svc_ns in svc_gets[0]
+    fallback_doc = yaml.safe_load((state / "apply_1.yaml").read_text())
+    assert fallback_doc["kind"] == expected_kind
+    assert 'status: "complete"' in marker.read_text()
+
+
+def test_gateway_wait_bash_non_address_failure_writes_partial_marker(tmp_path):
+    operation = _custom_operation(
+        "gateway.manifests",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=(
+                {
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "GatewayClass",
+                    "metadata": {"name": "envoy-ai-gateway"},
+                    "spec": {"controllerName": "gateway.envoyproxy.io/gatewayclass-controller"},
+                },
+            ),
+            namespace="lens-gateway",
+            wait=(
+                OperationWait(
+                    kind="gateway-programmed",
+                    target="gateway/lens-gateway",
+                    namespace="lens-gateway",
+                    timeout_seconds=2,
+                ),
+            ),
+        ),
+    )
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(gateway={"provider": "envoy-ai-gateway", "namespace": "lens-gateway", "name": "lens-gateway"}),
+        operations=[operation],
+        admin_operation_ids=[operation.id],
+    )
+    res, state, marker = _run_gateway_wait_bash_scenario(
+        tmp_path,
+        generated.script,
+        scenario="always_fail",
+        gateway_reason="Invalid",
+        gateway_message="invalid listener",
+        gateway_accepted="False",
+        fast_sleep=False,
+    )
+    assert res.returncode != 0
+    assert not (state / "patched").exists()
+    assert len(list(state.glob("apply_*.yaml"))) == 1
+    assert (
+        "Timed out waiting for gateway/lens-gateway to be Programmed (reason: Invalid: invalid listener)" in res.stderr
+    )
+    assert 'status: "partial"' in marker.read_text()
+
+
+def _istioctl_operation(
+    operation_id: str = "gateway.provider.0",
+    *,
+    argv: tuple[str, ...] = (
+        "istioctl",
+        "install",
+        "-y",
+        "--set",
+        "values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true",
+    ),
+    tool: str | None = "istioctl",
+    tool_version: str | None = "1.29.10",
+    stdin: str | None = None,
+) -> Operation:
+    return _custom_operation(
+        operation_id,
+        apply=OperationApply(
+            kind="command",
+            argv=argv,
+            stdin=stdin,
+            tool=tool,
+            tool_version=tool_version,
+        ),
+    )
+
+
+def _write_fake_istioctl_tarball(
+    archive_path: Path,
+    *,
+    version: str = "1.29.10",
+    member_name: str = "istioctl",
+    symlink_target: str | None = None,
+    extra_traversal_member: str | None = None,
+    empty_binary: bool = False,
+) -> Path:
+    import io
+
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    script_bytes = (
+        b""
+        if empty_binary
+        else (
+            "#!/usr/bin/env bash\n"
+            "set -e\n"
+            'if [[ "$1" == "version" ]]; then\n'
+            f'  echo "client version: {version}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'printf "%s\\t%s\\n" "$0" "$*" >> "$ISTIOCTL_LOG"\n'
+            'if [[ -n "${ISTIOCTL_STDIN_LOG:-}" && ! -t 0 ]]; then\n'
+            '  cat > "$ISTIOCTL_STDIN_LOG"\n'
+            "fi\n"
+        ).encode()
+    )
+    with tarfile.open(archive_path, "w:gz") as tf:
+        if extra_traversal_member is not None:
+            extra_info = tarfile.TarInfo(name=extra_traversal_member)
+            extra_data = b"pwned\n"
+            extra_info.size = len(extra_data)
+            tf.addfile(extra_info, io.BytesIO(extra_data))
+        if symlink_target is not None:
+            sym_info = tarfile.TarInfo(name=member_name)
+            sym_info.type = tarfile.SYMTYPE
+            sym_info.linkname = symlink_target
+            tf.addfile(sym_info)
+        else:
+            info = tarfile.TarInfo(name=member_name)
+            info.size = len(script_bytes)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(script_bytes))
+    return archive_path
+
+
+def _setup_isolated_bin(bindir: Path, *, exclude: set[str] | frozenset[str] = frozenset()) -> Path:
+    import shutil
+
+    bindir.mkdir(parents=True, exist_ok=True)
+    needed_tools = (
+        "awk",
+        "base64",
+        "bash",
+        "cat",
+        "chmod",
+        "cp",
+        "curl",
+        "date",
+        "gzip",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "printf",
+        "rm",
+        "tar",
+        "uname",
+        "wget",
+    )
+    for tool_name in needed_tools:
+        if tool_name in exclude:
+            continue
+        resolved = shutil.which(tool_name)
+        if resolved:
+            dest = bindir / tool_name
+            if not dest.exists():
+                dest.symlink_to(resolved)
+    return bindir
+
+
+def _install_fake_kubectl(bindir: Path) -> None:
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'if [[ "$1" == "apply" ]]; then\n'
+        '  cat > "${MARKER_CAPTURE}"\n'
+        '  printf "marker\\n" >> "${MARKER_COUNT_FILE}"\n'
+        "fi\n"
+        "exit 0\n"
+    )
+    kubectl.chmod(0o755)
+
+
+def test_istioctl_validation_rejects_invalid_inputs_and_resolves_bare_istioctl(monkeypatch):
+    # Invalid tool / version combinations raise AdminScriptValidationError.
+    invalid_applies = [
+        OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}},),
+            tool="istioctl",
+            tool_version="1.29.10",
+        ),
+        OperationApply(
+            kind="helm", argv=("helm", "upgrade", "--install", "x", "chart"), tool="istioctl", tool_version="1.29.10"
+        ),
+        OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a"}},),
+            tool_version="1.29.10",
+        ),
+        OperationApply(kind="command", argv=("true",), tool=None, tool_version="1.29.10"),
+        OperationApply(
+            kind="command", argv=("helm", "upgrade", "--install", "x", "chart"), tool="helm", tool_version="3.14.0"
+        ),
+        OperationApply(
+            kind="command", argv=("kubectl", "apply", "-f", "x.yaml"), tool="istioctl", tool_version="1.29.10"
+        ),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version=None),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version=""),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version="v1.29.10"),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version="../1.29.10"),
+        OperationApply(kind="command", argv=("istioctl", "install", "-y"), tool="istioctl", tool_version="1.29.10;id"),
+    ]
+    for apply in invalid_applies:
+        op = _custom_operation("bad.op", apply=apply)
+        with pytest.raises(AdminScriptValidationError):
+            render_admin_operations_script(
+                cluster_id=CLUSTER_ID,
+                plan=_plan(),
+                operations=[op],
+                admin_operation_ids=[op.id],
+            )
+
+    # Bare istioctl without tool resolves pinned gateway_provider_version("istio") and emits ensure_istioctl.
+    bare_op = _istioctl_operation(tool=None, tool_version=None)
+    rendered = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[bare_op],
+        admin_operation_ids=[bare_op.id],
+    )
+    assert "ensure_istioctl ()" not in rendered.script
+    assert rendered.script.count("ensure_istioctl() {") == 1
+    assert "ensure_istioctl 1.29.10" in rendered.script
+    assert '"$LENS_ISTIOCTL_BIN" install -y' in rendered.script
+
+    # If pinned version is missing/invalid, bare istioctl fails closed.
+    monkeypatch.setattr("llm_d_lens.cluster.remediation.gateway_provider_version", lambda _p: None)
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bare_op],
+            admin_operation_ids=[bare_op.id],
+        )
+
+
+def test_ensure_istioctl_helper_emitted_once_only_when_used_and_preserves_stdin(tmp_path):
+    no_istio = _custom_operation("cmd.true", apply=OperationApply(kind="command", argv=("true",)))
+    no_istio_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[no_istio],
+        admin_operation_ids=[no_istio.id],
+    ).script
+    assert "ensure_istioctl" not in no_istio_script
+    assert "command -v kubectl >/dev/null 2>&1 || die" in no_istio_script
+    assert "command -v helm >/dev/null 2>&1 || die" not in no_istio_script
+
+    helm_wait_op = _custom_operation(
+        "cmd.helm_wait",
+        apply=OperationApply(
+            kind="command",
+            argv=("true",),
+            wait=(OperationWait(kind="helm", target="widget", namespace="team-a"),),
+        ),
+    )
+    helm_wait_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[helm_wait_op],
+        admin_operation_ids=[helm_wait_op.id],
+    ).script
+    assert "command -v helm >/dev/null 2>&1 || die" in helm_wait_script
+
+    istio_ipp_script = _render(
+        _plan(
+            gateway={
+                "provider": "istio",
+                "namespace": "lens-gateway",
+                "namespaceMode": "create",
+                "name": "lens-gateway",
+            }
+        ),
+        ["gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.manifests", "gateway.ipp"],
+    ).script
+    assert "command -v helm >/dev/null 2>&1 || die" in istio_ipp_script
+
+    op1 = _istioctl_operation(
+        "istio.first", argv=("istioctl", "install", "-y"), stdin="apiVersion: install.istio.io/v1alpha1\n"
+    )
+    op2 = _istioctl_operation("istio.second", argv=("istioctl", "verify-install"))
+    multi_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op1, op2],
+        admin_operation_ids=[op1.id, op2.id],
+    ).script
+    assert multi_script.count("ensure_istioctl() {") == 1
+    assert multi_script.count("ensure_istioctl 1.29.10") == 2
+    assert '"$LENS_ISTIOCTL_BIN" install -y < "${LENS_STDIN_' in multi_script
+    assert '"$LENS_ISTIOCTL_BIN" verify-install' in multi_script
+    assert "$(ensure_istioctl" not in multi_script
+    syntax = subprocess.run(["bash", "-n"], input=multi_script, capture_output=True, text=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+@pytest.mark.parametrize("member_name", ["istioctl", "./istioctl"])
+def test_istioctl_downloads_persists_to_cache_and_second_run_hits_cache(tmp_path, member_name):
+    op = _istioctl_operation(stdin="kind: IstioOperator\n")
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(
+        tmp_path / "dist" / "istioctl.tar.gz", version="1.29.10", member_name=member_name
+    )
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    curl_log = tmp_path / "curl.log"
+    curl = bindir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'printf "%s\\n" "$*" >> "$CURL_LOG"\n'
+        'out=""\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-o" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+    xdg_cache = tmp_path / "xdg-cache"
+    tmp_work = tmp_path / "tmp-work"
+    tmp_work.mkdir()
+    marker = tmp_path / "marker.yaml"
+    marker_count = tmp_path / "marker-count.txt"
+    istioctl_log = tmp_path / "istioctl.log"
+    stdin_log = tmp_path / "istioctl-stdin.yaml"
+    env = {
+        "PATH": str(bindir),
+        "HOME": str(tmp_path / "home"),
+        "XDG_CACHE_HOME": str(xdg_cache),
+        "TMPDIR": str(tmp_work),
+        "FAKE_ARCHIVE": str(archive),
+        "CURL_LOG": str(curl_log),
+        "MARKER_CAPTURE": str(marker),
+        "MARKER_COUNT_FILE": str(marker_count),
+        "ISTIOCTL_LOG": str(istioctl_log),
+        "ISTIOCTL_STDIN_LOG": str(stdin_log),
+    }
+
+    first = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True, timeout=15)
+    assert first.returncode == 0, first.stderr
+    cached_bin = xdg_cache / "lens" / "tools" / "istioctl" / "1.29.10" / "istioctl"
+    assert cached_bin.is_file() and not cached_bin.is_symlink()
+    assert os.access(cached_bin, os.X_OK)
+    assert "https://github.com/istio/istio/releases/download/1.29.10/istioctl-1.29.10-" in curl_log.read_text()
+    assert "--proto =https --tlsv1.2" in curl_log.read_text()
+    assert (
+        f"{cached_bin}\tinstall -y --set values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true"
+        in istioctl_log.read_text()
+    )
+    assert stdin_log.read_text() == "kind: IstioOperator\n"
+    assert 'status: "complete"' in marker.read_text()
+    assert marker_count.read_text().splitlines() == ["marker"]
+    assert list(tmp_work.iterdir()) == []
+
+    # Second run: curl configured to fail, must hit persistent cache without invoking curl.
+    curl.write_text("#!/usr/bin/env bash\necho 'curl should not run' >&2\nexit 1\n")
+    curl.chmod(0o755)
+    istioctl_log.unlink()
+    marker.unlink()
+    marker_count.unlink()
+    second = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True, timeout=15)
+    assert second.returncode == 0, second.stderr
+    assert (
+        f"{cached_bin}\tinstall -y --set values.pilot.env.ENABLE_GATEWAY_API_INFERENCE_EXTENSION=true"
+        in istioctl_log.read_text()
+    )
+    assert 'status: "complete"' in marker.read_text()
+    assert list(tmp_work.iterdir()) == []
+
+
+def test_istioctl_unwritable_cache_and_empty_home_fallback_to_tmp_dir(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.10")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    curl = bindir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-o" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+    # 1. Empty HOME (no LENS_CACHE_DIR, no XDG_CACHE_HOME)
+    tmp_work_1 = tmp_path / "tmp-work-1"
+    tmp_work_1.mkdir()
+    istioctl_log_1 = tmp_path / "istioctl-1.log"
+    marker_1 = tmp_path / "marker-1.yaml"
+    res1 = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": "",
+            "TMPDIR": str(tmp_work_1),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(marker_1),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc1.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log_1),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_1.read_text()
+    assert 'status: "complete"' in marker_1.read_text()
+    assert list(tmp_work_1.iterdir()) == []
+
+    # 2. Read-only LENS_CACHE_DIR (chmod 0o555) falls back cleanly to $TMP_DIR/bin/istioctl
+    ro_cache = tmp_path / "ro-cache"
+    ro_cache.mkdir()
+    ro_cache.chmod(0o555)
+    tmp_work_2 = tmp_path / "tmp-work-2"
+    tmp_work_2.mkdir()
+    istioctl_log_2 = tmp_path / "istioctl-2.log"
+    marker_2 = tmp_path / "marker-2.yaml"
+    try:
+        res2 = subprocess.run(
+            ["bash", str(script_path)],
+            env={
+                "PATH": str(bindir),
+                "HOME": str(tmp_path / "home"),
+                "LENS_CACHE_DIR": str(ro_cache),
+                "TMPDIR": str(tmp_work_2),
+                "FAKE_ARCHIVE": str(archive),
+                "MARKER_CAPTURE": str(marker_2),
+                "MARKER_COUNT_FILE": str(tmp_path / "mc2.txt"),
+                "ISTIOCTL_LOG": str(istioctl_log_2),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    finally:
+        ro_cache.chmod(0o755)
+    assert res2.returncode == 0, res2.stderr
+    assert "could not cache istioctl 1.29.10" in res2.stderr
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_2.read_text()
+    assert 'status: "complete"' in marker_2.read_text()
+    assert list(tmp_work_2.iterdir()) == []
+
+
+def test_istioctl_symlink_cache_defense_never_executes_or_overwrites_target(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.10")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    curl = bindir / "curl"
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-o" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    curl.chmod(0o755)
+
+    # Case A: cached binary itself is a symlink to a victim executable
+    cache_a = tmp_path / "cache-a"
+    ver_dir_a = cache_a / "tools" / "istioctl" / "1.29.10"
+    ver_dir_a.mkdir(parents=True)
+    victim = tmp_path / "victim-bin"
+    victim.write_text('#!/usr/bin/env bash\necho VICTIM_RAN > "$VICTIM_MARKER"\nexit 0\n')
+    victim.chmod(0o755)
+    original_victim = victim.read_text()
+    (ver_dir_a / "istioctl").symlink_to(victim)
+    victim_marker = tmp_path / "victim-ran"
+    istioctl_log_a = tmp_path / "istioctl-a.log"
+    marker_a = tmp_path / "marker-a.yaml"
+
+    res_a = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(cache_a),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(marker_a),
+            "MARKER_COUNT_FILE": str(tmp_path / "mca.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log_a),
+            "VICTIM_MARKER": str(victim_marker),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_a.returncode == 0, res_a.stderr
+    assert not victim_marker.exists()
+    assert victim.read_text() == original_victim
+    assert (ver_dir_a / "istioctl").is_symlink()
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_a.read_text()
+    assert "could not cache istioctl 1.29.10" in res_a.stderr
+
+    # Case B: cache version directory is a symlink to another directory
+    cache_b = tmp_path / "cache-b"
+    (cache_b / "tools" / "istioctl").mkdir(parents=True)
+    evil_dir = tmp_path / "evil-dir"
+    evil_dir.mkdir()
+    (cache_b / "tools" / "istioctl" / "1.29.10").symlink_to(evil_dir)
+    istioctl_log_b = tmp_path / "istioctl-b.log"
+    res_b = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(cache_b),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "marker-b.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mcb.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log_b),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_b.returncode == 0, res_b.stderr
+    assert list(evil_dir.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in istioctl_log_b.read_text()
+
+
+def test_istioctl_path_matching_token_boundaries_and_air_gapped_fallback(tmp_path):
+    op = _istioctl_operation(tool_version="1.29.2")
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    # 1. Exact version on PATH is reused without downloading.
+    bindir_match = _setup_isolated_bin(tmp_path / "bin-match", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir_match)
+    (bindir_match / "curl").write_text("#!/usr/bin/env bash\necho 'curl should not run' >&2\nexit 1\n")
+    (bindir_match / "curl").chmod(0o755)
+    path_istioctl = bindir_match / "istioctl"
+    path_istioctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "version" ]]; then echo "client version: 1.29.2"; exit 0; fi\n'
+        'printf "%s\\t%s\\n" "$0" "$*" >> "$ISTIOCTL_LOG"\n'
+    )
+    path_istioctl.chmod(0o755)
+    log_match = tmp_path / "match.log"
+    marker_match = tmp_path / "marker-match.yaml"
+    res_match = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir_match),
+            "HOME": str(tmp_path / "home-match"),
+            "MARKER_CAPTURE": str(marker_match),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-match.txt"),
+            "ISTIOCTL_LOG": str(log_match),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_match.returncode == 0, res_match.stderr
+    assert f"{path_istioctl}\tinstall -y" in log_match.read_text()
+    assert 'status: "complete"' in marker_match.read_text()
+
+    # 2. Mismatched boundary versions (1.29.20, 1.29.2-rc.1) do NOT count as a match;
+    #    when download fails, air-gapped fallback warns and uses PATH istioctl.
+    for reported_ver in ("1.29.20", "1.29.2-rc.1"):
+        case_dir = tmp_path / f"mismatch-{reported_ver}"
+        bindir = _setup_isolated_bin(case_dir / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+        _install_fake_kubectl(bindir)
+        (bindir / "curl").write_text("#!/usr/bin/env bash\necho 'offline' >&2\nexit 6\n")
+        (bindir / "curl").chmod(0o755)
+        mismatch_bin = bindir / "istioctl"
+        mismatch_bin.write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [[ "$1" == "version" ]]; then echo "client version: {reported_ver}"; exit 0; fi\n'
+            'printf "%s\\t%s\\n" "$0" "$*" >> "$ISTIOCTL_LOG"\n'
+        )
+        mismatch_bin.chmod(0o755)
+        log_file = case_dir / "istioctl.log"
+        marker = case_dir / "marker.yaml"
+        res = subprocess.run(
+            ["bash", str(script_path)],
+            env={
+                "PATH": str(bindir),
+                "HOME": str(case_dir / "home"),
+                "MARKER_CAPTURE": str(marker),
+                "MARKER_COUNT_FILE": str(case_dir / "mc.txt"),
+                "ISTIOCTL_LOG": str(log_file),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode == 0, res.stderr
+        assert f"using existing istioctl at {mismatch_bin}" in res.stderr
+        assert f"{mismatch_bin}\tinstall -y" in log_file.read_text()
+        assert 'status: "complete"' in marker.read_text()
+
+
+def test_istioctl_download_failure_without_path_istioctl_writes_partial_marker_once(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    (bindir / "curl").write_text("#!/usr/bin/env bash\necho 'network unreachable' >&2\nexit 7\n")
+    (bindir / "curl").chmod(0o755)
+    marker = tmp_path / "marker.yaml"
+    marker_count = tmp_path / "marker-count.txt"
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": str(tmp_path / "home"),
+            "MARKER_CAPTURE": str(marker),
+            "MARKER_COUNT_FILE": str(marker_count),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode != 0
+    assert (
+        "istioctl 1.29.10 is not installed and could not be downloaded from https://github.com/istio/istio/releases/download/1.29.10/"
+        in res.stderr
+    )
+    assert 'status: "partial"' in marker.read_text()
+    assert 'status: "complete"' not in marker.read_text()
+    assert marker_count.read_text().splitlines() == ["marker"]
+
+
+def test_istioctl_rejects_unsafe_archives_and_requires_upfront_kubectl_and_helm(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    # 1. Unsafe archives (symlink member or traversal entry) fail closed with partial marker
+    for idx, archive_kwargs in enumerate(
+        [
+            {"symlink_target": "/etc/passwd"},
+            {"extra_traversal_member": "../escape"},
+        ]
+    ):
+        case_dir = tmp_path / f"unsafe-{idx}"
+        archive = _write_fake_istioctl_tarball(case_dir / "bad.tar.gz", **archive_kwargs)
+        bindir = _setup_isolated_bin(case_dir / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+        _install_fake_kubectl(bindir)
+        (bindir / "curl").write_text(
+            '#!/usr/bin/env bash\nset -e\nout=""; prev=""\n'
+            'for a in "$@"; do [[ "$prev" == "-o" ]] && out="$a"; prev="$a"; done\n'
+            'cp "$FAKE_ARCHIVE" "$out"\n'
+        )
+        (bindir / "curl").chmod(0o755)
+        marker = case_dir / "marker.yaml"
+        res = subprocess.run(
+            ["bash", str(script_path)],
+            env={
+                "PATH": str(bindir),
+                "HOME": str(case_dir / "home"),
+                "FAKE_ARCHIVE": str(archive),
+                "MARKER_CAPTURE": str(marker),
+                "MARKER_COUNT_FILE": str(case_dir / "mc.txt"),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode != 0
+        assert 'status: "partial"' in marker.read_text()
+
+    # 2. Missing kubectl fails upfront
+    no_kubectl_bin = _setup_isolated_bin(tmp_path / "no-kubectl-bin", exclude={"kubectl", "helm", "istioctl"})
+    no_kubectl_res = subprocess.run(
+        ["bash", str(script_path)],
+        env={"PATH": str(no_kubectl_bin), "HOME": str(tmp_path / "h1")},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_kubectl_res.returncode != 0
+    assert "kubectl is required on PATH to run this script." in no_kubectl_res.stderr
+    assert "command not found" not in no_kubectl_res.stderr
+
+    # 3. Missing helm fails upfront ONLY when script has a helm operation
+    helm_op = _custom_operation(
+        "helm.op",
+        apply=OperationApply(
+            kind="helm",
+            argv=("helm", "upgrade", "--install", "x", "oci://example.com/chart", "--values", "-"),
+            stdin="key: val\n",
+        ),
+    )
+    helm_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[helm_op],
+        admin_operation_ids=[helm_op.id],
+    ).script
+    assert 'command -v helm >/dev/null 2>&1 || die "helm is required on PATH to run this script."' in helm_script
+    helm_script_path = tmp_path / "helm-admin.sh"
+    helm_script_path.write_text(helm_script)
+    no_helm_bin = _setup_isolated_bin(tmp_path / "no-helm-bin", exclude={"helm", "istioctl"})
+    _install_fake_kubectl(no_helm_bin)
+    helm_marker = tmp_path / "helm-marker.yaml"
+    no_helm_res = subprocess.run(
+        ["bash", str(helm_script_path)],
+        env={
+            "PATH": str(no_helm_bin),
+            "MARKER_CAPTURE": str(helm_marker),
+            "MARKER_COUNT_FILE": str(tmp_path / "helm-mc.txt"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert no_helm_res.returncode != 0
+    assert "helm is required on PATH to run this script." in no_helm_res.stderr
+    assert 'status: "partial"' in helm_marker.read_text()
+
+
+def test_istioctl_uses_wget_fallback_and_home_cache_when_curl_missing(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.10")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    wget = bindir / "wget"
+    wget.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$prev" == "-O" ]]; then out="$arg"; fi\n'
+        '  prev="$arg"\n'
+        "done\n"
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    wget.chmod(0o755)
+
+    home_dir = tmp_path / "home"
+    marker = tmp_path / "marker.yaml"
+    istioctl_log = tmp_path / "istioctl.log"
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": str(home_dir),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(marker),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc.txt"),
+            "ISTIOCTL_LOG": str(istioctl_log),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    cached_bin = home_dir / ".cache" / "lens" / "tools" / "istioctl" / "1.29.10" / "istioctl"
+    assert cached_bin.is_file() and os.access(cached_bin, os.X_OK)
+    assert f"{cached_bin}\tinstall -y" in istioctl_log.read_text()
+    assert 'status: "complete"' in marker.read_text()
+
+
+def test_istioctl_cache_path_hardening_and_backslash_archive_and_wget_https_only(tmp_path):
+    op = _istioctl_operation()
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[op],
+        admin_operation_ids=[op.id],
+    )
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script)
+
+    archive = _write_fake_istioctl_tarball(tmp_path / "dist" / "istioctl.tar.gz", version="1.29.10")
+    bindir = _setup_isolated_bin(tmp_path / "bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(bindir)
+    (bindir / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'out=""; prev=""\n'
+        'for arg in "$@"; do [[ "$prev" == "-o" ]] && out="$arg"; prev="$arg"; done\n'
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    (bindir / "curl").chmod(0o755)
+
+    # 1. Trailing // symlink bypass on LENS_CACHE_DIR
+    evil_target = tmp_path / "evil-slash-target"
+    evil_target.mkdir()
+    sym_cache = tmp_path / "sym-cache"
+    sym_cache.symlink_to(evil_target)
+    log_slash = tmp_path / "log-slash.txt"
+    res_slash = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": f"{sym_cache}//",
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-slash.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-slash.txt"),
+            "ISTIOCTL_LOG": str(log_slash),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_slash.returncode == 0, res_slash.stderr
+    assert list(evil_target.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_slash.read_text()
+
+    # 2. Symlinked HOME/.cache and symlinked XDG_CACHE_HOME
+    evil_home_cache = tmp_path / "evil-home-cache"
+    evil_home_cache.mkdir()
+    fake_home = tmp_path / "home-with-sym"
+    fake_home.mkdir()
+    (fake_home / ".cache").symlink_to(evil_home_cache)
+    log_home_sym = tmp_path / "log-home-sym.txt"
+    res_home_sym = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "HOME": str(fake_home),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-hsym.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-hsym.txt"),
+            "ISTIOCTL_LOG": str(log_home_sym),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_home_sym.returncode == 0, res_home_sym.stderr
+    assert list(evil_home_cache.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_home_sym.read_text()
+
+    evil_xdg = tmp_path / "evil-xdg"
+    evil_xdg.mkdir()
+    xdg_sym = tmp_path / "xdg-sym"
+    xdg_sym.symlink_to(evil_xdg)
+    log_xdg_sym = tmp_path / "log-xdg-sym.txt"
+    res_xdg_sym = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "XDG_CACHE_HOME": f"{xdg_sym}/",
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-xsym.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-xsym.txt"),
+            "ISTIOCTL_LOG": str(log_xdg_sym),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_xdg_sym.returncode == 0, res_xdg_sym.stderr
+    assert list(evil_xdg.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_xdg_sym.read_text()
+
+    # 3. Relative, option-like, traversal, and root cache paths fall back to TMP_DIR
+    for idx, bad_cache in enumerate((".", "-u", str(tmp_path / "a" / ".." / "b"), "/")):
+        cwd_dir = tmp_path / f"cwd-{idx}"
+        cwd_dir.mkdir()
+        log_bad = tmp_path / f"log-bad-{idx}.txt"
+        res_bad = subprocess.run(
+            ["bash", str(script_path)],
+            cwd=cwd_dir,
+            env={
+                "PATH": str(bindir),
+                "LENS_CACHE_DIR": bad_cache,
+                "FAKE_ARCHIVE": str(archive),
+                "MARKER_CAPTURE": str(tmp_path / f"m-bad-{idx}.yaml"),
+                "MARKER_COUNT_FILE": str(tmp_path / f"mc-bad-{idx}.txt"),
+                "ISTIOCTL_LOG": str(log_bad),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res_bad.returncode == 0, res_bad.stderr
+        assert list(cwd_dir.iterdir()) == []
+        assert "/bin/istioctl\tinstall -y" in log_bad.read_text()
+        assert "could not cache istioctl 1.29.10" in res_bad.stderr
+
+    # 4. Existing directory at cache_bin prevents mv-into-dir and falls back to TMP_DIR
+    dir_cache = tmp_path / "dir-cache"
+    cache_bin_as_dir = dir_cache / "tools" / "istioctl" / "1.29.10" / "istioctl"
+    cache_bin_as_dir.mkdir(parents=True)
+    log_dir_bin = tmp_path / "log-dir-bin.txt"
+    res_dir_bin = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(dir_cache),
+            "FAKE_ARCHIVE": str(archive),
+            "MARKER_CAPTURE": str(tmp_path / "m-dbin.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-dbin.txt"),
+            "ISTIOCTL_LOG": str(log_dir_bin),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_dir_bin.returncode == 0, res_dir_bin.stderr
+    assert cache_bin_as_dir.is_dir()
+    assert list(cache_bin_as_dir.iterdir()) == []
+    assert "/bin/istioctl\tinstall -y" in log_dir_bin.read_text()
+
+    # 5. Backslash in tarball member name is rejected fail-closed
+    backslash_archive = _write_fake_istioctl_tarball(
+        tmp_path / "dist" / "backslash.tar.gz",
+        extra_traversal_member="foo\\bar",
+    )
+    marker_bs = tmp_path / "m-bs.yaml"
+    res_bs = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(bindir),
+            "LENS_CACHE_DIR": str(tmp_path / "bs-cache"),
+            "FAKE_ARCHIVE": str(backslash_archive),
+            "MARKER_CAPTURE": str(marker_bs),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-bs.txt"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_bs.returncode != 0
+    assert 'status: "partial"' in marker_bs.read_text()
+
+    # 6. GNU wget supporting --https-only receives --https-only
+    wget_bin = _setup_isolated_bin(tmp_path / "wget-bin", exclude={"istioctl", "curl", "wget", "helm"})
+    _install_fake_kubectl(wget_bin)
+    wget_log = tmp_path / "wget.log"
+    (wget_bin / "wget").write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'if [[ "$1" == "--help" ]]; then echo "  --https-only  enforce https"; exit 0; fi\n'
+        'printf "%s\\n" "$*" >> "$WGET_LOG"\n'
+        'out=""; prev=""\n'
+        'for arg in "$@"; do [[ "$prev" == "-O" ]] && out="$arg"; prev="$arg"; done\n'
+        'cp "$FAKE_ARCHIVE" "$out"\n'
+    )
+    (wget_bin / "wget").chmod(0o755)
+    res_wget = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            "PATH": str(wget_bin),
+            "LENS_CACHE_DIR": str(tmp_path / "wget-cache"),
+            "FAKE_ARCHIVE": str(archive),
+            "WGET_LOG": str(wget_log),
+            "MARKER_CAPTURE": str(tmp_path / "m-wget.yaml"),
+            "MARKER_COUNT_FILE": str(tmp_path / "mc-wget.txt"),
+            "ISTIOCTL_LOG": str(tmp_path / "log-wget.txt"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_wget.returncode == 0, res_wget.stderr
+    assert "--https-only" in wget_log.read_text()
+
+
+def test_admin_script_emits_pending_helm_recovery_without_breaking_nfd_or_validation(tmp_path):
+    # 1. NFD-coexistence helm op defines recover_pending_helm_release once and calls it once before helm upgrade
+    plan = _plan(accelerators=[{"vendor": "nvidia", "mode": "plugin", "rbac": ["escalation"]}])
+    generated = _render(plan, ["accelerator.nvidia.plugin.0"])
+    syntax = subprocess.run(["bash", "-n"], input=generated.script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+    assert generated.script.count("recover_pending_helm_release() {") == 1
+    assert generated.script.count("recover_pending_helm_release nvidia-device-plugin kube-system") == 1
+    assert generated.script.index(
+        "recover_pending_helm_release nvidia-device-plugin kube-system"
+    ) < generated.script.index("helm upgrade --install nvidia-device-plugin")
+
+    # 2. Execute generated script with stub helm reporting pending-upgrade -> rolls back before upgrade
+    bindir = _fake_execution_bin(tmp_path / "bin")
+    cmd_log = tmp_path / "helm_cmds.log"
+    record = tmp_path / "record"
+    record.mkdir()
+    marker = tmp_path / "marker.yaml"
+    (bindir / "helm").write_text(
+        f"""#!/usr/bin/env bash
+set -e
+printf "helm %s\\n" "$*" >> {str(cmd_log)!r}
+if [[ "$1" == "status" ]]; then
+  printf 'STATUS: pending-upgrade\\n'
+  exit 0
+fi
+if [[ "$1" == "history" ]]; then
+  printf -- '- revision: 4\\n  status: deployed\\n- revision: 5\\n  status: pending-upgrade\\n'
+  exit 0
+fi
+previous=""
+for argument in "$@"; do
+  if [[ "$previous" == "--values" ]]; then
+    [[ -f "$argument" ]] && printf 'yes' >"$RECORD_DIR/exists"
+    stat -c '%a' "$argument" >"$RECORD_DIR/mode"
+    cp "$argument" "$RECORD_DIR/content"
+    printf '%s' "$argument" >"$RECORD_DIR/path"
+  fi
+  previous="$argument"
+done
+exit 0
+""",
+        encoding="utf-8",
+    )
+    (bindir / "helm").chmod(0o755)
+    script_path = tmp_path / "admin.sh"
+    script_path.write_text(generated.script, encoding="utf-8")
+    res = subprocess.run(
+        ["bash", str(script_path)],
+        env={
+            **os.environ,
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "MARKER_CAPTURE": str(marker),
+            "MARKER_STDIN": str(marker),
+            "RECORD_DIR": str(record),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    cmds = cmd_log.read_text(encoding="utf-8").splitlines()
+    rb_idx = next(
+        i
+        for i, line in enumerate(cmds)
+        if line == "helm rollback nvidia-device-plugin 4 --namespace kube-system --cleanup-on-fail"
+    )
+    up_idx = next(i for i, line in enumerate(cmds) if line.startswith("helm upgrade --install nvidia-device-plugin"))
+    assert rb_idx < up_idx
+
+    # 3. Validation errors remain strictly enforced
+    bad_subcmd = _custom_operation(
+        "helm.bad_subcmd",
+        apply=OperationApply(kind="helm", argv=("helm", "install", "rel", "chart", "--values", "-"), stdin="a: 1\n"),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bad_subcmd],
+            admin_operation_ids=[bad_subcmd.id],
+        )
+
+    bad_stdin = _custom_operation(
+        "helm.bad_stdin",
+        apply=OperationApply(kind="helm", argv=("helm", "upgrade", "--install", "rel", "chart"), stdin="a: 1\n"),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bad_stdin],
+            admin_operation_ids=[bad_stdin.id],
+        )
+
+    from llm_d_lens.cluster.operations import NfdCoexistence
+
+    bad_nfd_no_stdin = _custom_operation(
+        "helm.bad_nfd_no_stdin",
+        apply=OperationApply(
+            kind="helm",
+            argv=("helm", "upgrade", "--install", "rel", "chart", "--namespace", "ns"),
+            stdin=None,
+            nfd_coexistence=NfdCoexistence(
+                release_name="rel", release_namespace="ns", disable_values={"nfd": {"enabled": False}}
+            ),
+        ),
+    )
+    with pytest.raises(AdminScriptValidationError):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[bad_nfd_no_stdin],
+            admin_operation_ids=[bad_nfd_no_stdin.id],
+        )
+
+    for bad_argv in (
+        ("helm", "upgrade", "--install", "-n", "", "rel", "chart", "--values", "-"),
+        ("helm", "upgrade", "--install", "--", "-bad", "chart", "--values", "-"),
+    ):
+        bad_target = _custom_operation(
+            "helm.bad_target",
+            apply=OperationApply(kind="helm", argv=bad_argv, stdin="a: 1\n"),
+        )
+        with pytest.raises(AdminScriptValidationError):
+            render_admin_operations_script(
+                cluster_id=CLUSTER_ID,
+                plan=_plan(),
+                operations=[bad_target],
+                admin_operation_ids=[bad_target.id],
+            )
+
+
+def test_admin_script_schedulability_gate_gating_and_disk_pressure_diagnostics(tmp_path):
+    import os
+    import shlex
+    import subprocess
+
+    # 1. Manifest-only operation without rollout/helm/gateway-programmed/driver-status waits omits gate.
+    ns_only = _custom_operation(
+        "ns.only",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo-ns"}},),
+        ),
+    )
+    ns_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[ns_only],
+        admin_operation_ids=[ns_only.id],
+    ).script
+    assert "check_cluster_schedulability" not in ns_script
+
+    # 2. Helm / istioctl / rollout / gateway-programmed / driver-status operations emit and invoke the gate.
+    helm_op = _custom_operation(
+        "helm.gated",
+        apply=OperationApply(
+            kind="helm",
+            argv=("helm", "upgrade", "--install", "rel", "chart", "--namespace", "ns", "--values", "-"),
+            stdin="replicas: 1\n",
+        ),
+    )
+    rollout_op = _custom_operation(
+        "rollout.gated",
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo-ns"}},),
+            wait=(OperationWait(kind="rollout", target="deployment/app", namespace="demo-ns", timeout_seconds=30),),
+        ),
+    )
+    for gated_op in (helm_op, rollout_op):
+        script = render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=_plan(),
+            operations=[gated_op],
+            admin_operation_ids=[gated_op.id],
+        ).script
+        assert "jq" not in script and "python3" not in script and "python " not in script
+        assert "check_cluster_schedulability() {" in script
+        assert "\ncheck_cluster_schedulability\n" in script
+        assert subprocess.run(["bash", "-n", "-"], input=script, text=True, check=False).returncode == 0
+
+    # 3. Runtime fail-fast when 0/1 healthy nodes remain due to DiskPressure (with nodefs/imagefs + evictionHard),
+    # and warn-and-continue when 1/2 healthy nodes remain.
+    gated_script = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=_plan(),
+        operations=[helm_op],
+        admin_operation_ids=[helm_op.id],
+    ).script
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helm_log = tmp_path / "helm.log"
+    (bin_dir / "helm").write_text(
+        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(helm_log))}\nexit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "helm").chmod(0o755)
+    (bin_dir / "kubectl").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "get" && "$2" == "nodes" ]]; then\n'
+        '  if [[ "${MOCK_NODES_MODE:-unhealthy}" == "unhealthy" ]]; then\n'
+        '    printf "node-a\\tfalse\\tTrue\\tTrue\\tFalse\\tFalse\\tFalse\\tnode.kubernetes.io/disk-pressure=:NoSchedule;\\n"\n'
+        "  else\n"
+        '    printf "node-a\\tfalse\\tTrue\\tTrue\\tFalse\\tFalse\\tFalse\\tnode.kubernetes.io/disk-pressure=:NoSchedule;\\n"\n'
+        '    printf "node-b\\tfalse\\tTrue\\tFalse\\tFalse\\tFalse\\tFalse\\t\\n"\n'
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "--raw" && "$3" == *"/proxy/stats/summary" ]]; then\n'
+        '  printf \'%s\\n\' \'{"node":{"fs":{"availableBytes":1073741824,"capacityBytes":10737418240},"runtime":{"imageFs":{"availableBytes":2147483648,"capacityBytes":10737418240}}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "--raw" && "$3" == *"/proxy/configz" ]]; then\n'
+        '  printf \'%s\\n\' \'{"kubeletconfig":{"evictionHard":{"nodefs.available":"10%","imagefs.available":"15%"}}}\'\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "kubectl").chmod(0o755)
+
+    env_fail = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "MOCK_NODES_MODE": "unhealthy"}
+    fail_run = subprocess.run(
+        ["bash", "-s"], input=gated_script, text=True, capture_output=True, env=env_fail, check=False
+    )
+    assert fail_run.returncode != 0
+    assert "0/1 schedulable healthy nodes" in fail_run.stderr
+    assert "DiskPressure=True" in fail_run.stderr
+    assert "nodefs: 1.0/10.0 GiB (10.0% free)" in fail_run.stderr
+    assert "evictionHard: nodefs.available=10%" in fail_run.stderr
+    assert not helm_log.exists()
+
+    env_partial = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "MOCK_NODES_MODE": "partial"}
+    partial_run = subprocess.run(
+        ["bash", "-s"], input=gated_script, text=True, capture_output=True, env=env_partial, check=False
+    )
+    assert partial_run.returncode == 0, partial_run.stderr
+    assert "Warning: 1/2 schedulable healthy nodes" in partial_run.stderr
+    assert "upgrade --install rel chart" in helm_log.read_text(encoding="utf-8")

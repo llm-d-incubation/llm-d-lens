@@ -8,12 +8,14 @@ import logging
 import os
 import re
 import shutil
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+import yaml
 from kubernetes.aio.config.config_exception import ConfigException
 from kubernetes.aio.config.kube_config import KubeConfigMerger
 from yaml import YAMLError
@@ -513,6 +515,18 @@ class RestrictedKubectlRunner:
         diagnostics_commands = {
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "json"),
+            ("kubectl", "get", "serviceaccounts", "--namespace", namespace, "-o", "name"),
+            (
+                "kubectl",
+                "get",
+                "configmap",
+                "lens-deployment-bootstrap",
+                "--namespace",
+                namespace,
+                "--ignore-not-found=true",
+                "-o",
+                "json",
+            ),
             ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
             (
                 "kubectl",
@@ -698,10 +712,16 @@ class RegisteredGuideCommandRunner:
             result = await self._kubectl(command)
             self._evidence.extend(self._take_kubectl_evidence())
             return result
-        self._validate_helm(command)
+        plugins_dir = self._validate_helm(command)
+        helm_env = self._kubectl._environment
+        if plugins_dir is not None:
+            helm_env = {
+                **(self._kubectl._environment if self._kubectl._environment is not None else os.environ),
+                "HELM_PLUGINS": str(plugins_dir),
+            }
         process = await spawn(
             [str(self._helm_path), *command[1:]],
-            env=self._kubectl._environment,
+            env=helm_env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -831,6 +851,18 @@ class RegisteredGuideCommandRunner:
                 "--replicas=0",
             ),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
+            ("kubectl", "get", "serviceaccounts", "--namespace", namespace, "-o", "name"),
+            (
+                "kubectl",
+                "get",
+                "configmap",
+                "lens-deployment-bootstrap",
+                "--namespace",
+                namespace,
+                "--ignore-not-found=true",
+                "-o",
+                "json",
+            ),
             ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
             (
                 "kubectl",
@@ -855,7 +887,7 @@ class RegisteredGuideCommandRunner:
         if prefix not in allowed:
             raise RuntimeConfigurationError("Kubernetes command operation is outside the registered Guide plan")
 
-    def _validate_helm(self, command: list[str]) -> None:
+    def _validate_helm(self, command: list[str]) -> Path | None:
         namespace = _argument_after(command, "--namespace")
         if namespace is None or not self._kubectl.allows_namespace(namespace):
             raise RuntimeConfigurationError("Helm command namespace is outside the configured allowlist")
@@ -892,11 +924,151 @@ class RegisteredGuideCommandRunner:
         uninstall = ["helm", "uninstall", self._guide.router_release_name or "", "--namespace", namespace]
         plaintext = ["--values", str(PLAINTEXT_EPP_VALUES_PATH)]
         gateway = ["--values", str(GATEWAY_MODE_VALUES_PATH)]
-        suffixes = ([], plaintext, [*plaintext, *gateway])
-        if command != uninstall and not any(
-            command == [*base, *suffix] for base in (install, neutral_install) for suffix in suffixes
-        ):
+        from llm_d_lens.deploy.data_plane import router_data_plane_args
+
+        suffixes = (
+            [],
+            plaintext,
+            [*plaintext, *gateway],
+            *(
+                router_data_plane_args({"data_plane": plane, "gateway_provider": provider})
+                for plane in ("standalone_router", "shared_gateway")
+                for provider in ("istio", "gke")
+            ),
+        )
+        if command == uninstall:
+            return None
+        candidate_command = command
+        plugins_dir: Path | None = None
+        if len(command) >= 2 and command[-2] == "--post-renderer":
+            plugins_dir = self._validate_post_renderer(command[-1])
+            candidate_command = command[:-2]
+        if not any(candidate_command == [*base, *suffix] for base in (install, neutral_install) for suffix in suffixes):
             raise RuntimeConfigurationError("Helm command operation is outside the registered Guide plan")
+        return plugins_dir
+
+    @staticmethod
+    def _validate_post_renderer(candidate: str) -> Path | None:
+        from llm_d_lens.deploy.providers.deployment_bundle import (
+            active_helm_post_renderer_plugins_dir,
+            helm_post_renderer_root,
+        )
+
+        root = helm_post_renderer_root().resolve()
+        if candidate == "strip-metrics-auth-rbac":
+            plugins_dir = active_helm_post_renderer_plugins_dir()
+            if plugins_dir is None:
+                raise RuntimeConfigurationError(
+                    "Helm post-renderer plugin directory is outside the registered Guide plan"
+                )
+            tmpdir = plugins_dir.parent
+            if tmpdir.is_symlink() or plugins_dir.is_symlink():
+                raise RuntimeConfigurationError(
+                    "Helm post-renderer plugin directory is outside the registered Guide plan"
+                )
+            try:
+                resolved_tmpdir = tmpdir.resolve(strict=True)
+                tmpdir_mode = os.lstat(tmpdir).st_mode
+                resolved_plugins_dir = plugins_dir.resolve(strict=True)
+                plugins_mode = os.lstat(plugins_dir).st_mode
+            except OSError as error:
+                raise RuntimeConfigurationError("Helm post-renderer plugin directory is unavailable") from error
+            if (
+                not stat.S_ISDIR(tmpdir_mode)
+                or (tmpdir_mode & 0o077) != 0
+                or not resolved_tmpdir.is_relative_to(root)
+                or resolved_tmpdir == root
+                or not stat.S_ISDIR(plugins_mode)
+                or (plugins_mode & 0o077) != 0
+                or resolved_plugins_dir != resolved_tmpdir / plugins_dir.name
+                or not resolved_plugins_dir.is_relative_to(root)
+                or resolved_plugins_dir == root
+            ):
+                raise RuntimeConfigurationError(
+                    "Helm post-renderer plugin directory is outside the registered Guide plan"
+                )
+
+            plugin_dir = plugins_dir / "strip-metrics-auth-rbac"
+            plugin_yaml = plugin_dir / "plugin.yaml"
+            if plugin_dir.is_symlink() or plugin_yaml.is_symlink():
+                raise RuntimeConfigurationError(
+                    "Helm post-renderer plugin manifest is outside the registered Guide plan"
+                )
+            try:
+                resolved_plugin_dir = plugin_dir.resolve(strict=True)
+                plugin_dir_mode = os.lstat(plugin_dir).st_mode
+                resolved_plugin_yaml = plugin_yaml.resolve(strict=True)
+                plugin_yaml_mode = os.lstat(plugin_yaml).st_mode
+            except OSError as error:
+                raise RuntimeConfigurationError("Helm post-renderer plugin manifest is unavailable") from error
+            if (
+                not stat.S_ISDIR(plugin_dir_mode)
+                or (plugin_dir_mode & 0o077) != 0
+                or resolved_plugin_dir != resolved_plugins_dir / "strip-metrics-auth-rbac"
+                or not stat.S_ISREG(plugin_yaml_mode)
+                or (plugin_yaml_mode & 0o077) != 0
+                or resolved_plugin_yaml != resolved_plugin_dir / "plugin.yaml"
+            ):
+                raise RuntimeConfigurationError(
+                    "Helm post-renderer plugin manifest is outside the registered Guide plan"
+                )
+
+            try:
+                manifest = yaml.safe_load(plugin_yaml.read_text(encoding="utf-8"))
+            except (OSError, YAMLError) as error:
+                raise RuntimeConfigurationError("Helm post-renderer plugin manifest is invalid") from error
+            runtime_config = manifest.get("runtimeConfig") if isinstance(manifest, dict) else None
+            platform_commands = runtime_config.get("platformCommand") if isinstance(runtime_config, dict) else None
+            if (
+                not isinstance(manifest, dict)
+                or set(manifest.keys()) != {"apiVersion", "type", "name", "version", "runtime", "runtimeConfig"}
+                or manifest.get("apiVersion") != "v1"
+                or manifest.get("type") != "postrenderer/v1"
+                or manifest.get("name") != "strip-metrics-auth-rbac"
+                or not isinstance(manifest.get("version"), str)
+                or not manifest["version"].strip()
+                or manifest.get("runtime") != "subprocess"
+                or not isinstance(runtime_config, dict)
+                or set(runtime_config.keys()) != {"platformCommand"}
+                or not isinstance(platform_commands, list)
+                or len(platform_commands) != 1
+                or not isinstance(platform_commands[0], dict)
+                or set(platform_commands[0].keys()) != {"command"}
+                or not isinstance(platform_commands[0].get("command"), str)
+            ):
+                raise RuntimeConfigurationError(
+                    "Helm post-renderer plugin manifest is outside the registered Guide plan"
+                )
+
+            wrapper = Path(platform_commands[0]["command"])
+            if wrapper.is_symlink() or wrapper.name != "strip-metrics-auth-rbac":
+                raise RuntimeConfigurationError("Helm post-renderer script is outside the registered Guide plan")
+            try:
+                resolved_wrapper = wrapper.resolve(strict=True)
+                wrapper_mode = os.lstat(wrapper).st_mode
+            except OSError as error:
+                raise RuntimeConfigurationError("Helm post-renderer script is unavailable") from error
+            if (
+                not stat.S_ISREG(wrapper_mode)
+                or (wrapper_mode & 0o077) != 0
+                or (wrapper_mode & stat.S_IXUSR) == 0
+                or resolved_wrapper != resolved_tmpdir / "strip-metrics-auth-rbac"
+                or not resolved_wrapper.is_relative_to(root)
+            ):
+                raise RuntimeConfigurationError("Helm post-renderer script is outside the registered Guide plan")
+            return resolved_plugins_dir
+
+        path = Path(candidate)
+        if path.is_symlink() or path.name != "strip-metrics-auth-rbac":
+            raise RuntimeConfigurationError("Helm post-renderer script is outside the registered Guide plan")
+        try:
+            resolved = path.resolve(strict=True)
+            mode = os.lstat(path).st_mode
+        except OSError as error:
+            raise RuntimeConfigurationError("Helm post-renderer script is unavailable") from error
+        if not stat.S_ISREG(mode) or not resolved.is_relative_to(root) or resolved == root or (mode & 0o077) != 0:
+            raise RuntimeConfigurationError("Helm post-renderer script is outside the registered Guide plan")
+        return None
 
     def _take_kubectl_evidence(self) -> list[CommandEvidence]:
         refs = self._kubectl.take_evidence_refs()
@@ -1179,6 +1351,24 @@ def build_namespace_factory(namespace_prefix: str):
 
     def namespace_factory(request) -> str:
         policy = request.deployment_policy.value.get("namespace_policy") or {}
+        exact_namespace = policy.get("exact") if isinstance(policy, dict) else None
+        if exact_namespace is not None:
+            from llm_d_lens.deploy.capabilities import (
+                DeploymentCapabilityValidationError,
+                validate_deployment_namespace,
+            )
+
+            if not isinstance(exact_namespace, str):
+                raise RuntimeConfigurationError("deployment namespace policy exact value is invalid")
+            cluster_id = (
+                str(request.provenance.get("cluster_server_id") or "")
+                if isinstance(getattr(request, "provenance", None), Mapping)
+                else ""
+            ) or None
+            try:
+                return validate_deployment_namespace(exact_namespace, cluster_id=cluster_id, prefix=namespace_prefix)
+            except DeploymentCapabilityValidationError as error:
+                raise RuntimeConfigurationError(str(error)) from error
         requested_prefix = policy.get("prefix") if isinstance(policy, dict) else None
         artifact = request.configuration_artifacts[0]
         content = json.loads(artifact.content or "{}")
@@ -1203,6 +1393,27 @@ def build_namespace_factory(namespace_prefix: str):
                 )
             return f"{requested_prefix}{suffix}"
         guide_id = str(request.provenance["guide_id"])
+        raw_deployment_name = (
+            request.provenance.get("deployment_name")
+            if isinstance(getattr(request, "provenance", None), Mapping)
+            else None
+        ) or (
+            request.deployment_policy.value.get("deployment_name")
+            if isinstance(getattr(request.deployment_policy, "value", None), Mapping)
+            else None
+        )
+        normalized_name = (
+            re.sub(r"[^a-z0-9-]+", "-", str(raw_deployment_name).lower()).strip("-")
+            if isinstance(raw_deployment_name, str) and raw_deployment_name.strip()
+            else ""
+        )
+        if normalized_name:
+            name_suffix = f"-{timestamp}"
+            available_name_length = 63 - len(namespace_prefix) - len(name_suffix)
+            if available_name_length >= 1:
+                slug = normalized_name[:available_name_length].rstrip("-")
+                if slug:
+                    return f"{namespace_prefix}{slug}{name_suffix}"
         suffix = f"-{replicas}-{tensor_parallelism}-{timestamp}"
         available_guide_length = 63 - len(namespace_prefix) - len(suffix)
         normalized_guide_id = re.sub(r"[^a-z0-9-]+", "-", guide_id.lower()).strip("-")

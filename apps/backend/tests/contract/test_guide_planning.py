@@ -796,3 +796,719 @@ def test_recommendation_without_cluster_is_explicitly_unavailable(monkeypatch, t
     result = asyncio.run(guide._slice_recommendation(_recommendation_workload(), "", "", "pd-disaggregation"))
     assert result["source"] == "unavailable"
     assert result["reasons"] == ["No cluster selected; capacity estimation is unavailable"]
+
+
+@pytest.mark.asyncio
+async def test_rdma_defaults_follow_profile_device_class_discovery(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.infrastructure import kubernetes
+
+    monkeypatch.setattr(
+        sources,
+        "all_profiles",
+        lambda: [
+            SimpleNamespace(upstream_variant="test-accelerator", dranet_device_class="example-rdma"),
+            SimpleNamespace(upstream_variant="neutral", dranet_device_class=None),
+        ],
+    )
+    runner = SimpleNamespace(
+        run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout='{"items":[{"metadata":{"name":"example-rdma"}}]}'))
+    )
+    monkeypatch.setattr(kubernetes, "scoped_runner", lambda cluster: runner)
+    assert await sources.rdma_accelerators("cluster") == ["test-accelerator"]
+    runner.run.return_value = SimpleNamespace(ok=True, stdout='{"items":[]}')
+    assert await sources.rdma_accelerators("cluster") == []
+    runner.run.return_value = SimpleNamespace(ok=False)
+    assert await sources.rdma_accelerators("cluster") == []
+
+
+def _dra_claim_template(name: str, *device_classes: str) -> dict:
+    return {
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaimTemplate",
+        "metadata": {"name": name},
+        "spec": {
+            "spec": {
+                "devices": {
+                    "requests": [
+                        {"name": f"req-{index}", "exactly": {"deviceClassName": device_class, "count": 1}}
+                        for index, device_class in enumerate(device_classes)
+                    ]
+                }
+            }
+        },
+    }
+
+
+def test_dra_device_class_verification_contract(monkeypatch):
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
+    machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 4, "memoryGiB": 48}}
+    xpu_documents = [
+        disaggregated_set(),
+        _dra_claim_template("prefill-claim", "gpu.intel.com", "dranet-rdma"),
+        _dra_claim_template("decode-claim", "gpu.intel.com", "dranet-rdma"),
+    ]
+    xpu_requested = {
+        "guide": "pd-disaggregation",
+        "accelerator": "xpu",
+        "prefillReplicas": 1,
+        "decodeReplicas": 1,
+        "prefillTensorParallelSize": 2,
+        "decodeTensorParallelSize": 2,
+    }
+    base_cluster = {
+        "allocatable": {"accelerators": {"gpu.intel.com/i915": 4}},
+        "preflightPassed": True,
+    }
+
+    unverified = guide.plan_documents(
+        deepcopy(xpu_documents),
+        "Qwen/Qwen3-0.6B",
+        machine,
+        {**base_cluster, "deviceClasses": [], "deviceClassesVerified": False},
+        xpu_requested,
+    )
+    assert unverified["validation"]["errors"] == []
+    assert unverified["validation"]["status"] == "warnings"
+    assert unverified["validation"]["warnings"] == [
+        "Could not verify DRA device class gpu.intel.com in the selected cluster "
+        "(cluster-scoped DeviceClass read returned 403 Forbidden).",
+        "Could not verify DRA device class dranet-rdma in the selected cluster "
+        "(cluster-scoped DeviceClass read returned 403 Forbidden).",
+    ]
+    for template in unverified["documents"][1:]:
+        assert template["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"] == 2
+
+    verified_missing = guide.plan_documents(
+        deepcopy(xpu_documents),
+        "Qwen/Qwen3-0.6B",
+        machine,
+        {**base_cluster, "deviceClasses": [], "deviceClassesVerified": True},
+        xpu_requested,
+    )
+    assert verified_missing["validation"]["status"] == "invalid"
+    assert (
+        "DRA device class gpu.intel.com is not available in the selected cluster."
+        in verified_missing["validation"]["errors"]
+    )
+
+    for missing_flag_cluster in (
+        {**base_cluster, "deviceClasses": []},
+        {**base_cluster, "deviceClasses": [], "deviceClassesVerified": None},
+        {**base_cluster, "deviceClasses": None},
+    ):
+        fail_closed = guide.plan_documents(
+            deepcopy(xpu_documents),
+            "Qwen/Qwen3-0.6B",
+            machine,
+            missing_flag_cluster,
+            xpu_requested,
+        )
+        assert fail_closed["validation"]["status"] == "invalid"
+        assert (
+            "DRA device class gpu.intel.com is not available in the selected cluster."
+            in fail_closed["validation"]["errors"]
+        )
+
+    verified_present = guide.plan_documents(
+        deepcopy(xpu_documents),
+        "Qwen/Qwen3-0.6B",
+        machine,
+        {**base_cluster, "deviceClasses": ["gpu.intel.com", "dranet-rdma"], "deviceClassesVerified": True},
+        xpu_requested,
+    )
+    assert verified_present["validation"]["errors"] == []
+    assert verified_present["validation"]["warnings"] == []
+    assert verified_present["validation"]["status"] == "valid"
+
+    nvidia_docs = [deployment(), _dra_claim_template("gpu-claim", "gpu.nvidia.com")]
+    nvidia_requested = {
+        "guide": "optimized-baseline",
+        "accelerator": "gpu",
+        "replicas": 1,
+        "tensorParallelSize": 2,
+    }
+    nvidia_cluster = {
+        "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+        "deviceClasses": [],
+        "deviceClassesVerified": False,
+        "preflightPassed": True,
+    }
+    nvidia_unverified = guide.plan_documents(
+        nvidia_docs,
+        "Qwen/Qwen3-0.6B",
+        machine,
+        nvidia_cluster,
+        nvidia_requested,
+    )
+    assert nvidia_unverified["validation"]["errors"] == []
+    assert nvidia_unverified["validation"]["status"] == "warnings"
+    assert nvidia_unverified["validation"]["warnings"] == [
+        "Could not verify DRA device class gpu.nvidia.com in the selected cluster "
+        "(cluster-scoped DeviceClass read returned 403 Forbidden)."
+    ]
+    assert nvidia_unverified["documents"][1]["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"] == 2
+
+
+def test_plan_route_required_mode_allows_unverified_dra_device_classes_with_warning(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+
+    from llm_d_lens.api.main import app
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
+    manifest_path = tmp_path / "model.yaml"
+    manifest_path.write_text(
+        yaml.safe_dump_all(
+            [
+                deployment(),
+                _dra_claim_template("gpu-claim", "gpu.intel.com"),
+            ]
+        )
+    )
+    router_root = tmp_path / "guides/optimized-baseline/router"
+    router_root.mkdir(parents=True)
+    (router_root / "optimized-baseline.values.yaml").write_text("router: {epp: {replicas: 1}}")
+    base_root = tmp_path / "guides/recipes/router"
+    base_root.mkdir(parents=True)
+    (base_root / "base.values.yaml").write_text("router: {}")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+    monkeypatch.setattr(sources, "command_output", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        sources,
+        "discover_local_cluster",
+        AsyncMock(
+            return_value=sources.cluster_profile(
+                {"serverVersion": {"gitVersion": "v1.35.0"}},
+                {"items": [{"metadata": {"name": "worker"}, "status": {"allocatable": {"gpu.intel.com/i915": "4"}}}]},
+                device_classes_verified=False,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        sources,
+        "machine_profile",
+        AsyncMock(
+            return_value={
+                "cpu": {"logicalCores": 64},
+                "memoryGiB": 512,
+                "accelerator": {"count": 4, "memoryGiB": 48},
+            }
+        ),
+    )
+
+    response = TestClient(app).post(
+        "/api/guide-planning/plan",
+        json={
+            "guide": "optimized-baseline",
+            "accelerator": "xpu",
+            "modelServer": "vllm",
+            "model": "Qwen/Qwen3-0.6B",
+            "environment": {"kubernetesMode": "required"},
+            "replicas": 1,
+            "tensorParallelSize": 2,
+            "source": {"mode": "local", "path": str(manifest_path)},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["validation"]["errors"] == []
+    assert result["validation"]["status"] == "warnings"
+    assert any("Could not verify DRA device class gpu.intel.com" in w for w in result["validation"]["warnings"])
+    assert result["plannedDeployment"]["content"]
+    assert result["deploymentBundle"]
+
+
+def test_multi_request_dra_claim_splits_tp_and_rdma_nic_counts_evenly(monkeypatch):
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
+    dranet_class = guide.profile_for_key("xpu").dranet_device_class
+    machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 8, "memoryGiB": 48}}
+    cluster = {
+        "allocatable": {"accelerators": {"gpu.intel.com/i915": 8}},
+        "deviceClasses": ["gpu.intel.com", dranet_class],
+        "deviceClassesVerified": True,
+        "preflightPassed": True,
+    }
+    docs = [
+        disaggregated_set(),
+        _dra_claim_template("prefill-claim", "gpu.intel.com", dranet_class, "gpu.intel.com", dranet_class),
+        _dra_claim_template("decode-claim", "gpu.intel.com", dranet_class),
+    ]
+    planned = guide.plan_documents(
+        deepcopy(docs),
+        "Qwen/Qwen3-0.6B",
+        machine,
+        cluster,
+        {
+            "guide": "pd-disaggregation",
+            "accelerator": "xpu",
+            "prefillReplicas": 1,
+            "decodeReplicas": 1,
+            "prefillTensorParallelSize": 4,
+            "decodeTensorParallelSize": 2,
+            "guideSettings": {"rdmaNicCount": 2},
+        },
+    )
+    assert planned["validation"]["errors"] == []
+    prefill_requests = planned["documents"][1]["spec"]["spec"]["devices"]["requests"]
+    assert [r["exactly"]["count"] for r in prefill_requests] == [2, 1, 2, 1]
+    decode_requests = planned["documents"][2]["spec"]["spec"]["devices"]["requests"]
+    assert [r["exactly"]["count"] for r in decode_requests] == [2, 2]
+
+    indivisible = guide.plan_documents(
+        deepcopy(docs),
+        "Qwen/Qwen3-0.6B",
+        machine,
+        cluster,
+        {
+            "guide": "pd-disaggregation",
+            "accelerator": "xpu",
+            "prefillReplicas": 1,
+            "decodeReplicas": 1,
+            "prefillTensorParallelSize": 3,
+            "decodeTensorParallelSize": 2,
+            "guideSettings": {"rdmaNicCount": 3},
+        },
+    )
+    assert any(
+        "Requested TP=3 cannot be split evenly across the 2 accelerator requests" in err
+        for err in indivisible["validation"]["errors"]
+    )
+    assert any(
+        "Requested rdmaNicCount=3 cannot be split evenly across the 2 NIC requests" in err
+        for err in indivisible["validation"]["errors"]
+    )
+
+
+def test_custom_patch_supports_replace_and_delete_directives_on_named_lists():
+    claim = _dra_claim_template("prefill-claim", "gpu.intel.com", "dra.net")
+    docs = [deepcopy(claim)]
+    errors, warnings = [], []
+    patch_yaml = yaml.safe_dump(
+        {
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "prefill-claim"},
+            "spec": {
+                "spec": {
+                    "devices": {
+                        "requests": [
+                            {"$patch": "replace"},
+                            {"name": "gpu-0", "exactly": {"deviceClassName": "gpu.intel.com", "count": 2}},
+                            {"name": "nic-0", "exactly": {"deviceClassName": "dra.net", "count": 1}},
+                            {"name": "gpu-1", "exactly": {"deviceClassName": "gpu.intel.com", "count": 2}},
+                            {"name": "nic-1", "exactly": {"deviceClassName": "dra.net", "count": 1}},
+                        ]
+                    }
+                }
+            },
+        }
+    )
+    guide.apply_custom_patches(docs, [{"path": "split-claim.yaml", "content": patch_yaml}], errors, warnings)
+    assert errors == []
+    assert [r["name"] for r in docs[0]["spec"]["spec"]["devices"]["requests"]] == ["gpu-0", "nic-0", "gpu-1", "nic-1"]
+
+    delete_yaml = yaml.safe_dump(
+        {
+            "kind": "ResourceClaimTemplate",
+            "metadata": {"name": "prefill-claim"},
+            "spec": {"spec": {"devices": {"requests": [{"name": "nic-1", "$patch": "delete"}]}}},
+        }
+    )
+    guide.apply_custom_patches(docs, [{"path": "drop-nic.yaml", "content": delete_yaml}], errors, warnings)
+    assert errors == []
+    assert [r["name"] for r in docs[0]["spec"]["spec"]["devices"]["requests"]] == ["gpu-0", "nic-0", "gpu-1"]
+
+
+def test_set_accelerator_request_splits_across_multi_request_dra_claim():
+    from llm_d_lens.deploy.providers.hardware_profile import set_accelerator_request
+
+    claim = _dra_claim_template("prefill-claim", "gpu.intel.com", "dra.net", "gpu.intel.com", "dra.net")
+    set_accelerator_request({}, claim, 4, accelerator="xpu")
+    assert [r["exactly"]["count"] for r in claim["spec"]["spec"]["devices"]["requests"]] == [2, 1, 2, 1]
+
+    with pytest.raises(ValueError, match="cannot be split evenly"):
+        set_accelerator_request({}, claim, 3, accelerator="xpu")
+
+
+def test_cluster_profile_includes_conditions_and_unschedulable():
+    profile = sources.cluster_profile(
+        {"serverVersion": {"gitVersion": "v1.35.0"}},
+        {
+            "items": [
+                {
+                    "metadata": {"name": "n1"},
+                    "spec": {"unschedulable": True, "taints": [{"key": "dedicated", "effect": "NoSchedule"}]},
+                    "status": {
+                        "conditions": [
+                            {"type": "Ready", "status": "True"},
+                            {"type": "DiskPressure", "status": "True"},
+                        ],
+                        "allocatable": {"cpu": "8", "memory": "32Gi"},
+                    },
+                }
+            ]
+        },
+    )
+    assert profile["nodes"][0]["unschedulable"] is True
+    assert profile["nodes"][0]["conditions"] == [
+        {"type": "Ready", "status": "True"},
+        {"type": "DiskPressure", "status": "True"},
+    ]
+
+
+def test_plan_documents_merges_static_tolerations_on_worker_and_leader_templates_without_condition_taints():
+    lws = {
+        "kind": "LeaderWorkerSet",
+        "metadata": {"name": "lws-model"},
+        "spec": {
+            "replicas": 1,
+            "leaderWorkerTemplate": {
+                "size": 2,
+                "leaderTemplate": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "args": ["example/model", "--tensor-parallel-size=1"],
+                                "resources": {"limits": {"nvidia.com/gpu": 1}},
+                            }
+                        ]
+                    }
+                },
+                "workerTemplate": {
+                    "spec": {
+                        "tolerations": [{"key": "user.io/keep", "operator": "Exists", "effect": "NoSchedule"}],
+                        "containers": [
+                            {
+                                "name": "modelserver",
+                                "args": ["example/model", "--tensor-parallel-size=1"],
+                                "resources": {"limits": {"nvidia.com/gpu": 1}},
+                            }
+                        ],
+                    }
+                },
+            },
+        },
+    }
+    epp = {
+        "kind": "Deployment",
+        "metadata": {"name": "epp-proxy"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    cluster = sources.cluster_profile(
+        {"serverVersion": {"gitVersion": "v1.35.0"}},
+        {
+            "items": [
+                {
+                    "metadata": {"name": "cpu-1"},
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "16", "memory": "64Gi"},
+                    },
+                },
+                {
+                    "metadata": {"name": "gpu-pressured"},
+                    "spec": {
+                        "taints": [
+                            {"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
+                            {"key": "nvidia.com/gpu", "effect": "NoSchedule"},
+                        ]
+                    },
+                    "status": {
+                        "conditions": [
+                            {"type": "Ready", "status": "True"},
+                            {"type": "DiskPressure", "status": "True"},
+                        ],
+                        "allocatable": {"cpu": "16", "memory": "64Gi", "nvidia.com/gpu": "4"},
+                    },
+                },
+                {
+                    "metadata": {"name": "gpu-healthy"},
+                    "spec": {
+                        "taints": [
+                            {"key": "nvidia.com/gpu", "effect": "NoSchedule"},
+                        ]
+                    },
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "16", "memory": "64Gi", "nvidia.com/gpu": "4"},
+                    },
+                },
+            ]
+        },
+    )
+    machine = {"cpu": {"logicalCores": 32}, "memoryGiB": 128, "accelerator": {"count": 4}}
+    plan = guide.plan_documents([lws, epp], "Qwen/Qwen3-0.6B", machine, cluster, {"guide": "optimized-baseline"})
+
+    gpu_tol = {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    planned_lws = plan["documents"][0]
+    leader_tols = planned_lws["spec"]["leaderWorkerTemplate"]["leaderTemplate"]["spec"]["tolerations"]
+    worker_tols = planned_lws["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["tolerations"]
+    assert leader_tols == [gpu_tol]
+    assert worker_tols == [
+        {"key": "user.io/keep", "operator": "Exists", "effect": "NoSchedule"},
+        gpu_tol,
+    ]
+    # Non-GPU deployment on mixed CPU+GPU cluster does NOT get GPU-only taint toleration
+    planned_epp = plan["documents"][1]
+    assert "tolerations" not in planned_epp["spec"]["template"]["spec"]
+
+    tol_patches = [p for p in plan["planningPatch"] if p["path"].endswith("/tolerations")]
+    assert {p["path"] for p in tol_patches} == {
+        "/documents/0/spec/leaderWorkerTemplate/leaderTemplate/spec/tolerations",
+        "/documents/0/spec/leaderWorkerTemplate/workerTemplate/spec/tolerations",
+    }
+
+    # Second pass when tolerations are already present emits NO new toleration patches.
+    replan = guide.plan_documents(
+        deepcopy(plan["documents"]), "Qwen/Qwen3-0.6B", machine, cluster, {"guide": "optimized-baseline"}
+    )
+    assert [p for p in replan["planningPatch"] if p["path"].endswith("/tolerations")] == []
+
+
+def test_plan_documents_supports_dra_slices_and_cp_plus_gpu_only_workers():
+    dra_claim = {
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaimTemplate",
+        "metadata": {"name": "xpu-claim", "namespace": "default"},
+        "spec": {
+            "spec": {
+                "devices": {
+                    "requests": [{"name": "accelerator", "exactly": {"deviceClassName": "gpu.intel.com", "count": 1}}]
+                }
+            }
+        },
+    }
+    dra_dep = {
+        "kind": "Deployment",
+        "metadata": {"name": "model-dra"},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "spec": {
+                    "resourceClaims": [{"name": "xpu", "resourceClaimTemplateName": "xpu-claim"}],
+                    "containers": [
+                        {
+                            "name": "modelserver",
+                            "args": ["example/model", "--tensor-parallel-size=1"],
+                            "resources": {"claims": [{"name": "xpu"}]},
+                        }
+                    ],
+                }
+            },
+        },
+    }
+    epp = {
+        "kind": "Deployment",
+        "metadata": {"name": "epp-proxy"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:v1"}]}}},
+    }
+    cluster = sources.cluster_profile(
+        {"serverVersion": {"gitVersion": "v1.35.0"}},
+        {
+            "items": [
+                {
+                    "metadata": {"name": "cp-1"},
+                    "spec": {"taints": [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]},
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "8", "memory": "32Gi"},
+                    },
+                },
+                {
+                    "metadata": {
+                        "name": "xpu-1",
+                        "labels": {"intel.feature.node.kubernetes.io/gpu": "true"},
+                    },
+                    "spec": {"taints": [{"key": "intel.com/gpu", "effect": "NoSchedule"}]},
+                    "status": {
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "allocatable": {"cpu": "32", "memory": "128Gi"},
+                    },
+                },
+            ]
+        },
+        device_classes={"items": [{"metadata": {"name": "gpu.intel.com"}}]},
+        resource_slices={
+            "items": [
+                {
+                    "metadata": {"name": "xpu-1-slice"},
+                    "spec": {
+                        "nodeName": "xpu-1",
+                        "driver": "gpu.intel.com",
+                        "devices": [{"name": "card0", "capacity": {"memory": {"value": "48Gi"}}}],
+                    },
+                }
+            ]
+        },
+    )
+    machine = {"cpu": {"logicalCores": 32}, "memoryGiB": 128, "accelerator": {"count": 1, "memoryGiB": 48}}
+    plan = guide.plan_documents(
+        [dra_claim, dra_dep, epp],
+        "Qwen/Qwen3-0.6B",
+        machine,
+        cluster,
+        {"guide": "optimized-baseline", "accelerator": "xpu"},
+    )
+    intel_tol = {"key": "intel.com/gpu", "operator": "Exists", "effect": "NoSchedule"}
+    assert plan["documents"][1]["spec"]["template"]["spec"]["tolerations"] == [intel_tol]
+    assert plan["documents"][2]["spec"]["template"]["spec"]["tolerations"] == [intel_tol]
+
+
+def test_runtime_class_for_accelerator_and_plan_documents_restricted_403(monkeypatch):
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
+
+    # Unrestricted with RuntimeClass/nvidia -> "nvidia"
+    assert (
+        guide.runtime_class_for_accelerator(
+            {
+                "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+                "runtimeClasses": [{"name": "nvidia", "handler": "nvidia"}],
+                "runtimeClassesVerified": True,
+            },
+            "gpu",
+        )
+        == "nvidia"
+    )
+    # Unrestricted without RuntimeClass/nvidia -> None
+    for verified_flag in (True, None):
+        cluster_no_rc = {
+            "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+            "runtimeClasses": [],
+            **({"runtimeClassesVerified": verified_flag} if verified_flag is not None else {}),
+        }
+        assert guide.runtime_class_for_accelerator(cluster_no_rc, "gpu") is None
+
+    # 403 restricted: nvidia extended-resource -> "nvidia"; nvidia DRA -> None; intel-xpu -> None
+    assert (
+        guide.runtime_class_for_accelerator(
+            {
+                "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+                "runtimeClasses": [],
+                "runtimeClassesVerified": False,
+            },
+            "gpu",
+        )
+        == "nvidia"
+    )
+    assert (
+        guide.runtime_class_for_accelerator(
+            {
+                "allocatable": {"accelerators": {}},
+                "accelerator": {"vendor": "nvidia", "source": "kubernetes-dra"},
+                "runtimeClasses": [],
+                "runtimeClassesVerified": False,
+            },
+            "gpu",
+        )
+        is None
+    )
+    for xpu_cluster in (
+        {
+            "allocatable": {"accelerators": {"gpu.intel.com/i915": 4}},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": False,
+        },
+        {
+            "allocatable": {"accelerators": {}},
+            "accelerator": {"vendor": "intel", "source": "kubernetes-dra"},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": False,
+        },
+    ):
+        assert guide.runtime_class_for_accelerator(xpu_cluster, "xpu") is None
+
+    # plan_documents applies nvidia runtimeClassName with warning on 403, and skips on unrestricted without nvidia
+    machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 4, "memoryGiB": 80}}
+    requested = {"guide": "optimized-baseline", "accelerator": "gpu", "replicas": 1, "tensorParallelSize": 2}
+    restricted_plan = guide.plan_documents(
+        [deployment()],
+        "Qwen/Qwen3-0.6B",
+        machine,
+        {
+            "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": False,
+            "preflightPassed": True,
+        },
+        requested,
+    )
+    assert restricted_plan["documents"][0]["spec"]["template"]["spec"]["runtimeClassName"] == "nvidia"
+    assert any(
+        p["path"].endswith("/runtimeClassName") and p["value"] == "nvidia" for p in restricted_plan["planningPatch"]
+    )
+    assert restricted_plan["validation"]["status"] == "warnings"
+    assert any("RuntimeClass" in w and "403 Forbidden" in w for w in restricted_plan["validation"]["warnings"])
+
+    unrestricted_empty_plan = guide.plan_documents(
+        [deployment()],
+        "Qwen/Qwen3-0.6B",
+        machine,
+        {
+            "allocatable": {"accelerators": {"nvidia.com/gpu": 4}},
+            "runtimeClasses": [],
+            "runtimeClassesVerified": True,
+            "preflightPassed": True,
+        },
+        requested,
+    )
+    assert "runtimeClassName" not in unrestricted_empty_plan["documents"][0]["spec"]["template"]["spec"]
+    assert not any("RuntimeClass" in w for w in unrestricted_empty_plan["validation"]["warnings"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rc_result,expected_verified,expected_classes",
+    [
+        (
+            {"ok": True, "stdout": '{"items": [{"metadata": {"name": "nvidia"}, "handler": "nvidia"}]}', "stderr": ""},
+            True,
+            [{"name": "nvidia", "handler": "nvidia"}],
+        ),
+        (
+            {"ok": True, "stdout": '{"items": []}', "stderr": ""},
+            True,
+            [],
+        ),
+        (
+            {
+                "ok": False,
+                "stdout": "",
+                "stderr": "Error from server (Forbidden): runtimeclasses.node.k8s.io is forbidden",
+            },
+            False,
+            [],
+        ),
+    ],
+)
+async def test_discover_local_cluster_sets_runtime_classes_verified(
+    monkeypatch, rc_result, expected_verified, expected_classes
+):
+    import json
+    from types import SimpleNamespace
+
+    async def fake_kubectl(argv, **_kwargs):
+        if argv[0] == "version":
+            return SimpleNamespace(ok=True, stdout='{"serverVersion": {"gitVersion": "v1.35.0"}}', stderr="")
+        if argv[:2] == ["get", "nodes"]:
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps({"items": [{"metadata": {"name": "w1"}, "status": {"allocatable": {"cpu": "8"}}}]}),
+                stderr="",
+            )
+        if argv[:2] == ["get", "runtimeclasses.node.k8s.io"]:
+            return SimpleNamespace(**rc_result)
+        return SimpleNamespace(ok=True, stdout='{"items": []}', stderr="")
+
+    monkeypatch.setattr(sources, "run_kubectl", fake_kubectl)
+    profile = await sources.discover_local_cluster(None)
+    assert profile is not None
+    assert profile["runtimeClassesVerified"] is expected_verified
+    assert profile["runtimeClasses"] == expected_classes

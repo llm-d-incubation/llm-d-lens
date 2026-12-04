@@ -132,8 +132,10 @@ class RuntimeProfile(Contract):
     fabric_mappings: dict[NonemptyString, NonemptyString] = Field(default_factory=dict)
     cpu_offload_enabled: bool = False
     disagg_enabled: bool = False
+    explicit_placement_enabled: bool = False
     coefficient_ids: list[NonemptyString] = Field(default_factory=list)
     catalog_execution: bool = False
+    native_result_version: Literal[1, 4] = 4
     verified_request: EstimateRequest
     kernel_construction: Literal["unknown", "refused", "confirmed"] = "unknown"
     result_digest: Digest | None = None
@@ -165,9 +167,10 @@ def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = Fal
         ),
         catalog_model="muse-spark-open-816b-a42b-nvfp4",
         catalog_hardware="h100",
-        hardware_aliases={"h100-sxm": "h100"},
+        hardware_aliases={"h100-sxm": "h100", "nvidia-a100-80gb-sxm4": "a100-sxm"},
         catalog_fabric="roce-200g",
         catalog_execution=True,
+        native_result_version=1,
         coefficient_ids=[
             "cost-model-primitives",
             "cost-model-collectives",
@@ -238,7 +241,8 @@ def provisioned_profile(*, binary: Path, inputs: Path) -> RuntimeProfile:
     """Select only a known input lock; availability still verifies every artifact."""
     complete = baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
     try:
-        if tree_digest(inputs) == complete.inputs_digest:
+        inputs_digest = tree_digest(inputs)
+        if inputs_digest == complete.inputs_digest:
             return complete
     except (OSError, ValueError):
         pass
@@ -358,6 +362,43 @@ def _resolved_fabric(profile: RuntimeProfile, fabric: str | None) -> str | None:
     return profile.fabric_mappings.get(fabric or "")
 
 
+def _explicit_gpu_placements(request: Request) -> list[list[JsonValue]] | Problem:
+    hardware, roles = request.hardware, request.configuration.roles
+    if any(role.pp != 1 or role.dp != 1 or role.tp > hardware.devices_per_node for role in roles):
+        return Problem(
+            code="placement_not_supported",
+            message="Explicit P/D placement currently requires PP=DP=1 and TP fitting within one physical node",
+        )
+    count = sum(role.replicas for role in roles)
+    if count > 10000:
+        return Problem(code="placement_not_supported", message="Explicit placement supports at most 10000 Pods")
+    remaining = [hardware.devices_per_node] * min(hardware.nodes, count)
+    pod_counts = [0] * len(remaining)
+    allocations: list[list[JsonValue]] = [[] for _ in roles]
+    policy = request.configuration.pod_placement or "prefer-same-node"
+    groups = sorted(
+        ((role.tp, index, replica) for index, role in enumerate(roles) for replica in range(role.replicas)),
+        key=lambda group: (-group[0], group[1], group[2]),
+    )
+    for width, index, _ in groups:
+        eligible = [
+            node
+            for node, free in enumerate(remaining)
+            if free >= width and (policy != "same-node" or node == 0) and (policy != "spread" or pod_counts[node] == 0)
+        ]
+        if not eligible:
+            return Problem(code="placement_impossible", message=f"Pods cannot satisfy {policy} within available nodes")
+        node = min(eligible, key=lambda node: (pod_counts[node], node)) if policy == "balanced" else eligible[0]
+        first_gpu = hardware.devices_per_node - remaining[node]
+        allocations[index].extend({"node": node, "gpu": gpu} for gpu in range(first_gpu, first_gpu + width))
+        remaining[node] -= width
+        pod_counts[node] += 1
+    least = 0 if hardware.nodes > len(pod_counts) else min(pod_counts)
+    if policy == "balanced" and max(pod_counts) - least > 1:
+        return Problem(code="placement_impossible", message="Balanced placement requires a maximum Pod-count skew of 1")
+    return allocations
+
+
 def _deployment_documents(
     request: EstimateRequest,
     profile: RuntimeProfile,
@@ -374,27 +415,47 @@ def _deployment_documents(
     profile = mapped
     expected = profile.verified_request
     disaggregated = request.configuration.mode == "disagg"
+    if any(
+        request.configuration.engine_settings.get(name) is not None
+        for name in ("batch_size", "prefill_batch_size", "decode_batch_size")
+    ):
+        return Problem(
+            code="fixed_batch_not_supported",
+            message="BLIS dynamically schedules batches; fixed batch sizes are not supported by this runtime",
+        )
+    if request.configuration.pod_placement is not None and (
+        not disaggregated or not profile.explicit_placement_enabled
+    ):
+        return Problem(
+            code="placement_not_supported", message="This runtime does not support explicit P/D Pod placement"
+        )
     if disaggregated and not profile.disagg_enabled:
         return Problem(code="mode_not_supported", message="P/D compilation is not enabled by this managed profile")
     if disaggregated and not request.configuration.router_settings:
         return Problem(code="router_required", message="P/D compilation requires an explicit managed router")
-    if disaggregated and request.hardware.fabric is None:
-        return Problem(code="fabric_required", message="P/D compilation requires an explicit managed fabric")
+    if request.hardware.nodes > 1 and request.hardware.fabric is None:
+        return Problem(code="fabric_required", message="Multi-node estimates require an explicit managed fabric")
     if not profile.catalog_execution and request.model != expected.model:
         return Problem(
             code="model_mapping_missing", message="Model precision/quantization needs an approved catalog mapping"
         )
-    catalog_fabric = profile.catalog_fabric if profile.catalog_execution else _resolved_fabric(profile, request.hardware.fabric)
+    catalog_fabric = (
+        profile.catalog_fabric if profile.catalog_execution else _resolved_fabric(profile, request.hardware.fabric)
+    )
     if not profile.catalog_execution and (
-        (request.hardware.profile_id, request.hardware.model)
-        != (expected.hardware.profile_id, expected.hardware.model)
-        or (request.hardware.fabric != expected.hardware.fabric and catalog_fabric is None)
+        (request.hardware.profile_id, request.hardware.model) != (expected.hardware.profile_id, expected.hardware.model)
+        or (request.hardware.fabric is not None and catalog_fabric is None)
     ):
         return Problem(code="hardware_mapping_missing", message="Hardware and fabric need approved catalog mappings")
     if not profile.coefficient_ids or (request.hardware.fabric is not None and catalog_fabric is None):
         return Problem(code="bundle_mapping_missing", message="Managed profile needs coefficient and fabric mappings")
     if request.configuration.offload is not None and not profile.cpu_offload_enabled:
         return Problem(code="offload_not_supported", message="CPU KV offloading is not enabled by this managed profile")
+    if request.configuration.offload is not None and disaggregated:
+        return Problem(
+            code="pd_offload_not_supported",
+            message="This BLIS runtime does not model P/D KV transfer combined with CPU offload (MultiConnector)",
+        )
     if (request.configuration.engine, request.configuration.engine_version) != (
         expected.configuration.engine,
         expected.configuration.engine_version,
@@ -511,9 +572,16 @@ def _deployment_documents(
                 "engine": dict(settings),
             }
         )
-    if required_nodes > hardware.nodes:
+    if disaggregated and profile.explicit_placement_enabled:
+        allocations = _explicit_gpu_placements(request)
+        if isinstance(allocations, Problem):
+            return allocations
+        for pool, allocation in zip(pools, allocations, strict=True):
+            pool["nodes"] = len({placement["node"] for placement in allocation})
+            pool["gpu_placements"] = allocation
+    elif required_nodes > hardware.nodes:
         return Problem(code="placement_impossible", message="TP groups cannot be placed within the available nodes")
-    if disaggregated:
+    elif disaggregated:
         pools[-1]["nodes"] = nodes + hardware.nodes - required_nodes
 
     name = f"lens-{EffectiveConfiguration.from_request(request).fingerprint[:16]}"
@@ -528,7 +596,11 @@ def _deployment_documents(
         "kind": "Scenario",
         "name": name,
         "model": profile.catalog_model,
-        "engine_version": request.configuration.engine_version,
+        **(
+            {"engine_version": request.configuration.engine_version}
+            if profile.native_result_version == 1
+            else {"engine": {"kind": request.configuration.engine}}
+        ),
         "coefficients": list(profile.coefficient_ids),
         "cluster": cluster,
     }
@@ -732,62 +804,92 @@ def _compile_bundle(
 
 _Count = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 _Number = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
+_ResultNumber = _Count | _Number
 
 
 class _ResultWindow(Contract):
-    start: Literal["first_arrival_after_warmup", "simulation_start", "profiling_start"]
-    stop: Literal["last_completion", "simulation_end", "profiling_end"]
-    duration_s: _Number
+    start_us: _Count
+    end_us: _Count
+    duration_s: _ResultNumber
     requests: _Count
 
 
-class _ResultMetricDefinition(Contract):
-    formula: NonemptyString
-    statistic: NonemptyString | None = None
-    population: NonemptyString
-    denominator: NonemptyString | None = None
-    clock: Literal["simulated"]
-    unit: NonemptyString
-    percentile_method: NonemptyString | None = None
-    cite: NonemptyString
+class _ResultFigure(Contract):
+    value: _ResultNumber
+    samples: _Count
+    scope: Literal["cluster", "pool", "instance"]
+    member: NonemptyString | None = None
+    aggregate: Literal["max", "min"] | None = None
+    over: Literal["cluster", "pool", "instance"] | None = None
+    interval: dict[str, JsonValue] | None = None
+
+
+class _ResultOption(Contract):
+    name: NonemptyString
+    value: NonemptyString
+    source: Literal["command_line", "environment", "default"]
+
+
+class _ResultFile(Contract):
+    content: str
+    path: NonemptyString
+    sha256: Digest
 
 
 class _ResultRequests(Contract):
     generated: _Count
-    rejected: _Count
-    injected: _Count
     completed: _Count
-    still_queued: _Count
-    still_running: _Count
-    dropped_unservable: _Count
     timed_out: _Count
-    routing_rejections: _Count
-    gateway_queue_depth: _Count
-    gateway_queue_rejected: _Count
-    gateway_evicted: _Count
-    gateway_expired: _Count
-    encode_routing_rejections: _Count
+    in_flight_at_horizon: _Count
+    queued_at_horizon: _Count
+    not_started: _Count
     length_capped: _Count
+    planned_not_issued: _Count = 0
+    dropped: dict[
+        Literal[
+            "admission_rejected",
+            "routing_rejected",
+            "encode_routing_rejected",
+            "gateway_queue_rejected",
+            "gateway_evicted",
+            "gateway_expired",
+            "unservable",
+            "context_overflow",
+            "decode_kv_unavailable",
+        ],
+        _Count,
+    ] = Field(default_factory=dict)
+
+
+class _ResultEngine(Contract):
+    kind: NonemptyString
+    version: NonemptyString
+    commit: NonemptyString | None = None
 
 
 class _NativeResult(Contract):
     kind: Literal["Result"]
-    schema_version: Annotated[int, Field(strict=True, ge=1, le=1)]
+    schema_version: Annotated[int, Field(strict=True, ge=4, le=4)]
     name: NonemptyString
+    engine: _ResultEngine
+    data: dict[str, JsonValue]
+    selected_entries: dict[str, JsonValue]
     input: dict[str, JsonValue]
-    revisions: dict[str, JsonValue]
-    metric_defs: dict[str, _ResultMetricDefinition]
+    frame: dict[str, JsonValue]
+    revisions: dict[str, NonemptyString]
+    estimate: dict[str, JsonValue]
     window: _ResultWindow
-    metrics: dict[str, _Number]
+    metrics: dict[str, _ResultFigure] = Field(default_factory=dict)
     requests: _ResultRequests
-    engine: dict[str, JsonValue]
-    router: dict[str, JsonValue] | None = None
-    kernel: dict[str, JsonValue] | None = None
-    overrides: list[dict[str, JsonValue]] | None = None
-    artifacts: dict[str, JsonValue] | None = None
+    overrides: list[dict[str, JsonValue]] = Field(default_factory=list)
+    reports: dict[str, JsonValue] | None = None
     breakdowns: dict[str, JsonValue] | None = None
     goodput: dict[str, JsonValue] | None = None
-    saturation: dict[str, JsonValue] | None = None
+    artifacts: dict[str, JsonValue] | None = None
+    request_rows: list[dict[str, JsonValue]] | None = None
+    resolutions: list[dict[str, JsonValue]] | None = None
+    revision_changes: list[dict[str, JsonValue]] | None = None
+    rerun_of: dict[str, JsonValue] | None = None
     runtime: dict[str, JsonValue] | None = None
 
 
@@ -810,6 +912,205 @@ def _json_equal(actual: JsonValue, expected: JsonValue) -> bool:
 
 
 def _result_metrics(result: _NativeResult) -> list[Metric]:
+    expected: dict[str, tuple[str, str, str, str | None, str]] = {}
+    for family, formula, population, statistics in (
+        ("ttft", "ttft", "per_request", ("mean", "p50", "p90", "p95", "p99")),
+        ("e2e", "e2el", "per_request", ("mean", "p50", "p90", "p95", "p99")),
+        ("tpot", "tpot_excl_first", "per_token_gap", ("mean", "p50", "p90", "p99")),
+    ):
+        for statistic in statistics:
+            expected[f"{family}_{statistic}_ms"] = (formula, statistic, population, None, "ms")
+    expected.update(
+        {
+            "interactivity_mean": ("user_tps", "mean", "per_request", None, "tokens_per_s"),
+            "interactivity_of_mean_tpot": (
+                "interactivity_of_mean_tpot",
+                "derived",
+                "per_request",
+                None,
+                "tokens_per_s",
+            ),
+            "interactivity_p50": ("interactivity", "p50", "per_request", None, "tokens_per_s"),
+            "interactivity_p90": ("interactivity", "p90", "per_request", None, "tokens_per_s"),
+            "output_tok_s": ("output_throughput", "rate", "pooled_tokens", "profiling_window", "tokens_per_s"),
+            "output_tok_s_per_gpu": (
+                "output_throughput",
+                "rate",
+                "pooled_tokens",
+                "per_gpu",
+                "tokens_per_s",
+            ),
+            "request_throughput": (
+                "request_throughput",
+                "rate",
+                "per_request",
+                "profiling_window",
+                "requests_per_s",
+            ),
+        }
+    )
+    frame_metrics = result.frame.get("metrics")
+    phases = result.frame.get("phases")
+    measured = phases.get("measured") if isinstance(phases, dict) else None
+    if not isinstance(frame_metrics, list) or not all(isinstance(name, str) for name in frame_metrics):
+        raise ValueError("Frame does not identify its requested metrics")
+    if (
+        not isinstance(measured, dict)
+        or not isinstance(measured.get("start"), str)
+        or not isinstance(measured.get("stop"), str)
+    ):
+        raise ValueError("Frame does not identify its measured window")
+    if len(frame_metrics) != len(set(frame_metrics)) or not result.metrics.keys() <= set(frame_metrics):
+        raise ValueError("Result metrics do not match the experimental frame")
+    metrics = []
+    window = f"simulated:{measured['start']}:{measured['stop']}"
+    for name, figure in sorted(result.metrics.items()):
+        identity = expected.get(name)
+        if identity is None:
+            continue
+        if figure.scope != "cluster" or figure.member is not None or figure.aggregate is not None:
+            raise ValueError("Unknown metric or unsupported native figure scope")
+        if identity[1] != "rate" and not figure.samples:
+            raise ValueError("A latency or interactivity statistic needs measured requests")
+        if identity[1] == "rate" and result.window.duration_s <= 0:
+            raise ValueError("A rate needs a positive measured duration")
+        metrics.append(
+            Metric(
+                name=name,
+                value=float(figure.value),
+                unit=identity[4],
+                statistic=identity[1],
+                formula=identity[0],
+                population=identity[2],
+                window=window,
+            )
+        )
+    return metrics
+
+
+def _assess_constraints(
+    request: EstimateRequest, result: _NativeResult, metrics: list[Metric]
+) -> tuple[str, list[str]]:
+    counts = result.requests
+    warnings = []
+    assessments = []
+    pending = counts.queued_at_horizon + counts.in_flight_at_horizon
+    complete = (request.run.num_requests == 0 or counts.generated == request.run.num_requests) and (
+        counts.completed == counts.generated
+        and not pending
+        and not counts.not_started
+        and not counts.planned_not_issued
+    )
+    complete = complete and counts.length_capped == 0 and counts.timed_out == 0 and not counts.dropped
+    if not complete:
+        warnings.append("Run did not successfully complete the full requested workload")
+    if request.constraints.require_complete:
+        assessments.append("satisfied" if complete else "not_satisfied")
+    if request.constraints.max_devices is not None:
+        used = sum(role.device_count for role in request.configuration.roles)
+        assessments.append("satisfied" if used <= request.constraints.max_devices else "not_satisfied")
+    if request.constraints.max_failure_fraction is not None:
+        if counts.generated:
+            failures = counts.generated - counts.completed - pending + counts.length_capped
+            assessments.append(
+                "satisfied"
+                if failures / counts.generated <= request.constraints.max_failure_fraction
+                else "not_satisfied"
+            )
+            if (
+                pending
+                or counts.planned_not_issued
+                or (request.run.num_requests != 0 and counts.generated != request.run.num_requests)
+            ):
+                if assessments[-1] == "satisfied":
+                    assessments[-1] = "unknown"
+                warnings.append("Unfinished or ungenerated requests prevent certifying the final failure fraction")
+        else:
+            assessments.append("unknown")
+            warnings.append("Failure fraction is unknown because no requests were generated")
+    for constraint in request.constraints.metrics:
+        observed = next(
+            (
+                metric
+                for metric in metrics
+                if MetricDefinition(**metric.model_dump(exclude={"value"})) == constraint.metric
+            ),
+            None,
+        )
+        if observed is None:
+            assessments.append("unknown")
+            warnings.append(f"Metric constraint {constraint.metric.name} has no exactly matching definition")
+        else:
+            matches = (
+                observed.value <= constraint.threshold
+                if constraint.comparison == "le"
+                else observed.value >= constraint.threshold
+            )
+            assessments.append("satisfied" if matches else "not_satisfied")
+    assessment = (
+        "not_satisfied" if "not_satisfied" in assessments else "unknown" if "unknown" in assessments else "satisfied"
+    )
+    return assessment, warnings
+
+
+class _ResultWindowV1(Contract):
+    start: Literal["first_arrival_after_warmup", "simulation_start", "profiling_start"]
+    stop: Literal["last_completion", "simulation_end", "profiling_end"]
+    duration_s: _Number
+    requests: _Count
+
+
+class _ResultMetricDefinitionV1(Contract):
+    formula: NonemptyString
+    statistic: NonemptyString | None = None
+    population: NonemptyString
+    denominator: NonemptyString | None = None
+    clock: Literal["simulated"]
+    unit: NonemptyString
+    percentile_method: NonemptyString | None = None
+    cite: NonemptyString
+
+
+class _ResultRequestsV1(Contract):
+    generated: _Count
+    rejected: _Count
+    injected: _Count
+    completed: _Count
+    still_queued: _Count
+    still_running: _Count
+    dropped_unservable: _Count
+    timed_out: _Count
+    routing_rejections: _Count
+    gateway_queue_depth: _Count
+    gateway_queue_rejected: _Count
+    gateway_evicted: _Count
+    gateway_expired: _Count
+    encode_routing_rejections: _Count
+    length_capped: _Count
+
+
+class _NativeResultV1(Contract):
+    kind: Literal["Result"]
+    schema_version: Annotated[int, Field(strict=True, ge=1, le=1)]
+    name: NonemptyString
+    input: dict[str, JsonValue]
+    revisions: dict[str, JsonValue]
+    metric_defs: dict[str, _ResultMetricDefinitionV1]
+    window: _ResultWindowV1
+    metrics: dict[str, _Number]
+    requests: _ResultRequestsV1
+    engine: dict[str, JsonValue]
+    router: dict[str, JsonValue] | None = None
+    kernel: dict[str, JsonValue] | None = None
+    overrides: list[dict[str, JsonValue]] | None = None
+    artifacts: dict[str, JsonValue] | None = None
+    breakdowns: dict[str, JsonValue] | None = None
+    goodput: dict[str, JsonValue] | None = None
+    saturation: dict[str, JsonValue] | None = None
+    runtime: dict[str, JsonValue] | None = None
+
+
+def _result_metrics_v1(result: _NativeResultV1) -> list[Metric]:
     if not result.metrics or result.metrics.keys() != result.metric_defs.keys():
         raise ValueError("Every metric needs exactly one definition")
     expected: dict[str, tuple[str, str | None, str, str | None, str]] = {}
@@ -864,8 +1165,8 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
     return metrics
 
 
-def _assess_constraints(
-    request: EstimateRequest, result: _NativeResult, metrics: list[Metric]
+def _assess_constraints_v1(
+    request: EstimateRequest, result: _NativeResultV1, metrics: list[Metric]
 ) -> tuple[str, list[str]]:
     counts = result.requests
     warnings = []
@@ -922,7 +1223,7 @@ def _assess_constraints(
     return assessment, warnings
 
 
-def _parse_result(
+def _parse_result_v1(
     request: EstimateRequest,
     profile: RuntimeProfile,
     directory: Path,
@@ -960,7 +1261,7 @@ def _parse_result(
 
     try:
         raw = json.loads(output, object_pairs_hook=unique_object)
-        result = _NativeResult.model_validate(raw)
+        result = _NativeResultV1.model_validate(raw)
     except (ValueError, TypeError, RecursionError):
         return Evaluation(
             **base,
@@ -1077,7 +1378,7 @@ def _parse_result(
             or result.window.requests > result.requests.completed
         ):
             raise ValueError("Request counts do not conserve arrivals")
-        metrics = _result_metrics(result)
+        metrics = _result_metrics_v1(result)
         if request.workload.output_tokens < 2 and any(
             metric.formula in {"tpot_excl_first", "interactivity", "user_tps"} for metric in metrics
         ):
@@ -1097,7 +1398,7 @@ def _parse_result(
                 code="invalid_result_evidence", message="Result metrics, window or request accounting are inconsistent"
             ),
         )
-    assessment, warnings = _assess_constraints(request, result, metrics)
+    assessment, warnings = _assess_constraints_v1(request, result, metrics)
     revisions = dict(profile.revisions)
 
     def record_revisions(prefix, value):
@@ -1146,6 +1447,314 @@ def _parse_result(
             "transfer": deployment.get("pd_transfer"),
             "breakdowns": pd_breakdown,
             "router": result.router,
+        }
+        if not evidence_known:
+            warnings.append("Native P/D role, router or handoff evidence is missing; feasibility remains unknown")
+            if assessment == "satisfied":
+                assessment = "unknown"
+    warnings.append("Simulation integration evidence does not establish prediction accuracy or deployment approval")
+    return Evaluation(
+        tool="blis",
+        strategy="exact",
+        runtime_profile=profile.id,
+        configuration_fingerprint=base["configuration_fingerprint"],
+        status="succeeded",
+        constraint_assessment=assessment,
+        metrics=metrics,
+        request_accounting=counts,
+        revisions=revisions,
+        coefficient_provenance=provenance,
+        resolved_input_digest=manifest.input_digest,
+        evidence_maturity="experimental" if evidence_known else "unknown",
+        warnings=warnings,
+    )
+
+
+def _parse_result(
+    request: EstimateRequest,
+    profile: RuntimeProfile,
+    directory: Path,
+    output: str | bytes,
+    *,
+    trace_output: str | None = None,
+    returncode: int = 0,
+    execution_status: Literal["exited", "failed", "timed_out", "cancelled"] = "exited",
+    output_truncated: bool = False,
+) -> Evaluation:
+    """Validate locked native evidence against the compiled run."""
+    base = {
+        "tool": "blis",
+        "strategy": "exact",
+        "runtime_profile": profile.id,
+        "configuration_fingerprint": EffectiveConfiguration.from_request(request).fingerprint,
+        "revisions": dict(profile.revisions),
+        "warnings": list(profile.limitations),
+    }
+    for condition, status, code in (
+        (execution_status == "cancelled", "cancelled", "execution_cancelled"),
+        (execution_status == "timed_out", "timed_out", "execution_timed_out"),
+        (output_truncated, "failed", "output_limit_exceeded"),
+        (returncode != 0 or execution_status == "failed", "failed", "process_failed"),
+    ):
+        if condition:
+            return Evaluation(**base, status=status, error=Problem(code=code, message="BLIS execution did not succeed"))
+
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("Duplicate JSON key")
+            obj[key] = value
+        return obj
+
+    try:
+        raw = json.loads(output, object_pairs_hook=unique_object)
+        if isinstance(raw, dict) and raw.get("schema_version") == 1:
+            return _parse_result_v1(request, profile, directory, output)
+        result = _NativeResult.model_validate(raw)
+    except (ValueError, TypeError, RecursionError):
+        return Evaluation(
+            **base,
+            status="failed",
+            error=Problem(code="invalid_result", message="BLIS must emit one valid Result v1 or v4 JSON document"),
+        )
+    try:
+        manifest = _DeploymentBundle.model_validate_json(_contained_input(directory, "manifest.json").read_bytes())
+        if (
+            manifest.runtime_profile != profile.id
+            or manifest.configuration_fingerprint != base["configuration_fingerprint"]
+            or manifest.binary_digest != profile.binary_digest
+            or manifest.runtime_inputs_digest != profile.inputs_digest
+            or manifest.revisions != profile.revisions
+            or tree_digest(directory / "inputs/catalog") != profile.catalog_digest
+            or tree_digest(directory / "inputs/registry") != profile.registry_digest
+            or tree_digest(directory / "inputs") != manifest.input_digest
+            or any(
+                file_digest(_contained_input(directory, path)) != digest
+                for path, digest in manifest.file_digests.items()
+            )
+        ):
+            raise ValueError("Bundle differs from its manifest or managed runtime")
+        snapshot = json.loads(_contained_input(directory, "effective-input.json").read_bytes())
+        compiled_request = EstimateRequest.model_validate(snapshot["request"])
+        if not _json_equal(
+            compiled_request.model_dump(mode="json", exclude={"constraints"}),
+            request.model_dump(mode="json", exclude={"constraints"}),
+        ):
+            raise ValueError("Request differs from the compiled input")
+        scenario, deployment = yaml.safe_load_all(
+            _contained_input(directory, "inputs/scenarios/deployment.yaml").read_text()
+        )
+        expected_documents = _deployment_documents(request, profile)
+        if not isinstance(expected_documents, Problem):
+            router = _bundle_router(request.configuration.router_settings, profile.inputs, None)
+            if router:
+                expected_documents[1]["router"] = router
+        if isinstance(expected_documents, Problem) or not _json_equal([scenario, deployment], list(expected_documents)):
+            raise ValueError("Bundle catalog mappings differ from the requested configuration")
+        load = (
+            {"concurrency": request.workload.concurrency}
+            if request.workload.concurrency is not None
+            else {"request_rate": request.workload.request_rate}
+        )
+        if not _json_equal(result.input.get("scenario"), scenario) or not _json_equal(
+            result.input.get("deployment"), deployment
+        ):
+            raise ValueError("Native Result scenario or deployment differs from the bundle")
+
+        workload_digest = file_digest(_contained_input(directory, "inputs/workload.yaml"))
+        expected_options = {
+            "workload-spec": f"sha256:{workload_digest}",
+            "seed": str(request.run.seed),
+            "num-instances": str(sum(role.replicas for role in request.configuration.roles)),
+        }
+        if trace_output is not None:
+            expected_options["trace-output"] = trace_output
+        if request.configuration.mode == "disagg":
+            expected_options.update(
+                {f"{role.role}-instances": str(role.replicas) for role in request.configuration.roles}
+            )
+        options = result.input.get("options")
+        if not isinstance(options, list):
+            raise ValueError("Result does not record command-line options")
+        option_values: dict[str, str] = {}
+        for raw_option in options:
+            option = _ResultOption.model_validate(raw_option)
+            if option.source != "command_line" or option.name in option_values:
+                raise ValueError("Result options are duplicated or not from the compiled command")
+            option_values[option.name] = option.value
+        if option_values != expected_options:
+            raise ValueError("Result options differ from the compiled command")
+        files = result.input.get("files")
+        if not isinstance(files, list) or len(files) != 1:
+            raise ValueError("Result does not identify exactly one compiled workload file")
+        workload_file = _ResultFile.model_validate(files[0])
+        if workload_file.path != "workload-spec" or workload_file.sha256 != workload_digest:
+            raise ValueError("Result workload file differs from the compiled workload")
+        expected_overrides = [
+            {
+                "setting": "workload-spec",
+                "input": "",
+                "run": f"sha256:{workload_digest}",
+                "source": "--workload-spec",
+            }
+        ]
+        instance_count = sum(role.replicas for role in request.configuration.roles)
+        if instance_count > 1:
+            expected_overrides.append(
+                {
+                    "setting": "num-instances",
+                    "input": "",
+                    "run": str(instance_count),
+                    "source": "--num-instances",
+                }
+            )
+        for role in request.configuration.roles:
+            source = f"--{role.role}-instances"
+            if source in manifest.arguments:
+                expected_overrides.append(
+                    {
+                        "setting": source.removeprefix("--"),
+                        "input": "",
+                        "run": str(role.replicas),
+                        "source": source,
+                    }
+                )
+        if len(result.overrides) != len(expected_overrides) or any(
+            result.overrides.count(override) != 1 for override in expected_overrides
+        ):
+            raise ValueError("Result overrides differ from the compiled command")
+
+        generator = result.frame.get("generator")
+        stop = result.frame.get("stop")
+        if (
+            not isinstance(generator, dict)
+            or not _json_equal(generator.get("load"), load)
+            or generator.get("seed") != request.run.seed
+            or not isinstance(stop, dict)
+            or not _json_equal(stop.get("requests", 0), request.run.num_requests)
+            or stop.get("horizon_s") != request.run.horizon_s
+        ):
+            raise ValueError("Result experimental frame differs from the requested workload and run")
+
+        if (
+            result.engine.kind != request.configuration.engine
+            or result.engine.version != request.configuration.engine_version
+            or result.engine.commit != profile.revisions.get("vllm")
+        ):
+            raise ValueError("Result engine differs from the requested engine")
+        expected_revisions = {name: revision for name, revision in profile.revisions.items() if name != "vllm"}
+        if result.revisions != expected_revisions:
+            raise ValueError("Result module revisions differ from the locked runtime")
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as error:
+        return Evaluation(
+            **base,
+            status="failed",
+            error=Problem(
+                code="result_input_mismatch",
+                message=f"Result is not attributable to the locked bundle and request: {error}",
+            ),
+        )
+    try:
+        counts = result.requests.model_dump(exclude={"dropped"})
+        counts["dropped"] = sum(result.requests.dropped.values())
+        counts.update({f"dropped.{reason}": value for reason, value in result.requests.dropped.items()})
+        fates = (
+            result.requests.completed
+            + sum(result.requests.dropped.values())
+            + result.requests.timed_out
+            + result.requests.in_flight_at_horizon
+            + result.requests.queued_at_horizon
+            + result.requests.not_started
+        )
+        if (
+            result.requests.generated != fates
+            or (request.run.num_requests != 0 and result.requests.generated > request.run.num_requests)
+            or result.requests.length_capped > result.requests.completed
+            or result.window.requests > result.requests.completed
+            or result.window.end_us < result.window.start_us
+            or not math.isclose(
+                result.window.duration_s,
+                (result.window.end_us - result.window.start_us) / 1_000_000,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            )
+        ):
+            raise ValueError("Request counts do not conserve arrivals")
+        metrics = _result_metrics(result)
+        if request.workload.output_tokens < 2 and any(
+            metric.formula in {"tpot_excl_first", "interactivity", "interactivity_of_mean_tpot", "user_tps"}
+            for metric in metrics
+        ):
+            raise ValueError("TPOT and interactivity need requests with at least two output tokens")
+        if "request_throughput" in result.metrics and not math.isclose(
+            result.metrics["request_throughput"].value,
+            result.window.requests / result.window.duration_s,
+            rel_tol=1e-9,
+            abs_tol=1e-12,
+        ):
+            raise ValueError("Request throughput disagrees with the measured window")
+    except (ValueError, TypeError, ZeroDivisionError):
+        return Evaluation(
+            **base,
+            status="failed",
+            error=Problem(
+                code="invalid_result_evidence", message="Result metrics, window or request accounting are inconsistent"
+            ),
+        )
+    assessment, warnings = _assess_constraints(request, result, metrics)
+    revisions = dict(profile.revisions)
+
+    def record_revisions(prefix, value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                record_revisions(f"{prefix}.{key}", child)
+        elif isinstance(value, str):
+            revisions[prefix] = value
+
+    record_revisions("native", result.revisions)
+    warnings.extend(profile.limitations)
+    phases = result.frame.get("phases")
+    measured = phases.get("measured") if isinstance(phases, dict) else {}
+    warnings.append(
+        f"Native simulated measurement window: {measured.get('start', 'unknown')} to "
+        f"{measured.get('stop', 'unknown')}, {result.window.duration_s:g} seconds, "
+        f"{result.window.requests} measured completions ({result.window.start_us} to {result.window.end_us} us)"
+    )
+    reports = result.reports or {}
+    kernel = reports.get("kernel")
+    kernel = kernel if isinstance(kernel, dict) else {}
+    router = reports.get("router")
+    router = router if isinstance(router, dict) else None
+    if not kernel:
+        warnings.append("Native coefficient provenance is missing; prediction evidence remains unknown")
+        if assessment == "satisfied":
+            assessment = "unknown"
+    provenance: dict[str, JsonValue] = {
+        "coefficient_ids": scenario["coefficients"],
+        "catalog_model": scenario["model"],
+        "catalog_hardware": scenario["cluster"]["hardware"],
+        "catalog_fabric": scenario["cluster"].get("fabric"),
+        "kernel": kernel,
+    }
+    evidence_known = bool(kernel)
+    if request.configuration.mode == "disagg":
+        pd_breakdown = (result.breakdowns or {}).get("pd")
+        pd_requests = pd_breakdown.get("disaggregated_requests") if isinstance(pd_breakdown, dict) else None
+        router_requirements = router.get("requirements") if router else None
+        evidence_known = (
+            all(isinstance(kernel.get(role), dict) and kernel[role] for role in ("prefill", "decode"))
+            and isinstance(pd_breakdown, dict)
+            and type(pd_requests) in (int, float)
+            and 0 <= pd_requests <= result.requests.generated
+            and int(pd_requests) == pd_requests
+            and isinstance(router_requirements, dict)
+            and router_requirements.get("Disaggregates") is True
+        )
+        provenance["pd"] = {
+            "transfer": deployment.get("pd_transfer"),
+            "breakdowns": pd_breakdown,
+            "router": router,
         }
         if not evidence_known:
             warnings.append("Native P/D role, router or handoff evidence is missing; feasibility remains unknown")
@@ -1373,15 +1982,26 @@ def _assess_joint_validation(point: _SweepPoint, request: _JointSweepRequest | _
     losses = sum(
         counts.get(name, 0)
         for name in (
+            "dropped.admission_rejected",
+            "dropped.routing_rejected",
+            "dropped.encode_routing_rejected",
+            "dropped.gateway_queue_rejected",
+            "dropped.gateway_evicted",
+            "dropped.gateway_expired",
+            "dropped.unservable",
+            "dropped.context_overflow",
+            "dropped.decode_kv_unavailable",
             "rejected",
             "dropped_unservable",
-            "timed_out",
             "routing_rejections",
             "gateway_queue_rejected",
             "gateway_evicted",
             "gateway_expired",
             "encode_routing_rejections",
+            "timed_out",
             "length_capped",
+            "not_started",
+            "planned_not_issued",
         )
     )
     completed = counts.get("completed", 0)
@@ -1498,11 +2118,16 @@ async def _search_joint(
     ]
     if len(set(variants)) != len(variants):
         return Problem(code="duplicate_configuration", message="Engine variants produce duplicate effective settings")
+    tpot_family = "itl" if profile.native_result_version == 1 else "tpot"
     targets = (
-        ("ttft", "ttft", request.space.ttft_statistic, request.space.ttft_target_ms),
-        ("itl", "tpot_excl_first", request.space.tpot_statistic, request.space.tpot_target_ms),
-        ("e2e", "e2el", request.space.latency_statistic, request.space.latency_target_ms),
-    ) if isinstance(request, _JointSweepRequest) else ()
+        (
+            ("ttft", "ttft", request.space.ttft_statistic, request.space.ttft_target_ms),
+            (tpot_family, "tpot_excl_first", request.space.tpot_statistic, request.space.tpot_target_ms),
+            ("e2e", "e2el", request.space.latency_statistic, request.space.latency_target_ms),
+        )
+        if isinstance(request, _JointSweepRequest)
+        else ()
+    )
     for family, formula, statistic, target in targets:
         if target is None:
             continue
@@ -1513,7 +2138,7 @@ async def _search_joint(
                     unit="ms",
                     statistic=statistic,
                     formula=formula,
-                    population="per_request",
+                    population="per_token_gap" if family == "tpot" else "per_request",
                     window="simulated:first_arrival_after_warmup:last_completion",
                 ),
                 comparison="le",
@@ -1521,8 +2146,11 @@ async def _search_joint(
             )
         )
     latency_names = (
-        (f"ttft_{request.space.ttft_statistic}_ms", f"itl_{request.space.tpot_statistic}_ms",
-         f"e2e_{request.space.latency_statistic}_ms")
+        (
+            f"ttft_{request.space.ttft_statistic}_ms",
+            f"{tpot_family}_{request.space.tpot_statistic}_ms",
+            f"e2e_{request.space.latency_statistic}_ms",
+        )
         if isinstance(request, _JointSweepRequest)
         else tuple(constraint.metric.name for constraint in request.constraints.metrics)
     )
@@ -1574,10 +2202,7 @@ async def _search_joint(
             metrics=evaluation.metrics,
         )
         latency_ties = tuple(
-            metric.value
-            for name in latency_names
-            for metric in evaluation.metrics
-            if metric.name == name
+            metric.value for name in latency_names for metric in evaluation.metrics if metric.name == name
         )
         key = (
             (devices, -matches[0], latency_ties, point.fingerprint)
@@ -1674,10 +2299,7 @@ async def _search_joint(
 
     def validated_key(candidate: _JointRecommendation) -> tuple:
         latency_ties = tuple(
-            metric.value
-            for name in latency_names
-            for metric in candidate.metrics
-            if metric.name == name
+            metric.value for name in latency_names for metric in candidate.metrics if metric.name == name
         )
         return (
             (candidate.device_count, -candidate.measured_throughput, latency_ties, candidate.point_fingerprint)
@@ -2004,7 +2626,9 @@ async def _search_grid(
                         )
                         evaluation.strategy = "managed_sweep"
                         if evaluation.status == "succeeded":
-                            native = _NativeResult.model_validate_json((destination / "stdout.log").read_bytes())
+                            raw = json.loads((destination / "stdout.log").read_bytes())
+                            native_model = _NativeResultV1 if raw["schema_version"] == 1 else _NativeResult
+                            native = native_model.model_validate(raw)
                             measured_duration_s = native.window.duration_s
             except asyncio.CancelledError:
                 evaluation = failure(
@@ -2260,9 +2884,13 @@ async def _execute_bundle(
     )
 
 
-def capabilities() -> list[Capability]:
+def capabilities(*, exact_enabled: bool = False) -> list[Capability]:
     return [
-        Capability(operation=operation, enabled=False, reason="Lens BLIS execution/search is not implemented")
+        Capability(
+            operation=operation,
+            enabled=exact_enabled and operation == "native_exact",
+            reason=None if exact_enabled and operation == "native_exact" else "Not enabled for this BLIS runtime",
+        )
         for operation in ("native_recommendation", "native_exact", "replay", "managed_sweep")
     ]
 
@@ -2304,7 +2932,7 @@ def availability(profile: RuntimeProfile | None = None) -> ToolSupport:
         return result
     result.approved_inputs = [EffectiveConfiguration.from_request(profile.verified_request)]
     result.revisions = dict(profile.revisions)
-    result.warnings = [*profile.limitations, "Runtime support does not enable Lens BLIS execution"]
+    result.warnings = list(profile.limitations)
     try:
         if not profile.binary.is_file() or not os.access(profile.binary, os.X_OK):
             result.reason = Problem(
@@ -2322,6 +2950,7 @@ def availability(profile: RuntimeProfile | None = None) -> ToolSupport:
             result.available = True
             result.status = "unknown"
             result.resolved_input_digest = profile.inputs_digest
+            result.capabilities = capabilities(exact_enabled=profile.kernel_construction == "confirmed")
     except (OSError, ValueError):
         result.reason = Problem(code="runtime_inputs_unreadable", message="Managed BLIS files are unreadable or unsafe")
     return result
@@ -2422,3 +3051,46 @@ def support(request: Request, profiles: tuple[RuntimeProfile, ...] = ()) -> Tool
         result.warnings.append("This exact input has not been execution-confirmed; prediction accuracy is unvalidated")
     result.evidence_maturity = "experimental"
     return result
+
+
+async def estimate(request: EstimateRequest, profiles: tuple[RuntimeProfile, ...]) -> Evaluation:
+    supported = support(request, profiles)
+    fields = {
+        "tool": "blis",
+        "strategy": "exact",
+        "runtime_profile": supported.runtime_profile,
+        "configuration_fingerprint": EffectiveConfiguration.from_request(request).fingerprint,
+        "resolved_input_digest": supported.resolved_input_digest,
+        "revisions": supported.revisions,
+        "evidence_maturity": supported.evidence_maturity,
+        "warnings": supported.warnings,
+    }
+    if supported.matching != "matched" or not any(
+        cap.operation == "native_exact" and cap.enabled for cap in supported.capabilities
+    ):
+        return Evaluation(
+            **fields,
+            status="unsupported" if supported.available or supported.status == "unsupported" else "unavailable",
+            error=supported.reason or Problem(code="execution_not_enabled", message="BLIS execution is not enabled"),
+        )
+    profile = resolve(request, profiles)
+    assert isinstance(profile, RuntimeProfile)
+    try:
+        with TemporaryDirectory(prefix="lens-blis-") as scratch:
+            directory = Path(scratch) / "bundle"
+            execution = await _execute_bundle(request, profile, directory, asyncio.Event())
+            if isinstance(execution, Problem):
+                return Evaluation(**fields, status="failed", error=execution)
+            return _parse_result(
+                request,
+                profile,
+                directory,
+                (directory / "stdout.log").read_bytes(),
+                returncode=execution.returncode,
+                execution_status=execution.status,
+                output_truncated=execution.output_truncated,
+            )
+    except OSError:
+        return Evaluation(
+            **fields, status="failed", error=Problem(code="execution_failed", message="BLIS output could not be read")
+        )

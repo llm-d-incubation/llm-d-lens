@@ -84,6 +84,112 @@ class AccessModeDriver:
 
 
 @dataclass(frozen=True)
+class NfdMatchExpression:
+    """One NFD ``matchExpressions`` predicate inside a ``NodeFeatureRule``."""
+
+    op: str
+    value: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NfdMatchExpression:
+        return cls(
+            op=str(data.get("op") or ""),
+            value=_tuple_of_str(data.get("value")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"op": self.op}
+        if self.value:
+            payload["value"] = list(self.value)
+        return payload
+
+    def to_manifest(self) -> dict[str, Any]:
+        """Render the camelCase NFD ``NodeFeatureRule`` matchExpression."""
+        payload: dict[str, Any] = {"op": self.op}
+        if self.value:
+            payload["value"] = list(self.value)
+        return payload
+
+
+@dataclass(frozen=True)
+class NfdMatchFeature:
+    """One NFD ``matchFeatures`` entry binding a feature name to expressions."""
+
+    feature: str
+    match_expressions: Mapping[str, NfdMatchExpression] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NfdMatchFeature:
+        return cls(
+            feature=str(data.get("feature") or ""),
+            match_expressions={
+                str(key): NfdMatchExpression.from_dict(expr)
+                for key, expr in (data.get("match_expressions") or {}).items()
+            },
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "feature": self.feature,
+            "match_expressions": {key: expr.to_dict() for key, expr in self.match_expressions.items()},
+        }
+
+    def to_manifest(self) -> dict[str, Any]:
+        """Render the camelCase NFD ``NodeFeatureRule`` matchFeature."""
+        return {
+            "feature": self.feature,
+            "matchExpressions": {key: expr.to_manifest() for key, expr in self.match_expressions.items()},
+        }
+
+
+@dataclass(frozen=True)
+class NfdFeatureRule:
+    """Declarative NFD ``NodeFeatureRule`` contributed by a hardware profile."""
+
+    name: str
+    rule_name: str
+    labels: Mapping[str, str] = field(default_factory=dict)
+    match_features: tuple[NfdMatchFeature, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NfdFeatureRule:
+        return cls(
+            name=str(data.get("name") or ""),
+            rule_name=str(data.get("rule_name") or ""),
+            labels=_str_map(data.get("labels")),
+            match_features=tuple(NfdMatchFeature.from_dict(item) for item in (data.get("match_features") or ())),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "rule_name": self.rule_name,
+            "labels": dict(self.labels),
+            "match_features": [item.to_dict() for item in self.match_features],
+        }
+
+    def to_manifest(self) -> dict[str, Any]:
+        """Render a cluster-scoped ``nfd.k8s-sigs.io/v1alpha1`` ``NodeFeatureRule`` manifest."""
+        return {
+            "apiVersion": "nfd.k8s-sigs.io/v1alpha1",
+            "kind": "NodeFeatureRule",
+            "metadata": {
+                "name": self.name,
+                "labels": {"app.kubernetes.io/managed-by": "lens"},
+            },
+            "spec": {
+                "rules": [
+                    {
+                        "name": self.rule_name,
+                        "labels": dict(self.labels),
+                        "matchFeatures": [item.to_manifest() for item in self.match_features],
+                    }
+                ]
+            },
+        }
+
+
+@dataclass(frozen=True)
 class DriverContribution:
     """How to install the hardware's driver / device plugin.
 
@@ -95,6 +201,10 @@ class DriverContribution:
     installer: str
     modes: Mapping[str, AccessModeDriver] = field(default_factory=dict)
     nfd_manifest_refs: tuple[str, ...] = ()
+    nfd_feature_rules: tuple[NfdFeatureRule, ...] = ()
+    # RBAC scopes the driver install needs: namespaced, cluster, escalation.
+    # The provisioning plan snapshots this at save time (design D21).
+    rbac: tuple[str, ...] = ()
 
     def mode(self, access_mode: str) -> AccessModeDriver | None:
         return self.modes.get(access_mode)
@@ -107,6 +217,8 @@ class DriverContribution:
                 str(name): AccessModeDriver.from_dict(payload) for name, payload in (data.get("modes") or {}).items()
             },
             nfd_manifest_refs=_tuple_of_str(data.get("nfd_manifest_refs")),
+            nfd_feature_rules=tuple(NfdFeatureRule.from_dict(item) for item in (data.get("nfd_feature_rules") or ())),
+            rbac=_tuple_of_str(data.get("rbac")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -114,6 +226,8 @@ class DriverContribution:
             "installer": self.installer,
             "modes": {name: mode.to_dict() for name, mode in self.modes.items()},
             "nfd_manifest_refs": list(self.nfd_manifest_refs),
+            "nfd_feature_rules": [rule.to_dict() for rule in self.nfd_feature_rules],
+            "rbac": list(self.rbac),
         }
 
 
@@ -163,6 +277,7 @@ class DeviceMetricSource:
     unit: str = ""
     scale: float = 1.0
     match: Mapping[str, str] = field(default_factory=dict)
+    preferred_match: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DeviceMetricSource:
@@ -178,10 +293,11 @@ class DeviceMetricSource:
             unit=str(data.get("unit") or ""),
             scale=scale,
             match=_str_map(data.get("match")),
+            preferred_match=_str_map(data.get("preferred_match")),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "output_unit": self.output_unit,
             "aggregation": self.aggregation,
             "tile_aggregation": self.tile_aggregation,
@@ -190,6 +306,9 @@ class DeviceMetricSource:
             "scale": self.scale,
             "match": dict(self.match),
         }
+        if self.preferred_match:
+            payload["preferred_match"] = dict(self.preferred_match)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -317,6 +436,7 @@ class PlanningContribution:
     aic_system_patterns: tuple[str, ...] = ()
     aic_system_models: tuple[Mapping[str, str], ...] = ()
     model_label_keys: tuple[str, ...] = ()
+    model_label_patterns: tuple[Mapping[str, str], ...] = ()
     model_family_names: tuple[str, ...] = ()
     node_memory: Mapping[str, str] = field(default_factory=dict)
     default_backend: str = "vllm"
@@ -346,6 +466,7 @@ class PlanningContribution:
             aic_system_patterns=_tuple_of_str(data.get("aic_system_patterns")),
             aic_system_models=tuple(data.get("aic_system_models") or ()),
             model_label_keys=_tuple_of_str(data.get("model_label_keys")),
+            model_label_patterns=tuple(_str_map(entry) for entry in (data.get("model_label_patterns") or ())),
             model_family_names=_tuple_of_str(data.get("model_family_names")),
             node_memory=_str_map(data.get("node_memory")),
             default_backend=str(data.get("default_backend") or "vllm"),
@@ -359,10 +480,42 @@ class PlanningContribution:
             "aic_system_patterns": list(self.aic_system_patterns),
             "aic_system_models": list(self.aic_system_models),
             "model_label_keys": list(self.model_label_keys),
+            "model_label_patterns": [dict(entry) for entry in self.model_label_patterns],
             "model_family_names": list(self.model_family_names),
             "node_memory": dict(self.node_memory),
             "default_backend": self.default_backend,
             "device_class_allow_pattern": self.device_class_allow_pattern,
+        }
+
+
+@dataclass(frozen=True)
+class PlacementContribution:
+    """How DRA ResourceSlices expose PCIe-root topology for whole-root placement.
+
+    A TP group is made of whole PCIe roots: every accelerator on the root plus, when ``nic_driver`` is set, one
+    RDMA NIC on that root. Hardware without this contribution reports capacity totals only.
+    """
+
+    root_attribute: str
+    nic_driver: str | None = None
+    nic_rdma_attribute: str | None = None
+    nic_numa_attribute: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PlacementContribution:
+        return cls(
+            root_attribute=str(data["root_attribute"]),
+            nic_driver=data.get("nic_driver"),
+            nic_rdma_attribute=data.get("nic_rdma_attribute"),
+            nic_numa_attribute=data.get("nic_numa_attribute"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "root_attribute": self.root_attribute,
+            "nic_driver": self.nic_driver,
+            "nic_rdma_attribute": self.nic_rdma_attribute,
+            "nic_numa_attribute": self.nic_numa_attribute,
         }
 
 
@@ -405,6 +558,7 @@ class HardwareProfile:
     telemetry: TelemetryContribution | None = None
     evaluation_profile: str = ""
     planning: PlanningContribution = field(default_factory=PlanningContribution)
+    placement: PlacementContribution | None = None
     ui: UiContribution = field(default_factory=UiContribution)
 
     @classmethod
@@ -412,6 +566,7 @@ class HardwareProfile:
         driver = data.get("driver")
         presence = data.get("presence")
         telemetry = data.get("telemetry")
+        placement = data.get("placement")
         return cls(
             id=str(data["id"]),
             display_name=str(data.get("display_name") or data["id"]),
@@ -433,6 +588,7 @@ class HardwareProfile:
             telemetry=TelemetryContribution.from_dict(telemetry) if telemetry else None,
             evaluation_profile=str(data.get("evaluation_profile") or data.get("benchmark_profile") or ""),
             planning=PlanningContribution.from_dict(data.get("planning") or {}),
+            placement=PlacementContribution.from_dict(placement) if placement else None,
             ui=UiContribution.from_dict(data.get("ui") or {}),
         )
 
@@ -465,6 +621,7 @@ class HardwareProfile:
             "deployment": self.deployment.to_dict(),
             "evaluation_profile": self.evaluation_profile,
             "planning": self.planning.to_dict(),
+            "placement": self.placement.to_dict() if self.placement else None,
             "ui": self.ui.to_dict(),
         }
 

@@ -1,9 +1,11 @@
+import { paginate } from '../../../shared/lib/pagination';
+import { PaginationControls } from '../../../shared/ui/PaginationControls';
 import { usePolling } from '../../../shared/lib/usePolling.js';
 import { createLatestResourceRequest } from '../../../shared/lib/resourceLoader.js';
 import { useHardwareProfiles } from '../../../shared/lib/useHardwareProfiles.js';
 import { getHardwareProfiles } from '../../clusters';
 import { resolveEvaluationTarget } from '../model/client';
-import { editedEvaluationConfiguration } from '../model/configuration';
+import { editedEvaluationConfiguration, MAX_EVALUATION_CONFIGURATIONS } from '../model/configuration';
 import OptimizationSelectionSummary from './evaluation/OptimizationSelectionSummary.jsx';
 import { selectedOptimizationPlan } from '../model/experimentDesign.js';
 import { confirmDelete } from "../../../shared/ui/confirmDelete";
@@ -17,7 +19,7 @@ import EvaluationConfigurationEditor from "./EvaluationConfigurationEditor";
 import BenchmarkInputs from "./evaluation/BenchmarkInputs";
 import EvaluationPlan from "./evaluation/EvaluationPlan";
 import { benchmarkIssues, benchmarkScenario, configurationContextLimit, SLICE_SWEEP_SHARED_PREFIX, SLICE_SWEEP_SLO, sliceSweepIssues } from "../model/benchmarkSettings";
-import { Badge, Button, Modal } from "../../../shared/ui";
+import { Badge, Button, Modal, Spinner } from "../../../shared/ui";
 import { PageHeading } from "../../../shared/ui/PageHeader";
 import { StorageVolumeSelect } from "../../../shared/ui/StorageVolumeSelect";
 import { listStorageVolumes } from "../../storage";
@@ -25,6 +27,17 @@ import { listModelCacheEntries } from "../../model-cache";
 import { loadCluster, loadClusterOverview, loadClusters, selectCluster } from "../../optimization";
 import { deleteConfigurationArtifact, loadConfigurationArtifacts, loadConfigurationCapabilities, saveConfiguration } from "../../optimization";
 import { startLocalDeployment, prepareLocalDeployment, executePreparedDeployment, deploymentRequiresReview } from "../../optimization";
+import { DeploymentPermissionHandoff } from "../../deployment/ui/DeploymentPlanReview";
+import {
+    deploymentPermissionPayload,
+    formatHandoffNamespace,
+    generateDeploymentBootstrapScript,
+    isDeploymentAdminSetupError,
+    mergeBootstrapRemediationTargets,
+    parseDeploymentAdminSetupError,
+    verifiedTargetNamespacesMap,
+    verifyDeploymentBootstrap,
+} from "../../deployment/api/agenticDeploymentBackend";
 import { listModelNames } from "../../model-service";
 import { loadGuideCatalog } from "../../optimization";
 import { createBenchmarkRun, createEvaluation, confirmEvaluationPlans, evaluationPlanReview } from "../model/client";
@@ -36,7 +49,7 @@ import { matchesEvaluationSetup, retainCompatibleConfigurations } from "../model
 import { clearEvaluationIntent, readEvaluationIntent, storeEvaluationIntent } from "../model/transfer";
 import { useAuth } from "../../auth";
 import { MODELS } from '@repo/shared/catalog';
-import { acceleratorVariantForHardware, DEFAULT_RUNTIME_IMAGES, isDefaultRuntimeImage } from "./benchmark-results/acceleratorDisplay";
+import { acceleratorVariantForHardware, DEFAULT_RUNTIME_IMAGES } from "./benchmark-results/acceleratorDisplay";
 
 const EVALUATION_STEPS = ["Evaluation Setup", "Configurations", "Benchmark", "Execution plan"];
 const inputClass = "mt-1 h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-slate-100 outline-none focus:border-cyan-400";
@@ -283,7 +296,22 @@ export function SliceDeploymentPreview({ preview, preflight }) {
     </section>;
 }
 
-export function DeploymentPlanReview({ preparedReview, busy, error, acknowledgeUnknown, setAcknowledgeUnknown, onClose, onConfirm }) {
+export function DeploymentPlanReview({
+    preparedReview,
+    busy,
+    error,
+    acknowledgeUnknown,
+    setAcknowledgeUnknown,
+    onClose,
+    onConfirm,
+    adminHandoff = null,
+    handoffNamespace = '',
+    handoffActionLabel = '',
+    onVerifyBootstrap,
+    onRegenerateBootstrap,
+    onSubjectOverrideChange,
+    onDismissAdminHandoff,
+}) {
     const plan = preparedReview?.plan;
     const checksRef = useRef(null);
     useEffect(() => {
@@ -311,9 +339,32 @@ export function DeploymentPlanReview({ preparedReview, busy, error, acknowledgeU
                 <code className="block break-all text-xs">{item.manifestChecksum}</code><code className="block break-all text-xs">{item.chartChecksum}</code>
             </section>)}
             </details>
-            {plan.preflight.status === 'unknown' && <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={acknowledgeUnknown} onChange={event => setAcknowledgeUnknown(event.target.checked)} />I accept the listed unverified constraints and the absence of a resource reservation.</label>}
+            {adminHandoff && (
+                <DeploymentPermissionHandoff
+                    mode="bootstrap"
+                    report={adminHandoff.report}
+                    handoff={adminHandoff.verifyResult}
+                    namespace={handoffNamespace || adminHandoff.namespace}
+                    script={adminHandoff.script}
+                    filename={adminHandoff.filename}
+                    instructions={adminHandoff.instructions}
+                    warnings={adminHandoff.warnings}
+                    error={adminHandoff.error}
+                    busy={busy}
+                    verifying={Boolean(adminHandoff.verifying)}
+                    generating={Boolean(adminHandoff.generating)}
+                    identity={adminHandoff.identity}
+                    subjectOverride={adminHandoff.subjectOverride}
+                    onSubjectOverrideChange={onSubjectOverrideChange}
+                    onGenerateScript={onRegenerateBootstrap}
+                    onPrimaryAction={onVerifyBootstrap}
+                    primaryActionLabel={handoffActionLabel || 'Re-check & Deploy'}
+                    onDismiss={onDismissAdminHandoff}
+                />
+            )}
+            {plan.preflight.status === 'unknown' && <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={acknowledgeUnknown} disabled={busy || Boolean(adminHandoff)} onChange={event => setAcknowledgeUnknown(event.target.checked)} />I accept the listed unverified constraints and the absence of a resource reservation.</label>}
             {error && <p role="alert" className="text-sm">{error}</p>}
-            <div className="flex justify-end gap-2"><Button variant="secondary" disabled={busy} onClick={onClose}>Cancel</Button><Button isLoading={busy} disabled={busy || plan.preflight.status === 'fail' || (plan.preflight.status === 'unknown' && !acknowledgeUnknown)} onClick={onConfirm}><Play className="h-4 w-4" />Deploy</Button></div>
+            <div className="flex justify-end gap-2"><Button variant="secondary" disabled={busy || Boolean(adminHandoff?.verifying) || Boolean(adminHandoff?.generating)} onClick={onClose}>Cancel</Button><Button isLoading={busy} disabled={busy || Boolean(adminHandoff) || plan.preflight.status === 'fail' || (plan.preflight.status === 'unknown' && !acknowledgeUnknown)} onClick={onConfirm}><Play className="h-4 w-4" />Deploy</Button></div>
     </section>;
 }
 
@@ -361,7 +412,15 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [deploymentName, setDeploymentName] = useState(() => returningIntent?.deployment_name || `evaluation-serving-${shortUuid()}`);
     const [deploymentDescription, setDeploymentDescription] = useState(returningIntent?.deployment_description || "");
     const [imageMode] = useState("use-upstream-image");
-    const [runtimeImage, setRuntimeImage] = useState('');
+    const [runtimeImage, setRuntimeImage] = useState(
+        () => returningIntent?.runtime?.image || returningIntent?.runtime?.build_image_name || "",
+    );
+    const [imageTouched, setImageTouched] = useState(
+        () => Boolean(
+            (returningIntent?.runtime?.image || returningIntent?.runtime?.build_image_name)
+            && (returningIntent?.runtime?.image_override ?? true),
+        ),
+    );
     const [buildSourceUrl] = useState("");
     const [clusters, setClusters] = useState([]);
     const [selectedClusterId, setSelectedClusterId] = useState(() => returningIntent?.cluster_id || sessionStorage.getItem("prism_cluster_server_id") || "");
@@ -391,8 +450,22 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState(false);
     const [preparedReview, setPreparedReview] = useState(null);
+    const [adminHandoff, setAdminHandoff] = useState(null);
     const [acknowledgeUnknown, setAcknowledgeUnknown] = useState(false);
     const [error, setError] = useState("");
+    const mountedRef = useRef(true);
+    const handoffVersionRef = useRef(0);
+    const resetAdminHandoff = useCallback(() => {
+        handoffVersionRef.current += 1;
+        setAdminHandoff(null);
+    }, []);
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            handoffVersionRef.current += 1;
+        };
+    }, []);
 
     const [hardwareRequest] = useState(createLatestResourceRequest);
     const refreshClusterHardware = useCallback(async ({ quiet = false } = {}) => {
@@ -437,19 +510,46 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         if (benchmarkOnly && targetMode !== "existing") setTargetMode("existing");
     }, [benchmarkOnly, targetMode]);
 
-    // Align the default runtime image with the selected cluster's hardware once
-    // its profile is discovered: a GPU cluster must not stay on the XPU image, or
-    // no saved configuration ever matches (``matchesEvaluationSetup`` compares it).
-    // Swap only between the known per-vendor defaults so a custom image survives.
+    // Align the default runtime image with the selected cluster's configured
+    // `vllmImage` or discovered hardware-profile default. Explicit user/artifact
+    // edits (`imageTouched`) are never clobbered by polling, and switching
+    // clusters resets `imageTouched` so the new cluster's default applies.
+    const selectedClusterRecord = clusters.find((item) => item.id === selectedClusterId) || null;
+    const clusterVllmImage = (connectedCluster?.id === selectedClusterId ? connectedCluster?.vllmImage : null)
+        || selectedClusterRecord?.vllmImage
+        || null;
+    const hardwareVariant = acceleratorVariantForHardware(clusterHardware);
+    const effectiveDefaultImage = clusterVllmImage || (hardwareVariant ? DEFAULT_RUNTIME_IMAGES[hardwareVariant] || "" : "");
+    const runtimeImageOverride = Boolean(imageTouched && runtimeImage.trim() && runtimeImage.trim() !== effectiveDefaultImage);
+
+    const prevClusterIdRef = useRef(selectedClusterId);
+    const seededIntentClusterRef = useRef(
+        imageTouched ? (returningIntent?.cluster_id || selectedClusterId || "") : null,
+    );
     useEffect(() => {
-        const variant = acceleratorVariantForHardware(clusterHardware);
-        if (!variant) return;
-        setRuntimeImage((current) => (
-            (!current || isDefaultRuntimeImage(current)) && current !== DEFAULT_RUNTIME_IMAGES[variant]
-                ? DEFAULT_RUNTIME_IMAGES[variant]
-                : current
-        ));
-    }, [clusterHardware, hardwareProfiles]);
+        const previousClusterId = prevClusterIdRef.current;
+        if (previousClusterId !== selectedClusterId) {
+            prevClusterIdRef.current = selectedClusterId;
+            const seededClusterId = seededIntentClusterRef.current;
+            if (
+                seededClusterId !== null
+                && (
+                    seededClusterId === selectedClusterId
+                    || (previousClusterId === "" && seededClusterId === "")
+                )
+            ) {
+                seededIntentClusterRef.current = null;
+                return;
+            }
+            seededIntentClusterRef.current = null;
+            setImageTouched(false);
+            setRuntimeImage(clusterVllmImage || "");
+            return;
+        }
+        if (imageTouched) return;
+        if (!effectiveDefaultImage) return;
+        setRuntimeImage((current) => (current === effectiveDefaultImage ? current : effectiveDefaultImage));
+    }, [imageTouched, clusterVllmImage, effectiveDefaultImage, selectedClusterId, hardwareProfiles]);
 
     useEffect(() => {
         if (!openMenuId) return undefined;
@@ -515,6 +615,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     }, []);
 
     useEffect(() => {
+        resetAdminHandoff();
         if (!selectedClusterId) {
             setConnectedCluster(null);
             setClusterHardware(null);
@@ -548,7 +649,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             .finally(() => active && setClusterLoading(false));
 
         return () => { active = false; };
-    }, [selectedClusterId]);
+    }, [selectedClusterId, resetAdminHandoff]);
 
     useEffect(() => {
         if (!selectedClusterId || !storageVolumeId) {
@@ -601,6 +702,9 @@ export default function EvaluationTaskWizard({ onNavigate }) {
 
     const provider = providers.get(template);
     const selectedArtifacts = artifactIds.map((id) => artifacts.find((item) => item.artifact_id === id)).filter(Boolean);
+    const [configurationPageState, setConfigurationPageState] = useState({ key: '', page: 0 });
+    const configurationPageKey = artifactIds.join(',');
+    const configurationPage = paginate(selectedArtifacts, configurationPageState.key === configurationPageKey ? configurationPageState.page : 0, 6);
     const cluster = connectedCluster || {};
     const trimmedSharedModel = sharedModel.trim();
     // Whether the entered Model ID actually exists (as a ready HF entry) in
@@ -615,13 +719,14 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         : cachedModelsLoading ? { state: 'loading' }
         : modelCacheMismatch ? { state: 'model-mismatch', message: `${trimmedSharedModel} was not found in this Model Cache storage.` }
         : { state: 'ready' };
-    const sharedContext = { entrySource, cluster: clusterLoading ? {} : cluster, clusterHardware, refreshClusterHardware, cachedRuntimeImages, model: sharedModel, modelSource, modelPath: modelSource === 'auto-cache' ? storageVolumes.find((item) => item.id === storageVolumeId)?.localDisk?.hostPath || '' : modelPath, storageVolumeId, modelServer: sharedRuntime, deploymentName, imageMode, image: runtimeImage, buildSourceUrl, storageVolume: storageVolumes.find((item) => item.id === storageVolumeId), cacheValidation, replicas: returningIntent?.workloads?.[0]?.replicas, tensorParallelSize: returningIntent?.workloads?.[0]?.tensor_parallel_size, maxModelLen: returningIntent?.runtime?.max_model_len };
+    const sharedContext = { entrySource, cluster: clusterLoading ? {} : cluster, clusterHardware, refreshClusterHardware, cachedRuntimeImages, model: sharedModel, modelSource, modelPath: modelSource === 'auto-cache' ? storageVolumes.find((item) => item.id === storageVolumeId)?.localDisk?.hostPath || '' : modelPath, storageVolumeId, modelServer: sharedRuntime, deploymentName, imageMode, image: runtimeImage, imageTouched, imageOverride: runtimeImageOverride, buildSourceUrl, storageVolume: storageVolumes.find((item) => item.id === storageVolumeId), cacheValidation, replicas: returningIntent?.workloads?.[0]?.replicas, tensorParallelSize: returningIntent?.workloads?.[0]?.tensor_parallel_size, maxModelLen: returningIntent?.runtime?.max_model_len };
     const compatibleSavedArtifacts = artifacts.filter((item) => matchesEvaluationSetup(item, sharedContext));
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
     const recommendedBenchmark = benchmarkFor(provider);
     const effectiveBenchmark = customBenchmark || recommendedBenchmark;
     const tests = [benchmarkScenario(effectiveBenchmark, slaTargets)];
     const benchmarkErrors = [
+        ...(targetMode === 'configurations' && selectedArtifacts.length > MAX_EVALUATION_CONFIGURATIONS ? [`An Evaluation supports at most ${MAX_EVALUATION_CONFIGURATIONS} configurations. Remove configurations before continuing.`] : []),
         ...benchmarkIssues(effectiveBenchmark, slaTargets, configurationContextLimit(selectedArtifacts)),
         ...(targetMode === "configurations" ? sliceSweepIssues(selectedArtifacts, effectiveBenchmark, slaTargets) : []),
     ];
@@ -631,7 +736,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         catch (error) { return [error.message]; }
     });
     const runCount = targetMode === "existing" ? tests.length : selectedArtifacts.reduce((sum, artifact) => sum + selectionFor(artifact).length, 0) * tests.length;
-    const artifactSummaries = selectedArtifacts.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
+    const artifactSummaries = configurationPage.pagedItems.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
 
     useEffect(() => {
         setCustomBenchmark(null);
@@ -681,13 +786,304 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             : step === 2 ? tests.length > 0 && !benchmarkErrors.length : true;
 
     const openConfiguration = (guideId = template, mode = "defaults") => {
-        storeEvaluationIntent({ entrySource, operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, cluster_id: selectedClusterId, workloads: [{ guide: guideId, model: sharedModel, mount_path: modelPath, replicas: sharedContext.replicas, tensor_parallel_size: sharedContext.tensorParallelSize }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl, max_model_len: sharedContext.maxModelLen }, clone_from_artifact_id: mode === "clone" ? artifactIds.at(-1) : null });
+        storeEvaluationIntent({ entrySource, operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, cluster_id: selectedClusterId, workloads: [{ guide: guideId, model: sharedModel, mount_path: modelPath, replicas: sharedContext.replicas, tensor_parallel_size: sharedContext.tensorParallelSize }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, image_override: runtimeImageOverride, build_source_url: buildSourceUrl, max_model_len: sharedContext.maxModelLen }, clone_from_artifact_id: mode === "clone" ? artifactIds.at(-1) : null });
         setConfigurationEditor({ guideId, mode, artifact: mode === "clone" ? selectedArtifacts.at(-1) : null, key: `${guideId}-${Date.now()}` });
     };
 
+    function buildWizardPermissionPayload(handoffSeed = null, extra = {}) {
+        const { includeExpectedDigest = false, ...restExtra } = extra;
+        const activePlan = handoffSeed?.plan || preparedReview?.plan || null;
+        const activeRequest = handoffSeed?.request || preparedReview?.request || null;
+        const firstConfig = activeRequest?.configurations?.[0] || handoffSeed?.configurations?.[0] || null;
+        const activeProvenance = activeRequest?.provenance || handoffSeed?.provenance || {};
+        const manifest = activePlan?.cases?.[0]?.manifest
+            || firstConfig?.content?.officialGuide?.renderedManifest
+            || '';
+        const storageId = firstConfig?.content?.runtime?.storageVolumeId || storageVolumeId || null;
+        const resolvedClusterId = activeProvenance?.cluster_server_id || handoffSeed?.clusterId || selectedClusterId || cluster.id || '';
+        const resolvedDeploymentName = activeProvenance?.deployment_name || deploymentName.trim() || null;
+        const seedTargets = Array.isArray(handoffSeed?.targets) && handoffSeed.targets.length
+            ? handoffSeed.targets.map((target) => ({
+                ...target,
+                ...(includeExpectedDigest && !target.alreadySufficient && (target.expected_digest || target.expectedDigest || target.bootstrapDigest)
+                    ? { expectedDigest: target.expected_digest || target.expectedDigest || target.bootstrapDigest }
+                    : {}),
+            }))
+            : null;
+        return deploymentPermissionPayload({
+            clusterId: resolvedClusterId,
+            namespace: seedTargets?.length ? null : (handoffSeed?.namespace || activePlan?.cases?.[0]?.namespace || null),
+            manifest: seedTargets?.length ? '' : manifest,
+            preparedPlanId: seedTargets?.length ? null : (activePlan?.id || null),
+            deploymentName: seedTargets?.length ? null : resolvedDeploymentName,
+            providerRef: seedTargets?.length ? null : (firstConfig?.provider_ref || null),
+            storageVolumeId: seedTargets?.length ? null : storageId,
+            usesStorage: seedTargets?.length ? false : Boolean(storageId),
+            ...(seedTargets ? { targets: seedTargets } : {}),
+            ...restExtra,
+        });
+    }
+
+    async function generateWizardBootstrapScript(overrideArg = null, seed = null, expectedVersion = handoffVersionRef.current) {
+        const current = seed || adminHandoff;
+        const override = overrideArg || current?.subjectOverride || null;
+        const validOverride = override?.name?.trim()
+            ? {
+                kind: override.kind || 'ServiceAccount',
+                name: override.name.trim(),
+                ...(override.kind === 'ServiceAccount' && override.namespace?.trim()
+                    ? { namespace: override.namespace.trim() }
+                    : {}),
+            }
+            : null;
+        setAdminHandoff(prev => (prev ? { ...prev, generating: true, error: '', ...(validOverride ? { subjectOverride: validOverride } : {}) } : prev));
+        try {
+            const remediation = await generateDeploymentBootstrapScript(buildWizardPermissionPayload(current, {
+                subjectOverride: validOverride,
+            }));
+            if (!mountedRef.current || expectedVersion !== handoffVersionRef.current) return;
+            setAdminHandoff(prev => (prev ? {
+                ...prev,
+                generating: false,
+                verifyResult: null,
+                script: remediation.script || '',
+                filename: remediation.scriptFilename || remediation.filename || 'lens-deployment-bootstrap.sh',
+                instructions: remediation.instructions || '',
+                bootstrapDigest: remediation.bootstrapDigest || remediation.digest || null,
+                namespace: remediation.namespace || prev.namespace,
+                namespaces: Array.isArray(remediation.namespaces) && remediation.namespaces.length
+                    ? remediation.namespaces
+                    : prev.namespaces,
+                targets: Array.isArray(prev.targets) && prev.targets.length
+                    ? mergeBootstrapRemediationTargets(prev.targets, remediation.targets)
+                    : (Array.isArray(remediation.targets) ? remediation.targets : prev.targets),
+                identity: remediation.identity || prev.identity,
+                warnings: Array.isArray(remediation.warnings) ? remediation.warnings : prev.warnings,
+            } : prev));
+        } catch (failure) {
+            if (!mountedRef.current || expectedVersion !== handoffVersionRef.current) return;
+            setAdminHandoff(prev => (prev ? { ...prev, generating: false, error: failure.message || 'Could not generate Orchestration administrator script.' } : prev));
+        }
+    }
+
+    async function openWizardAdminSetupFromError(failure, context = {}) {
+        const version = context.handoffVersion ?? ++handoffVersionRef.current;
+        if (!mountedRef.current || version !== handoffVersionRef.current) return null;
+        const parsed = parseDeploymentAdminSetupError(failure);
+        const body = parsed?.report || {};
+        const fallbackNamespace = context.plan?.cases?.[0]?.namespace || preparedReview?.plan?.cases?.[0]?.namespace || '';
+        const targets = Array.isArray(parsed?.targets) && parsed.targets.length
+            ? parsed.targets
+            : (Array.isArray(context.targets) && context.targets.length ? context.targets : null);
+        const namespaces = Array.isArray(parsed?.namespaces) && parsed.namespaces.length
+            ? parsed.namespaces
+            : (targets?.length
+                ? targets.map((item) => item?.namespace).filter(Boolean)
+                : (parsed?.namespace ? [parsed.namespace] : (fallbackNamespace ? [fallbackNamespace] : [])));
+        const seed = {
+            mode: context.mode || (context.workflow ? 'evaluation-confirm' : (context.plan || preparedReview?.plan ? 'prepared' : 'direct')),
+            request: context.request || preparedReview?.request || null,
+            plan: context.plan || preparedReview?.plan || null,
+            workflow: context.workflow || preparedReview?.workflow || null,
+            evaluationRequest: context.evaluationRequest || null,
+            acknowledgeUnknown: context.acknowledgeUnknown ?? acknowledgeUnknown,
+            configurations: context.configurations || context.request?.configurations || preparedReview?.request?.configurations || null,
+            provenance: context.provenance || context.request?.provenance || preparedReview?.request?.provenance || null,
+            placement: context.placement || context.request?.runtime_binding?.placement || preparedReview?.request?.runtime_binding?.placement || null,
+            clusterId: parsed?.clusterId || context.clusterId || context.provenance?.cluster_server_id || selectedClusterId || cluster.id || '',
+            report: body,
+            verifyResult: null,
+            namespace: parsed?.namespace || namespaces[0] || fallbackNamespace || '',
+            namespaces,
+            targets,
+            identity: parsed?.identity || null,
+            subjectOverride: context.subjectOverride !== undefined
+                ? context.subjectOverride
+                : (context.preserveOverride ? (adminHandoff?.subjectOverride || null) : null),
+            script: parsed?.script || '',
+            filename: parsed?.scriptFilename || 'lens-deployment-bootstrap.sh',
+            instructions: parsed?.instructions || '',
+            bootstrapDigest: parsed?.bootstrapDigest || null,
+            warnings: Array.isArray(parsed?.warnings) ? parsed.warnings : [],
+            generating: false,
+            verifying: false,
+            error: context.showFailureError ? (failure.message || parsed?.detail || '') : '',
+        };
+        setError('');
+        setAdminHandoff(seed);
+        if (!seed.script && (seed.subjectOverride?.name || (!seed.identity?.overrideRequired && seed.identity?.kind !== 'unknown'))) {
+            await generateWizardBootstrapScript(seed.subjectOverride || null, seed, version);
+        }
+        return seed;
+    }
+
+    async function submitEvaluationWorkflow(evaluationRequest, { version, targetNamespaces = null } = {}) {
+        const payload = targetNamespaces && Object.keys(targetNamespaces).length
+            ? { ...evaluationRequest, target_namespaces: targetNamespaces }
+            : evaluationRequest;
+        let createdWorkflow = await createEvaluation(payload);
+        if (!mountedRef.current || version !== handoffVersionRef.current) return null;
+        if (createdWorkflow.status === 'awaiting_review') {
+            setAcknowledgeUnknown(false);
+            setAdminHandoff(null);
+            const review = evaluationPlanReview(createdWorkflow);
+            setPreparedReview(review);
+            if (review.plan.preflight.status !== 'pass') return { status: 'awaiting_review', workflow: createdWorkflow };
+            try {
+                createdWorkflow = await confirmEvaluationPlans(createdWorkflow, false, targetNamespaces);
+                if (!mountedRef.current || version !== handoffVersionRef.current) return null;
+                setPreparedReview(null);
+            } catch (confirmError) {
+                if (!mountedRef.current || version !== handoffVersionRef.current) return null;
+                if (isDeploymentAdminSetupError(confirmError)) {
+                    await openWizardAdminSetupFromError(confirmError, {
+                        mode: 'evaluation-confirm',
+                        handoffVersion: version,
+                        workflow: createdWorkflow,
+                        plan: review.plan,
+                        acknowledgeUnknown: false,
+                        provenance: { cluster_server_id: createdWorkflow.cluster_id || selectedClusterId || cluster.id },
+                    });
+                    return { status: 'handoff', workflow: createdWorkflow };
+                }
+                throw confirmError;
+            }
+        }
+        window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { workflow: createdWorkflow } }));
+        onNavigate("optimization-evaluate");
+        return { status: 'created', workflow: createdWorkflow };
+    }
+
+    async function verifyWizardBootstrapAndDeploy() {
+        if (!adminHandoff || adminHandoff.verifying) return;
+        const version = ++handoffVersionRef.current;
+        const expectedClusterId = selectedClusterId;
+        const handoffSnapshot = adminHandoff;
+        const override = handoffSnapshot.subjectOverride?.name?.trim()
+            ? {
+                kind: handoffSnapshot.subjectOverride.kind || 'ServiceAccount',
+                name: handoffSnapshot.subjectOverride.name.trim(),
+                ...(handoffSnapshot.subjectOverride.kind === 'ServiceAccount' && handoffSnapshot.subjectOverride.namespace?.trim()
+                    ? { namespace: handoffSnapshot.subjectOverride.namespace.trim() }
+                    : {}),
+            }
+            : null;
+        setBusy(true);
+        setError('');
+        setAdminHandoff(prev => (prev ? { ...prev, verifying: true, error: '' } : prev));
+        let verifyResult = null;
+        try {
+            const hasMultiTargets = Array.isArray(handoffSnapshot.targets) && handoffSnapshot.targets.length > 0;
+            verifyResult = await verifyDeploymentBootstrap(buildWizardPermissionPayload(handoffSnapshot, {
+                ...(hasMultiTargets ? { includeExpectedDigest: true } : {
+                    ...(handoffSnapshot.namespace ? { namespace: handoffSnapshot.namespace } : {}),
+                    expectedDigest: handoffSnapshot.bootstrapDigest || undefined,
+                }),
+                subjectOverride: override,
+            }));
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            if (verifyResult?.verified) {
+                setAdminHandoff(null);
+                const verifiedTargetNamespaces = verifiedTargetNamespacesMap(verifyResult, handoffSnapshot.targets);
+                if (handoffSnapshot.mode === 'evaluation' && handoffSnapshot.evaluationRequest) {
+                    if (handoffSnapshot.provenance?.cluster_server_id && expectedClusterId && handoffSnapshot.provenance.cluster_server_id !== expectedClusterId) {
+                        throw new Error('Selected cluster changed; prepare a new Evaluation.');
+                    }
+                    await submitEvaluationWorkflow(handoffSnapshot.evaluationRequest, {
+                        version,
+                        targetNamespaces: verifiedTargetNamespaces,
+                    });
+                    return;
+                }
+                if (handoffSnapshot.mode === 'evaluation-confirm') {
+                    const activeWorkflow = preparedReview?.workflow || handoffSnapshot.workflow;
+                    const activeReviewPlan = preparedReview?.plan || handoffSnapshot.plan;
+                    const activeAcknowledge = handoffSnapshot.acknowledgeUnknown ?? acknowledgeUnknown;
+                    if (!activeWorkflow) throw new Error('Evaluation review session is no longer active.');
+                    if (activeWorkflow.cluster_id && expectedClusterId && activeWorkflow.cluster_id !== expectedClusterId) {
+                        throw new Error('Selected cluster changed; prepare a new Evaluation.');
+                    }
+                    if (activeReviewPlan?.preflight?.status === 'unknown' && !activeAcknowledge) {
+                        throw new Error('Acknowledge the unverified constraints before deploying.');
+                    }
+                    const confirmedWorkflow = await confirmEvaluationPlans(activeWorkflow, activeAcknowledge, verifiedTargetNamespaces);
+                    if (!mountedRef.current || version !== handoffVersionRef.current) return;
+                    setPreparedReview(null);
+                    window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { workflow: confirmedWorkflow } }));
+                    onNavigate('optimization-evaluate');
+                    return;
+                }
+                const activeRequest = preparedReview?.request || handoffSnapshot.request;
+                const activePlan = preparedReview?.plan || handoffSnapshot.plan;
+                if (activeRequest && activePlan && !preparedReview?.workflow) {
+                    if (activeRequest.provenance?.cluster_server_id !== expectedClusterId) {
+                        throw new Error('Selected cluster changed; prepare a new plan.');
+                    }
+                    if (activePlan.preflight?.status === 'unknown' && !acknowledgeUnknown) {
+                        throw new Error('Acknowledge the unverified constraints before deploying.');
+                    }
+                    await executePreparedDeployment(activeRequest, activePlan, acknowledgeUnknown);
+                    if (!mountedRef.current || version !== handoffVersionRef.current) return;
+                    setPreparedReview(null);
+                    clearEvaluationIntent();
+                    onNavigate('optimization-deployments');
+                    return;
+                }
+                if (handoffSnapshot.mode === 'direct' && handoffSnapshot.configurations) {
+                    if (handoffSnapshot.provenance?.cluster_server_id !== expectedClusterId) {
+                        throw new Error('Selected cluster changed; prepare a new deployment.');
+                    }
+                    const directProvenance = verifyResult?.namespace
+                        ? { ...handoffSnapshot.provenance, target_namespace: verifyResult.namespace }
+                        : handoffSnapshot.provenance;
+                    await startLocalDeployment(handoffSnapshot.configurations, directProvenance, handoffSnapshot.placement);
+                    if (!mountedRef.current || version !== handoffVersionRef.current) return;
+                    clearEvaluationIntent();
+                    onNavigate('optimization-deployments');
+                    return;
+                }
+                return;
+            }
+            setAdminHandoff(prev => (prev ? {
+                ...prev,
+                verifying: false,
+                verifyResult,
+                namespace: verifyResult?.namespace || prev.namespace,
+                namespaces: Array.isArray(verifyResult?.namespaces) && verifyResult.namespaces.length
+                    ? verifyResult.namespaces
+                    : prev.namespaces,
+                identity: verifyResult?.identity || prev.identity,
+                warnings: Array.isArray(verifyResult?.warnings) ? verifyResult.warnings : prev.warnings,
+                error: verifyResult?.message || 'Orchestration administrator namespace setup is not yet verified. Run the script and try again.',
+            } : prev));
+        } catch (nextError) {
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            if (isDeploymentAdminSetupError(nextError)) {
+                await openWizardAdminSetupFromError(nextError, {
+                    ...handoffSnapshot,
+                    handoffVersion: version,
+                    subjectOverride: handoffSnapshot.subjectOverride || null,
+                    preserveOverride: true,
+                    showFailureError: true,
+                });
+                return;
+            }
+            if (verifyResult?.verified) {
+                setAdminHandoff(null);
+                setError(nextError.message || 'Deployment could not be started');
+                return;
+            }
+            setAdminHandoff(prev => (prev ? { ...prev, verifying: false, error: nextError.message || 'Verification failed.' } : prev));
+        } finally {
+            if (mountedRef.current) setBusy(false);
+        }
+    }
+
     async function deployPublishedConfiguration(publishedArtifacts) {
+        const version = ++handoffVersionRef.current;
         setBusy(true);
         setError("");
+        let deploymentInputs = null;
         try {
             const configurations = (publishedArtifacts || [])
                 .map((artifact) => artifact.deployable_configuration)
@@ -702,6 +1098,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             // reconstruct ~/.cache paths in the browser: the API returns the
             // resolved absolute path for the version downloaded for this cluster.
             const latestCluster = await loadCluster(clusterId);
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
             const provenance = {
                 cluster_session_id: cluster.session_id || sessionStorage.getItem("prism_cluster_session_id") || undefined,
                 cluster_server_id: clusterId,
@@ -715,46 +1112,88 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                 model_market: { deployment_name: deploymentName.trim() },
             };
             const placement = configurations[0].provenance?.placement || { replicas: 'prefer-same-node' };
+            deploymentInputs = { configurations, provenance, placement };
             if (deploymentRequiresReview(configurations)) {
                 const request = { configurations, provenance, runtime_binding: { placement } };
                 const plan = await prepareLocalDeployment(request);
+                if (!mountedRef.current || version !== handoffVersionRef.current) return;
+                deploymentInputs = { ...deploymentInputs, mode: 'prepared', request, plan };
                 setAcknowledgeUnknown(false);
+                setAdminHandoff(null);
                 setPreparedReview({ request, plan });
                 if (plan.preflight.status !== 'pass') return;
                 await executePreparedDeployment(request, plan, false);
+                if (!mountedRef.current || version !== handoffVersionRef.current) return;
                 setPreparedReview(null);
             } else {
+                deploymentInputs = { ...deploymentInputs, mode: 'direct' };
                 await startLocalDeployment(configurations, provenance, placement);
+                if (!mountedRef.current || version !== handoffVersionRef.current) return;
             }
             clearEvaluationIntent();
             onNavigate("optimization-deployments");
         } catch (nextError) {
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            if (isDeploymentAdminSetupError(nextError)) {
+                await openWizardAdminSetupFromError(nextError, { ...(deploymentInputs || {}), handoffVersion: version });
+                return;
+            }
             await refreshClusterHardware().catch(() => null);
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
             setError(nextError.message || "Deployment could not be created");
             window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: "smooth" }));
         } finally {
-            setBusy(false);
+            if (mountedRef.current) setBusy(false);
         }
     }
 
     async function confirmPreparedDeployment() {
         if (busy || !preparedReview) return;
+        const version = ++handoffVersionRef.current;
         setBusy(true);
         setError('');
         try {
             if (preparedReview.workflow) {
                 if (preparedReview.workflow.cluster_id !== selectedClusterId) throw new Error('Selected cluster changed; prepare a new Evaluation.');
-                await confirmEvaluationPlans(preparedReview.workflow, acknowledgeUnknown);
+                const confirmedWorkflow = await confirmEvaluationPlans(preparedReview.workflow, acknowledgeUnknown);
+                if (!mountedRef.current || version !== handoffVersionRef.current) return;
+                setPreparedReview(null);
+                setAdminHandoff(null);
+                window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { workflow: confirmedWorkflow } }));
                 onNavigate('optimization-evaluate');
                 return;
             }
             if (preparedReview.request.provenance.cluster_server_id !== selectedClusterId) throw new Error('Selected cluster changed; prepare a new plan.');
             await executePreparedDeployment(preparedReview.request, preparedReview.plan, acknowledgeUnknown);
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            setPreparedReview(null);
+            setAdminHandoff(null);
             clearEvaluationIntent();
             onNavigate('optimization-deployments');
         } catch (nextError) {
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            if (isDeploymentAdminSetupError(nextError)) {
+                if (preparedReview.workflow) {
+                    await openWizardAdminSetupFromError(nextError, {
+                        mode: 'evaluation-confirm',
+                        handoffVersion: version,
+                        workflow: preparedReview.workflow,
+                        plan: preparedReview.plan,
+                        acknowledgeUnknown,
+                        provenance: { cluster_server_id: preparedReview.workflow.cluster_id || selectedClusterId || cluster.id },
+                    });
+                    return;
+                }
+                await openWizardAdminSetupFromError(nextError, {
+                    mode: 'prepared',
+                    handoffVersion: version,
+                    request: preparedReview.request,
+                    plan: preparedReview.plan,
+                });
+                return;
+            }
             setError(nextError.message || 'Prepared deployment could not be started');
-        } finally { setBusy(false); }
+        } finally { if (mountedRef.current) setBusy(false); }
     }
 
     const acceptPublishedConfiguration = ({ artifacts: publishedArtifacts, advance = false, optimizationSelection }) => {
@@ -765,8 +1204,12 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         if (optimizationSelection) setOptimizationSelections(current => ({...current, ...Object.fromEntries(nextArtifacts.map(item => [item.artifact_id, optimizationSelection]))}));
         // Adopt the accepted configuration's runtime image so it matches exactly
         // (the editor may have used a build-from-source or non-default image).
-        const publishedImage = nextArtifacts.find((item) => artifactContent(item).runtime?.image)?.deployable_configuration.content.runtime.image;
-        if (publishedImage) setRuntimeImage(publishedImage);
+        const publishedRuntime = nextArtifacts.find((item) => artifactContent(item).runtime?.image)?.deployable_configuration.content.runtime;
+        const publishedImage = publishedRuntime?.image;
+        if (publishedImage) {
+            setRuntimeImage(publishedImage);
+            setImageTouched(Boolean(publishedRuntime?.imageOverride) || (Boolean(effectiveDefaultImage) && publishedImage !== effectiveDefaultImage));
+        }
         const nextArtifactIds = nextArtifacts.map((item) => item.artifact_id);
         setArtifacts((current) => [...nextArtifacts, ...current.filter((item) => !nextArtifacts.some((next) => next.artifact_id === item.artifact_id))]);
         setArtifactIds((current) => {
@@ -800,7 +1243,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     };
 
     const leaveSetupFor = (view) => {
-        storeEvaluationIntent({ entrySource, operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, workloads: [{ guide: template, model: sharedModel, mount_path: modelPath, replicas: sharedContext.replicas, tensor_parallel_size: sharedContext.tensorParallelSize }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl, max_model_len: sharedContext.maxModelLen }, cluster_id: selectedClusterId });
+        storeEvaluationIntent({ entrySource, operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, workloads: [{ guide: template, model: sharedModel, mount_path: modelPath, replicas: sharedContext.replicas, tensor_parallel_size: sharedContext.tensorParallelSize }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, image_override: runtimeImageOverride, build_source_url: buildSourceUrl, max_model_len: sharedContext.maxModelLen }, cluster_id: selectedClusterId });
         onNavigate(view);
     };
 
@@ -825,8 +1268,12 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const selectSavedConfiguration = (artifactId) => {
         const selectedArtifact = artifacts.find((item) => item.artifact_id === artifactId);
         if (selectedArtifact && !artifactIds.length) setTemplate(selectedArtifact.deployable_configuration?.provider_ref || "");
-        const savedImage = selectedArtifact ? artifactContent(selectedArtifact).runtime?.image : "";
-        if (savedImage) setRuntimeImage(savedImage);
+        const savedRuntime = selectedArtifact ? artifactContent(selectedArtifact).runtime : null;
+        const savedImage = savedRuntime?.image || "";
+        if (savedImage) {
+            setRuntimeImage(savedImage);
+            setImageTouched(Boolean(savedRuntime?.imageOverride) || (Boolean(effectiveDefaultImage) && savedImage !== effectiveDefaultImage));
+        }
         setArtifactIds((current) => current.includes(artifactId)
             ? current.filter((id) => id !== artifactId)
             : [...current, artifactId]);
@@ -918,7 +1365,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     };
 
     const editConfiguration = (artifact) => {
-        storeEvaluationIntent({ entrySource, operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, workloads: [{ guide: artifact.deployable_configuration?.provider_ref || template, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl } });
+        storeEvaluationIntent({ entrySource, operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, workloads: [{ guide: artifact.deployable_configuration?.provider_ref || template, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, image_override: runtimeImageOverride, build_source_url: buildSourceUrl } });
         setConfigurationEditor({ guideId: artifact.deployable_configuration?.provider_ref || template, mode: "edit", artifact, key: `${artifact.artifact_id}-${Date.now()}` });
         setOpenMenuId("");
     };
@@ -949,8 +1396,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             return;
         }
         if (benchmarkErrors.length) { setError(benchmarkErrors.join(" ")); return; }
+        const version = ++handoffVersionRef.current;
         setBusy(true);
         setError("");
+        let evaluationRequest = null;
         try {
             if (targetMode === "existing") {
                 const resolvedTargetId = resolveEvaluationTarget({ targetId });
@@ -990,7 +1439,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     },
                 },
             }));
-            let createdWorkflow = await createEvaluation({
+            evaluationRequest = {
                 name: name.trim(),
                 cluster_session_id: cluster.session_id,
                 runtime: {},
@@ -1005,23 +1454,25 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     preserve_deployment: preserveDeployment,
                     scenarios: tests,
                 })),
-            });
-            if (createdWorkflow.status === 'awaiting_review') {
-                setAcknowledgeUnknown(false);
-                const review = evaluationPlanReview(createdWorkflow);
-                setPreparedReview(review);
-                if (review.plan.preflight.status !== 'pass') return;
-                createdWorkflow = await confirmEvaluationPlans(createdWorkflow, false);
-                setPreparedReview(null);
-            }
-            window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { workflow: createdWorkflow } }));
-            onNavigate("optimization-evaluate");
+            };
+            await submitEvaluationWorkflow(evaluationRequest, { version });
         } catch (nextError) {
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
+            if (evaluationRequest && isDeploymentAdminSetupError(nextError)) {
+                await openWizardAdminSetupFromError(nextError, {
+                    mode: 'evaluation',
+                    handoffVersion: version,
+                    evaluationRequest,
+                    provenance: { cluster_server_id: selectedClusterId || cluster.id },
+                });
+                return;
+            }
             await refreshClusterHardware().catch(() => null);
+            if (!mountedRef.current || version !== handoffVersionRef.current) return;
             setError(nextError.message || "Evaluation could not be created");
             window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: "smooth" }));
         } finally {
-            setBusy(false);
+            if (mountedRef.current) setBusy(false);
         }
     };
 
@@ -1039,6 +1490,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         clearEvaluationIntent();
         onNavigate("model-market");
     };
+
+    const handoffNamespaceBadge = formatHandoffNamespace(adminHandoff);
+    const handoffActionLabel = adminHandoff?.mode?.startsWith('evaluation')
+        ? 'Re-check & Start Evaluation'
+        : 'Re-check & Deploy';
 
     return <section className="benchmark-task-page compact-evaluation-wizard relative isolate mx-auto w-full max-w-[1500px] shrink-0 space-y-5 px-4 py-6 text-slate-100 sm:px-6 lg:px-12 lg:py-10">
         <div aria-hidden="true" className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
@@ -1059,7 +1515,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                 </Button>
             )}
         </div></div>}
-        <fieldset disabled={Boolean(preparedReview)} className="min-w-0 space-y-5">
+        <fieldset disabled={Boolean(preparedReview || adminHandoff)} className="min-w-0 space-y-5">
         {!deployOnly && <ol className="grid grid-cols-4 gap-2 rounded-2xl border border-slate-800/60 bg-white p-2 shadow-inner dark:bg-slate-950/30" aria-label="Task creation progress">{STEPS.map((label, index) => <li key={label}><button disabled={editorBusy || index > step || (targetMode === "existing" && index === 1)} onClick={() => setStep(index)} className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left transition disabled:cursor-not-allowed ${index === step ? "bg-[#037ffc] shadow-sm ring-0 dark:bg-cyan-500/10 dark:ring-1 dark:ring-cyan-400/25" : index < step ? "hover:bg-slate-800/50" : "opacity-55"}`}><span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[9px] font-bold ${index < step ? "bg-emerald-400/15 text-emerald-300" : index === step ? "bg-white text-[#037ffc] shadow-none dark:bg-cyan-400 dark:text-slate-950 dark:shadow-[0_0_14px_rgba(34,211,238,.35)]" : "bg-slate-800 text-slate-500"}`}>{index < step ? <Check className="h-3.5 w-3.5" /> : index + 1}</span><span className={`hidden truncate text-[9px] font-bold uppercase tracking-wide sm:block lg:text-[10px] ${index === step ? "not-dark:text-white dark:text-cyan-200" : index < step ? "text-slate-300" : "text-slate-500"}`}>{label}</span></button></li>)}</ol>}
         {loading ? <div className="flex min-h-80 items-center justify-center"><RefreshCw className="h-6 w-6 animate-spin text-cyan-400" /></div> : <div>
             <main className="rounded-3xl border border-slate-800/70 bg-white p-5 dark:bg-[#080d17]/95 shadow-[0_24px_80px_rgba(2,6,23,.32)] backdrop-blur-sm lg:p-6">
@@ -1114,11 +1570,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                             </div>
                         </section>
                         <div ref={selectedConfigurationsRef} className="grid scroll-mt-24 grid-cols-1 items-stretch gap-3 lg:grid-cols-2 xl:grid-cols-3">
-                            {selectedArtifacts.map((item, index) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const content = artifactContent(item); const decode = content.decode || content.serving || {}; const highlighted = highlightedArtifactIds.includes(item.artifact_id); return <article key={item.artifact_id} className={`relative flex min-h-[230px] flex-col overflow-hidden rounded-2xl border p-4 shadow-lg shadow-black/10 transition-all duration-300 ${highlighted ? "animate-pulse border-cyan-300 bg-cyan-300/15 ring-2 ring-cyan-300/40" : index === 0 ? "border-cyan-500/30 bg-theme-card dark:bg-gradient-to-br dark:from-cyan-950/25 dark:via-slate-950/70 dark:to-slate-950/90 hover:-translate-y-0.5 hover:border-cyan-400/50" : "border-violet-500/25 bg-theme-card dark:bg-gradient-to-br dark:from-violet-950/20 dark:via-slate-950/70 dark:to-slate-950/90 hover:-translate-y-0.5 hover:border-violet-400/45"}`}>
+                            {configurationPage.pagedItems.map((item, pageIndex) => { const index = configurationPage.pageStart + pageIndex - 1; const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const content = artifactContent(item); const decode = content.decode || content.serving || {}; const highlighted = highlightedArtifactIds.includes(item.artifact_id); return <article key={item.artifact_id} className={`relative flex min-h-[230px] flex-col overflow-hidden rounded-2xl border p-4 shadow-lg shadow-black/10 transition-all duration-300 ${highlighted ? "animate-pulse border-cyan-300 bg-cyan-300/15 ring-2 ring-cyan-300/40" : index === 0 ? "border-cyan-500/30 bg-theme-card dark:bg-gradient-to-br dark:from-cyan-950/25 dark:via-slate-950/70 dark:to-slate-950/90 hover:-translate-y-0.5 hover:border-cyan-400/50" : "border-violet-500/25 bg-theme-card dark:bg-gradient-to-br dark:from-violet-950/20 dark:via-slate-950/70 dark:to-slate-950/90 hover:-translate-y-0.5 hover:border-violet-400/45"}`}>
                                 <div aria-hidden="true" className={`absolute inset-x-0 top-0 h-0.5 ${index === 0 ? "bg-gradient-to-r from-cyan-400 via-blue-400 to-transparent" : "bg-gradient-to-r from-violet-400 via-fuchsia-400 to-transparent"}`} />
                                 <div className="flex flex-wrap items-start justify-between gap-3">
-                                    <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-lg border text-[10px] font-black ${index === 0 ? "border-cyan-400/30 bg-cyan-400/10 text-cyan-300" : "border-violet-400/30 bg-violet-400/10 text-violet-300"}`}>{String.fromCharCode(65 + index)}</span><div><div className="flex items-center gap-1.5"><h3 className="text-xs font-semibold text-slate-100">{facts.guide}</h3><Badge tone={index === 0 ? 'info' : 'violet'} size="xs">{index === 0 ? 'Primary' : 'Comparison'}</Badge></div><p title={configurationSources[item.artifact_id] || "Saved"} className="mt-0.5 text-[9px] text-slate-500">Saved configuration</p></div></div><p className="mt-3 truncate text-[10px] text-slate-400" title={`${facts.candidate} · ${facts.model}`}>{facts.candidate} · {facts.model}</p></div>
-                                    <div className="flex items-center gap-1"><button type="button" onClick={() => editConfiguration(item)} className="inline-flex h-8 items-center gap-1 rounded-lg border border-cyan-500/25 bg-cyan-500/[0.07] px-2.5 text-[10px] font-semibold text-cyan-200 transition hover:border-cyan-400/50 hover:bg-cyan-500/15"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="h-8 rounded-lg border border-slate-700/80 px-2.5 text-[10px] text-slate-400 transition hover:border-slate-600 hover:bg-slate-800/70 hover:text-slate-200">YAML</button><button type="button" aria-label={`Configuration ${String.fromCharCode(65 + index)} actions`} onClick={(event) => { event.stopPropagation(); setOpenMenuId((current) => current === item.artifact_id ? '' : item.artifact_id); }} className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"><Ellipsis className="h-4 w-4" /></button></div>
+                                    <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className={`flex h-7 w-7 items-center justify-center rounded-lg border text-[10px] font-black ${index === 0 ? "border-cyan-400/30 bg-cyan-400/10 text-cyan-300" : "border-violet-400/30 bg-violet-400/10 text-violet-300"}`}>{index + 1}</span><div><div className="flex items-center gap-1.5"><h3 className="text-xs font-semibold text-slate-100">{facts.guide}</h3><Badge tone={index === 0 ? 'info' : 'violet'} size="xs">{index === 0 ? 'Primary' : 'Comparison'}</Badge></div><p title={configurationSources[item.artifact_id] || "Saved"} className="mt-0.5 text-[9px] text-slate-500">Saved configuration</p></div></div><p className="mt-3 truncate text-[10px] text-slate-400" title={`${facts.candidate} · ${facts.model}`}>{facts.candidate} · {facts.model}</p></div>
+                                    <div className="flex items-center gap-1"><button type="button" onClick={() => editConfiguration(item)} className="inline-flex h-8 items-center gap-1 rounded-lg border border-cyan-500/25 bg-cyan-500/[0.07] px-2.5 text-[10px] font-semibold text-cyan-200 transition hover:border-cyan-400/50 hover:bg-cyan-500/15"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="h-8 rounded-lg border border-slate-700/80 px-2.5 text-[10px] text-slate-400 transition hover:border-slate-600 hover:bg-slate-800/70 hover:text-slate-200">YAML</button><button type="button" aria-label={`Configuration ${index + 1} actions`} onClick={(event) => { event.stopPropagation(); setOpenMenuId((current) => current === item.artifact_id ? '' : item.artifact_id); }} className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"><Ellipsis className="h-4 w-4" /></button></div>
                                 </div>
                                 {openMenuId === item.artifact_id && <div onClick={(event) => event.stopPropagation()} className="absolute right-3 top-12 z-20 w-36 rounded-lg border border-slate-700 bg-slate-950 p-1 text-xs shadow-xl"><button disabled={Boolean(cloningArtifactId)} onClick={() => cloneArtifact(item)} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800 disabled:opacity-40">{cloningArtifactId === item.artifact_id ? "Cloning…" : "Clone identical"}</button>{index > 0 && <button onClick={() => { setArtifactIds((current) => [item.artifact_id, ...current.filter((id) => id !== item.artifact_id)]); setTemplate(item.deployable_configuration?.provider_ref || template); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800">Use as Primary</button>}<button onClick={() => { setArtifactIds((current) => current.filter((id) => id !== item.artifact_id)); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left text-rose-300 hover:bg-rose-500/10">Remove from task</button></div>}
                                 <dl className="mt-auto grid grid-cols-2 gap-2 pt-4 text-[10px]">{[
@@ -1136,6 +1592,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                                 {!selectedArtifacts.length && <ChevronRight className="h-5 w-5 shrink-0 text-cyan-300 transition group-hover:translate-x-1" />}
                             </button>
                         </div>
+                        {selectedArtifacts.length > 6 && <PaginationControls page={configurationPage.currentPage} totalPages={configurationPage.totalPages} total={selectedArtifacts.length} pageStart={configurationPage.pageStart} pageEnd={configurationPage.pageEnd} itemLabel="selected configurations" onPageChange={page => setConfigurationPageState({ key: configurationPageKey, page })} />}
                         <details open={existingConfigurationsOpen} onToggle={(event) => setExistingConfigurationsOpen(event.currentTarget.open)} className="configuration-saved-panel group overflow-hidden rounded-2xl border border-slate-800/80 bg-slate-950/30 shadow-lg shadow-black/5"><summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-4 py-3.5 transition hover:bg-slate-900/50"><div className="flex items-center gap-3"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-700/70 bg-slate-900 text-slate-400 transition group-hover:text-cyan-300"><Code2 className="h-4 w-4" /></span><div><div className="flex flex-wrap items-center gap-2"><h3 className="text-xs font-semibold text-slate-200">Add from saved configurations</h3><span className="rounded-full border border-slate-700/70 bg-slate-900/80 px-2 py-0.5 text-[8px] font-semibold text-slate-500">{compatibleSavedArtifacts.length} available</span></div><p className="mt-1 text-[9px] text-slate-500">Optional · Reuse a compatible setup from this cluster.</p></div></div><ChevronDown className="h-4 w-4 shrink-0 text-slate-500 transition group-open:rotate-180 group-hover:text-cyan-300" /></summary><div className="h-64 space-y-2 overflow-y-auto overscroll-contain border-t border-slate-800/70 bg-black/10 p-3">{compatibleSavedArtifacts.length ? compatibleSavedArtifacts.map((item) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const selected = artifactIds.includes(item.artifact_id); return <div key={item.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 transition ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-950/35 hover:border-slate-700 hover:bg-slate-900/50"}`}><button type="button" onClick={() => selectSavedConfiguration(item.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:opacity-40"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <Check className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate font-mono text-[10px] font-semibold text-cyan-200">{item.configuration_file?.file_name || item.artifact_id}</span><span className="mt-1 block text-[9px] text-slate-500">{facts.guide} · {facts.topology} · {facts.model} · {artifactCluster(item).name || "Unknown cluster"}</span></span></button><button type="button" onClick={() => editConfiguration(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />Edit YAML</button><button type="button" title="Delete deployed configuration" aria-label={`Delete ${item.configuration_file?.file_name || item.artifact_id}`} onClick={() => removeArtifact(item)} className="shrink-0 rounded-lg border border-red-500/25 p-1.5 text-red-300 hover:bg-red-500/10"><Trash2 className="h-3 w-3" /></button></div>; }) : <p className="flex h-full items-center justify-center rounded-lg border border-dashed border-slate-700 text-center text-xs text-slate-500">No saved configurations.</p>}</div></details>
                         {selectedArtifacts.length > 0 && <section className="rounded-xl border border-violet-500/25 bg-violet-500/[0.04] p-4">
                             <h3 className="flex items-center gap-2 text-xs font-bold"><GitCompareArrows className="h-4 w-4 text-violet-300" />Comparison configurations</h3>
@@ -1143,7 +1600,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                             <div className="mt-3 flex flex-wrap gap-2">{comparisonGuideOptions.map(guide => <button type="button" key={guide.id} disabled={editorBusy || Boolean(configurationEditor)} onClick={() => addComparisonConfiguration(guide.id)} className="rounded-lg border border-violet-500/30 px-3 py-2 text-xs text-violet-200 disabled:opacity-40">Add {guide.label || guide.id}</button>)}</div>
 
                         </section>}
-                        {selectedArtifacts.length > 1 && <section className="rounded-xl border border-slate-800 p-4"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><h3 className="text-xs font-bold">Configuration Differences</h3></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">Parameter</th>{artifactSummaries.map((_, index) => <th key={index}>Configuration {String.fromCharCode(65 + index)}</th>)}</tr></thead><tbody className="divide-y divide-slate-800"><tr><td className="py-2 text-slate-500">Guide</td>{artifactSummaries.map((item, index) => <td key={index}>{item.guide}</td>)}</tr><tr><td className="py-2 text-slate-500">Model</td>{artifactSummaries.map((item, index) => <td key={index}>{item.model}</td>)}</tr><tr><td className="py-2 text-slate-500">Topology</td>{artifactSummaries.map((item, index) => <td key={index}>{item.topology}</td>)}</tr><tr><td className="py-2 text-slate-500">Accelerators</td>{selectedArtifacts.map((item, index) => <td key={index}>{configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)).gpu || '—'}</td>)}</tr></tbody></table></div></section>}
+                        {selectedArtifacts.length > 1 && <section className="rounded-xl border border-slate-800 p-4"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><h3 className="text-xs font-bold">Configuration Differences <span className="text-theme-muted">(current page)</span></h3></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">Parameter</th>{artifactSummaries.map((_, index) => <th key={index}>Configuration {configurationPage.pageStart + index}</th>)}</tr></thead><tbody className="divide-y divide-slate-800"><tr><td className="py-2 text-slate-500">Guide</td>{artifactSummaries.map((item, index) => <td key={index}>{item.guide}</td>)}</tr><tr><td className="py-2 text-slate-500">Model</td>{artifactSummaries.map((item, index) => <td key={index}>{item.model}</td>)}</tr><tr><td className="py-2 text-slate-500">Topology</td>{artifactSummaries.map((item, index) => <td key={index}>{item.topology}</td>)}</tr><tr><td className="py-2 text-slate-500">Accelerators</td>{configurationPage.pagedItems.map((item, index) => <td key={index}>{configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)).gpu || '—'}</td>)}</tr></tbody></table></div></section>}
                 </div>}
 
                 {!deployOnPublish && step === 2 && <BenchmarkInputs
@@ -1180,15 +1637,53 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             </main>
         </div>}
         </fieldset>
-        <DeploymentPlanReview preparedReview={preparedReview} busy={busy} error={error} acknowledgeUnknown={acknowledgeUnknown} setAcknowledgeUnknown={setAcknowledgeUnknown} onClose={() => setPreparedReview(null)} onConfirm={confirmPreparedDeployment} />
+        <DeploymentPlanReview
+            preparedReview={preparedReview}
+            busy={busy}
+            error={error}
+            acknowledgeUnknown={acknowledgeUnknown}
+            setAcknowledgeUnknown={setAcknowledgeUnknown}
+            onClose={() => { setPreparedReview(null); resetAdminHandoff(); }}
+            onConfirm={confirmPreparedDeployment}
+            adminHandoff={adminHandoff}
+            handoffNamespace={handoffNamespaceBadge}
+            handoffActionLabel={handoffActionLabel}
+            onVerifyBootstrap={verifyWizardBootstrapAndDeploy}
+            onRegenerateBootstrap={(overrideArg) => generateWizardBootstrapScript(overrideArg)}
+            onSubjectOverrideChange={(next) => setAdminHandoff(prev => (prev ? { ...prev, subjectOverride: next } : prev))}
+            onDismissAdminHandoff={resetAdminHandoff}
+        />
+        {!preparedReview?.plan && adminHandoff && (
+            <DeploymentPermissionHandoff
+                mode="bootstrap"
+                report={adminHandoff.report}
+                handoff={adminHandoff.verifyResult}
+                namespace={handoffNamespaceBadge}
+                script={adminHandoff.script}
+                filename={adminHandoff.filename}
+                instructions={adminHandoff.instructions}
+                warnings={adminHandoff.warnings}
+                error={adminHandoff.error}
+                busy={busy}
+                verifying={Boolean(adminHandoff.verifying)}
+                generating={Boolean(adminHandoff.generating)}
+                identity={adminHandoff.identity}
+                subjectOverride={adminHandoff.subjectOverride}
+                onSubjectOverrideChange={(next) => setAdminHandoff(prev => (prev ? { ...prev, subjectOverride: next } : prev))}
+                onGenerateScript={(overrideArg) => generateWizardBootstrapScript(overrideArg)}
+                onPrimaryAction={verifyWizardBootstrapAndDeploy}
+                primaryActionLabel={handoffActionLabel}
+                onDismiss={resetAdminHandoff}
+            />
+        )}
         <Modal isOpen={Boolean(yamlArtifact)} onClose={() => setYamlArtifact(null)} title="Deployment Configuration YAML" subtitle="YAML editing supports annotations and formatting. Use Edit configuration for model, topology, runtime or storage changes." size="xl" footer={<>{yamlArtifact?.deployable_configuration?.content?.officialGuide?.deploymentBundle && <a className="mr-auto text-xs text-cyan-300 hover:underline" href={`/api/v1/configurations/artifacts/${encodeURIComponent(yamlArtifact.artifact_id)}/bundle`}>Download deployment bundle</a>}<Button variant="secondary" onClick={() => setYamlArtifact(null)}>Cancel</Button><Button disabled={yamlLoading || yamlSaving || !yamlText.trim()} onClick={saveEditedYaml}>{yamlSaving ? "Saving…" : "Save YAML"}</Button></>}>
             {yamlLoading ? <div className="flex h-72 items-center justify-center"><RefreshCw className="h-5 w-5 animate-spin text-cyan-300" /></div> : <textarea aria-label="Editable deployment YAML" value={yamlText} onChange={(event) => setYamlText(event.target.value)} spellCheck={false} className="h-[60vh] w-full resize-none rounded-xl border border-slate-700 bg-black/35 p-4 font-mono text-[10px] leading-5 text-slate-300 outline-none focus:border-cyan-500" />}
         </Modal>
-        {!preparedReview && !deployOnly && !(step === 1 && (configurationEditor || deployOnPublish)) && <footer className="grid grid-cols-1 items-center gap-4 py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
+        {!preparedReview && !adminHandoff && !deployOnly && !(step === 1 && (configurationEditor || deployOnPublish)) && <footer className="grid grid-cols-1 items-center gap-4 py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
             <p className={`min-w-0 break-words text-xs leading-5 ${error ? "text-rose-300" : busy ? "text-cyan-300" : "text-amber-300"}`}>{error ? "Review the issue above, then retry." : (busy ? "Creating evaluation and scheduling deployment…" : step === 0 ? (!canContinue && (targetMode === "existing" ? "Select an endpoint" : `Required: ${setupIssues.join(" · ")}`)) : step === 1 ? ((!canContinue || combinationErrors.length > 0) && (combinationErrors[0] || "Add or select a valid configuration")) : step === 2 ? (canContinue ? `${tests.length ? runCount / tests.length : 0} targets × ${tests.length} tests = ${runCount} runs · Sequential` : benchmarkErrors[0] || "Benchmark Plan has no selected tests") : null)}</p>
             <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 sm:max-w-lg">
             {step > 0 && <button onClick={() => setStep((current) => targetMode === "existing" && current === 2 ? 0 : current - 1)} className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-700 px-4 text-xs"><ChevronLeft className="h-4 w-4" />Back</button>}
-            {step < 3 ? <button disabled={combinationErrors.length > 0 && step > 0 || !canContinue} onClick={continueWizard} className="benchmark-continue-button inline-flex h-9 items-center gap-1 rounded-lg bg-cyan-400 px-4 text-xs font-bold text-slate-950 disabled:opacity-40">{step === 0 && configurationEditor && targetMode === "configurations" ? "Return to configuration" : step === 1 ? "Continue to Benchmark" : "Continue"}<ChevronRight className="h-4 w-4" /></button> : <button disabled={busy} onClick={create} className="benchmark-start-button inline-flex h-10 min-w-40 shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-300 to-sky-400 px-5 text-xs font-bold text-slate-950 shadow-lg shadow-cyan-500/15 transition hover:brightness-110 disabled:cursor-wait disabled:opacity-70">{busy ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}{busy ? "Creating…" : "Start Evaluation"}</button>}
+            {step < 3 ? <button disabled={combinationErrors.length > 0 && step > 0 || !canContinue} onClick={continueWizard} className="benchmark-continue-button inline-flex h-9 items-center gap-1 rounded-lg bg-cyan-400 px-4 text-xs font-bold text-slate-950 disabled:opacity-40">{step === 0 && configurationEditor && targetMode === "configurations" ? "Return to configuration" : step === 1 ? "Continue to Benchmark" : "Continue"}<ChevronRight className="h-4 w-4" /></button> : <button disabled={busy || Boolean(adminHandoff)} onClick={create} className="benchmark-start-button inline-flex h-10 min-w-40 shrink-0 items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-300 to-sky-400 px-5 text-xs font-bold text-slate-950 shadow-lg shadow-cyan-500/15 transition hover:brightness-110 disabled:cursor-wait disabled:opacity-70">{busy ? <Spinner size="xs" /> : <Play className="h-4 w-4" />}{busy ? "Creating…" : "Start Evaluation"}</button>}
             </div>
         </footer>}
     </section>;

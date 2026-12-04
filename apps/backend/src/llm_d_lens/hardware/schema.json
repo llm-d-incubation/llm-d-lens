@@ -30,6 +30,7 @@
     "deployment": { "$ref": "#/$defs/deployment" },
     "evaluation_profile": { "type": "string" },
     "planning": { "$ref": "#/$defs/planning" },
+    "placement": { "oneOf": [{ "$ref": "#/$defs/placement" }, { "type": "null" }] },
     "ui": { "$ref": "#/$defs/ui" }
   },
   "$defs": {
@@ -59,7 +60,68 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/accessModeDriver" }
         },
-        "nfd_manifest_refs": { "$ref": "#/$defs/string_list" }
+        "nfd_manifest_refs": { "$ref": "#/$defs/string_list" },
+        "nfd_feature_rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nfdFeatureRule" }
+        },
+        "rbac": {
+          "type": "array",
+          "items": { "enum": ["namespaced", "cluster", "escalation"] },
+          "uniqueItems": true
+        }
+      }
+    },
+    "nfdMatchExpression": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["In", "NotIn", "InRegexp", "Exists", "DoesNotExist", "Gt", "Lt", "GtLt", "IsTrue", "IsFalse"]
+        },
+        "value": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "nfdMatchFeature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature", "match_expressions"],
+      "properties": {
+        "feature": { "type": "string", "minLength": 1 },
+        "match_expressions": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/nfdMatchExpression" }
+        }
+      }
+    },
+    "nfdFeatureRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "rule_name", "labels", "match_features"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        },
+        "rule_name": { "type": "string", "minLength": 1 },
+        "labels": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "type": "string" }
+        },
+        "match_features": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/nfdMatchFeature" }
+        }
       }
     },
     "accessModeDriver": {
@@ -94,6 +156,7 @@
         "unit": { "type": "string" },
         "scale": { "type": "number" },
         "match": { "$ref": "#/$defs/string_map" },
+        "preferred_match": { "$ref": "#/$defs/string_map" },
         "output_unit": { "type": "string" },
         "aggregation": {
           "enum": ["avg", "sum", "max"]
@@ -204,6 +267,19 @@
           }
         },
         "model_label_keys": { "$ref": "#/$defs/string_list" },
+        "model_label_patterns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label_pattern", "model"],
+            "properties": {
+              "label_pattern": { "type": "string", "minLength": 1 },
+              "value": { "type": "string" },
+              "model": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
         "model_family_names": { "$ref": "#/$defs/string_list" },
         "node_memory": {
           "type": "object",
@@ -225,6 +301,17 @@
           "type": "array",
           "items": { "type": "object" }
         }
+      }
+    },
+    "placement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root_attribute"],
+      "properties": {
+        "root_attribute": { "type": "string", "minLength": 1 },
+        "nic_driver": { "type": ["string", "null"] },
+        "nic_rdma_attribute": { "type": ["string", "null"] },
+        "nic_numa_attribute": { "type": ["string", "null"] }
       }
     },
     "ui": {

@@ -1,7 +1,7 @@
 """Read-only checks of a plan against the cluster. Nothing here changes the cluster.
 
 * the namespace exists and the cluster serves every API the stack uses;
-* the user may get, list, create, patch and delete what the plan applies;
+* the user may get, patch and delete the objects the plan applies, and create their resource types;
 * the prerequisites (Secrets, claims, ServiceAccounts, network attachments) are present; a
   Secret only a monitor scrapes with is a warning, since the stack serves without it;
 * every object either does not exist yet or belongs to this instance: llmd never overwrites
@@ -166,18 +166,46 @@ def _check_permissions(kube: Kube, plan: Plan, *, write: bool = True) -> None:
     """What the user must be allowed: for a standup, to change every kind the plan applies; for an
     import, only to read them and to write the instance's record (a ConfigMap)."""
     names = sorted({*resources(kube, plan), "configmaps"})
+    objects_by_resource: dict[str, set[str]] = defaultdict(set)
+    for document in plan.documents:
+        objects_by_resource[kube.resource_name(document)].add(document["metadata"]["name"])
+    checks: list[tuple[str, str, str, str]] = []
     if write:
-        checks = [(verb, name, "error") for name in names for verb in ("get", "list", "create", "patch")]
-        checks += [("delete", name, "warning") for name in names]
+        for resource in names:
+            object_names = sorted(objects_by_resource.get(resource, ()))
+            if (
+                resource in {"roles.rbac.authorization.k8s.io", "rolebindings.rbac.authorization.k8s.io"}
+                and object_names
+            ):
+                checks.extend((verb, resource, name, "error") for name in object_names for verb in ("get", "patch"))
+                checks.append(("create", resource, "", "error"))
+                checks.extend(("delete", resource, name, "warning") for name in object_names)
+            else:
+                checks.extend((verb, resource, "", "error") for verb in ("get", "list", "create", "patch"))
+                checks.append(("delete", resource, "", "warning"))
     else:
-        checks = [(verb, name, "error") for name in names for verb in ("get", "list")]
-        checks += [(verb, "configmaps", "error") for verb in ("create", "patch")]
-    checks += [("get", "pods", "error"), ("list", "pods", "error")]
-    reviews = [(verb, name.partition(".")[2], name.partition(".")[0], plan.namespace) for verb, name, _ in checks]
+        for resource in names:
+            object_names = sorted(objects_by_resource.get(resource, ()))
+            if (
+                resource in {"roles.rbac.authorization.k8s.io", "rolebindings.rbac.authorization.k8s.io"}
+                and object_names
+            ):
+                checks.extend(("get", resource, name, "error") for name in object_names)
+            else:
+                checks.extend((verb, resource, "", "error") for verb in ("get", "list"))
+        checks.extend((verb, "configmaps", "", "error") for verb in ("create", "patch"))
+    checks.extend((("get", "pods", "", "error"), ("list", "pods", "", "error")))
+    reviews = [
+        (verb, resource.partition(".")[2], resource.partition(".")[0], plan.namespace, object_name)
+        if object_name
+        else (verb, resource.partition(".")[2], resource.partition(".")[0], plan.namespace)
+        for verb, resource, object_name, _ in checks
+    ]
     denied: dict[tuple[str, str], list[str]] = defaultdict(list)
-    for (verb, name, severity), allowed in zip(checks, kube.access_reviews(reviews), strict=True):
+    for (verb, resource, object_name, severity), allowed in zip(checks, kube.access_reviews(reviews), strict=True):
         if allowed is False:
-            denied[(severity, verb)].append(name)
+            target = f"{resource}/{object_name}" if object_name else resource
+            denied[(severity, verb)].append(target)
     plan.cluster["permissions"] = "ok" if not denied else {verb: items for (_, verb), items in denied.items()}
     for (severity, verb), items in sorted(denied.items()):
         listed = ", ".join(sorted(items))

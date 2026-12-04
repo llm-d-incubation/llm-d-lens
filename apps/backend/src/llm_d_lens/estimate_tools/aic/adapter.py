@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import math
 from importlib.metadata import PackageNotFoundError, version
 
@@ -22,14 +23,14 @@ from ..models import (
 from . import service
 from .models import AICEstimateRequest, AICExperimentRequest, AICRequest
 
-PROFILE_ID = "aisimulate-native"
+PROFILE_ID = "aisimulate-engine-replay-v1"
 
 
 def capabilities() -> list[Capability]:
     return [
         Capability(operation="native_recommendation", enabled=True),
         Capability(operation="native_exact", enabled=True),
-        Capability(operation="replay", enabled=False, reason="Not represented by the legacy AIC API"),
+        Capability(operation="replay", enabled=True),
         Capability(operation="managed_sweep", enabled=False, reason="AISimulate retains native recommendation"),
     ]
 
@@ -56,6 +57,9 @@ def system_name(request: Request) -> str | None:
 
 def representation_problem(request: Request) -> Problem | None:
     configuration, workload = request.configuration, request.workload
+    is_estimate = isinstance(request, EstimateRequest)
+    if configuration.pod_placement is not None:
+        return Problem(code="placement_not_representable", message="The legacy AIC API cannot represent Pod placement")
     if configuration.offload is not None:
         return Problem(code="offload_not_representable", message="The legacy AIC API cannot represent KV offloading")
     if request.runtime_profiles.get("aisimulate", PROFILE_ID) != PROFILE_ID:
@@ -66,16 +70,24 @@ def representation_problem(request: Request) -> Problem | None:
         return Problem(
             code="precision_mapping_missing", message="Explicit precision requires a verified AISimulate model mapping"
         )
-    if configuration.engine_version is not None or configuration.engine_settings or configuration.router_settings:
+    if any(configuration.engine_settings.get(name) is not None for name in service.BATCH_SIZE_FIELDS):
+        return Problem(code="batch_size_not_supported", message=service.BATCH_SIZE_UNSUPPORTED)
+    if (
+        configuration.engine_version is not None
+        or set(configuration.engine_settings) - set(service.BATCH_SIZE_FIELDS)
+        or configuration.router_settings
+    ):
         return Problem(
             code="settings_not_representable", message="AIC cannot verify these explicit engine/router settings"
         )
-    if workload.distribution != "native_mean" or workload.prefix_tokens:
+    distributions = ("native_mean", "constant") if is_estimate else ("native_mean",)
+    if workload.distribution not in distributions or workload.prefix_tokens:
         return Problem(
             code="workload_not_representable",
-            message="AIC exposes native mean token lengths, not this distribution/prefix",
+            message="AISimulate cannot represent this workload distribution/prefix",
         )
-    if any(value is not None for value in request.run.model_dump().values()):
+    controls = request.run.model_dump(exclude={"num_requests"} if is_estimate else set())
+    if any(value is not None for value in controls.values()):
         return Problem(
             code="run_controls_not_representable", message="The legacy AIC API cannot honor these run controls"
         )
@@ -87,9 +99,9 @@ def representation_problem(request: Request) -> Problem | None:
         return Problem(
             code="parallelism_not_representable", message="The legacy AIC response cannot verify this PP topology"
         )
-    if isinstance(request, EstimateRequest) and (workload.request_rate is not None or workload.concurrency is not None):
+    if is_estimate and request.run.num_requests is not None and not 1 <= request.run.num_requests <= 100000:
         return Problem(
-            code="exact_load_not_representable", message="The legacy exact-estimate API cannot honor a load target"
+            code="run_controls_not_representable", message="Engine replay requires between 1 and 100000 requests"
         )
     return None
 
@@ -149,7 +161,7 @@ async def estimate(request: EstimateRequest) -> Evaluation:
     identity = EffectiveConfiguration.from_request(request)
     base = {
         "tool": "aisimulate",
-        "strategy": "native_exact",
+        "strategy": "engine_replay",
         "runtime_profile": PROFILE_ID,
         "configuration_fingerprint": identity.fingerprint,
     }
@@ -172,6 +184,9 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         "aic_backend_name": request.configuration.engine,
         "mean_input_tokens": request.workload.input_tokens,
         "mean_output_tokens": request.workload.output_tokens,
+        "target_concurrency": request.workload.concurrency,
+        "target_request_rate": request.workload.request_rate,
+        "num_requests": request.run.num_requests if request.run.num_requests is not None else 32,
     }
     if request.configuration.mode == "agg":
         role = roles["colocated"]
@@ -182,6 +197,9 @@ async def estimate(request: EstimateRequest) -> Evaluation:
             arguments[f"{name}_replicas"] = roles[name].replicas
     try:
         raw = await service.estimate(AICEstimateRequest(**arguments))
+        if raw.get("execution_mode") != "engine_replay":
+            raise service.AICError("Expected an engine-replay report")
+        accounting = raw["replay_metrics"]
         metrics = []
         for name, unit in (("ttft_ms", "ms"), ("tpot_ms", "ms"), ("throughput_tokens_per_sec", "token/s")):
             value = raw.get(name)
@@ -198,13 +216,14 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                     name=name,
                     value=float(value),
                     unit=unit,
-                    statistic="native_unspecified",
-                    formula=f"aisimulate_{name}",
-                    population="native_prediction",
-                    window="not_reported",
+                    statistic="mean" if name != "throughput_tokens_per_sec" else "rate",
+                    formula=f"aisimulate_engine_replay_{name}",
+                    population="completed_requests",
+                    window=f"replay_duration_ms={accounting['duration_ms']}",
                 )
             )
     except service.AICPerformanceDataMissingError:
+        logging.getLogger(__name__).exception("AISimulate native performance data is missing")
         return Evaluation(
             **base,
             status="unsupported",
@@ -216,11 +235,12 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                 ),
             ),
         )
-    except service.AICError:
+    except (service.AICError, KeyError, TypeError):
+        logging.getLogger(__name__).exception("AISimulate engine replay failed")
         return Evaluation(
             **base,
             status="failed",
-            error=Problem(code="native_estimate_failed", message="AISimulate exact estimation failed"),
+            error=Problem(code="engine_replay_failed", message="AISimulate engine replay failed"),
         )
     try:
         revision = version("aisimulate")
@@ -230,9 +250,13 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         **base,
         status="succeeded",
         metrics=metrics,
+        request_accounting={
+            "submitted": int(accounting["num_requests"]),
+            "completed": int(accounting["completed_requests"]),
+        },
         revisions={"aisimulate": revision},
         warnings=[
-            "Native statistics, measurement window and completion accounting are not reported; "
+            "Engine replay uses constant token lengths, 32 requests and concurrency 1 unless explicitly supplied; "
             "constraints remain unknown"
         ],
     )

@@ -88,6 +88,7 @@ class Configuration(Contract):
     roles: list[Role] = Field(default_factory=lambda: [Role(role="colocated")], min_length=1)
     engine_settings: dict[str, JsonValue] = Field(default_factory=dict)
     router_settings: dict[str, JsonValue] = Field(default_factory=dict)
+    pod_placement: Literal["none", "prefer-same-node", "same-node", "balanced", "spread"] | None = None
     offload: KVOffload | None = None
 
     @model_validator(mode="after")
@@ -255,6 +256,8 @@ class EffectiveConfiguration(Contract):
         payload = self.model_dump(mode="json")
         if self.configuration.offload is None:
             payload["configuration"].pop("offload", None)
+        if self.configuration.pod_placement is None:
+            payload["configuration"].pop("pod_placement", None)
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return hashlib.sha256(encoded.encode()).hexdigest()
 

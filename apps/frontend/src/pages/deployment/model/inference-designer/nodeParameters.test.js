@@ -57,3 +57,45 @@ test('service nodes expose endpoint fields without EPP plugin tuning', () => {
     assert.deepEqual(nodeRouterFields(document, { id: 'service', kind: 'module' }).map(field => field.path.at(-1)), ['port']);
     assert.deepEqual(nodeRouterFields(document, { id: 'load-routing', kind: 'capability' }).map(field => field.path.at(-1)), ['loadWeight']);
 });
+
+test('precise prefix-cache routing exposes active EPP ConfigMap plugin parameters alongside engine flags', () => {
+    const eppConfig = yaml.dump({
+        apiVersion: 'llm-d.ai/v1',
+        kind: 'EndpointPickerConfig',
+        plugins: [
+            {
+                type: 'precise-prefix-cache-producer',
+                parameters: {
+                    tokenProcessorConfig: { blockSizeTokens: 64 },
+                    speculativeIndexing: true,
+                    kvEventsConfig: { topicFilter: 'kv@', concurrency: 8, podDiscoveryConfig: { socketPort: 5556, replaySocketPort: 5559 } },
+                },
+            },
+            { type: 'prefix-cache-affinity-filter', parameters: { peakPrefillThroughput: 33821 } },
+        ],
+    });
+    const docs = [
+        { kind: 'Deployment', spec: { template: { spec: { containers: [{ name: 'epp', args: ['--config-file=/config/pd-config.yaml'] }] } } } },
+        { kind: 'ConfigMap', data: { 'pd-config.yaml': eppConfig, 'default-plugins.yaml': eppConfig } },
+        { kind: 'Deployment', metadata: { labels: { 'llm-d.ai/role': 'prefill' } }, spec: { template: { spec: { containers: [{ name: 'modelserver', args: ['--block-size=64', '--kv-events-config={"publisher":"zmq"}'] }] } } } },
+    ];
+    const fields = nodeSourceFields(docs, { id: 'index', kind: 'capability' });
+    const keys = fields.map(field => field.sourceKey);
+    assert.ok(keys.includes('pd-config.yaml · precise-prefix-cache-producer.blockSizeTokens'));
+    assert.ok(keys.includes('pd-config.yaml · precise-prefix-cache-producer.speculativeIndexing'));
+    assert.ok(keys.includes('pd-config.yaml · precise-prefix-cache-producer.concurrency'));
+    assert.ok(keys.includes('pd-config.yaml · prefix-cache-affinity-filter.peakPrefillThroughput'));
+    assert.ok(keys.includes('--block-size'));
+    assert.ok(keys.includes('--kv-events-config'));
+    for (const key of ['socketPort', 'replaySocketPort', 'topicFilter']) {
+        assert.ok(keys.includes(`pd-config.yaml · precise-prefix-cache-producer.${key}`));
+    }
+    assert.ok(!keys.some(k => k.startsWith('default-plugins.yaml')));
+
+    const blockField = fields.find(field => field.sourceKey.endsWith('.blockSizeTokens'));
+    assert.equal(blockField.inputType, 'number');
+    const updatedYaml = blockField.encode('128');
+    const reparsed = yaml.load(updatedYaml);
+    assert.equal(reparsed.plugins[0].parameters.tokenProcessorConfig.blockSizeTokens, 128);
+    assert.equal(reparsed.plugins[1].parameters.peakPrefillThroughput, 33821);
+});

@@ -239,7 +239,9 @@ import TabItem from '@theme/TabItem';
           "publicUrl": null,
           "port": null,
           "baseUrl": "http://10.0.0.10/v1",
-          "ready": true
+          "ready": true,
+          "accessMode": "admin",
+          "reconcileStatus": "synced"
         }
       ]
     }
@@ -636,6 +638,10 @@ def revoke_model(model_id: str, binding_id: str, principal):
 ### 将就绪部署发布为公开模型服务
 
 把单个就绪部署发布为新的集群级公开模型名称，无需授予完整的模型组管理权限。公开名称尚不存在时，**Add model** 会使用此接口。调用者需要部署所在集群的 `model-service:member:manage` 权限。服务使用默认的 `random` 选择策略；编辑模型服务元数据或选择策略仍需要 `model-service:group:manage`。
+
+发布会新增共享 Gateway 路由，并保留部署自有的 Standalone Proxy。Gateway 调谐在提交路由前同步 EPP/Proxy 协议并等待就绪。`201` 仅表示发布记录已创建，不代表路由已就绪；迁移或滚动更新失败需查看调谐操作状态。历史 Gateway-only 部署需要重新部署才能获得独立入口。
+
+同样的传输修复失败也会阻止非管理员发布和验证。管理员交接脚本在应用路由前等待 EPP 就绪；如果 EPP 协议变更会影响独立代理，脚本会停止且不修改 EPP。请使用一致的协议重新部署，或使用足够权限通过 Lens 同步修复两者，然后重试交接。
 
 **`POST /api/v1/model-service/admin/groups/publish`**
 
@@ -1064,6 +1070,16 @@ HTTP 处理函数会安排调谐，直接 Python 调用只持久化记录。
           "ippReady": false,
           "ippName": "lens-ipp",
           "ippNamespace": "lens-gateway-1234abcd",
+          "canManageGatewayInfra": true,
+          "canManageGatewayConfig": true,
+          "canReconcileRoutes": true,
+          "accessMode": "admin",
+          "authError": null,
+          "reconcileStatus": "synced",
+          "pendingOperationsCount": 0,
+          "desiredHash": "9f3c2a1b4e8d",
+          "handoffNamespace": "lens-edit",
+          "gatewayProbeSource": "k8s",
           "lastOperation": {
             "id": "gop-2a7f0d9c0c11",
             "kind": "reconcile-gateway",
@@ -1089,6 +1105,106 @@ HTTP 处理函数会安排调谐，直接 Python 调用只持久化记录。
         print(status.api_payload())
 
     asyncio.run(main())
+    ```
+  </TabItem>
+</Tabs>
+
+### Non-Admin `admin_handoff_required` 响应
+
+在 Non-Admin 集群上（`accessMode: "non_admin"`，或 Kubernetes RBAC 返回 `403 Forbidden` 时），变更接口——包括模型服务创建/发布、编辑、流量分配、状态启停、删除以及 IPP 配置——会将期望状态保存在数据库中，并返回 `reconcileStatus: "admin_handoff_required"` 及 `handoff` 对象，而不会直接以原始 `403` 失败：
+
+```json
+{
+  "reconcileStatus": "admin_handoff_required",
+  "handoff": {
+    "clusterId": "1234abcd",
+    "accessMode": "non_admin",
+    "reconcileStatus": "admin_handoff_required",
+    "mode": "routes",
+    "desiredHash": "9f3c2a1b4e8d",
+    "markerNamespace": "lens-edit",
+    "markerName": "lens-remediation-1234abcd",
+    "filename": "lens-remediate-1234abcd-routes.sh",
+    "adminScript": "#!/usr/bin/env bash\nset -euo pipefail\n...",
+    "instructions": "Run this script as an Orchestration administrator...",
+    "pendingOperations": [],
+    "warnings": []
+  }
+}
+```
+
+### 获取 Gateway 修复交接信息
+
+获取 Non-Admin 集群当前的编排平台管理员交接脚本和待执行操作。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/model-service/admin/gateway/remediation`** (`operation_id: get_model_gateway_remediation`)
+
+    查询参数：`clusterId`（`string`，必填），`mode`（`"routes" | "gateway_repair" | "ipp_config" | "all"`，可选，默认 `"routes"`），`markerNamespace`（`string`，可选，最大长度 63）。
+
+    权限：需要 `model-service:gateway:read`、`model-service:group:read` 或 `model-service:member:manage`。
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.model_service.gateway_ops import GatewayOpsService
+
+    result = asyncio.run(GatewayOpsService().get_remediation("1234abcd", mode="routes"))
+    print(result)
+    ```
+  </TabItem>
+</Tabs>
+
+### 生成 Gateway 修复脚本
+
+为 Non-Admin 集群生成或刷新幂等的 `bash` + `kubectl` + `helm` 编排平台管理员交接脚本。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`POST /api/v1/model-service/admin/gateway/remediation`**
+
+    请求体：`{ "clusterId": "1234abcd", "mode": "routes" }`（`mode` 为 `"routes" | "gateway_repair" | "ipp_config" | "all"`，可选，默认 `"routes"`）。可选字段：`ippConfig`（`string`）、`provider`（`string`）、`markerNamespace`（`string`，最大长度 63）。
+
+    权限：`routes` 模式适用于拥有 `model-service:gateway:reconcile`、`model-service:gateway:manage`、`model-service:member:manage`、`model-service:group:manage`、`model-service:group:toggle` 或 `model-service:group:remove` 权限的用户；其他模式需要 `model-service:gateway:manage` 或 `model-service:gateway:reconcile`。
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.model_service.gateway_ops import GatewayOpsService
+
+    result = asyncio.run(GatewayOpsService().create_remediation("1234abcd", mode="routes"))
+    print(result)
+    ```
+  </TabItem>
+</Tabs>
+
+### 验证 Gateway 修复
+
+通过检查 `markerNamespace` 中的非涉密完成标记 `ConfigMap` 并探测实时 Gateway HTTP 路由，验证编排平台管理员是否已执行交接脚本。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`POST /api/v1/model-service/admin/gateway/remediation/verify`**
+
+    请求体：`{ "clusterId": "1234abcd", "expectedHash": "9f3c2a1b4e8d", "markerNamespace": "lens-edit" }`（`expectedHash` 和 `markerNamespace` 为可选字段）。
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.model_service.gateway_ops import GatewayOpsService
+
+    result = asyncio.run(
+        GatewayOpsService().verify_remediation(
+            "1234abcd",
+            expected_hash="9f3c2a1b4e8d",
+            marker_namespace="lens-edit",
+        )
+    )
+    print(result)
     ```
   </TabItem>
 </Tabs>
@@ -1430,7 +1546,7 @@ HTTP 处理函数保存配置并等待受影响集群的调谐提交。`status: 
 
 ### 移除一个成员
 
-移除一个已发布的成员。该处理函数会安排对其所在集群的调谐。
+移除一个已发布的成员。该处理函数会安排对其所在集群的调谐。部署自有的 Standalone Proxy、EPP 和模型工作负载保持不变，无需反向切换协议。直接调用 Python `delete_member()` 后还需调谐集群，以移除已发布路由。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">

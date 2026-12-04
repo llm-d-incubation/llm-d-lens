@@ -5,7 +5,10 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { DeploymentSummary } from '../AgenticDeploymentWorkspace';
 import { MeasuredOptimizationControls } from '../MeasuredOptimizationControls';
 import { InferenceGuidePresets } from './InferenceGuidePresets';
+import { InferenceSourceComposer } from './InferenceSourceComposer';
+import { InferenceSliceParameters } from './InferenceSliceParameters';
 import { createBlueprint } from '../../model/inference-designer/blueprint';
+import { deploymentCapacityContext, formatTpCapacityIssue } from '../../model/inference-designer/sliceLayout';
 
 const endpoint = { value: 'models/inference:8000' };
 const run = {
@@ -57,4 +60,94 @@ test('all Guide options are initially visible, with unsupported reasons and edit
     assert.match(html, /external operator is required/);
     assert.match(html, /aria-label="fixture-addon MODE"/);
     assert.match(html, /value="fast"/);
+});
+
+test('optimization drawer keeps Guide variants, hardware filtering and explicit plan choices together', () => {
+    const guide = { id: 'pd-disaggregation', variables: {
+        INFRA_PROVIDER: { values: ['base', 'cks-mooncake', 'rdma'] },
+        MODEL_SERVER: { values: ['vllm', 'sglang'] },
+        TPU_SLICE_TOPOLOGY: { values: ['2x2x1', '2x2x2'] },
+    }, support: { accelerators: {
+        gpu: { providers: [{ name: 'base' }, { name: 'cks-mooncake' }] },
+        xpu: { providers: [{ name: 'base' }, { name: 'rdma' }] },
+    } } };
+    const render = (accelerator, guides, choices = []) => renderToStaticMarkup(<InferenceSourceComposer
+        draft={{ ...createBlueprint(), accelerator, sourcePlan: { guides, choices } }}
+        catalog={{ guides: [guide], assets: [] }} entity={{ id: 'transfer', guide: guide.id }} controlsOnly />);
+    const gpu = render('gpu', [guide.id], [{ guide: guide.id, key: 'MODEL_SERVER', label: 'MODEL SERVER', value: 'vllm', options: [{ value: 'vllm', label: 'vllm' }] }]);
+    assert.match(gpu, /value="cks-mooncake"/);
+    assert.doesNotMatch(gpu, /value="rdma"|TPU SLICE TOPOLOGY/);
+    assert.equal(gpu.match(/aria-label="MODEL SERVER"/g)?.length, 1);
+    const xpu = render('xpu', []);
+    assert.match(xpu, /value="rdma"/);
+    assert.match(xpu, /aria-label="MODEL SERVER"/);
+    assert.doesNotMatch(xpu, /value="cks-mooncake"/);
+    assert.match(render('tpu/v5p', [guide.id]), /aria-label="TPU SLICE TOPOLOGY"/);
+});
+
+test('deploymentCapacityContext extracts VRAM and model weights from resource_estimate or memory diagnostics', () => {
+    const direct = deploymentCapacityContext({
+        request: { model: 'Qwen/Qwen3-8B', max_model_len: 40960, gpu_memory_utilization: 0.9 },
+        configuration_plan: { resource_estimate: { vram_per_gpu_gib: 24, model_weight_gib: 16.4, available_accelerators: 4 } },
+    });
+    assert.deepEqual(direct, {
+        model: 'Qwen/Qwen3-8B', gpuMemoryGib: 24, modelWeightGib: 16.4,
+        maxModelLen: 40960, gpuMemoryUtilization: 0.9, availableAccelerators: 4,
+    });
+
+    const fallback = deploymentCapacityContext({
+        request: { model: 'Qwen/Qwen3-8B', max_model_len: 40960, gpu_memory_utilization: 0.9, planning_facts: { vram_per_gpu_gib: 1 } },
+        configuration_plan: {
+            resource_estimate: {
+                memory: [{
+                    memory_breakdown: { model_weights_gib: 16.0 },
+                    messages: ['INFO: 23.90625 GiB per GPU x 0.9 (utilization) = 21.5 GiB available per card.'],
+                }],
+            },
+        },
+    });
+    assert.equal(fallback.gpuMemoryGib, 23.90625);
+    assert.equal(fallback.modelWeightGib, 16);
+});
+
+test('formatTpCapacityIssue explains KV cache, OOM, and invalid TP in plain language', () => {
+    assert.equal(formatTpCapacityIssue({ is_deployable: true }, { tp: 2, maxModelLen: 40960, gpuMemoryGib: 24 }), '');
+
+    const kvMsg = formatTpCapacityIssue(
+        { is_deployable: false, allocatable_kv_cache_gib: 4.05, per_request_kv_cache_gib: 10.0, possible_tps: [] },
+        { tp: 1, maxModelLen: 40960, gpuMemoryGib: 24 },
+    );
+    assert.match(kvMsg, /Not enough KV cache memory for TP=1/);
+    assert.match(kvMsg, /4\.05 GiB/);
+    assert.match(kvMsg, /10\.00 GiB/);
+    assert.match(kvMsg, /Increase TP \(for example, to 2\) or reduce max_model_len/);
+
+    const oomMsg = formatTpCapacityIssue(
+        { is_deployable: false, allocatable_kv_cache_gib: -2.5, per_request_kv_cache_gib: 1.0, memory_breakdown: { model_weights_gib: 16.0 }, possible_tps: [] },
+        { tp: 1, maxModelLen: 4096, gpuMemoryGib: 16 },
+    );
+    assert.match(oomMsg, /Not enough accelerator memory for TP=1/);
+    assert.match(oomMsg, /2\.50 GiB/);
+
+    const headMsg = formatTpCapacityIssue(
+        { is_deployable: false, possible_tps: [1, 2, 4, 8] },
+        { tp: 3, maxModelLen: 4096, gpuMemoryGib: 80 },
+    );
+    assert.match(headMsg, /TP=3 is not supported by this model&#x27;s attention heads|TP=3 is not supported by this model's attention heads/);
+    assert.match(headMsg, /1, 2, 4, 8/);
+});
+
+test('InferenceSliceParameters renders inline TP validation errors under TP inputs', () => {
+    const html = renderToStaticMarkup(
+        <InferenceSliceParameters
+            draft={{ clusterId: 'c1', runtimeConfiguration: { slices: 1, prefillReplicas: 2, prefillTp: 1, replicas: 2, tp: 1 } }}
+            change={() => {}}
+            tpErrors={{
+                prefillTp: 'Not enough KV cache memory for TP=1 (24 GiB per accelerator).',
+                tp: 'Not enough KV cache memory for TP=1 (24 GiB per accelerator).',
+            }}
+        />,
+    );
+    assert.equal((html.match(/Not enough KV cache memory for TP=1/g) || []).length, 2);
+    assert.equal((html.match(/aria-invalid="true"/g) || []).length, 2);
 });

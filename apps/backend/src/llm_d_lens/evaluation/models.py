@@ -264,6 +264,23 @@ class EvaluationPlanConfirmation(BaseModel):
     acknowledge_unknown: bool = Field(
         default=False, description="Acknowledge every listed unverified preflight constraint."
     )
+    target_namespaces: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "Optional verified deployment target namespaces keyed by deployment_group_id "
+            "for non-prepared or reviewed evaluation cases."
+        ),
+    )
+
+
+class EvaluationRetryRequest(BaseModel):
+    target_namespaces: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "Optional verified deployment target namespaces keyed by deployment_group_id "
+            "to apply when retrying failed or cancelled cases."
+        ),
+    )
 
 
 class EvaluationCreateRequest(BaseModel):
@@ -271,12 +288,19 @@ class EvaluationCreateRequest(BaseModel):
     cluster_session_id: str = Field(min_length=36, max_length=36)
     runtime: RuntimeSpec = Field(default_factory=RuntimeSpec)
     benchmark_source: BenchmarkSource | None = None
-    benchmark_plans: list[BenchmarkPlan] = Field(min_length=1, max_length=50)
+    benchmark_plans: list[BenchmarkPlan] = Field(min_length=1, max_length=256)
     compare_configurations: bool = Field(
         default=True,
         description=(
             "When multiple candidate configurations are in one Evaluation, generate pairwise "
             "absolute/matrix comparison rows in addition to each candidate's explicit baselines."
+        ),
+    )
+    target_namespaces: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "Optional verified deployment target namespaces keyed by deployment_group_id "
+            "(for example, 'setup-1:guide' or 'setup-1:baseline:direct-vllm')."
         ),
     )
 

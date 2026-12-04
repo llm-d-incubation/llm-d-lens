@@ -171,7 +171,7 @@ async def test_published_default_profile_installs_bundle_after_guide_values_disa
     # values so the deployment's own proxy is disabled for the shared Gateway.
     effective = yaml.safe_load(context["router_effective_values"])
     assert effective["router"]["saved"] is True
-    assert effective["router"]["proxy"]["enabled"] is False
+    assert effective["router"]["proxy"]["enabled"] is True
     assert effective["router"]["epp"]["flags"]["secure-serving"] is False
 
 
@@ -559,15 +559,309 @@ def test_input_validation_allows_waiting_for_accelerators(tmp_path):
 
 
 def test_gateway_mode_proxy_disable_skipped_for_evaluation_owned_deployments(tmp_path):
-    from llm_d_lens.deploy.data_plane import GATEWAY_MODE_VALUES_PATH, PLAINTEXT_EPP_VALUES_PATH
+    from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
 
     adapter, _ = _adapter(tmp_path)
-    plaintext = ["--values", str(PLAINTEXT_EPP_VALUES_PATH)]
-    shared = [*plaintext, "--values", str(GATEWAY_MODE_VALUES_PATH)]
+    plaintext = [
+        "--values",
+        str(PLAINTEXT_EPP_VALUES_PATH),
+        "--set",
+        "router.epp.flags.secure-serving=false",
+        "--set",
+        "router.proxy.enabled=true",
+    ]
 
-    assert adapter._gateway_mode_args({}) == shared
+    assert adapter._gateway_mode_args({}) == plaintext
     # Evaluation-owned deployments keep their own proxy, but the EPP is still
     # forced plaintext so the proxy's ext_proc stays consistent.
     assert adapter._gateway_mode_args({"provenance": {"evaluate_workflow": True}}) == plaintext
     assert adapter._gateway_mode_args({"provenance": {"evaluation_id": "eval-1"}}) == plaintext
     assert adapter._gateway_mode_args({"provenance": {"evaluation_case_id": "case-1"}}) == plaintext
+
+
+@pytest.mark.parametrize(
+    ("valid_image", "expected_parts"),
+    [
+        ("registry.internal:5000/org/vllm:v0.8.5", ("registry.internal:5000/org/vllm", "v0.8.5")),
+        (
+            f"registry.internal:5000/org/vllm@sha256:{'a' * 64}",
+            ("registry.internal:5000/org/vllm", f"sha256:{'a' * 64}"),
+        ),
+        (
+            f"docker.io/vllm/vllm-openai:v0.8.5@sha256:{'b' * 64}",
+            ("docker.io/vllm/vllm-openai", f"v0.8.5@sha256:{'b' * 64}"),
+        ),
+    ],
+)
+def test_deploy_providers_accept_registry_ports_and_digests(tmp_path, valid_image, expected_parts):
+    from llm_d_lens.deploy.providers.baseline_vllm import BaselineVllmAdapter
+    from llm_d_lens.deploy.providers.helm_kustomize import HelmKustomizeGuideAdapter, HelmKustomizeGuideDescriptor
+    from llm_d_lens.deploy.providers.optimized_baseline import _image_parts
+    from llm_d_lens.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
+    from llm_d_lens.deploy.providers.precise_prefix_cache_routing import PrecisePrefixCacheRoutingAdapter
+
+    adapter, _ = _adapter(tmp_path)
+    _, _, ob_runtime = adapter._deployment_parameters(
+        {
+            "model": {"name": "Qwen/Qwen3-0.6B"},
+            "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+            "runtime": {"image": valid_image, "imageMode": "use-upstream-image"},
+        }
+    )
+    assert ob_runtime["image"] == valid_image
+    assert _image_parts(valid_image) == expected_parts
+
+    bv_params = BaselineVllmAdapter._parameters(
+        {
+            "model": {"name": "Qwen/Qwen3-0.6B"},
+            "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+            "runtime": {"image": valid_image, "imageMode": "pull-existing"},
+        }
+    )
+    assert bv_params["image"] == valid_image
+
+    hk = HelmKustomizeGuideAdapter.__new__(HelmKustomizeGuideAdapter)
+    hk._accelerator = "nvidia"
+    hk._descriptor = HelmKustomizeGuideDescriptor(
+        guide_id="tiered-prefix-cache",
+        guide_root=tmp_path,
+        variants={"base": tmp_path},
+        default_variant="base",
+        router_chart="chart",
+        router_version="1",
+        router_values=(),
+        release_name="rel",
+        readiness_deployments=(),
+        endpoint_service="svc",
+        endpoint_port=8000,
+    )
+    hk_params = hk._parameters(
+        {
+            "guideVariant": "base",
+            "model": {"name": "Qwen/Qwen3-0.6B"},
+            "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+            "runtime": {"image": valid_image},
+        }
+    )
+    assert hk_params["image"] == valid_image
+
+    pd = PdDisaggregationAdapter.__new__(PdDisaggregationAdapter)
+    pd._accelerator = "nvidia"
+    pd._sources = {"base": tmp_path}
+    pd_params = pd._parameters(
+        {
+            "guideVariant": "base",
+            "model": {"name": "Qwen/Qwen3-0.6B"},
+            "prefill": {"replicaCount": 1, "tensorParallelSize": 1},
+            "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+            "runtime": {"image": valid_image},
+        }
+    )
+    assert pd_params["image"] == valid_image
+
+    pp = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    pp_params = pp._parameters(
+        {
+            "model": {"name": "Qwen/Qwen3-0.6B"},
+            "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+            "runtime": {"image": valid_image},
+        }
+    )
+    assert pp_params["image"] == valid_image
+
+
+@pytest.mark.parametrize(
+    "invalid_image",
+    [
+        "registry.internal:5000/org/vllm",
+        "untagged",
+        "docker.io/vllm/vllm-openai:latest;id",
+        "",
+    ],
+)
+def test_deploy_providers_reject_invalid_or_untagged_images(tmp_path, invalid_image):
+    from llm_d_lens.deploy.providers.baseline_vllm import BaselineVllmAdapter
+    from llm_d_lens.deploy.providers.helm_kustomize import HelmKustomizeGuideAdapter, HelmKustomizeGuideDescriptor
+    from llm_d_lens.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
+    from llm_d_lens.deploy.providers.precise_prefix_cache_routing import PrecisePrefixCacheRoutingAdapter
+
+    adapter, _ = _adapter(tmp_path)
+    with pytest.raises(ValueError):
+        adapter._deployment_parameters(
+            {
+                "model": {"name": "Qwen/Qwen3-0.6B"},
+                "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+                "runtime": {"image": invalid_image, "imageMode": "use-upstream-image"},
+            }
+        )
+    with pytest.raises(ValueError):
+        BaselineVllmAdapter._parameters(
+            {
+                "model": {"name": "Qwen/Qwen3-0.6B"},
+                "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+                "runtime": {"image": invalid_image},
+            }
+        )
+
+    hk = HelmKustomizeGuideAdapter.__new__(HelmKustomizeGuideAdapter)
+    hk._accelerator = "nvidia"
+    hk._descriptor = HelmKustomizeGuideDescriptor(
+        guide_id="tiered-prefix-cache",
+        guide_root=tmp_path,
+        variants={"base": tmp_path},
+        default_variant="base",
+        router_chart="chart",
+        router_version="1",
+        router_values=(),
+        release_name="rel",
+        readiness_deployments=(),
+        endpoint_service="svc",
+        endpoint_port=8000,
+    )
+    with pytest.raises(ValueError):
+        hk._parameters(
+            {
+                "guideVariant": "base",
+                "model": {"name": "Qwen/Qwen3-0.6B"},
+                "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+                "runtime": {"image": invalid_image},
+            }
+        )
+
+    pd = PdDisaggregationAdapter.__new__(PdDisaggregationAdapter)
+    pd._accelerator = "nvidia"
+    pd._sources = {"base": tmp_path}
+    with pytest.raises(ValueError):
+        pd._parameters(
+            {
+                "guideVariant": "base",
+                "model": {"name": "Qwen/Qwen3-0.6B"},
+                "prefill": {"replicaCount": 1, "tensorParallelSize": 1},
+                "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+                "runtime": {"image": invalid_image},
+            }
+        )
+
+    pp = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    with pytest.raises(ValueError, match="tagged runtime.image"):
+        pp._parameters(
+            {
+                "model": {"name": "Qwen/Qwen3-0.6B"},
+                "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+                "runtime": {"image": invalid_image},
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_optimized_baseline_and_prepared_router_wire_post_renderer_when_non_admin(tmp_path, monkeypatch):
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setattr(deployment_bundle, "prism_temp_root", lambda *args: tmp_path / "post-renderers")
+    adapter, overlay = _adapter(tmp_path)
+    commands: list[list[str]] = []
+
+    async def recording_runner(command):
+        commands.append(command)
+        return 0, "kind: Deployment\n", ""
+
+    adapter._command_runner = recording_runner
+    adapter._bundle_command_runner = recording_runner
+
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=True))
+    artifact = GuideDeploymentArtifact(
+        "optimized-baseline",
+        "hash",
+        manifest_ref=str(overlay),
+        source_ref="a" * 40,
+        deployment_contract={"deploymentBundle": _bundle()},
+    )
+    await adapter.install_published_router(
+        artifact,
+        {"namespace": "test-run", "provenance": {"cluster_server_id": "cluster-1"}},
+    )
+    upgrade_cmd = next(cmd for cmd in commands if cmd[1] == "upgrade")
+    assert "--post-renderer" in upgrade_cmd
+    deployment_bundle.resolve_helm_rbac_mode.assert_awaited_with(
+        "test-run",
+        cluster_id="cluster-1",
+        environment=None,
+        kubectl_path=None,
+    )
+
+    commands.clear()
+    await adapter.install_published_router(
+        GuideDeploymentArtifact("optimized-baseline", "hash", manifest_ref=str(overlay), source_ref="a" * 40),
+        {"namespace": "test-run"},
+    )
+    assert "--post-renderer" in commands[0]
+
+    commands.clear()
+    from llm_d_lens.core.hashing import stable_hash
+    from llm_d_lens.deploy.providers.optimized_baseline import _tree_checksum
+
+    manifest_checksum = stable_hash(
+        {
+            "overlay": _tree_checksum(adapter._policy.overlay_path),
+            "router_values": adapter._policy.router_values_path.read_text(encoding="utf-8"),
+        }
+    )
+    await adapter.deploy(
+        GuideDeploymentArtifact(
+            "optimized-baseline",
+            "hash",
+            manifest_ref=str(overlay),
+            source_ref="source",
+            guide_content_hash="hash",
+            manifest_checksum=manifest_checksum,
+        ),
+        {"namespace": "test-run"},
+    )
+    helm_cmd = next(cmd for cmd in commands if cmd[0] == "helm")
+    apply_cmd = next(cmd for cmd in commands if cmd[:2] == ["kubectl", "apply"])
+    assert "--post-renderer" in helm_cmd
+    assert "--post-renderer" not in apply_cmd
+
+    # __new__-constructed adapter and ConfigurationManifestAdapter.validate_prepared_router(..., cluster_id=...)
+    validate_frozen = AsyncMock()
+    monkeypatch.setattr(deployment_bundle, "validate_frozen_bundle", validate_frozen)
+    bare_delegate = OptimizedBaselineGuideAdapter.__new__(OptimizedBaselineGuideAdapter)
+    bare_delegate._bundle_command_runner = recording_runner
+    manifest_adapter = ConfigurationManifestAdapter.__new__(ConfigurationManifestAdapter)
+    manifest_adapter._delegate = bare_delegate
+    await manifest_adapter.validate_prepared_router(artifact, "test-run", cluster_id="cluster-2")
+    validate_frozen.assert_awaited_once()
+    assert validate_frozen.call_args.kwargs["strip_metrics_auth_rbac"] is True
+    deployment_bundle.resolve_helm_rbac_mode.assert_awaited_with(
+        "test-run",
+        cluster_id="cluster-2",
+        environment=None,
+        kubectl_path=None,
+    )
+
+    # Helm v4 passes plugin name and sets active HELM_PLUGINS context for runner
+    commands.clear()
+    seen_plugins_dirs: list[Path | None] = []
+
+    async def recording_v4_runner(command):
+        commands.append(command)
+        seen_plugins_dirs.append(deployment_bundle.active_helm_post_renderer_plugins_dir())
+        return 0, "kind: Deployment\n", ""
+
+    recording_v4_runner._helm_path = Path("/opt/helm4")
+    adapter._command_runner = recording_v4_runner
+    seen_bins: list[object] = []
+
+    def fake_v4(helm_bin="helm"):
+        seen_bins.append(helm_bin)
+        return 4
+
+    monkeypatch.setattr(deployment_bundle, "_helm_major_version", fake_v4)
+    await adapter.install_published_router(
+        GuideDeploymentArtifact("optimized-baseline", "hash", manifest_ref=str(overlay), source_ref="a" * 40),
+        {"namespace": "test-run"},
+    )
+    assert seen_bins == [Path("/opt/helm4")]
+    assert commands[0][-2:] == ["--post-renderer", "strip-metrics-auth-rbac"]
+    assert seen_plugins_dirs == [seen_plugins_dirs[0]] and seen_plugins_dirs[0] is not None
+    assert deployment_bundle.active_helm_post_renderer_plugins_dir() is None

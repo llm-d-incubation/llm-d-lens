@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 from datetime import UTC, datetime
@@ -15,9 +16,11 @@ from llm_d_lens.deploy.contracts import (
     DeploymentRunStatus,
     DeploymentStatus,
     ProblemDetails,
+    VersionedPayload,
 )
 from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 from llm_d_lens.deploy.service import DeploymentCreationCancelled, DeploymentService
+from llm_d_lens.deploy.usage import require_unused
 
 logger = logging.getLogger(__name__)
 
@@ -95,13 +98,73 @@ class DeploymentRunWorker:
                 return
             await asyncio.sleep(0.05)
 
+    @staticmethod
+    def _is_phase1_cleanup_handoff(error: Exception) -> bool:
+        payload = getattr(error, "payload", None)
+        return isinstance(payload, dict) and payload.get("phase1Completed") is True
+
+    async def _persist_phase1_stopped_state(self, run, case, execution, phase1_payload: dict) -> None:
+        """Persist stopped status and Phase-1 diagnostics when workloads are deleted but namespace remains."""
+        updated_execution = None
+        get_exec = getattr(self._service, "get", None)
+        if callable(get_exec):
+            with contextlib.suppress(Exception):
+                updated_execution = await get_exec(execution.execution_id)
+        target = updated_execution if updated_execution is not None else execution
+        if hasattr(target, "model_copy"):
+            existing_diag = (
+                target.diagnostics.value
+                if getattr(target, "diagnostics", None) is not None and isinstance(target.diagnostics.value, dict)
+                else {}
+            )
+            existing_cleanup = existing_diag.get("cleanup") if isinstance(existing_diag.get("cleanup"), dict) else {}
+            updates: dict[str, object] = {}
+            if target.status not in {
+                DeploymentStatus.ROLLED_BACK,
+                DeploymentStatus.CLEANED,
+                DeploymentStatus.CLEANED_UP,
+            }:
+                updates["status"] = DeploymentStatus.ROLLED_BACK
+                updates["endpoint"] = None
+            elif getattr(target, "endpoint", None) is not None and target.status == DeploymentStatus.ROLLED_BACK:
+                updates["endpoint"] = None
+            existing_phase1 = existing_cleanup.get("phase1")
+            if not isinstance(existing_phase1, dict) or existing_phase1.get("phase1Completed") is not True:
+                updates["diagnostics"] = VersionedPayload(
+                    schema_version="deploy-diagnostics.v1",
+                    value={**existing_diag, "cleanup": {**existing_cleanup, "phase1": phase1_payload}},
+                )
+            if updates or updated_execution is None:
+                updates["updated_at"] = datetime.now(UTC)
+                target = target.model_copy(update=updates)
+            self._store.save_execution(target)
+        elif updated_execution is not None:
+            self._store.save_execution(updated_execution)
+        if case.status not in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}:
+            case.status = DeploymentCaseStatus.STOPPED
+        self._aggregate(run)
+        self._store.save_run(run)
+
+    def _drop_run_records(self, run_id: str, run) -> None:
+        """Remove a run and its executions from the store and revoke their shares."""
+        execution_ids = [item.execution_id for item in run.cases]
+        for execution_id in execution_ids:
+            if execution_id:
+                require_unused(execution_id)
+        self._store.delete_run(run_id)
+        self._revoke_execution_shares(execution_ids)
+        self._revoke_run_shares(run_id)
+
     async def cancel_evaluation_deployment(self, run_id: str) -> None:
         """Settle provisioning, then remove resources owned by a cancelled evaluation."""
+        from llm_d_lens.deploy.executions import DeploymentCleanupPermissionDenied
+
         await self._cancel_and_wait(run_id)
         run = self._store.get_run(run_id)
         if run is None:
             return
-        errors = []
+        errors: list[str] = []
+        permission_denied: list[DeploymentCleanupPermissionDenied] = []
         for case in list(run.cases):
             if not case.execution_id or case.status in {
                 DeploymentCaseStatus.CLEANED,
@@ -119,10 +182,20 @@ class DeploymentRunWorker:
                 _case, cleaned = await self.clean_case(run_id, case.id)
                 if cleaned.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
                     raise ValueError("cleanup did not confirm resource removal")
+            except DeploymentCleanupPermissionDenied as error:
+                permission_denied.append(error)
             except Exception as error:
                 errors.append(f"deployment case {case.id}: {error}")
         if errors:
             raise ValueError("; ".join(errors))
+        if permission_denied:
+            if all(self._is_phase1_cleanup_handoff(err) for err in permission_denied) and callable(
+                getattr(self._store, "delete_run", None)
+            ):
+                latest_run = self._store.get_run(run_id)
+                if latest_run is not None:
+                    self._drop_run_records(run_id, latest_run)
+            raise permission_denied[0]
         run = self._store.get_run(run_id)
         if run is not None:
             run.status = DeploymentRunStatus.CANCELLED
@@ -177,14 +250,9 @@ class DeploymentRunWorker:
                 result = await monitoring.enable(execution.execution_id)
             setup = {**result, "started_at": started_at}
         except Exception as error:
-            # Monitoring failure must not turn a working model deployment into a failure.
-            setup = {
-                "status": "unavailable",
-                "enabled": False,
-                "code": getattr(error, "code", "monitoring_enable_failed"),
-                "message": str(error) or "Monitoring setup timed out",
-                "started_at": started_at,
-            }
+            setup = await self._handle_monitoring_enable_error(
+                execution, error, started_at=started_at, monitoring=monitoring
+            )
         finally:
             _monitoring_inflight.discard(execution.execution_id)
         setup["finished_at"] = datetime.now(UTC).isoformat()
@@ -196,6 +264,108 @@ class DeploymentRunWorker:
         execution = latest.model_copy(update={"monitoring_setup": setup})
         self._store.save_execution(execution)
         return execution
+
+    @staticmethod
+    async def _handle_monitoring_enable_error(
+        execution,
+        error: Exception,
+        *,
+        started_at: str,
+        monitoring,
+    ) -> dict[str, object]:
+        import yaml
+
+        from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+        from llm_d_lens.deploy.capabilities import (
+            DeploymentClusterAuthError,
+            _run_ssar_checks,
+            _ssar_key,
+            is_bootstrap_marker_present,
+            redact_kubectl_error,
+        )
+        from llm_d_lens.infrastructure.kubernetes import scoped_runner
+        from llm_d_lens.infrastructure.process import CommandResult
+
+        raw_err_msg = str(error) or "Monitoring setup timed out"
+        err_msg = redact_kubectl_error(raw_err_msg)
+        err_code = getattr(error, "code", "monitoring_enable_failed")
+        err_result = CommandResult(argv=("kubectl",), returncode=1, stdout="", stderr=raw_err_msg)
+        if isinstance(error, DeploymentClusterAuthError) or _is_unauthorized_output(err_result):
+            return {
+                "status": "unavailable",
+                "enabled": False,
+                "code": "kubeconfig_unauthorized",
+                "message": err_msg,
+                "started_at": started_at,
+            }
+
+        eligible_for_fallback = err_code == "stack_not_ready" or (
+            err_code == "apply_failed" and _is_forbidden_output(err_result)
+        )
+        cluster_id = str((getattr(execution, "provenance", None) or {}).get("cluster_server_id") or "")
+        namespace = getattr(execution, "namespace", None)
+        if eligible_for_fallback and cluster_id and namespace:
+            try:
+                runner = scoped_runner(cluster_id)
+                permitted = await is_bootstrap_marker_present(cluster_id, namespace, runner=runner)
+                if not permitted:
+                    keys = [
+                        _ssar_key("create", "monitoring.coreos.com", "servicemonitors", namespace),
+                        _ssar_key("create", "monitoring.coreos.com", "podmonitors", namespace),
+                    ]
+                    answers = await _run_ssar_checks(keys, runner=runner)
+                    permitted = all(answers.get(key) is True for key in keys)
+                if permitted:
+                    epp_service = await monitoring._discover_epp_service(namespace, cluster_id)
+                    manifests = []
+                    if epp_service:
+                        manifests.append(monitoring._epp_service_monitor(namespace, epp_service))
+                    manifests.append(monitoring._modelserver_pod_monitor(namespace))
+                    manifests.append(monitoring._marker_configmap(namespace, "enabled"))
+                    document = yaml.safe_dump_all(manifests, sort_keys=False)
+                    apply_res = await runner.run(
+                        ["kubectl", "apply", "--namespace", namespace, "-f", "-"],
+                        input=document,
+                        timeout=30,
+                    )
+                    if _is_unauthorized_output(apply_res):
+                        return {
+                            "status": "unavailable",
+                            "enabled": False,
+                            "code": "kubeconfig_unauthorized",
+                            "message": "Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).",
+                            "started_at": started_at,
+                        }
+                    if apply_res.returncode == 0:
+                        return {
+                            "status": "ready",
+                            "enabled": True,
+                            "mode": "namespace_scoped_fallback",
+                            "namespace": namespace,
+                            "started_at": started_at,
+                        }
+            except DeploymentClusterAuthError as auth_err:
+                return {
+                    "status": "unavailable",
+                    "enabled": False,
+                    "code": "kubeconfig_unauthorized",
+                    "message": redact_kubectl_error(str(auth_err)),
+                    "started_at": started_at,
+                }
+            except Exception as fallback_error:
+                logger.debug(
+                    "Namespace-scoped monitoring fallback failed for %s: %s",
+                    namespace,
+                    redact_kubectl_error(str(fallback_error)),
+                )
+
+        return {
+            "status": "unavailable",
+            "enabled": False,
+            "code": err_code,
+            "message": err_msg,
+            "started_at": started_at,
+        }
 
     async def refresh_case_execution(self, run_id: str, case_id: str):
         run, case, execution = self._case_execution(run_id, case_id)
@@ -325,6 +495,7 @@ class DeploymentRunWorker:
     async def stop_case(self, run_id: str, case_id: str):
         self._require_active_cluster_session()
         run, case, execution = self._case_execution(run_id, case_id)
+        require_unused(execution.execution_id)
         stopped = await self._service.stop(execution)
         self._store.save_execution(stopped)
         case.status = DeploymentCaseStatus.STOPPED
@@ -332,11 +503,19 @@ class DeploymentRunWorker:
         return case, stopped
 
     async def clean_case(self, run_id: str, case_id: str, *, preserve_rendered_overlay: bool = False):
+        from llm_d_lens.deploy.executions import DeploymentCleanupPermissionDenied
+
         self._require_active_cluster_session()
         run, case, execution = self._case_execution(run_id, case_id)
         if case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}:
             raise ValueError("deployment case is already cleaned")
-        cleaned = await self._service.clean(execution, preserve_rendered_overlay=preserve_rendered_overlay)
+        require_unused(execution.execution_id)
+        try:
+            cleaned = await self._service.clean(execution, preserve_rendered_overlay=preserve_rendered_overlay)
+        except DeploymentCleanupPermissionDenied as error:
+            if self._is_phase1_cleanup_handoff(error):
+                await self._persist_phase1_stopped_state(run, case, execution, error.payload)
+            raise
         self._store.save_execution(cleaned)
         if cleaned.status == DeploymentStatus.CLEANED:
             case.status = DeploymentCaseStatus.CLEANED
@@ -355,6 +534,7 @@ class DeploymentRunWorker:
             raise ValueError("only stopped or failed deployment cases can be restarted")
         if run.provenance.get("_prepared_plan_id"):
             raise ValueError("Prepared deployments require a new reviewed plan before restart")
+        require_unused(execution.execution_id)
         cleaned = await self._service.clean(execution)
         self._store.save_execution(cleaned)
         run = self._store.get_run(run_id)
@@ -370,21 +550,63 @@ class DeploymentRunWorker:
         case = next(item for item in run.cases if item.id == case_id)
         case.status = DeploymentCaseStatus.CLEANED
         self._store.save_run(run)
-        asyncio.create_task(self._execute_retry(run_id, retry.id, model_token))
+        retry_task = asyncio.create_task(self._execute_retry(run_id, retry.id, model_token))
+        retry_tasks = getattr(self, "_retry_tasks", None)
+        if retry_tasks is None:
+            retry_tasks = {}
+            self._retry_tasks = retry_tasks
+        retry_tasks.setdefault(run_id, set()).add(retry_task)
+        self._active_tasks.setdefault(run_id, set()).add(retry_task)
+
+        def _on_retry_done(completed: asyncio.Task[object], rid: str = run_id) -> None:
+            for task_map in (self._active_tasks, getattr(self, "_retry_tasks", None)):
+                if isinstance(task_map, dict):
+                    active = task_map.get(rid)
+                    if active is not None:
+                        active.discard(completed)
+                        if not active:
+                            task_map.pop(rid, None)
+            if completed.cancelled():
+                current_run = self._store.get_run(rid)
+                if current_run is not None and current_run.status in {
+                    DeploymentRunStatus.QUEUED,
+                    DeploymentRunStatus.RUNNING,
+                    DeploymentRunStatus.CANCELLING,
+                }:
+                    self._cancel_pending(current_run)
+            else:
+                exc = completed.exception()
+                if exc is not None:
+                    logger.exception("Retry task for run %s failed", rid, exc_info=exc)
+                    current_run = self._store.get_run(rid)
+                    if current_run is not None and current_run.status == DeploymentRunStatus.CANCELLING:
+                        self._cancel_pending(current_run)
+
+        retry_task.add_done_callback(_on_retry_done)
         return retry
 
     async def _execute_retry(self, run_id: str, case_id: str, model_token: str | None) -> None:
-        if model_token:
-            run = self._store.get_run(run_id)
-            case = next((item for item in run.cases if item.id == case_id), None) if run else None
-            if case is None:
+        try:
+            if model_token:
+                run = self._store.get_run(run_id)
+                case = next((item for item in run.cases if item.id == case_id), None) if run else None
+                if case is None:
+                    return
+                case.status = DeploymentCaseStatus.RENDERING
+                self._store.save_run(run)
+                await self._execute_case(run, case, model_token=model_token)
+                self._aggregate(run)
                 return
-            case.status = DeploymentCaseStatus.RENDERING
-            self._store.save_run(run)
-            await self._execute_case(run, case, model_token=model_token)
-            self._aggregate(run)
-            return
-        await self.execute_run(run_id)
+            await self.execute_run(run_id)
+        except asyncio.CancelledError:
+            run = self._store.get_run(run_id)
+            if run is not None and run.status in {
+                DeploymentRunStatus.QUEUED,
+                DeploymentRunStatus.RUNNING,
+                DeploymentRunStatus.CANCELLING,
+            }:
+                self._cancel_pending(run)
+            raise
 
     @staticmethod
     def _revoke_execution_shares(execution_ids: list[str | None]) -> None:
@@ -403,6 +625,11 @@ class DeploymentRunWorker:
         if run.status in {DeploymentRunStatus.QUEUED, DeploymentRunStatus.RUNNING, DeploymentRunStatus.CANCELLING}:
             raise ValueError("active deployment run must be stopped or cleaned before deletion")
         execution_ids = [case.execution_id for case in run.cases]
+        # Check the whole run before cleaning anything, including references whose
+        # execution records are already gone or cleaned.
+        for execution_id in execution_ids:
+            if execution_id:
+                require_unused(execution_id)
         for case in run.cases:
             if case.execution_id is None or case.status in {
                 DeploymentCaseStatus.CLEANED,
@@ -422,23 +649,39 @@ class DeploymentRunWorker:
         self._revoke_execution_shares(execution_ids)
         self._revoke_run_shares(run_id)
 
-    async def delete_case_execution(self, run_id: str, case_id: str, *, delete_namespace: bool = True) -> None:
+    async def delete_case_execution(
+        self,
+        run_id: str,
+        case_id: str,
+        *,
+        delete_namespace: bool = True,
+        remove_records_on_phase1_handoff: bool = False,
+    ) -> None:
         """Optionally clean one deployment's cluster resources, then drop its records.
 
         When ``delete_namespace`` is true, cluster cleanup happens first: a
         persisted record is the only handle Prism keeps on a live namespace,
         so it is removed after the resources it points at are gone, never
-        before. When false, the namespace and its workloads are left running
-        and only Prism's own records are dropped.
+        before. When ``remove_records_on_phase1_handoff`` is true and Phase-1
+        cleanup removed every in-namespace resource while cluster-scoped
+        namespace deletion returned 403, the deployment records are dropped
+        before re-raising ``DeploymentCleanupPermissionDenied`` so callers can
+        record the admin cleanup handoff without leaving ghost deployments.
+        When ``delete_namespace`` is false, the namespace and its workloads are
+        left running and only Prism's own records are dropped.
 
         A deployment that's still being created (or already being cancelled)
         is cancelled first rather than rejected, so the user isn't forced to
         separately cancel and wait before they can delete it.
         """
+        from llm_d_lens.deploy.executions import DeploymentCleanupPermissionDenied
+
         run = self._store.get_run(run_id)
         case = self._store.get_case(run_id, case_id)
         if run is None or case is None:
             raise ValueError("deployment case not found")
+        if case.execution_id:
+            require_unused(case.execution_id)
         if run.status in {
             DeploymentRunStatus.QUEUED,
             DeploymentRunStatus.RUNNING,
@@ -450,11 +693,19 @@ class DeploymentRunWorker:
             if run is None or case is None:
                 raise ValueError("deployment case not found")
         cleaned_statuses = {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}
+        phase1_handoff_error: DeploymentCleanupPermissionDenied | None = None
         if delete_namespace and case.execution_id is not None and case.status not in cleaned_statuses:
-            await self.clean_case(run_id, case_id)
-            updated_case = self._store.get_case(run_id, case_id)
-            if updated_case and updated_case.status not in cleaned_statuses:
-                raise ValueError("failed to delete Kubernetes namespace; deployment record retained")
+            try:
+                await self.clean_case(run_id, case_id)
+            except DeploymentCleanupPermissionDenied as err:
+                if remove_records_on_phase1_handoff and self._is_phase1_cleanup_handoff(err):
+                    phase1_handoff_error = err
+                else:
+                    raise
+            else:
+                updated_case = self._store.get_case(run_id, case_id)
+                if updated_case and updated_case.status not in cleaned_statuses:
+                    raise ValueError("failed to delete Kubernetes namespace; deployment record retained")
         run = self._store.get_run(run_id)
         if run is None:
             raise ValueError("deployment run not found")
@@ -466,12 +717,11 @@ class DeploymentRunWorker:
             if case.execution_id is not None:
                 self._store.delete_execution(case.execution_id)
                 self._revoke_execution_shares([case.execution_id])
-            return
-        # The run only existed to own this deployment, so it goes with it.
-        execution_ids = [item.execution_id for item in run.cases]
-        self._store.delete_run(run_id)
-        self._revoke_execution_shares(execution_ids)
-        self._revoke_run_shares(run_id)
+        else:
+            # The run only existed to own this deployment, so it goes with it.
+            self._drop_run_records(run_id, run)
+        if phase1_handoff_error is not None:
+            raise phase1_handoff_error
 
     def _require_active_cluster_session(self) -> None:
         if self._lifecycle_error:

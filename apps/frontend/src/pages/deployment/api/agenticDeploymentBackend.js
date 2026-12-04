@@ -1,5 +1,13 @@
 import { streamSseRequest } from '../../../shared/api/sse.js';
-import { postJson } from '../../../shared/api/httpClient.js';
+import { postJson, requestJson } from '../../../shared/api/httpClient.js';
+
+export function listDeploymentVerifications(executionId, signal) {
+    return requestJson(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/verifications`, { signal });
+}
+
+export function startDeploymentVerification(executionId, checks, requests) {
+    return postJson(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/verifications`, { checks, requests });
+}
 
 export const DEFAULT_REQUIREMENTS = {
     objective: 'balanced', maxAccelerators: '', ttftMs: '', tpotMs: '', providerRef: '', plannerPrompt: '',
@@ -15,23 +23,31 @@ export function defaultRequirements() {
 // The plan owns these; setting them as free-form arguments would conflict with its topology and runtime fields.
 const MANAGED_ARGUMENTS = new Set(['model', 'served-model-name', 'host', 'port', 'tensor-parallel-size', 'pipeline-parallel-size',
     'data-parallel-size', 'max-model-len', 'max-num-seqs', 'max-num-batched-tokens', 'gpu-memory-utilization']);
-const TOOL_ARGUMENTS = new Set(['enable-auto-tool-choice', 'tool-call-parser']);
 
-export function servingArguments({ toolCalling, toolParser, extra }, catalogArguments = []) {
-    const rows = [];
+export function servingArguments({ toolCalling = false, toolParser = '', reasoningParser = '', chatTemplate = '', dtype = '', extra = '' }, catalogArguments = []) {
+    const values = new Map(catalogArguments.map(item => [item.name, item.value]));
+    values.set('enable-auto-tool-choice', toolCalling ? 'true' : 'false');
+    if (toolParser) values.set('tool-call-parser', toolParser.trim());
+    for (const [name, value] of [['reasoning-parser', reasoningParser], ['chat-template', chatTemplate], ['dtype', dtype]]) {
+        if (value) values.set(name, value);
+    }
     for (const line of extra.split('\n').map(item => item.trim()).filter(Boolean)) {
         const match = /^(?:--)?([a-z0-9][a-z0-9-]*)(?:=|\s+)(\S.*)$/.exec(line);
         if (!match) throw new Error(`"${line}" must be written as name=value.`);
-        if (MANAGED_ARGUMENTS.has(match[1])) throw new Error(`--${match[1]} is managed by the plan; edit it after the plan is built.`);
-        rows.push({ name: match[1], value: match[2].trim() });
+        if (MANAGED_ARGUMENTS.has(match[1]) || match[1] === 'revision') throw new Error(`--${match[1]} is managed by the plan or model revision.`);
+        values.set(match[1], match[2].trim());
     }
-    // Explicit tool arguments replace the catalog default.
-    if (toolCalling && !rows.some(item => TOOL_ARGUMENTS.has(item.name))) {
-        if (!/^[a-z0-9_]+$/.test(toolParser.trim())) throw new Error('Tool call parser must be a vLLM parser name, for example hermes.');
-        rows.unshift({ name: 'enable-auto-tool-choice', value: 'true' }, { name: 'tool-call-parser', value: toolParser.trim() });
+    if (values.has('no-enable-auto-tool-choice')) {
+        const disabled = values.get('no-enable-auto-tool-choice');
+        if (!['true', 'false'].includes(disabled)) throw new Error('Tool calling must be true or false.');
+        values.set('enable-auto-tool-choice', disabled === 'true' ? 'false' : 'true');
+        values.delete('no-enable-auto-tool-choice');
     }
-    const names = new Set(rows.map(item => item.name));
-    return [...catalogArguments.filter(item => !names.has(item.name)), ...rows];
+    const enabled = values.get('enable-auto-tool-choice');
+    if (!['true', 'false'].includes(enabled)) throw new Error('Tool calling must be true or false.');
+    if (enabled === 'true' && !/^[a-z0-9_]+$/.test(values.get('tool-call-parser') || '')) throw new Error('Tool calling requires a valid tool call parser, for example hermes.');
+    if (enabled === 'false') values.delete('tool-call-parser');
+    return [...values].map(([name, value]) => ({ name, value }));
 }
 
 export const OPTIMIZATION_CONTROLS = [
@@ -121,7 +137,10 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
         placement_node_label: draft.placementNodeLabel || null,
         max_model_len: draft.contextLength, gpu_memory_utilization: draft.gpuMemoryUtilization,
         max_num_seqs: draft.maxNumSeqs, max_num_batched_tokens: draft.maxNumBatchedTokens,
-        vllm_arguments: draft.vllmArguments || [],
+        vllm_arguments: draft.servingOverrides ? [] : draft.vllmArguments || [],
+        model_catalog_id: draft.modelCatalogId || null,
+        model_catalog_version: draft.modelCatalogVersion || null,
+        serving_overrides: draft.servingOverrides || null,
         planning_mode: mode, ai_provider_id: mode === 'agentic' ? aiProviderId || null : null,
         planner_prompt: plannerPrompt || null,
         execution_policy: { mode: 'approval_required', max_total_duration_minutes: maxDuration, allow_trials: mode === 'agentic' && Boolean(values.allowTrial) },
@@ -180,4 +199,264 @@ export function previewOptimizations({ model, objective = 'balanced', maxAcceler
         },
         available_accelerators: availableAccelerators ?? null,
     });
+}
+
+function normalizePermissionTarget(target = {}, targetNamespaces = null, { includeBootstrapDigest = false } = {}) {
+    const key = target.key || target.deployment_group_id || target.deploymentGroupId || '';
+    const namespace = target.namespace || (key && targetNamespaces?.[key]) || null;
+    const deploymentName = target.deployment_name ?? target.deploymentName ?? null;
+    const providerRef = target.provider_ref ?? target.providerRef ?? null;
+    const preparedPlanId = target.prepared_plan_id ?? target.preparedPlanId ?? null;
+    const preparedRequestId = target.prepared_request_id ?? target.preparedRequestId ?? null;
+    const storageVolumeId = target.storage_volume_id ?? target.storageVolumeId ?? null;
+    const usesStorage = target.uses_storage ?? target.usesStorage ?? Boolean(storageVolumeId);
+    const usesLws = target.uses_lws !== undefined ? target.uses_lws : target.usesLws;
+    const usesRouter = target.uses_router !== undefined ? target.uses_router : target.usesRouter;
+    const eppServiceAccounts = Array.isArray(target.epp_service_accounts)
+        ? target.epp_service_accounts
+        : (Array.isArray(target.eppServiceAccounts) ? target.eppServiceAccounts : null);
+    const namespaceLabels = target.namespace_labels ?? target.namespaceLabels ?? null;
+    const hasLabels = namespaceLabels && typeof namespaceLabels === 'object' && Object.keys(namespaceLabels).length > 0;
+    const expectedDigest = target.alreadySufficient
+        ? null
+        : (
+            target.expected_digest
+            ?? target.expectedDigest
+            ?? (includeBootstrapDigest ? target.bootstrapDigest : null)
+            ?? null
+        );
+    return {
+        ...(key ? { key } : {}),
+        ...(namespace ? { namespace } : {}),
+        ...(deploymentName ? { deployment_name: deploymentName } : {}),
+        ...(providerRef ? { provider_ref: providerRef } : {}),
+        ...(preparedPlanId ? { prepared_plan_id: preparedPlanId } : {}),
+        ...(preparedRequestId ? { prepared_request_id: preparedRequestId } : {}),
+        ...(storageVolumeId ? { storage_volume_id: storageVolumeId } : {}),
+        uses_storage: Boolean(usesStorage || storageVolumeId),
+        ...(usesLws !== undefined ? { uses_lws: Boolean(usesLws) } : {}),
+        ...(usesRouter !== undefined ? { uses_router: Boolean(usesRouter) } : {}),
+        ...(eppServiceAccounts && eppServiceAccounts.length ? { epp_service_accounts: eppServiceAccounts } : {}),
+        ...(target.manifest ? { manifest: target.manifest } : {}),
+        ...(hasLabels ? { namespace_labels: namespaceLabels } : {}),
+        ...(expectedDigest ? { expected_digest: expectedDigest } : {}),
+    };
+}
+
+export function deploymentPermissionPayload({
+    clusterId,
+    namespace = null,
+    manifest = '',
+    namespaceLabels = null,
+    agenticDeploymentRunId = null,
+    preparedPlanId = null,
+    deploymentName = null,
+    providerRef = null,
+    storageVolumeId = null,
+    usesStorage = false,
+    usesLws,
+    usesRouter,
+    eppServiceAccounts,
+    subjectOverride = null,
+    expectedDigest = null,
+    targets = null,
+    targetNamespaces = null,
+    target_namespaces = null,
+} = {}) {
+    const hasLabels = namespaceLabels && typeof namespaceLabels === 'object' && Object.keys(namespaceLabels).length > 0;
+    const resolvedTargetNamespaces = targetNamespaces ?? target_namespaces ?? null;
+    const hasTargetNamespaces = resolvedTargetNamespaces
+        && typeof resolvedTargetNamespaces === 'object'
+        && Object.keys(resolvedTargetNamespaces).length > 0;
+    const hasTargets = Array.isArray(targets) && targets.length > 0;
+    const isMultiTarget = hasTargets && targets.length > 1;
+    return {
+        cluster_id: clusterId,
+        ...(namespace ? { namespace } : {}),
+        ...(manifest ? { manifest } : {}),
+        ...(hasLabels ? { namespace_labels: namespaceLabels } : {}),
+        ...(agenticDeploymentRunId ? { agentic_deployment_run_id: agenticDeploymentRunId } : {}),
+        ...(preparedPlanId ? { prepared_plan_id: preparedPlanId } : {}),
+        ...(deploymentName ? { deployment_name: deploymentName } : {}),
+        ...(providerRef ? { provider_ref: providerRef } : {}),
+        ...(storageVolumeId ? { storage_volume_id: storageVolumeId } : {}),
+        uses_storage: Boolean(usesStorage || storageVolumeId),
+        ...(usesLws !== undefined ? { uses_lws: Boolean(usesLws) } : {}),
+        ...(usesRouter !== undefined ? { uses_router: Boolean(usesRouter) } : {}),
+        ...(Array.isArray(eppServiceAccounts) && eppServiceAccounts.length ? { epp_service_accounts: eppServiceAccounts } : {}),
+        ...(subjectOverride ? { subject_override: subjectOverride } : {}),
+        ...(expectedDigest && !isMultiTarget ? { expected_digest: expectedDigest } : {}),
+        ...(hasTargets ? { targets: targets.map((target) => normalizePermissionTarget(target, resolvedTargetNamespaces)) } : {}),
+        ...(hasTargetNamespaces && !hasTargets ? { target_namespaces: resolvedTargetNamespaces } : {}),
+    };
+}
+
+export function checkDeploymentPermissions(payload) {
+    return postJson('/api/v1/deployments/permission-check', payload);
+}
+
+export function generateDeploymentBootstrapScript(payload) {
+    if (Array.isArray(payload?.targets) && payload.targets.length > 0) {
+        return postJson('/api/v1/deployments/permission-remediation', {
+            ...payload,
+            targets: payload.targets.map((target) => normalizePermissionTarget(target)),
+        });
+    }
+    return postJson('/api/v1/deployments/permission-remediation', payload);
+}
+
+export function verifyDeploymentBootstrap(payload) {
+    if (Array.isArray(payload?.targets) && payload.targets.length > 0) {
+        const isMultiTarget = payload.targets.length > 1;
+        const { expected_digest: topLevelDigest, ...rest } = payload;
+        return postJson('/api/v1/deployments/admin-handoff/verify', {
+            ...rest,
+            ...(!isMultiTarget && topLevelDigest ? { expected_digest: topLevelDigest } : {}),
+            targets: payload.targets.map((target) => normalizePermissionTarget(target, null, { includeBootstrapDigest: true })),
+        });
+    }
+    return postJson('/api/v1/deployments/admin-handoff/verify', payload);
+}
+
+export function verifyDeploymentCleanup(executionId, payload = {}) {
+    return postJson(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/cleanup-verify`, payload);
+}
+
+export function isDeploymentAdminSetupError(error) {
+    const code = error?.code || error?.body?.code || error?.body?.detail?.code || '';
+    return (error?.status === 403 || error?.status === 409) && code === 'deployment_admin_setup_required';
+}
+
+export function parseDeploymentAdminSetupError(error) {
+    if (!isDeploymentAdminSetupError(error)) return null;
+    const rawBody = error?.body && typeof error.body === 'object' ? error.body : {};
+    const body = rawBody.detail && typeof rawBody.detail === 'object' && !Array.isArray(rawBody.detail)
+        ? { ...rawBody.detail, ...rawBody }
+        : rawBody;
+    const targets = Array.isArray(body.targets) ? body.targets : [];
+    const namespaces = Array.isArray(body.namespaces) && body.namespaces.length
+        ? body.namespaces.filter(Boolean)
+        : (targets.length
+            ? targets.map((item) => item?.namespace).filter(Boolean)
+            : (body.namespace ? [body.namespace] : []));
+    const targetNamespaces = {};
+    if (body.target_namespaces && typeof body.target_namespaces === 'object') {
+        Object.assign(targetNamespaces, body.target_namespaces);
+    } else if (body.targetNamespaces && typeof body.targetNamespaces === 'object') {
+        Object.assign(targetNamespaces, body.targetNamespaces);
+    } else {
+        for (const target of targets) {
+            if (target?.key && target?.namespace) {
+                targetNamespaces[target.key] = target.namespace;
+            }
+        }
+    }
+    return {
+        code: 'deployment_admin_setup_required',
+        detail: (typeof body.detail === 'string' && body.detail) || error?.message || '',
+        clusterId: body.clusterId ?? body.cluster_id ?? null,
+        namespace: body.namespace || namespaces[0] || '',
+        namespaces,
+        targets,
+        targetNamespaces,
+        identity: body.identity || null,
+        adminOperations: Array.isArray(body.adminOperations) ? body.adminOperations : [],
+        userOperations: Array.isArray(body.userOperations) ? body.userOperations : [],
+        missing: Array.isArray(body.missing) ? body.missing : [],
+        warnings: Array.isArray(body.warnings) ? body.warnings : [],
+        marker: body.marker && typeof body.marker === 'object' ? body.marker : null,
+        script: typeof body.script === 'string' ? body.script : '',
+        scriptFilename: body.scriptFilename || body.filename || 'lens-deployment-bootstrap.sh',
+        instructions: body.instructions || '',
+        bootstrapDigest: body.bootstrapDigest || body.digest || null,
+        report: body,
+    };
+}
+
+export function formatHandoffNamespace(adminHandoff) {
+    const namespaces = Array.isArray(adminHandoff?.namespaces)
+        ? adminHandoff.namespaces.filter(Boolean)
+        : (Array.isArray(adminHandoff?.targets)
+            ? adminHandoff.targets.map((target) => target?.namespace).filter(Boolean)
+            : []);
+    if (namespaces.length > 1) {
+        return `${namespaces[0]} (+${namespaces.length - 1} more)`;
+    }
+    return namespaces[0] || adminHandoff?.namespace || '';
+}
+
+export function mergeBootstrapRemediationTargets(existingTargets = [], remediationTargets = []) {
+    if (!Array.isArray(remediationTargets) || !remediationTargets.length) {
+        return Array.isArray(existingTargets) ? existingTargets : [];
+    }
+    if (!Array.isArray(existingTargets) || !existingTargets.length) {
+        return remediationTargets;
+    }
+    return existingTargets.map((target) => {
+        const match = remediationTargets.find((candidate) => (
+            (target.key && candidate.key === target.key)
+            || (target.namespace && candidate.namespace === target.namespace)
+        ));
+        if (!match) return target;
+        const nextDigest = match.alreadySufficient
+            ? null
+            : (match.bootstrapDigest !== undefined ? match.bootstrapDigest : target.bootstrapDigest);
+        const merged = {
+            ...target,
+            ...match,
+            ...(nextDigest !== undefined ? { bootstrapDigest: nextDigest } : {}),
+        };
+        if (match.alreadySufficient) {
+            delete merged.expected_digest;
+            delete merged.expectedDigest;
+        }
+        return merged;
+    });
+}
+
+export function verifiedTargetNamespacesMap(verifyResult, fallbackTargets = []) {
+    const sourceTargets = Array.isArray(verifyResult?.targets) && verifyResult.targets.length
+        ? verifyResult.targets
+        : (Array.isArray(fallbackTargets) ? fallbackTargets : []);
+    const entries = sourceTargets
+        .filter((target) => target?.key && target?.namespace)
+        .map((target) => [target.key, target.namespace]);
+    return entries.length ? Object.fromEntries(entries) : null;
+}
+
+export function isDeploymentCleanupHandoffError(error) {
+    const code = error?.code || error?.body?.code || '';
+    return error?.status === 409 && code === 'deployment_cleanup_permission_denied';
+}
+
+export function parseDeploymentCleanupHandoff(error) {
+    if (!isDeploymentCleanupHandoffError(error)) return null;
+    const body = error?.body && typeof error.body === 'object' ? error.body : {};
+    const cleanup = body.adminCleanup && typeof body.adminCleanup === 'object' ? body.adminCleanup : body;
+    const canVerifyMarker = Boolean(cleanup.canVerifyMarker ?? body.canVerifyMarker);
+    return {
+        code: 'deployment_cleanup_permission_denied',
+        executionId: body.executionId ?? cleanup.executionId ?? null,
+        clusterId: body.clusterId ?? cleanup.clusterId ?? null,
+        namespace: body.namespace ?? cleanup.namespace ?? null,
+        phase1Completed: Boolean(body.phase1Completed ?? cleanup.phase1Completed ?? true),
+        deletedInNamespace: Array.isArray(body.deletedInNamespace) ? body.deletedInNamespace : [],
+        detail: (typeof body.detail === 'string' && body.detail) || cleanup.detail || error?.message || '',
+        cleanupDigest: cleanup.cleanupDigest ?? body.cleanupDigest ?? null,
+        operations: Array.isArray(cleanup.operations) ? cleanup.operations : [],
+        completedOperations: Array.isArray(cleanup.completedOperations)
+            ? cleanup.completedOperations
+            : (Array.isArray(body.deletedInNamespace) ? body.deletedInNamespace : []),
+        script: typeof (cleanup.script ?? body.script) === 'string' ? (cleanup.script ?? body.script) : '',
+        scriptFilename: cleanup.scriptFilename || cleanup.filename || body.scriptFilename || 'lens-deployment-cleanup.sh',
+        instructions: cleanup.instructions || body.instructions || '',
+        marker: cleanup.marker && typeof cleanup.marker === 'object' ? cleanup.marker : null,
+        canVerifyMarker,
+        confirmRequired: Boolean(cleanup.confirmRequired ?? body.confirmRequired ?? !canVerifyMarker),
+        unreachable: Boolean(cleanup.unreachable ?? body.unreachable),
+        warnings: Array.isArray(cleanup.warnings) ? cleanup.warnings : [],
+        status: (typeof cleanup.status === 'string' && cleanup.status)
+            || (typeof body.status === 'string' && body.status)
+            || 'pending_admin_cleanup',
+    };
 }

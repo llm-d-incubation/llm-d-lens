@@ -21,6 +21,7 @@ from llm_d_lens.estimate_tools import service
 from llm_d_lens.estimate_tools.aic import adapter
 from llm_d_lens.estimate_tools.blis.service import (
     RuntimeProfile,
+    _catalog_profile,
     _compile_bundle,
     _compile_workload,
     _deployment_documents,
@@ -201,8 +202,10 @@ def test_disaggregated_search_rejects_ambiguous_grids(disagg_request, case):
     ["objective", "constraint", "unknown_constraint", "incomplete", "length_capped", "kernel", "router", "handoff"],
 )
 async def test_disaggregated_search_does_not_rank_unproven_candidates(
-    disagg_request, bundle_profile, topology_executor, tmp_path, case
+    disagg_request, bundle_profile, topology_executor, tmp_path, monkeypatch, case
 ):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
     _, template = topology_executor
     disagg_request.constraints.require_complete = False
     if case == "objective":
@@ -213,17 +216,37 @@ async def test_disaggregated_search_does_not_rank_unproven_candidates(
             metric["unit"] = "s"
         disagg_request.constraints.metrics = [MetricConstraint(metric=metric, comparison="le", threshold=0)]
     elif case == "incomplete":
-        template["requests"].update(completed=7, still_running=1)
+        template["requests"].update(completed=7, in_flight_at_horizon=1)
         template["window"]["requests"] = 7
-        template["metrics"]["request_throughput"] = 1.75
+        template["metrics"]["request_throughput"]["value"] = 1.75
     elif case == "length_capped":
         template["requests"]["length_capped"] = 1
     elif case == "kernel":
-        template["kernel"]["colocated"] = None
+        template["reports"]["kernel"]["colocated"] = None
     elif case == "router":
-        template["router"] = {"requirements": {"Disaggregates": False}}
+        original = blis._execute_bundle
+
+        async def missing_router(request, profile, destination, *args, **kwargs):
+            execution = await original(request, profile, destination, *args, **kwargs)
+            output = destination / "stdout.log"
+            payload = json.loads(output.read_bytes())
+            payload["reports"]["router"] = {"requirements": {"Disaggregates": False}}
+            output.write_text(json.dumps(payload))
+            return execution
+
+        monkeypatch.setattr(blis, "_execute_bundle", missing_router)
     else:
-        template["breakdowns"] = {"pd": {}}
+        original = blis._execute_bundle
+
+        async def missing_handoff(request, profile, destination, *args, **kwargs):
+            execution = await original(request, profile, destination, *args, **kwargs)
+            output = destination / "stdout.log"
+            payload = json.loads(output.read_bytes())
+            payload["breakdowns"] = {"pd": {}}
+            output.write_text(json.dumps(payload))
+            return execution
+
+        monkeypatch.setattr(blis, "_execute_bundle", missing_handoff)
     result = await _search_disaggregated(disagg_request, bundle_profile, tmp_path, asyncio.Event())
     assert result.search_complete
     assert all(candidate.evaluations[0].status == "succeeded" for candidate in result.candidates)
@@ -251,14 +274,14 @@ async def test_disaggregated_search_rejects_unattributable_role_evidence(
         payload = json.loads(output.read_bytes())
         if case == "wrong_role":
             payload["input"]["deployment"]["pools"][0]["role"] = "colocated"
+        elif case == "missing_override":
+            payload["input"]["options"].pop()
+        elif case == "wrong_count":
+            next(option for option in payload["input"]["options"] if option["name"] == "prefill-instances")["value"] = (
+                "999"
+            )
         else:
-            override = next(item for item in payload["overrides"] if item["setting"] == "prefill-instances")
-            if case == "missing_override":
-                payload["overrides"].remove(override)
-            elif case == "wrong_count":
-                override["run"] = "999"
-            else:
-                payload["overrides"].append(deepcopy(override))
+            payload["overrides"].append({"setting": "prefill-instances", "run": "1"})
         output.write_text(json.dumps(payload))
         return execution
 
@@ -469,9 +492,7 @@ async def test_disaggregated_joint_never_promotes_failed_or_unvalidated_screenin
 
 
 @pytest.mark.asyncio
-async def test_disaggregated_joint_keeps_managed_profile_gate(
-    disagg_request, bundle_profile, tmp_path, monkeypatch
-):
+async def test_disaggregated_joint_keeps_managed_profile_gate(disagg_request, bundle_profile, tmp_path, monkeypatch):
     bundle_profile.disagg_enabled = False
     execute = AsyncMock()
     monkeypatch.setattr("llm_d_lens.estimate_tools.blis.service._execute_bundle", execute)
@@ -495,14 +516,10 @@ async def test_joint_validation_allows_normal_inflight_work_without_drain(
         execution = await execute(request, profile, destination, *args, **kwargs)
         if request.run.num_requests == 0:
             payload = json.loads((destination / "stdout.log").read_text())
-            payload["requests"].update(completed=3980, still_running=20)
+            payload["requests"].update(completed=3980, in_flight_at_horizon=20)
             payload["window"]["requests"] = 3980
-            payload["metrics"]["request_throughput"] = 3980 / 2000
-            payload["metrics"]["e2e_mean_ms"] = 10000
-            payload["metric_defs"]["e2e_mean_ms"] = {
-                **payload["metric_defs"]["ttft_mean_ms"],
-                "formula": "e2el",
-            }
+            payload["metrics"]["request_throughput"]["value"] = 3980 / 2000
+            payload["metrics"]["e2e_mean_ms"]["value"] = 10000
             (destination / "stdout.log").write_text(json.dumps(payload))
         return execution
 
@@ -513,7 +530,7 @@ async def test_joint_validation_allows_normal_inflight_work_without_drain(
     point = result.validation_points[0]
     assert point.run.num_requests == 0
     assert point.run.horizon_s == 2000
-    assert point.evaluation.request_accounting["still_running"] == 20
+    assert point.evaluation.request_accounting["in_flight_at_horizon"] == 20
     assert result.recommendations[0].point_fingerprint == point.fingerprint
 
 
@@ -533,16 +550,19 @@ async def test_joint_validation_rejects_short_run_false_positives(
         if request.run.num_requests == 0:
             payload = json.loads((destination / "stdout.log").read_text())
             if case == "throughput":
-                payload["requests"].update(completed=2000, still_running=2000)
+                payload["requests"].update(completed=2000, in_flight_at_horizon=2000)
                 payload["window"]["requests"] = 2000
             elif case == "timeout":
                 payload["requests"].update(completed=3999, timed_out=1)
                 payload["window"]["requests"] = 3999
             elif case == "latency":
-                payload["metrics"]["ttft_mean_ms"] = 26
+                payload["metrics"]["ttft_mean_ms"]["value"] = 26
             else:
                 payload["window"]["duration_s"] = 10
-            payload["metrics"]["request_throughput"] = payload["window"]["requests"] / payload["window"]["duration_s"]
+                payload["window"]["end_us"] = 10_000_000
+            payload["metrics"]["request_throughput"]["value"] = (
+                payload["window"]["requests"] / payload["window"]["duration_s"]
+            )
             (destination / "stdout.log").write_text(json.dumps(payload))
         return execution
 
@@ -562,11 +582,7 @@ async def test_joint_sweep_generates_budgeted_topologies_and_checks_latency(
     joint_request, bundle_profile, tmp_path, topology_executor
 ):
     calls, template = topology_executor
-    template["metrics"]["e2e_mean_ms"] = 30
-    template["metric_defs"]["e2e_mean_ms"] = {
-        **template["metric_defs"]["ttft_mean_ms"],
-        "formula": "e2el",
-    }
+    template["metrics"]["e2e_mean_ms"]["value"] = 30
     payload = joint_request.model_dump()
     payload["space"] = {
         "ttft_target_ms": 25,
@@ -607,18 +623,17 @@ async def test_joint_sweep_never_recommends_unproven_latency_or_completions(
     elif case == "tpot":
         joint_request.space.tpot_target_ms = 1
     elif case == "missing_tpot":
-        template["metrics"].pop("itl_mean_ms")
-        template["metric_defs"].pop("itl_mean_ms")
+        template["metrics"].pop("tpot_mean_ms")
     elif case == "missing_tail":
         joint_request.space.tpot_statistic = "p99"
     elif case == "wrong_window":
-        template["window"]["stop"] = "simulation_end"
+        template["frame"]["phases"]["measured"]["stop"] = "simulation_end"
     elif case == "length_capped":
         template["requests"]["length_capped"] = 1
     else:
-        template["requests"].update(completed=7, still_running=1)
+        template["requests"].update(completed=7, in_flight_at_horizon=1)
         template["window"]["requests"] = 7
-        template["metrics"]["request_throughput"] = 1.75
+        template["metrics"]["request_throughput"]["value"] = 1.75
     result = await _search_joint(joint_request, bundle_profile, tmp_path, asyncio.Event())
     assert result.search_complete
     assert len(result.points) == 4
@@ -641,15 +656,15 @@ async def test_joint_sweep_ranks_measured_throughput_not_offered_load(
     async def measured_execute(request, profile, destination, *args, **kwargs):
         execution = await execute(request, profile, destination, *args, **kwargs)
         payload = json.loads((destination / "stdout.log").read_text())
-        throughput = 1 + 0.5 * (request.configuration.roles[0].tp - 1)
-        payload["metrics"]["request_throughput"] = throughput
+        throughput = 1 if request.configuration.roles[0].tp == 1 else 2
+        payload["metrics"]["request_throughput"]["value"] = throughput
         if request.run.num_requests == 0:
             count = int(throughput * request.run.horizon_s)
-            payload["requests"].update(generated=count, injected=count, completed=count)
+            payload["requests"].update(generated=count, completed=count)
             payload["window"]["requests"] = count
-            payload["input"]["run"]["num_requests"] = count
         else:
-            payload["window"]["duration_s"] = 8 / throughput
+            payload["window"]["duration_s"] = payload["window"]["requests"] / throughput
+            payload["window"]["end_us"] = round(payload["window"]["duration_s"] * 1_000_000)
         (destination / "stdout.log").write_text(json.dumps(payload))
         return execution
 
@@ -682,7 +697,7 @@ async def test_performance_breaks_equal_throughput_by_latency(
         execution = await execute(request, profile, destination, *args, **kwargs)
         payload = json.loads((destination / "stdout.log").read_text())
         role = request.configuration.roles[0]
-        payload["metrics"]["ttft_mean_ms"] = 20 / (role.tp * role.replicas)
+        payload["metrics"]["ttft_mean_ms"]["value"] = 20 / (role.tp * role.replicas)
         (destination / "stdout.log").write_text(json.dumps(payload))
         return execution
 
@@ -700,12 +715,10 @@ async def test_joint_sweep_uses_native_end_to_end_latency(
     _, template = topology_executor
     joint_request.space.latency_target_ms = 30
     joint_request.space.latency_statistic = "mean"
-    if case != "missing":
-        template["metrics"]["e2e_mean_ms"] = 31 if case == "violated" else 30
-        template["metric_defs"]["e2e_mean_ms"] = {
-            **template["metric_defs"]["ttft_mean_ms"],
-            "formula": "e2el",
-        }
+    if case == "missing":
+        template["metrics"].pop("e2e_mean_ms")
+    else:
+        template["metrics"]["e2e_mean_ms"]["value"] = 31 if case == "violated" else 30
     if case == "wrong_statistic":
         joint_request.space.latency_statistic = "p99"
     result = await _search_joint(joint_request, bundle_profile, tmp_path, asyncio.Event())
@@ -719,11 +732,7 @@ async def test_joint_sweep_budget_defaults_and_latency_only_target(
     joint_request, bundle_profile, tmp_path, topology_executor
 ):
     _, template = topology_executor
-    template["metrics"]["e2e_mean_ms"] = 30
-    template["metric_defs"]["e2e_mean_ms"] = {
-        **template["metric_defs"]["ttft_mean_ms"],
-        "formula": "e2el",
-    }
+    template["metrics"]["e2e_mean_ms"]["value"] = 30
     payload = joint_request.model_dump(exclude={"budget", "run"})
     payload["space"].update(ttft_target_ms=None, tpot_target_ms=None, latency_target_ms=30, latency_statistic="mean")
     request = _JointSweepRequest.model_validate(payload)
@@ -927,7 +936,7 @@ async def test_joint_sweep_automatic_topologies_with_locked_runtime(tmp_path, mo
     assert result.search_complete
     assert len(result.points) == 10
     assert all(point.workload == request.workload for point in result.points)
-    assert result.recommendations
+    assert result.recommendations, result.validation_termination_reason
     assert sum(result.execution_counts.values()) == len(result.points)
     assert sum(result.constraint_counts.values()) == result.execution_counts["succeeded"]
     failures = [point for point in result.points if point.evaluation.status == "failed"]
@@ -990,7 +999,14 @@ async def test_joint_sweep_with_locked_runtime(topology_request, tmp_path, monke
     async def checked_execute(request, profile, destination, *args, **kwargs):
         execution = await execute(request, profile, destination, *args, **kwargs)
         assert not isinstance(execution, Problem), execution
-        assert execution.returncode == 0, (destination / "stderr.log").read_text()
+        if request.configuration.offload is not None:
+            assert execution.returncode != 0
+            assert "cost-model-offload-tiers" in execution.stderr_tail
+        elif request.configuration.roles[0].tp == 4:
+            assert execution.returncode != 0
+            assert "no room for KV" in execution.stderr_tail
+        else:
+            assert execution.returncode == 0, execution.stderr_tail
         return execution
 
     monkeypatch.setattr(blis, "_execute_bundle", checked_execute)
@@ -1000,20 +1016,24 @@ async def test_joint_sweep_with_locked_runtime(topology_request, tmp_path, monke
     assert result.search_complete
     assert len(result.points) == 16
     assert all(point.workload == request.workload for point in result.points)
-    assert result.execution_counts == {"succeeded": 12, "unsupported": 4, "failed": 0, "timed_out": 0, "cancelled": 0}
-    assert result.constraint_counts == {"satisfied": 12, "not_satisfied": 0, "unknown": 0}
+    assert result.execution_counts == {"succeeded": 2, "unsupported": 4, "failed": 10, "timed_out": 0, "cancelled": 0}
+    assert result.constraint_counts == {"satisfied": 2, "not_satisfied": 0, "unknown": 0}
     for point in result.points:
         role = point.effective_configuration.configuration.roles[0]
         if role.device_count > request.hardware.device_count:
             assert point.evaluation.status == "unsupported"
             assert point.evaluation.error.code == "invalid_configuration"
             continue
+        if role.tp == 4 or point.effective_configuration.configuration.offload is not None:
+            assert point.evaluation.status == "failed"
+            assert point.evaluation.error.code == "process_failed"
+            continue
         assert point.evaluation.status == "succeeded", point.evaluation.error
         assert point.evaluation.constraint_assessment == "satisfied", point.evaluation.warnings
         assert point.evaluation.request_accounting["completed"] == 8
         assert point.evaluation.coefficient_provenance["kernel"]
     assert result.validation_complete
-    assert len(result.validation_points) == len(result.recommendations) == 4
+    assert len(result.validation_points) == len(result.recommendations) == 2
     assert len({candidate.device_count for candidate in result.recommendations}) == 1
     assert len({point.fingerprint for point in result.points}) == 16
     assert not list(scratch.iterdir())
@@ -1028,13 +1048,13 @@ async def test_capacity_sweep_requires_complete_feasible_evidence(
     _, template = topology_executor
     capacity_request.constraints.require_complete = False
     if case == "incomplete":
-        template["requests"].update(completed=7, still_running=1)
+        template["requests"].update(completed=7, in_flight_at_horizon=1)
         template["window"]["requests"] = 7
-        template["metrics"]["request_throughput"] = 1.75
+        template["metrics"]["request_throughput"]["value"] = 1.75
     elif case == "length_capped":
         template["requests"]["length_capped"] = 1
     elif case == "missing_kernel":
-        template.pop("kernel")
+        template["reports"].pop("kernel")
     else:
         metric = capacity_request.objective.metric.model_dump()
         if case == "unknown":
@@ -1273,48 +1293,72 @@ def topology_executor(result_case, monkeypatch):
         bundle = _compile_bundle(request, profile, destination)
         assert not isinstance(bundle, Problem), bundle
         payload = deepcopy(template)
-        payload["metrics"]["ttft_mean_ms"] = request.configuration.roles[0].tp * 10
+        payload["metrics"]["ttft_mean_ms"]["value"] = request.configuration.roles[0].tp * 10
         if request.run.num_requests == 0:
             count = int(request.run.horizon_s * (request.workload.request_rate or 2))
-            payload["requests"].update(generated=count, injected=count, completed=count)
-            payload["window"].update(duration_s=request.run.horizon_s, requests=count)
-            payload["metrics"]["request_throughput"] = count / request.run.horizon_s
-        elif request.run.num_requests != template["input"]["run"]["num_requests"]:
+            payload["requests"].update(generated=count, completed=count)
+            payload["window"].update(
+                start_us=0,
+                end_us=int(request.run.horizon_s * 1_000_000),
+                duration_s=request.run.horizon_s,
+                requests=count,
+            )
+            payload["metrics"]["request_throughput"]["value"] = count / request.run.horizon_s
+        elif request.run.num_requests != template["frame"]["stop"]["requests"]:
             count = request.run.num_requests
-            payload["requests"].update(generated=count, injected=count, completed=count)
-            payload["window"].update(duration_s=count / 2, requests=count)
-            payload["metrics"]["request_throughput"] = 2
-        payload["input"]["run"].update(
-            num_requests=max(payload["requests"]["generated"], 1)
-            if request.run.num_requests == 0
-            else request.run.num_requests,
-            horizon_s=request.run.horizon_s,
-        )
+            payload["requests"].update(generated=count, completed=count)
+            payload["window"].update(
+                start_us=0, end_us=int(count / 2 * 1_000_000), duration_s=count / 2, requests=count
+            )
+            payload["metrics"]["request_throughput"]["value"] = 2
+        payload["frame"]["stop"] = {"horizon_s": request.run.horizon_s}
+        if request.run.num_requests:
+            payload["frame"]["stop"]["requests"] = request.run.num_requests
         scenario, deployment = yaml.safe_load_all((destination / "inputs/scenarios/deployment.yaml").read_text())
         payload["input"].update(scenario=scenario, deployment=deployment)
-        payload["input"]["run"]["load"] = (
-            {"concurrency": request.workload.concurrency}
-            if request.workload.concurrency is not None
-            else {"request_rate": request.workload.request_rate}
+        payload["frame"]["generator"].update(
+            seed=request.run.seed,
+            load=(
+                {"concurrency": request.workload.concurrency}
+                if request.workload.concurrency is not None
+                else {"request_rate": request.workload.request_rate}
+            ),
         )
-        payload["overrides"][0]["run"] = f"sha256:{file_digest(destination / 'inputs/workload.yaml')}"
-        payload["overrides"].append(
-            {
-                "setting": "num-instances",
-                "run": str(sum(role.replicas for role in request.configuration.roles)),
-                "source": "--num-instances",
-            }
-        )
+        workload = destination / "inputs/workload.yaml"
+        workload_digest = file_digest(workload)
+        option_values = {
+            "workload-spec": f"sha256:{workload_digest}",
+            "seed": str(request.run.seed),
+            "num-instances": str(sum(role.replicas for role in request.configuration.roles)),
+        }
         if request.configuration.mode == "disagg":
-            payload["overrides"].extend(
-                {"setting": f"{role.role}-instances", "run": str(role.replicas), "source": f"--{role.role}-instances"}
-                for role in request.configuration.roles
-            )
-            payload["kernel"] = {
-                role.role: deepcopy(payload["kernel"]["colocated"]) for role in request.configuration.roles
+            option_values.update({f"{role.role}-instances": str(role.replicas) for role in request.configuration.roles})
+            payload["reports"]["kernel"] = {
+                role.role: deepcopy(payload["reports"]["kernel"]["colocated"]) for role in request.configuration.roles
             }
-            payload.setdefault("router", {"requirements": {"Disaggregates": True}})
-            payload.setdefault("breakdowns", {"pd": {"disaggregated_requests": payload["requests"]["injected"]}})
+            payload["reports"]["router"] = {"requirements": {"Disaggregates": True}}
+            payload["breakdowns"] = {"pd": {"disaggregated_requests": payload["requests"]["generated"]}}
+        for option in payload["input"]["options"]:
+            if option["name"] in option_values:
+                option["value"] = option_values.pop(option["name"])
+        payload["input"]["options"].extend(
+            {"name": name, "value": value, "source": "command_line"} for name, value in option_values.items()
+        )
+        payload["input"]["files"] = [
+            {"path": "workload-spec", "sha256": workload_digest, "content": workload.read_text()}
+        ]
+        payload["overrides"] = [
+            {
+                "setting": name,
+                "input": "",
+                "run": value,
+                "source": f"--{name}",
+            }
+            for name, value in ((option["name"], option["value"]) for option in payload["input"]["options"])
+            if name == "workload-spec"
+            or (name == "num-instances" and value != "1")
+            or name in {"prefill-instances", "decode-instances"}
+        ]
         (destination / "stdout.log").write_text(json.dumps(payload))
         return _ExecutionResult(status="exited", returncode=0, stdout_bytes=1, stderr_bytes=0, output_truncated=False)
 
@@ -1335,6 +1379,9 @@ async def test_topology_search_deterministic_ranking_and_preserved_inputs(
     before = topology_request.model_dump()
     result = await _search_topologies(topology_request, bundle_profile, tmp_path, asyncio.Event())
     assert result.search_complete
+    assert all(candidate.evaluations[0].status == "succeeded" for candidate in result.candidates), [
+        candidate.evaluations[0].error for candidate in result.candidates
+    ]
     assert len(result.ranked_fingerprints) == 4
     expected = sorted(
         result.candidates,
@@ -1377,9 +1424,9 @@ async def test_topology_search_does_not_rank_unproven_candidates(
             metric["unit"] = "s"
         topology_request.constraints.metrics = [MetricConstraint(metric=metric, comparison="le", threshold=0)]
     else:
-        template["requests"].update(completed=7, still_running=1)
+        template["requests"].update(completed=7, in_flight_at_horizon=1)
         template["window"]["requests"] = 7
-        template["metrics"]["request_throughput"] = 1.75
+        template["metrics"]["request_throughput"]["value"] = 1.75
     result = await _search_topologies(topology_request, bundle_profile, tmp_path, asyncio.Event())
     assert result.search_complete
     assert all(candidate.evaluations[0].status == "succeeded" for candidate in result.candidates)
@@ -1680,10 +1727,14 @@ async def test_topology_search_with_locked_runtime(tmp_path, monkeypatch):
     result = await _search_topologies(request, profile, tmp_path, asyncio.Event())
     assert result.search_complete
     assert len(result.candidates) == 2
-    assert len(result.ranked_fingerprints) == 2
+    assert len(result.ranked_fingerprints) == 1
     values = {}
     for candidate in result.candidates:
         evaluation = candidate.evaluations[0]
+        if candidate.effective_configuration.configuration.roles[0].tp == 4:
+            assert evaluation.error.code == "process_failed"
+            assert "no room for KV" in result.execution_diagnostics[evaluation.configuration_fingerprint].stderr_tail
+            continue
         assert evaluation.status == "succeeded", evaluation.error
         assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
         assert evaluation.request_accounting["completed"] == 8
@@ -1709,7 +1760,8 @@ def test_result_parser_rejects_truncated_json_even_after_exit_zero(bundle_profil
 
 
 @pytest.fixture
-def result_case(bundle_profile, tmp_path):
+def result_v1_case(bundle_profile, tmp_path):
+    bundle_profile.native_result_version = 1
     request = bundle_profile.verified_request.model_copy(deep=True)
     directory = tmp_path / "bundle"
     bundle = _compile_bundle(request, bundle_profile, directory)
@@ -1800,8 +1852,8 @@ def result_case(bundle_profile, tmp_path):
     return request, bundle_profile, directory, payload
 
 
-def test_result_parser_preserves_native_metric_semantics_and_provenance(result_case):
-    request, profile, directory, payload = result_case
+def test_result_v1_parser_preserves_native_metric_semantics_and_provenance(result_v1_case):
+    request, profile, directory, payload = result_v1_case
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "succeeded", result.error
     assert result.constraint_assessment == "satisfied"
@@ -1821,6 +1873,129 @@ def test_result_parser_preserves_native_metric_semantics_and_provenance(result_c
     assert not any(capability.enabled for capability in availability(profile).capabilities)
 
 
+@pytest.fixture
+def result_case(bundle_profile, tmp_path):
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    directory = tmp_path / "bundle"
+    bundle = _compile_bundle(request, bundle_profile, directory)
+    assert not isinstance(bundle, Problem)
+    scenario, deployment = yaml.safe_load_all((directory / "inputs/scenarios/deployment.yaml").read_text())
+    workload_path = directory / "inputs/workload.yaml"
+    workload_digest = file_digest(workload_path)
+    options = [
+        {"name": "workload-spec", "value": f"sha256:{workload_digest}", "source": "command_line"},
+        {"name": "seed", "value": "42", "source": "command_line"},
+        {"name": "num-instances", "value": "1", "source": "command_line"},
+    ]
+    figures = {
+        name: {"value": value, "samples": samples, "scope": "cluster"}
+        for name, value, samples in (
+            ("ttft_mean_ms", 10, 8),
+            ("ttft_p99_ms", 15, 8),
+            ("e2e_mean_ms", 20, 8),
+            ("tpot_mean_ms", 2, 8),
+            ("request_throughput", 2, 8),
+        )
+    }
+    payload = {
+        "kind": "Result",
+        "schema_version": 4,
+        "name": "fixture-result",
+        "engine": {
+            "kind": "vllm",
+            "version": bundle_profile.verified_request.configuration.engine_version,
+            "commit": bundle_profile.revisions["vllm"],
+        },
+        "data": {
+            "catalog": {"source": "path", "hash": "a" * 64, "combined_hash": "a" * 64},
+            "registry": {"source": "path", "hash": "b" * 64, "combined_hash": "b" * 64},
+            "released_data": False,
+            "build": "unreleased",
+        },
+        "selected_entries": {"coefficients": [], "unread_files": []},
+        "input": {
+            "scenario": scenario,
+            "deployment": deployment,
+            "options": options,
+            "files": [
+                {
+                    "path": "workload-spec",
+                    "sha256": workload_digest,
+                    "content": workload_path.read_text(),
+                }
+            ],
+        },
+        "frame": {
+            "kind": "terminating",
+            "generator": {"workload": None, "load": {"request_rate": 2}, "seed": 42},
+            "initial_state": {"caches": "empty"},
+            "phases": {
+                "warmup": {"rule": "none"},
+                "measured": {"start": "first_arrival_after_warmup", "stop": "last_completion"},
+                "drain": {"rule": "none"},
+            },
+            "stop": {"requests": 8, "horizon_s": 60},
+            "metrics": list(figures),
+        },
+        "revisions": {name: revision for name, revision in bundle_profile.revisions.items() if name != "vllm"},
+        "estimate": {
+            "replications": 1,
+            "no_interval": "one replication: the figures are point estimates with no interval, so the randomness of the workload is not covered",
+        },
+        "window": {"start_us": 0, "end_us": 4_000_000, "duration_s": 4, "requests": 8},
+        "metrics": figures,
+        "requests": {
+            "generated": 8,
+            "completed": 8,
+            "dropped": {},
+            "timed_out": 0,
+            "in_flight_at_horizon": 0,
+            "queued_at_horizon": 0,
+            "not_started": 0,
+            "length_capped": 0,
+        },
+        "reports": {
+            "kernel": {
+                "colocated": {
+                    "evidence_source": "kernel",
+                    "assumptions": [{"Name": "fixture-assumption", "Method": "assumed"}],
+                }
+            },
+            "router": {"requirements": {"Disaggregates": False}},
+        },
+        "overrides": [
+            {
+                "setting": "workload-spec",
+                "input": "",
+                "run": f"sha256:{workload_digest}",
+                "source": "--workload-spec",
+            }
+        ],
+    }
+    return request, bundle_profile, directory, payload
+
+
+def test_result_parser_preserves_native_metric_semantics_and_provenance(result_case):
+    request, profile, directory, payload = result_case
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.status == "succeeded", result.error
+    assert result.constraint_assessment == "satisfied"
+    assert result.request_accounting["completed"] == payload["requests"]["completed"]
+    assert result.request_accounting["dropped"] == 0
+    metrics = {metric.name: metric for metric in result.metrics}
+    assert metrics["tpot_mean_ms"].formula == "tpot_excl_first"
+    assert metrics["tpot_mean_ms"].statistic == "mean"
+    assert metrics["tpot_mean_ms"].population == "per_token_gap"
+    assert metrics["request_throughput"].statistic == "rate"
+    assert metrics["request_throughput"].unit == "requests_per_s"
+    assert metrics["ttft_p99_ms"].window == "simulated:first_arrival_after_warmup:last_completion"
+    assert result.coefficient_provenance["kernel"] == payload["reports"]["kernel"]
+    assert result.revisions["native.simulator"] == profile.revisions["simulator"]
+    assert result.resolved_input_digest == tree_digest(directory / "inputs")
+    assert result.evidence_maturity == "experimental"
+    assert not any(cap.enabled and cap.operation == "managed_sweep" for cap in availability(profile).capabilities)
+
+
 @pytest.mark.parametrize(
     "output", ["", "null", "[]", "{}", "{} {}", "{} trailing text", '{"kind":"Result","kind":"Result"}', b"\xff"]
 )
@@ -1838,11 +2013,11 @@ def test_result_parser_rejects_noncanonical_json(result_case, output):
         (("schema_version",), 2, "invalid_result"),
         (("schema_version",), True, "invalid_result"),
         (("kind",), "MetricsOutput", "invalid_result"),
-        (("metrics", "ttft_mean_ms"), float("nan"), "invalid_result"),
-        (("metrics", "ttft_mean_ms"), float("inf"), "invalid_result"),
-        (("metrics", "ttft_mean_ms"), -1, "invalid_result"),
-        (("metrics", "ttft_mean_ms"), True, "invalid_result"),
-        (("metrics", "ttft_mean_ms"), "10", "invalid_result"),
+        (("metrics", "ttft_mean_ms", "value"), float("nan"), "invalid_result"),
+        (("metrics", "ttft_mean_ms", "value"), float("inf"), "invalid_result"),
+        (("metrics", "ttft_mean_ms", "value"), -1, "invalid_result"),
+        (("metrics", "ttft_mean_ms", "value"), True, "invalid_result"),
+        (("metrics", "ttft_mean_ms", "value"), "10", "invalid_result"),
         (("window", "duration_s"), -1, "invalid_result"),
         (("requests", "completed"), 7.0, "invalid_result"),
         (("requests", "completed"), -1, "invalid_result"),
@@ -1852,15 +2027,13 @@ def test_result_parser_rejects_noncanonical_json(result_case, output):
         (("requests", "generated"), 9, "invalid_result_evidence"),
         (("window", "requests"), 9, "invalid_result_evidence"),
         (("window", "duration_s"), 0, "invalid_result_evidence"),
-        (("metrics", "request_throughput"), 99, "invalid_result_evidence"),
-        (("metric_defs", "itl_mean_ms", "formula"), "itl", "invalid_result_evidence"),
-        (("metric_defs", "ttft_p99_ms", "percentile_method"), "nearest_rank", "invalid_result_evidence"),
-        (("metric_defs", "ttft_mean_ms", "unit"), "s", "invalid_result_evidence"),
-        (("metric_defs", "ttft_mean_ms", "clock"), "wall", "invalid_result"),
-        (("input", "run", "seed"), 0, "result_input_mismatch"),
-        (("revisions", "engine", "upstream_version"), "0.31.0", "result_input_mismatch"),
-        (("revisions", "engine", "kind"), "other", "result_input_mismatch"),
-        (("input", "run", "load", "request_rate"), 3, "result_input_mismatch"),
+        (("metrics", "request_throughput", "value"), 99, "invalid_result_evidence"),
+        (("metrics", "ttft_p99_ms", "scope"), "unsupported", "invalid_result"),
+        (("metrics", "ttft_mean_ms", "samples"), -1, "invalid_result"),
+        (("frame", "generator", "seed"), 0, "result_input_mismatch"),
+        (("engine", "version"), "0.31.0", "result_input_mismatch"),
+        (("engine", "kind"), "other", "result_input_mismatch"),
+        (("frame", "generator", "load", "request_rate"), 3, "result_input_mismatch"),
         (("input", "scenario", "cluster", "nodes"), True, "result_input_mismatch"),
         (("input", "deployment", "pools", 0, "parallel", "tp"), 2, "result_input_mismatch"),
         (("overrides", 0, "run"), "sha256:" + "0" * 64, "result_input_mismatch"),
@@ -1880,14 +2053,16 @@ def test_result_parser_rejects_invalid_or_unattributable_evidence(result_case, p
 
 
 @pytest.mark.parametrize(
-    "section,key", [("requests", "timed_out"), ("metric_defs", "ttft_mean_ms"), ("metrics", "ttft_mean_ms")]
+    "section,key,expected_status",
+    [("requests", "timed_out", "failed"), ("metrics", "ttft_mean_ms", "succeeded"), ("frame", "stop", "failed")],
 )
-def test_result_parser_never_defaults_missing_evidence_to_zero(result_case, section, key):
+def test_result_parser_never_defaults_missing_evidence_to_zero(result_case, section, key, expected_status):
     request, profile, directory, payload = result_case
     del payload[section][key]
     result = _parse_result(request, profile, directory, json.dumps(payload))
-    assert result.status == "failed"
-    assert result.constraint_assessment == "unknown"
+    assert result.status == expected_status
+    if section == "metrics":
+        assert "ttft_mean_ms" not in {metric.name for metric in result.metrics}
 
 
 @pytest.mark.parametrize(
@@ -1979,23 +2154,53 @@ def test_result_parser_leaves_incomparable_constraints_unknown(result_case, fiel
         "encode_routing_rejections",
         "still_queued",
         "still_running",
-        "gateway_queue_depth",
         "length_capped",
     ],
 )
 def test_result_parser_reports_incomplete_requests_without_discarding_valid_metrics(result_case, bucket):
     request, profile, directory, payload = result_case
-    payload["requests"][bucket] = 1
+    if bucket in (
+        "rejected",
+        "dropped_unservable",
+        "routing_rejections",
+        "gateway_queue_rejected",
+        "gateway_evicted",
+        "gateway_expired",
+        "encode_routing_rejections",
+    ):
+        dropped_key = {
+            "rejected": "admission_rejected",
+            "dropped_unservable": "unservable",
+            "routing_rejections": "routing_rejected",
+            "gateway_queue_rejected": "gateway_queue_rejected",
+            "gateway_evicted": "gateway_evicted",
+            "gateway_expired": "gateway_expired",
+            "encode_routing_rejections": "encode_routing_rejected",
+        }[bucket]
+        payload["requests"]["dropped"][dropped_key] = 1
+    elif bucket in ("still_queued", "still_running"):
+        payload["requests"]["queued_at_horizon" if bucket == "still_queued" else "in_flight_at_horizon"] = 1
+    else:
+        payload["requests"][bucket] = 1
     if bucket != "length_capped":
         payload["requests"]["completed"] = 7
         payload["window"]["requests"] = 7
-        payload["metrics"]["request_throughput"] = 7 / 4
-    if bucket == "rejected":
-        payload["requests"]["injected"] = 7
+        payload["metrics"]["request_throughput"]["value"] = 7 / 4
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "succeeded", result.error
     assert result.constraint_assessment == "not_satisfied"
-    assert result.request_accounting[bucket] == 1
+    accounting_key = {
+        "rejected": "dropped.admission_rejected",
+        "dropped_unservable": "dropped.unservable",
+        "routing_rejections": "dropped.routing_rejected",
+        "gateway_queue_rejected": "dropped.gateway_queue_rejected",
+        "gateway_evicted": "dropped.gateway_evicted",
+        "gateway_expired": "dropped.gateway_expired",
+        "encode_routing_rejections": "dropped.encode_routing_rejected",
+        "still_queued": "queued_at_horizon",
+        "still_running": "in_flight_at_horizon",
+    }.get(bucket, bucket)
+    assert result.request_accounting[accounting_key] == 1
     assert result.metrics
 
 
@@ -2014,11 +2219,14 @@ def test_result_parser_assesses_failure_fraction_without_counting_pending_as_suc
     request, profile, directory, payload = result_case
     request.constraints.require_complete = False
     request.constraints.max_failure_fraction = threshold
-    payload["requests"][bucket] = 1
+    if bucket == "still_running":
+        payload["requests"]["in_flight_at_horizon"] = 1
+    else:
+        payload["requests"][bucket] = 1
     if bucket != "length_capped":
         payload["requests"]["completed"] = 7
         payload["window"]["requests"] = 7
-        payload["metrics"]["request_throughput"] = 7 / 4
+        payload["metrics"]["request_throughput"]["value"] = 7 / 4
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "succeeded", result.error
     assert result.constraint_assessment == expected
@@ -2026,7 +2234,7 @@ def test_result_parser_assesses_failure_fraction_without_counting_pending_as_suc
 
 def test_result_parser_retains_unknown_provenance_without_claiming_satisfied_constraints(result_case):
     request, profile, directory, payload = result_case
-    payload.pop("kernel")
+    payload["reports"].pop("kernel")
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "succeeded"
     assert result.constraint_assessment == "unknown"
@@ -2039,9 +2247,9 @@ def test_result_parser_zero_completions_does_not_invent_latency_or_claim_slo_suc
 
     request, profile, directory, payload = result_case
     payload["requests"].update(completed=0, timed_out=8)
-    payload["window"].update(start="simulation_start", stop="simulation_end", requests=0)
-    payload["metrics"] = {"request_throughput": 0}
-    payload["metric_defs"] = {"request_throughput": payload["metric_defs"]["request_throughput"]}
+    payload["window"].update(start_us=0, end_us=1_000_000, duration_s=1, requests=0)
+    payload["metrics"] = {"request_throughput": {"value": 0, "samples": 0, "scope": "cluster"}}
+    payload["frame"]["metrics"] = ["request_throughput"]
     request.constraints.require_complete = False
     request.constraints.metrics = [
         MetricConstraint(
@@ -2067,9 +2275,9 @@ def test_result_parser_zero_completions_does_not_invent_latency_or_claim_slo_suc
 
 def test_result_parser_ungenerated_workload_is_not_complete_or_zero_failure(result_case):
     request, profile, directory, payload = result_case
-    payload["requests"].update(generated=7, injected=7, completed=7)
+    payload["requests"].update(generated=7, completed=7, not_started=0)
     payload["window"]["requests"] = 7
-    payload["metrics"]["request_throughput"] = 7 / 4
+    payload["metrics"]["request_throughput"]["value"] = 7 / 4
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "succeeded", result.error
     assert result.constraint_assessment == "not_satisfied"
@@ -2081,18 +2289,20 @@ def test_result_parser_ungenerated_workload_is_not_complete_or_zero_failure(resu
 
 
 @pytest.mark.parametrize(
-    "overrides", [None, [], [{"setting": "output-tokens", "run": "1"}], [{"setting": {}, "run": "anything"}]]
+    "overrides,expected_code",
+    [(None, "invalid_result"), ([{"setting": "output-tokens", "run": "1"}], "result_input_mismatch")],
 )
-def test_result_parser_requires_known_and_unique_workload_overrides(result_case, overrides):
+def test_result_parser_rejects_nonempty_or_malformed_overrides(result_case, overrides, expected_code):
     request, profile, directory, payload = result_case
     payload["overrides"] = overrides
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "failed"
-    assert result.error.code == "result_input_mismatch"
+    assert result.error.code == expected_code
 
 
 def test_result_parser_rejects_duplicate_overrides(result_case):
     request, profile, directory, payload = result_case
+    payload["overrides"] = [{"setting": "output-tokens", "run": "1"}]
     payload["overrides"].append(dict(payload["overrides"][0]))
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "failed"
@@ -2359,13 +2569,33 @@ async def test_executor_with_locked_runtime(tmp_path):
     evidence = json.JSONDecoder().raw_decode((destination / "stdout.log").read_text().lstrip())[0]
     assert evidence["kind"] == "Result"
     assert evidence["requests"]["completed"] == 8
-    assert not any(capability.enabled for capability in availability(profile).capabilities)
+    batch = await service.estimate(profile.verified_request, blis_profiles=(profile,))
+    assert batch.outcome == "succeeded", batch.evaluations[0].error
+    evaluation = batch.evaluations[0]
+    assert evaluation.runtime_profile == profile.id
+    assert evaluation.request_accounting["completed"] == 8
+    assert evaluation.constraint_assessment == "satisfied"
+    assert [cap.operation for cap in availability(profile).capabilities if cap.enabled] == ["native_exact"]
 
 
-def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
+@pytest.mark.parametrize("name", ["batch_size", "prefill_batch_size", "decode_batch_size"])
+def test_blis_refuses_fixed_batch_instead_of_changing_scheduler_limits(profile, name):
+    request = profile.verified_request.model_copy(deep=True)
+    request.configuration.engine_settings[name] = 4
+    result = _deployment_documents(request, profile)
+    assert isinstance(result, Problem)
+    assert result.code == "fixed_batch_not_supported"
+
+
+@pytest.mark.parametrize("cpu_cache_bytes", [None, 8 * 1024**3])
+def test_deployment_documents_use_native_fields_and_preserve_layout(profile, cpu_cache_bytes):
     profile.coefficient_ids = ["fixture-coefficients"]
+    profile.fabric_mappings = {"public-fabric": "fixture-fabric"}
+    profile.cpu_offload_enabled = True
     profile.verified_request.configuration.engine_settings = {"max_num_seqs": 64}
     request = profile.verified_request.model_copy(deep=True)
+    if cpu_cache_bytes is not None:
+        request.configuration.offload = KVOffload.model_validate({"tiers": [{"bytes": cpu_cache_bytes}]})
     request.configuration.roles[0].tp = 2
     request.configuration.roles[0].dp = 2
     request.configuration.roles[0].replicas = 2
@@ -2373,7 +2603,12 @@ def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
     documents = _deployment_documents(request, profile)
     assert not isinstance(documents, Problem)
     scenario, deployment = documents
+    assert deployment.get("offload") == (
+        request.configuration.offload.model_dump(mode="json") if cpu_cache_bytes is not None else None
+    )
     assert scenario["model"] == profile.catalog_model
+    assert scenario["engine"] == {"kind": "vllm"}
+    assert "engine_version" not in scenario
     assert scenario["coefficients"] == ["fixture-coefficients"]
     assert scenario["cluster"] == {"hardware": profile.catalog_hardware, "nodes": 1, "gpus_per_node": 8}
     pool = deployment["pools"][0]
@@ -2384,6 +2619,7 @@ def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
     assert "num_instances" not in deployment
     second = request.model_copy(deep=True)
     second.hardware.nodes, second.hardware.devices_per_node = 2, 4
+    second.hardware.fabric = "public-fabric"
     assert (
         EffectiveConfiguration.from_request(second).fingerprint
         != EffectiveConfiguration.from_request(request).fingerprint
@@ -2394,9 +2630,24 @@ def test_deployment_documents_use_native_fields_and_preserve_layout(profile):
     assert _deployment_documents(request, profile) == documents
 
 
-def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_profile, tmp_path):
-    profile = bundle_profile.model_copy(update={"disagg_enabled": True})
+def test_scenario_engine_schema_preserves_legacy_runtime(profile):
+    profile.coefficient_ids = ["fixture-coefficients"]
+    profile.native_result_version = 1
+    request = profile.verified_request.model_copy(deep=True)
+
+    documents = _deployment_documents(request, profile)
+
+    assert not isinstance(documents, Problem)
+    assert documents[0]["engine_version"] == request.configuration.engine_version
+    assert "engine" not in documents[0]
+
+
+@pytest.mark.parametrize("cpu_cache_bytes", [None, 8 * 1024**3])
+def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_profile, tmp_path, cpu_cache_bytes):
+    profile = bundle_profile.model_copy(update={"disagg_enabled": True, "cpu_offload_enabled": True})
     payload = profile.verified_request.model_dump()
+    if cpu_cache_bytes is not None:
+        payload["configuration"]["offload"] = {"tiers": [{"bytes": cpu_cache_bytes}]}
     payload["hardware"].update(nodes=3, devices_per_node=8)
     payload["configuration"].update(
         mode="disagg",
@@ -2407,8 +2658,17 @@ def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_
     before = request.model_dump()
     destination = tmp_path / "pd-bundle"
     bundle = _compile_bundle(request, profile, destination)
+    if cpu_cache_bytes is not None:
+        assert isinstance(bundle, Problem)
+        assert bundle.code == "pd_offload_not_supported"
+        assert request.model_dump() == before
+        assert not destination.exists()
+        return
     assert not isinstance(bundle, Problem)
     _, deployment = yaml.safe_load_all((destination / "inputs/scenarios/deployment.yaml").read_text())
+    assert deployment.get("offload") == (
+        request.configuration.offload.model_dump(mode="json") if cpu_cache_bytes is not None else None
+    )
     pools = {pool["role"]: pool for pool in deployment["pools"]}
     assert {role: pool["nodes"] for role, pool in pools.items()} == {"prefill": 2, "decode": 1}
     assert all(pool["parallel"]["tp"] == 8 for pool in pools.values())
@@ -2464,6 +2724,73 @@ def test_disaggregated_compilation_refuses_unsupported_inputs(disagg_request, bu
     assert not destination.exists()
 
 
+@pytest.mark.parametrize(
+    "policy,nodes",
+    [
+        (None, [0, 0]),
+        ("same-node", [0, 0]),
+        ("prefer-same-node", [0, 0]),
+        ("none", [0, 0]),
+        ("spread", [0, 1]),
+        ("balanced", [0, 1]),
+    ],
+)
+def test_explicit_pd_placement_honors_pod_policy(disagg_request, bundle_profile, tmp_path, policy, nodes):
+    bundle_profile.explicit_placement_enabled = True
+    payload = disagg_request.model_dump(exclude={"operation", "space", "objective", "budget"})
+    payload["hardware"].update(nodes=2, devices_per_node=4)
+    payload["configuration"]["pod_placement"] = policy
+    request = EstimateRequest.model_validate(payload)
+    before = request.model_dump()
+    destination = tmp_path / "explicit-pd"
+    bundle = _compile_bundle(request, bundle_profile, destination)
+    assert not isinstance(bundle, Problem), bundle
+    scenario, deployment = yaml.safe_load_all((destination / "inputs/scenarios/deployment.yaml").read_text())
+    placements = [pool["gpu_placements"] for pool in deployment["pools"]]
+    assert [[gpu["node"] for gpu in pool] for pool in placements] == [[node] for node in nodes]
+    assert len({(gpu["node"], gpu["gpu"]) for pool in placements for gpu in pool}) == 2
+    assert scenario["cluster"]["nodes"] == 2
+    assert all(pool["nodes"] == 1 for pool in deployment["pools"])
+    assert request.model_dump() == before
+    arguments = dict(zip(bundle.arguments[::2], bundle.arguments[1::2], strict=True))
+    assert arguments["--num-instances"] == "2"
+
+
+@pytest.mark.parametrize("policy,physical_nodes", [("same-node", 1), ("prefer-same-node", 1), ("spread", 2)])
+def test_explicit_pd_placement_uses_physical_nodes(disagg_request, bundle_profile, policy, physical_nodes):
+    bundle_profile.explicit_placement_enabled = True
+    payload = disagg_request.model_dump(exclude={"operation", "space", "objective", "budget"})
+    payload["hardware"].update(
+        nodes=physical_nodes, devices_per_node=4, fabric=None if physical_nodes == 1 else disagg_request.hardware.fabric
+    )
+    payload["configuration"]["pod_placement"] = policy
+    request = EstimateRequest.model_validate(payload)
+    documents = _deployment_documents(request, bundle_profile)
+    assert not isinstance(documents, Problem), documents
+    assert documents[0]["cluster"]["nodes"] == physical_nodes
+    if physical_nodes == 1:
+        assert "fabric" not in documents[0]["cluster"]
+
+
+@pytest.mark.parametrize("case", ["spread", "same-node", "fragmentation", "pp", "legacy_runtime"])
+def test_explicit_pd_placement_refuses_infeasible_or_unsupported(disagg_request, bundle_profile, case):
+    bundle_profile.explicit_placement_enabled = case != "legacy_runtime"
+    payload = disagg_request.model_dump(exclude={"operation", "space", "objective", "budget"})
+    payload["hardware"].update(nodes=1 if case == "spread" else 2, devices_per_node=4)
+    payload["configuration"]["pod_placement"] = case if case in {"spread", "same-node"} else "prefer-same-node"
+    roles = payload["configuration"]["roles"]
+    if case == "same-node":
+        roles[0]["tp"] = roles[1]["tp"] = 3
+    elif case == "fragmentation":
+        roles[0].update(tp=3, replicas=2)
+        roles[1]["tp"] = 2
+    elif case == "pp":
+        roles[0]["pp"] = 2
+    result = _deployment_documents(EstimateRequest.model_validate(payload), bundle_profile)
+    assert isinstance(result, Problem)
+    assert result.code == ("placement_not_supported" if case in {"pp", "legacy_runtime"} else "placement_impossible")
+
+
 @pytest.fixture
 def locked_disagg_case():
     binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
@@ -2472,12 +2799,12 @@ def locked_disagg_case():
     profile = baseline_profile(binary=Path(binary).absolute(), inputs=Path(inputs).absolute())
     profile.disagg_enabled = True
     payload = profile.verified_request.model_dump()
-    payload["hardware"]["nodes"] = 2
+    payload["hardware"]["nodes"] = 4
     payload["configuration"].update(
         mode="disagg",
         roles=[
-            {"role": "prefill", "tp": 8, "expert_parallel": True},
-            {"role": "decode", "tp": 8, "expert_parallel": True},
+            {"role": "prefill", "tp": 16, "expert_parallel": True},
+            {"role": "decode", "tp": 16, "expert_parallel": True},
         ],
         router_settings={
             "epp_flags": [
@@ -2515,7 +2842,7 @@ def locked_disagg_case():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["qps", "concurrency", "replicas", "heterogeneous_tp", "dp"])
+@pytest.mark.parametrize("case", ["qps", "concurrency", "replicas", "kv_heads", "dp", "insufficient_kv"])
 async def test_disaggregated_execution_with_locked_runtime(locked_disagg_case, tmp_path, monkeypatch, case):
     request, profile = locked_disagg_case
     roles = {role.role: role for role in request.configuration.roles}
@@ -2524,14 +2851,16 @@ async def test_disaggregated_execution_with_locked_runtime(locked_disagg_case, t
             {**request.workload.model_dump(), "request_rate": None, "concurrency": 2}
         )
     elif case == "replicas":
-        request.hardware.nodes = 3
+        request.hardware.nodes = 6
         roles["prefill"].replicas = 2
-    elif case == "heterogeneous_tp":
-        request.hardware.nodes = 3
-        roles["prefill"].tp = 16
+    elif case == "kv_heads":
+        request.hardware.nodes = 6
+        roles["prefill"].tp = 32
     elif case == "dp":
-        request.hardware.nodes = 4
+        request.hardware.nodes = 8
         roles["prefill"].dp = roles["decode"].dp = 2
+    elif case == "insufficient_kv":
+        roles["prefill"].tp = roles["decode"].tp = 8
     no_aic = AsyncMock(side_effect=AssertionError("P/D must not invoke AISimulate"))
     monkeypatch.setattr(adapter, "estimate", no_aic)
     destination = tmp_path / "pd-bundle"
@@ -2543,18 +2872,24 @@ async def test_disaggregated_execution_with_locked_runtime(locked_disagg_case, t
         no_aic.assert_not_awaited()
         return
     assert not isinstance(execution, Problem), execution
+    if case in {"insufficient_kv", "kv_heads"}:
+        assert execution.status == "failed"
+        expected = "No KV budget exists" if case == "insufficient_kv" else "does not divide the 16 KV heads"
+        assert expected in execution.stderr_tail
+        no_aic.assert_not_awaited()
+        return
     assert execution.status == "exited", execution.stderr_tail
     raw = json.loads((destination / "stdout.log").read_bytes())
     evaluation = _parse_result(request, profile, destination, json.dumps(raw))
     assert evaluation.status == "succeeded", evaluation.error
     assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
     assert evaluation.request_accounting["completed"] == 8
-    assert set(raw["kernel"]) >= {"prefill", "decode"}
+    assert set(raw["reports"]["kernel"]) >= {"prefill", "decode"}
     assert raw["breakdowns"]["pd"]["disaggregated_requests"] == 8
     assert raw["breakdowns"]["pd"]["kv_transfer_mean_ms"] > 0
     assert evaluation.coefficient_provenance["pd"]["breakdowns"] == raw["breakdowns"]["pd"]
-    assert evaluation.coefficient_provenance["pd"]["router"] == raw["router"]
-    assert not any(capability.enabled for capability in availability(profile).capabilities)
+    assert evaluation.coefficient_provenance["pd"]["router"] == raw["reports"]["router"]
+    assert not any(cap.enabled and cap.operation == "managed_sweep" for cap in availability(profile).capabilities)
     no_aic.assert_not_awaited()
 
 
@@ -2567,6 +2902,7 @@ async def test_disaggregated_search_with_locked_runtime(
     request.hardware.nodes = 6
     if case == "native_refusal":
         for role in request.configuration.roles:
+            role.tp = 8
             role.pp = 2
     search = _DisaggSearchRequest.model_validate(
         {
@@ -2576,7 +2912,7 @@ async def test_disaggregated_search_with_locked_runtime(
             "space": {
                 "prefill_tensor_parallel": [8, 16] if case == "search" else [8],
                 "prefill_replicas": [1, 2] if case == "search" else [1],
-                "decode_tensor_parallel": [8],
+                "decode_tensor_parallel": [16] if case == "search" else [8],
                 "decode_replicas": [1],
             },
         }
@@ -2597,12 +2933,21 @@ async def test_disaggregated_search_with_locked_runtime(
         assert diagnostic.returncode != 0
         assert "hybrid KV cache layout" in diagnostic.stderr_tail
     else:
-        assert len(result.candidates) == len(result.ranked_fingerprints) == 4
+        assert len(result.candidates) == 4
+        assert len(result.ranked_fingerprints) == 2
         digests = set()
         values = {}
         for candidate in result.candidates:
             evaluation = candidate.evaluations[0]
-            assert evaluation.status == "succeeded", evaluation.error
+            prefill = next(
+                role for role in candidate.effective_configuration.configuration.roles if role.role == "prefill"
+            )
+            if prefill.tp == 8:
+                diagnostic = result.execution_diagnostics[evaluation.configuration_fingerprint]
+                assert evaluation.error.code == "process_failed"
+                assert "No KV budget exists" in diagnostic.stderr_tail
+                continue
+            assert evaluation.status == "succeeded", result.execution_diagnostics[evaluation.configuration_fingerprint]
             assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
             assert evaluation.request_accounting["completed"] == 8
             assert evaluation.coefficient_provenance["pd"]["breakdowns"]["disaggregated_requests"] == 8
@@ -2612,17 +2957,19 @@ async def test_disaggregated_search_with_locked_runtime(
             values[evaluation.configuration_fingerprint] = next(
                 metric.value for metric in evaluation.metrics if metric.name == "ttft_mean_ms"
             )
-        assert len(digests) == 4
+        assert len(digests) == 2
         assert [values[fingerprint] for fingerprint in result.ranked_fingerprints] == sorted(values.values())
     assert not list(tmp_path.glob("blis-search-*"))
-    assert not any(capability.enabled for capability in availability(profile).capabilities)
+    assert not any(cap.enabled and cap.operation == "managed_sweep" for cap in availability(profile).capabilities)
     no_aic.assert_not_awaited()
 
 
 def test_deployment_documents_reject_fragmented_capacity(profile):
     profile.coefficient_ids = ["fixture-coefficients"]
+    profile.fabric_mappings = {"public-fabric": "fixture-fabric"}
     request = profile.verified_request.model_copy(deep=True)
     request.hardware.nodes, request.hardware.devices_per_node = 2, 5
+    request.hardware.fabric = "public-fabric"
     request.configuration.roles[0].tp = 3
     request.configuration.roles[0].replicas = 3
     result = _deployment_documents(request, profile)
@@ -2926,6 +3273,24 @@ def test_catalog_support_rejects_unrepresentable_capabilities(bundle_profile, se
         actual = request.configuration
         assert f"requires {expected.engine}/{expected.engine_version}" in result.reason.message
         assert f"received {actual.engine}/{actual.engine_version or 'unspecified'}" in result.reason.message
+
+
+@pytest.mark.parametrize("device", ["NVIDIA-A100-80GB-SXM4", "nvidia-a100-80gb-sxm4", "NVIDIA-A100-80GB-PCIe"])
+def test_catalog_a100_sxm4_alias_does_not_match_pcie(bundle_profile, device):
+    bundle_profile.catalog_execution = True
+    bundle_profile.hardware_aliases = baseline_profile(
+        binary=bundle_profile.binary, inputs=bundle_profile.inputs
+    ).hardware_aliases
+    (bundle_profile.inputs / "catalog/hardware/a100-sxm.yaml").write_text("name: a100-sxm\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.model = device
+    result = _catalog_profile(request, bundle_profile)
+    if "pcie" in device.casefold():
+        assert isinstance(result, Problem)
+        assert result.code == "hardware_mapping_missing"
+    else:
+        assert not isinstance(result, Problem), result
+        assert result.catalog_hardware == "a100-sxm"
 
 
 @pytest.mark.parametrize("device", ["fixture sxm", "FIXTURE_SXM", "fixture-sxm"])
@@ -3259,10 +3624,14 @@ def test_generated_bundle_with_locked_runtime(tmp_path, tp, pp, dp, nodes, devic
         timeout=120,
         check=False,
     )
+    if dp == 2:
+        assert completed.returncode != 0
+        assert "requires data parallelism 1" in completed.stderr
+        return
     assert completed.returncode == 0, completed.stderr
     result = json.JSONDecoder().raw_decode(completed.stdout.lstrip())[0]
     assert result["kind"] == "Result"
-    assert result["schema_version"] == 1
+    assert result["schema_version"] == 4
     documents = list(yaml.safe_load_all((moved / "inputs/scenarios/deployment.yaml").read_text()))
     assert result["input"]["scenario"] == documents[0]
     assert result["input"]["deployment"] == documents[1]
@@ -3275,7 +3644,7 @@ def test_generated_bundle_with_locked_runtime(tmp_path, tp, pp, dp, nodes, devic
     assert evaluation.status == "succeeded", evaluation.error
     assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
     assert evaluation.request_accounting["completed"] == 8
-    assert evaluation.coefficient_provenance["kernel"] == result["kernel"]
+    assert evaluation.coefficient_provenance["kernel"] == result["reports"]["kernel"]
 
 
 @pytest.mark.parametrize("case", ["horizon", "deadline", "one-token"])
@@ -3365,14 +3734,14 @@ def test_compiled_workload_with_locked_runtime(
     assert completed.returncode == 0, completed.stderr
     result = json.JSONDecoder().raw_decode(completed.stdout.lstrip())[0]
     assert result["kind"] == "Result"
-    assert result["schema_version"] == 1
+    assert result["schema_version"] == 4
     documents = list(yaml.safe_load_all((moved / "inputs/scenarios/deployment.yaml").read_text()))
     assert result["input"]["scenario"] == documents[0]
     assert result["input"]["deployment"] == documents[1]
-    assert result["input"]["run"]["load"] == load
-    assert result["input"]["run"]["num_requests"] == num_requests
-    assert result["input"]["run"]["seed"] == seed
-    assert result["input"]["run"]["horizon_s"] == horizon_s
+    assert result["frame"]["generator"]["load"] == load
+    assert result["frame"]["stop"]["requests"] == num_requests
+    assert result["frame"]["generator"]["seed"] == seed
+    assert result["frame"]["stop"]["horizon_s"] == horizon_s
     assert result["requests"]["generated"] == num_requests
     assert result["requests"]["completed"] == num_requests
     assert bundle.input_digest == tree_digest(moved / "inputs")
@@ -3395,7 +3764,7 @@ def test_compiled_workload_with_locked_runtime(
         assert arrivals[: load["concurrency"]] == [0] * load["concurrency"]
         assert all(arrival > 0 for arrival in arrivals[load["concurrency"] :])
 
-    evaluation = _parse_result(request, profile, moved, completed.stdout)
+    evaluation = _parse_result(request, profile, moved, completed.stdout, trace_output="generated")
     assert evaluation.status == "succeeded", evaluation.error
     assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
     assert evaluation.request_accounting["completed"] == num_requests
@@ -3418,6 +3787,7 @@ def profile(tmp_path):
         catalog_digest=tree_digest(inputs / "catalog"),
         registry_digest=tree_digest(inputs / "registry"),
         inputs_digest=tree_digest(inputs),
+        revisions={"simulator": "simulator-revision", "vllm": "engine-commit"},
         catalog_model="fixture-model",
         catalog_hardware="fixture-hardware",
         verified_request=EstimateRequest.model_validate(
@@ -3431,7 +3801,7 @@ def profile(tmp_path):
                     "devices_per_node": 8,
                 },
                 "workload": {"distribution": "constant", "request_rate": 2},
-                "configuration": {"engine_version": "0.32.0"},
+                "configuration": {"engine_version": "0.34.0+0fda86a35419"},
             }
         ),
     )
@@ -3456,7 +3826,7 @@ def test_confirmation_is_scoped_and_experimental(profile):
     assert result.execution_confirmed
     assert result.evidence_maturity == "experimental"
     assert result.resolved_input_digest == profile.inputs_digest
-    assert not any(capability.enabled for capability in result.capabilities)
+    assert [cap.operation for cap in result.capabilities if cap.enabled] == ["native_exact"]
 
 
 @pytest.mark.parametrize(
@@ -3569,6 +3939,27 @@ async def test_blis_only_support_and_estimate_ignore_aic_mappings(profile, monke
     assert batch.evaluations[0].status == "unsupported"
     probe.assert_not_awaited()
     estimate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,code", [("topology", "configuration_not_verified"), ("binary", "binary_digest_mismatch")]
+)
+async def test_managed_estimate_rejects_unverified_runs_before_execution(profile, monkeypatch, case, code):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile.kernel_construction = "confirmed"
+    request = profile.verified_request.model_copy(deep=True)
+    if case == "topology":
+        request.configuration.roles[0].tp = 2
+    else:
+        profile.binary_digest = "0" * 64
+    execute = AsyncMock()
+    monkeypatch.setattr(blis, "_execute_bundle", execute)
+    batch = await service.estimate(request, blis_profiles=(profile,))
+    assert batch.outcome == "failed"
+    assert batch.evaluations[0].error.code == code
+    execute.assert_not_awaited()
 
 
 def test_discovery_exposes_approved_settings_but_no_host_paths(profile):

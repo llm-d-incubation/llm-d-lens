@@ -1,9 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import React from 'react';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DeploymentPlanReview } from './DeploymentPlanReview.jsx';
-import { DeploymentSummary } from './AgenticDeploymentWorkspace.jsx';
+import { AuthContext } from '../../auth/AuthContext.js';
+import { DeploymentPermissionHandoff, DeploymentPlanReview } from './DeploymentPlanReview.jsx';
+import { DeploymentSummary, DeploymentWorkflow, ManualPlanEstimates, manualPlanEstimateContext } from './AgenticDeploymentWorkspace.jsx';
+test('manual plan restores independent AISimulate and BLIS estimates before deployment', () => {
+    const run = {
+        id: 'manual-plan', request: { model: 'test/model', max_model_len: 4096 },
+        selected_candidate: { replicas: 1, tensor_parallel_size: 2, prefill_replicas: 1, prefill_tensor_parallel_size: 1 },
+    };
+    const html = renderToStaticMarkup(<ManualPlanEstimates run={run} clusterId="cluster-a" />);
+    assert.match(html, /^<details aria-label="Manual plan estimates"><summary class="cursor-pointer text-sm text-theme-muted">Estimate performance<\/summary>/);
+    assert.match(html, /Estimate configuration/);
+    assert.doesNotMatch(html, /Exact estimates/);
+    assert.match(html, /AISimulate/);
+    assert.match(html, /BLIS/);
+    const context = manualPlanEstimateContext(run);
+    assert.equal(context.model.name, 'test/model');
+    assert.equal(context.configuration.mode, 'disagg');
+    assert.deepEqual(context.configuration.roles, [
+        { role: 'prefill', tp: 1, replicas: 1 }, { role: 'decode', tp: 2, replicas: 1 },
+    ]);
+    assert.equal(context.configuration.engine_settings.max_model_len, 4096);
+    assert.equal(context.configuration.offload, null);
+    const cached = manualPlanEstimateContext({ ...run, selected_candidate: { ...run.selected_candidate, native_cpu_cache_gib: 8 } });
+    assert.equal(cached.configuration.offload, null);
+    const aggregatedCache = manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 1, tensor_parallel_size: 2, native_cpu_cache_gib: 8 } });
+    assert.deepEqual(aggregatedCache.configuration.offload, {
+        tiers: [{ tier: 'cpu_dram', bytes: 8589934592 }],
+        connector: 'OffloadingConnector', spec: 'CPUOffloadingSpec', eviction_policy: 'lru',
+    });
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4, native_cpu_cache_gib: 0.5 } }).configuration.offload.tiers[0].bytes, 536870912);
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4, native_cpu_cache_gib: 8 } }).configuration.offload.tiers[0].bytes, 8589934592);
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { ...run.selected_candidate, native_cpu_cache_gib: null } }).configuration.offload, null);
+    assert.equal(run.selected_candidate.native_cpu_cache_gib, undefined);
+    assert.equal(context.configuration.pod_placement, 'prefer-same-node');
+    assert.equal(manualPlanEstimateContext({ ...run, request: { ...run.request, placement_replicas: 'spread' } }).configuration.pod_placement, 'spread');
+    assert.equal(manualPlanEstimateContext({ ...run, request: { ...run.request, placement_replicas: 'spread' }, configuration_plan: { source_draft: { runtimeConfiguration: { podPlacement: 'same-node' } } } }).configuration.pod_placement, 'same-node');
+    assert.equal(context.hardware, undefined);
+    assert.equal(context.configuration.router_settings, undefined);
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4 } }).configuration.mode, 'agg');
+    assert.equal(renderToStaticMarkup(<ManualPlanEstimates run={{ ...run, deployment_run_id: 'submitted' }} />), '');
+});
 test('default review keeps 2D editing and restores the 3D explorer', () => {
     const html = renderToStaticMarkup(<DeploymentPlanReview content={'apiVersion: v1\nkind: Service\nmetadata:\n  name: endpoint'} />);
     assert.match(html, /3D explorer/);
@@ -35,7 +75,8 @@ test('deployment summary distinguishes checked resources from startup and perfor
     const html = renderToStaticMarkup(<DeploymentSummary run={summaryRun()} draft={summaryDraft} />);
     assert.doesNotMatch(html, /Ready for your confirmation/);
     assert.match(html, /Accelerators<\/p><p[^>]*>6 \/ 8<\/p><p[^>]*>required \/ available/);
-    assert.match(html, /CPU KV cache 4 GiB \/ replica/);
+    assert.match(html, /CPU KV cache 4 GiB/);
+    assert.doesNotMatch(html, /CPU KV cache 4 GiB \/ replica/);
     assert.match(html, /Cluster admission and startup happen after confirmation/);
     assert.match(html, /Readiness does not verify workload performance/);
     assert.match(html, />Deploy<\/button>/);
@@ -154,6 +195,14 @@ test('optimization workflow includes all decisions and direct edit/disable actio
     assert.match(html, /aria-label="Enable CPU KV cache"/);
     assert.doesNotMatch(html, />(Edit|Disable|Enable)<\/button>/);
     assert.doesNotMatch(html, /Needs information/);
+    const pd = renderToStaticMarkup(<DeploymentPlanReview
+        candidate={{ replicas: 1, tensor_parallel_size: 1, prefill_replicas: 1, native_cpu_cache_gib: 8 }}
+        onRequirementsChange={() => {}}
+        decisions={[{ capability_id: 'external_kv_cache', label: 'CPU KV cache', status: 'enabled', reason: 'Legacy cache' }]}
+    />);
+    const cacheButtons = pd.match(/<button[^>]*aria-label="(?:Enable|Disable|Edit) CPU KV cache"[^>]*>/g) || [];
+    assert.ok(cacheButtons.length > 0);
+    assert.ok(cacheButtons.every(button => button.includes('disabled=""')));
 });
 
 test('workload overrides display actual context and capacity without inventing traffic', async () => {
@@ -202,4 +251,1170 @@ test('measured trials inherit latency and snapshot capacity and expose confirmat
     assert.match(html, /value="latency" selected=""/);
     assert.match(html, /Benchmark: confirmation-id/);
     assert.match(html, /warm-up failed/);
+});
+
+test('DeploymentPermissionHandoff renders bootstrap setup, collapsible details, and optional subject override', () => {
+    const html = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="bootstrap"
+            namespace="llmd-qwen"
+            report={{
+                status: 'admin_required',
+                sufficient: false,
+                namespace: 'llmd-qwen',
+                identity: { kind: 'unknown', overrideRequired: true },
+                adminOperations: [{ id: 'ns.create', title: 'Create namespace and RBAC' }],
+                userOperations: [{ id: 'deploy.apply', title: 'Apply deployment manifests' }],
+                missing: [{ operationId: 'ns.create', verb: 'create', resource: 'namespaces' }],
+                warnings: ['EPP metrics require ClusterRoleBinding'],
+                marker: { namespace: 'llmd-qwen', name: 'lens-deployment-bootstrap', status: 'missing' },
+            }}
+            script={'#!/usr/bin/env bash\nkubectl apply -f -'}
+            filename="llmd-qwen-bootstrap.sh"
+            onGenerateScript={() => {}}
+            onPrimaryAction={() => {}}
+            primaryActionLabel="Re-check &amp; Deploy"
+        />,
+    );
+    assert.match(html, /Orchestration administrator namespace setup/);
+    assert.match(html, /llmd-qwen/);
+    assert.match(html, /Awaiting Orchestration administrator/);
+    assert.match(html, /Kubernetes identity override/);
+    assert.match(html, /placeholder="team-namespace"/);
+    assert.doesNotMatch(html, /placeholder="lens-edit"/);
+    assert.match(html, /Download \.sh/);
+    assert.match(html, /Copy script/);
+    assert.match(html, /Re-check &amp; Deploy/);
+    assert.match(html, /View operation details/);
+    assert.match(html, /data-permission-handoff=""/);
+    assert.match(html, /<details class="group\/details[^"]*" open="">/);
+    assert.match(html, /<details class="group\/handoff-op">/);
+    assert.match(html, /group-open\/handoff-op:rotate-90/);
+    assert.doesNotMatch(html, /<details class="group"/);
+    assert.doesNotMatch(html, /<details class="group\/handoff-op"[^>]*open/);
+    assert.match(html, /Create namespace and RBAC/);
+    assert.match(html, /Apply deployment manifests/);
+    assert.match(html, /create namespaces/);
+    assert.match(html, /lens-deployment-bootstrap/);
+    assert.doesNotMatch(html, /\(s\)/);
+});
+
+test('DeploymentPermissionHandoff hides subject override when identity is detected and renders cleanup fallback only when unconfirmable', () => {
+    const detectedBootstrap = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="bootstrap"
+            namespace="llmd-qwen"
+            identity={{ kind: 'ServiceAccount', name: 'lens-sa', namespace: 'lens-edit', overrideRequired: false }}
+            script="#!/usr/bin/env bash"
+            onPrimaryAction={() => {}}
+        />,
+    );
+    assert.doesNotMatch(detectedBootstrap, /Kubernetes identity override/);
+    assert.match(detectedBootstrap, /<details class="group\/details[^"]*" open="">/);
+
+    const verifiableCleanup = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="cleanup"
+            namespace="llmd-qwen"
+            handoff={{
+                canVerifyMarker: true,
+                confirmRequired: false,
+                script: '#!/usr/bin/env bash\nkubectl delete ns llmd-qwen',
+                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'llmd-qwen' }],
+                completedOperations: ['Deployment/qwen'],
+                marker: { namespace: 'lens-edit', name: 'lens-deploy-cleanup-1', status: 'missing' },
+            }}
+            onPrimaryAction={() => {}}
+            onConfirmDelete={() => {}}
+        />,
+    );
+    assert.match(verifiableCleanup, /Orchestration administrator namespace cleanup/);
+    assert.match(verifiableCleanup, /Re-check &amp; Delete/);
+    assert.doesNotMatch(verifiableCleanup, /Confirm &amp; Delete Record/);
+    assert.match(verifiableCleanup, /<details class="group\/details[^"]*" open="">/);
+    assert.match(verifiableCleanup, /<details class="group\/handoff-op">/);
+    assert.doesNotMatch(verifiableCleanup, /<details class="group"/);
+    assert.doesNotMatch(verifiableCleanup, /<details class="group\/handoff-op"[^>]*open/);
+
+    const unconfirmableCleanup = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="cleanup"
+            namespace="llmd-qwen"
+            handoff={{
+                canVerifyMarker: false,
+                confirmRequired: true,
+                script: '#!/usr/bin/env bash\nkubectl delete ns llmd-qwen',
+                operations: ['delete-namespace'],
+            }}
+            onPrimaryAction={() => {}}
+            onConfirmDelete={() => {}}
+        />,
+    );
+    assert.match(unconfirmableCleanup, /Unconfirmed/);
+    assert.match(unconfirmableCleanup, /Confirm &amp; Delete Record/);
+    assert.match(unconfirmableCleanup, /<details class="group\/details[^"]*" open="">/);
+    assert.match(unconfirmableCleanup, /<details class="group\/handoff-op">/);
+    assert.doesNotMatch(unconfirmableCleanup, /<details class="group"/);
+    assert.doesNotMatch(unconfirmableCleanup, /<details class="group\/handoff-op"[^>]*open/);
+    assert.doesNotMatch(unconfirmableCleanup, /\(s\)/);
+});
+
+test('DeploymentPermissionHandoff rows avoid generic details.group hijacking and index.css scopes disclosure gradients by theme', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const cssPath = path.resolve(import.meta.dirname, '../../../app/styles/index.css');
+    const css = fs.readFileSync(cssPath, 'utf8');
+    assert.doesNotMatch(css, /^main\s+details\.group/m);
+    assert.doesNotMatch(css, /^\[data-evaluation-configuration-editor\]\s+details\.group/m);
+    assert.match(css, /\.dark\s+\[data-evaluation-configuration-editor\]\s+details\.group/);
+    assert.match(css, /html:not\(\.dark\)\s+\[data-evaluation-configuration-editor\]\s+details\.group/);
+    assert.match(css, /html:not\(\.dark\)\s+\[data-permission-handoff\]/);
+    assert.match(css, /html:not\(\.dark\)\s+\.benchmark-task-page\s+\[data-permission-handoff\]/);
+    assert.match(css, /\[class~="border-rose-300"\]/);
+    assert.doesNotMatch(css, /\[data-permission-handoff\]\s+\[class\*=/);
+});
+
+test('DeploymentPermissionHandoff collapses operation details when verified in bootstrap and cleanup modes', () => {
+    const verifiedBootstrap = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="bootstrap"
+            namespace="llmd-qwen"
+            report={{
+                status: 'verified',
+                sufficient: true,
+                adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
+                userOperations: [{ id: 'deploy.apply', title: 'Apply manifests' }],
+            }}
+            handoff={{
+                verified: true,
+                status: 'verified',
+                script: '#!/usr/bin/env bash',
+            }}
+            onPrimaryAction={() => {}}
+        />,
+    );
+    assert.match(verifiedBootstrap, /<details class="group\/details/);
+    assert.doesNotMatch(verifiedBootstrap, /<details[^>]*open/);
+
+    const sufficientBootstrap = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="bootstrap"
+            namespace="llmd-qwen"
+            report={{
+                sufficient: true,
+                adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
+            }}
+            onPrimaryAction={() => {}}
+        />,
+    );
+    assert.match(sufficientBootstrap, /<details class="group\/details/);
+    assert.doesNotMatch(sufficientBootstrap, /<details[^>]*open/);
+
+    const verifiedCleanup = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="cleanup"
+            namespace="llmd-qwen"
+            handoff={{
+                verified: true,
+                status: 'verified',
+                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'llmd-qwen' }],
+            }}
+            onPrimaryAction={() => {}}
+        />,
+    );
+    assert.match(verifiedCleanup, /<details class="group\/details/);
+    assert.doesNotMatch(verifiedCleanup, /<details[^>]*open/);
+
+    const deletedCleanup = renderToStaticMarkup(
+        <DeploymentPermissionHandoff
+            mode="cleanup"
+            namespace="llmd-qwen"
+            handoff={{
+                status: 'deleted',
+                operations: [{ id: 'delete-ns', kind: 'Namespace', name: 'llmd-qwen' }],
+            }}
+            onPrimaryAction={() => {}}
+        />,
+    );
+    assert.match(deletedCleanup, /<details class="group\/details/);
+    assert.doesNotMatch(deletedCleanup, /<details[^>]*open/);
+});
+
+test('DeploymentSummary renders Orchestration administrator namespace setup when adminHandoff is active and disables Deploy button', () => {
+    const html = renderToStaticMarkup(
+        <DeploymentSummary
+            run={summaryRun()}
+            draft={summaryDraft}
+            adminHandoff={{
+                namespace: 'llmd-test',
+                report: { status: 'admin_required', adminOperations: [{ id: 'ns.create', title: 'Create namespace' }] },
+                script: '#!/usr/bin/env bash',
+                identity: { kind: 'ServiceAccount', overrideRequired: false },
+            }}
+            onVerifyBootstrapAndDeploy={() => {}}
+        />,
+    );
+    assert.match(html, /Orchestration administrator namespace setup/);
+    assert.match(html, /Re-check &amp; Deploy/);
+    assert.match(html, /<button[^>]*disabled=""[^>]*>Deploy<\/button>/);
+});
+
+test('DeploymentSummary renders error prominently via FormError alert', () => {
+    const html = renderToStaticMarkup(
+        <DeploymentSummary
+            run={summaryRun()}
+            draft={summaryDraft}
+            confirmLabel="Confirm deployment"
+            error="Insufficient free accelerators on cluster."
+        />,
+    );
+    assert.match(html, /<p role="alert"[^>]*>Insufficient free accelerators on cluster\.<\/p>/);
+    assert.match(html, /Confirm deployment/);
+});
+
+function createTestDom() {
+    const makeNode = (tag, doc) => ({
+        nodeType: tag === '#text' ? 3 : tag === '#comment' ? 8 : 1,
+        nodeName: tag.toUpperCase(),
+        tagName: tag.toUpperCase(),
+        namespaceURI: 'http://www.w3.org/1999/xhtml',
+        ownerDocument: doc,
+        parentNode: null,
+        childNodes: [],
+        attributes: {},
+        style: {},
+        dataset: {},
+        nodeValue: '',
+        get textContent() {
+            if (this.nodeType === 3) return this.nodeValue || '';
+            if (this.nodeType === 8) return '';
+            return this.childNodes.map((child) => child.textContent).join('');
+        },
+        set textContent(value) {
+            const text = String(value);
+            if (this.nodeType === 3) {
+                this.nodeValue = text;
+                return;
+            }
+            this.childNodes = text ? [doc.createTextNode(text)] : [];
+            for (const child of this.childNodes) child.parentNode = this;
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        setAttribute(key, value) { this.attributes[key] = String(value); },
+        removeAttribute(key) { delete this.attributes[key]; },
+        getAttribute(key) { return key in this.attributes ? this.attributes[key] : null; },
+        hasAttribute(key) { return key in this.attributes; },
+        appendChild(child) {
+            if (child.parentNode) child.parentNode.removeChild(child);
+            child.parentNode = this;
+            this.childNodes.push(child);
+            return child;
+        },
+        insertBefore(child, reference) {
+            if (child.parentNode) child.parentNode.removeChild(child);
+            child.parentNode = this;
+            const index = reference ? this.childNodes.indexOf(reference) : -1;
+            if (index === -1) this.childNodes.push(child);
+            else this.childNodes.splice(index, 0, child);
+            return child;
+        },
+        removeChild(child) {
+            const index = this.childNodes.indexOf(child);
+            if (index !== -1) {
+                this.childNodes.splice(index, 1);
+                child.parentNode = null;
+            }
+            return child;
+        },
+        get firstChild() { return this.childNodes[0] || null; },
+        get options() { return findElements(this, (el) => el.tagName === 'OPTION'); },
+        get nextSibling() {
+            if (!this.parentNode) return null;
+            const index = this.parentNode.childNodes.indexOf(this);
+            return index >= 0 ? this.parentNode.childNodes[index + 1] || null : null;
+        },
+        focus() {},
+        blur() {},
+    });
+    const win = {
+        addEventListener() {},
+        removeEventListener() {},
+        setInterval,
+        clearInterval,
+        requestAnimationFrame: (callback) => setTimeout(callback, 0),
+        cancelAnimationFrame: clearTimeout,
+        HTMLIFrameElement: function HTMLIFrameElement() {},
+        HTMLElement: function HTMLElement() {},
+        SVGElement: function SVGElement() {},
+        Node: function Node() {},
+    };
+    const doc = {
+        nodeType: 9,
+        hidden: true,
+        cookie: '',
+        defaultView: win,
+        documentElement: null,
+        body: null,
+        activeElement: null,
+        createElement(tag) { return makeNode(tag, doc); },
+        createElementNS(ns, tag) {
+            const node = makeNode(tag, doc);
+            node.namespaceURI = ns;
+            return node;
+        },
+        createTextNode(text) {
+            const node = makeNode('#text', doc);
+            node.nodeValue = String(text);
+            return node;
+        },
+        createComment(text) {
+            const node = makeNode('#comment', doc);
+            node.nodeValue = String(text);
+            return node;
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        getElementById() { return null; },
+    };
+    win.document = doc;
+    doc.documentElement = makeNode('html', doc);
+    doc.body = makeNode('body', doc);
+    doc.documentElement.appendChild(doc.body);
+    return { doc, win };
+}
+
+function findElements(root, predicate, acc = []) {
+    if (!root || root.nodeType !== 1) return acc;
+    if (predicate(root)) acc.push(root);
+    for (const child of root.childNodes) findElements(child, predicate, acc);
+    return acc;
+}
+
+function reactProps(element) {
+    const key = Object.keys(element).find((name) => name.startsWith('__reactProps$'));
+    return key ? element[key] : {};
+}
+
+async function withWorkflowDom(t, fetchHandler, runScenario) {
+    const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevHtml = globalThis.HTMLElement;
+    const prevSvg = globalThis.SVGElement;
+    const prevIframe = globalThis.HTMLIFrameElement;
+    const prevFetch = globalThis.fetch;
+    const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    const store = new Map();
+    const { doc, win } = createTestDom();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.document = doc;
+    globalThis.window = win;
+    globalThis.HTMLElement = win.HTMLElement;
+    globalThis.SVGElement = win.SVGElement;
+    globalThis.HTMLIFrameElement = win.HTMLIFrameElement;
+    globalThis.fetch = fetchHandler;
+    Object.defineProperty(globalThis, 'sessionStorage', {
+        configurable: true,
+        value: {
+            getItem: (key) => (store.has(key) ? store.get(key) : null),
+            setItem: (key, val) => { store.set(key, String(val)); },
+            removeItem: (key) => { store.delete(key); },
+        },
+    });
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+    const root = createRoot(container);
+    t.after(async () => {
+        await act(async () => { root.unmount(); });
+        globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+        if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+        if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+        if (prevHtml === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevHtml;
+        if (prevSvg === undefined) delete globalThis.SVGElement; else globalThis.SVGElement = prevSvg;
+        if (prevIframe === undefined) delete globalThis.HTMLIFrameElement; else globalThis.HTMLIFrameElement = prevIframe;
+        globalThis.fetch = prevFetch;
+        if (prevStorage) Object.defineProperty(globalThis, 'sessionStorage', prevStorage);
+        else delete globalThis.sessionStorage;
+    });
+    const findButton = (labelPattern) => findElements(
+        doc.body,
+        (el) => el.tagName === 'BUTTON' && labelPattern.test(el.textContent.trim()),
+    )[0] || null;
+    const clickButton = async (labelPattern) => {
+        const button = findButton(labelPattern);
+        assert.ok(button, `Expected button matching ${labelPattern}`);
+        const props = reactProps(button);
+        assert.equal(Boolean(props.disabled), false, `Expected button ${labelPattern} to be enabled`);
+        await act(async () => {
+            await props.onClick?.({ preventDefault() {}, stopPropagation() {} });
+        });
+    };
+    const alerts = () => findElements(
+        doc.body,
+        (el) => el.getAttribute('role') === 'alert',
+    ).map((el) => el.textContent.trim());
+    await runScenario({ root, doc, findButton, clickButton, alerts });
+}
+
+function makeRestoredPlanRun() {
+    return {
+        id: 'run-plan-1',
+        revision: 1,
+        status: 'awaiting_approval',
+        request: {
+            deployment_name: 'qwen-serving',
+            ai_provider_id: 'prov-1',
+            execution_policy: { allow_trials: false },
+            requirements: {
+                objective: 'balanced',
+                workload: {},
+                hard_constraints: {},
+                performance_targets: {},
+                required_features: [],
+                forbidden_features: [],
+            },
+        },
+        selected_candidate: { id: 'cand-1', replicas: 1, tensor_parallel_size: 1, provider_ref: 'optimized-baseline' },
+        candidates: [{ id: 'cand-1', replicas: 1, tensor_parallel_size: 1, required_gpus: 1, provider_ref: 'optimized-baseline' }],
+        configuration_plan: {
+            configuration: {
+                checksum: 'checksum-1',
+                content: { officialGuide: { renderedManifest: 'apiVersion: v1\nkind: Service\nmetadata:\n  name: inference-gateway' } },
+            },
+            source_bundle: {
+                files: [{ name: 'deployment.yaml', content: 'apiVersion: v1\nkind: Service\nmetadata:\n  name: inference-gateway' }],
+            },
+            endpoints: [{ value: 'inference-gateway:80', serviceName: 'inference-gateway', port: 80 }],
+            resource_estimate: { accelerators: 1, available_accelerators: 4 },
+            validation: { status: 'resources_checked', warnings: [] },
+        },
+    };
+}
+
+const workflowDraft = {
+    clusterId: 'cluster-a',
+    clusterName: 'Cluster A',
+    model: 'Qwen/Qwen3-8B',
+    deploymentName: 'qwen-serving',
+    storageVolumeId: 'vol-1',
+    resumeRunId: 'run-plan-1',
+};
+
+function jsonResponse(body, status = 200) {
+    return new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+    });
+}
+
+test('DeploymentWorkflow verifyBootstrapAndDeploy forwards verified namespace and initialized endpoint to approve', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    const approvePayloads = [];
+    const startedRuns = [];
+    await withWorkflowDom(
+        t,
+        async (url, options = {}) => {
+            if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+            if (url === '/api/v1/deployments/permission-check') {
+                return jsonResponse({
+                    sufficient: false,
+                    status: 'admin_required',
+                    namespace: 'llmd-pending',
+                    identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
+                    adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
+                });
+            }
+            if (url === '/api/v1/deployments/permission-remediation') {
+                return jsonResponse({
+                    script: '#!/usr/bin/env bash\nkubectl apply -f -',
+                    namespace: 'llmd-bootstrapped-1',
+                    bootstrapDigest: 'digest-1',
+                });
+            }
+            if (url === '/api/v1/deployments/admin-handoff/verify') {
+                return jsonResponse({
+                    verified: true,
+                    status: 'verified',
+                    namespace: 'llmd-bootstrapped-1',
+                });
+            }
+            if (url === '/api/agentic-deployments/run-plan-1/approve') {
+                approvePayloads.push(JSON.parse(options.body));
+                return jsonResponse({ ...planRun, status: 'deploying', deployment_run_id: 'exec-run-1' }, 202);
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        },
+        async ({ root, clickButton }) => {
+            await act(async () => {
+                root.render(
+                    <AuthContext.Provider value={{ can: () => true }}>
+                        <DeploymentWorkflow
+                            draft={workflowDraft}
+                            mode="manual"
+                            embedded
+                            onDeploymentStarted={(result) => startedRuns.push(result)}
+                        />
+                    </AuthContext.Provider>,
+                );
+            });
+            await clickButton(/Review & deploy/);
+            await clickButton(/^Confirm deployment$/);
+            await clickButton(/Re-check & Deploy/);
+
+            assert.equal(approvePayloads.length, 1);
+            assert.deepEqual(approvePayloads[0], {
+                configuration_checksum: 'checksum-1',
+                endpoint: 'inference-gateway:80',
+                namespace: 'llmd-bootstrapped-1',
+            });
+            assert.equal(startedRuns.length, 1);
+            assert.equal(startedRuns[0].deployment_run_id, 'exec-run-1');
+        },
+    );
+});
+
+test('DeploymentWorkflow verifyBootstrapAndDeploy surfaces 409 approve conflict prominently and re-enables Confirm deployment', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    let approveCalls = 0;
+    await withWorkflowDom(
+        t,
+        async (url) => {
+            if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+            if (url === '/api/v1/deployments/permission-check') {
+                return jsonResponse({
+                    sufficient: false,
+                    status: 'admin_required',
+                    namespace: 'llmd-bootstrapped-1',
+                    identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
+                    adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
+                });
+            }
+            if (url === '/api/v1/deployments/permission-remediation') {
+                return jsonResponse({
+                    script: '#!/usr/bin/env bash\nkubectl apply -f -',
+                    namespace: 'llmd-bootstrapped-1',
+                });
+            }
+            if (url === '/api/v1/deployments/admin-handoff/verify') {
+                return jsonResponse({
+                    verified: true,
+                    status: 'verified',
+                    namespace: 'llmd-bootstrapped-1',
+                });
+            }
+            if (url === '/api/agentic-deployments/run-plan-1/approve') {
+                approveCalls += 1;
+                return jsonResponse({ detail: 'Model cache PVC is not bound in target namespace.' }, 409);
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        },
+        async ({ root, findButton, clickButton, alerts }) => {
+            await act(async () => {
+                root.render(
+                    <AuthContext.Provider value={{ can: () => true }}>
+                        <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                    </AuthContext.Provider>,
+                );
+            });
+            await clickButton(/Review & deploy/);
+            await clickButton(/^Confirm deployment$/);
+            assert.equal(Boolean( reactProps(findButton(/^Confirm deployment$/)).disabled ), true);
+
+            await clickButton(/Re-check & Deploy/);
+            assert.equal(approveCalls, 1);
+            assert.ok(
+                alerts().some((text) => text.includes('Model cache PVC is not bound in target namespace.')),
+                `Expected conflict detail in alerts, got: ${JSON.stringify(alerts())}`,
+            );
+            const confirmBtn = findButton(/^Confirm deployment$/);
+            assert.ok(confirmBtn);
+            assert.equal(Boolean(reactProps(confirmBtn).disabled), false);
+        },
+    );
+});
+
+test('DeploymentWorkflow deploy passes checked namespace to approve and opens adminHandoff on 409 deployment_admin_setup_required', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    const approvePayloads = [];
+    await withWorkflowDom(
+        t,
+        async (url, options = {}) => {
+            if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+            if (url === '/api/v1/deployments/permission-check') {
+                return jsonResponse({
+                    sufficient: true,
+                    status: 'sufficient',
+                    namespace: 'llmd-bootstrapped-1',
+                });
+            }
+            if (url === '/api/agentic-deployments/run-plan-1/approve') {
+                approvePayloads.push(JSON.parse(options.body));
+                return jsonResponse({
+                    code: 'deployment_admin_setup_required',
+                    detail: 'Namespace setup is required before deploying.',
+                    namespace: 'llmd-bootstrapped-1',
+                    identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
+                    adminOperations: [{ id: 'ns.create', title: 'Create namespace and RBAC' }],
+                    script: '#!/usr/bin/env bash\nkubectl apply -f -',
+                }, 409);
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        },
+        async ({ root, doc, findButton, clickButton }) => {
+            await act(async () => {
+                root.render(
+                    <AuthContext.Provider value={{ can: () => true }}>
+                        <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                    </AuthContext.Provider>,
+                );
+            });
+            await clickButton(/Review & deploy/);
+            await clickButton(/^Confirm deployment$/);
+
+            assert.equal(approvePayloads.length, 1);
+            assert.equal(approvePayloads[0].namespace, 'llmd-bootstrapped-1');
+            assert.match(doc.body.textContent, /Orchestration administrator namespace setup/);
+            assert.ok(findButton(/Re-check & Deploy/), 'Expected adminHandoff Re-check & Deploy button to render');
+            assert.equal(Boolean(reactProps(findButton(/^Confirm deployment$/)).disabled), true);
+        },
+    );
+});
+
+test('DeploymentWorkflow executeApprove auto-confirms prepared plan when preflight status is pass', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    const approvePayloads = [];
+    const startedRuns = [];
+    await withWorkflowDom(
+        t,
+        async (url, options = {}) => {
+            if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+            if (url === '/api/v1/deployments/permission-check') {
+                return jsonResponse({
+                    sufficient: true,
+                    status: 'sufficient',
+                    namespace: 'llmd-pass-1',
+                });
+            }
+            if (url === '/api/agentic-deployments/run-plan-1/approve') {
+                const payload = JSON.parse(options.body);
+                approvePayloads.push(payload);
+                if (!payload.prepared_plan_id) {
+                    return jsonResponse({
+                        ...planRun,
+                        configuration_plan: {
+                            ...planRun.configuration_plan,
+                            validation: {
+                                ...planRun.configuration_plan.validation,
+                                preparedDeployment: {
+                                    id: 'prep-pass-1',
+                                    digest: 'sha256:prep-pass-1',
+                                    preflight: { status: 'pass', errors: [], unmodeled: [] },
+                                    cases: [{ namespace: 'llmd-pass-1' }],
+                                },
+                            },
+                        },
+                    });
+                }
+                return jsonResponse({ ...planRun, status: 'deploying', deployment_run_id: 'exec-pass-1' }, 202);
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        },
+        async ({ root, clickButton }) => {
+            await act(async () => {
+                root.render(
+                    <AuthContext.Provider value={{ can: () => true }}>
+                        <DeploymentWorkflow
+                            draft={workflowDraft}
+                            mode="manual"
+                            embedded
+                            onDeploymentStarted={(result) => startedRuns.push(result)}
+                        />
+                    </AuthContext.Provider>,
+                );
+            });
+            await clickButton(/Review & deploy/);
+            await clickButton(/^Confirm deployment$/);
+
+            assert.equal(approvePayloads.length, 2);
+            assert.deepEqual(approvePayloads[0], {
+                configuration_checksum: 'checksum-1',
+                endpoint: 'inference-gateway:80',
+                namespace: 'llmd-pass-1',
+            });
+            assert.deepEqual(approvePayloads[1], {
+                configuration_checksum: 'checksum-1',
+                endpoint: 'inference-gateway:80',
+                namespace: 'llmd-pass-1',
+                prepared_plan_id: 'prep-pass-1',
+                expected_plan_digest: 'sha256:prep-pass-1',
+                acknowledge_unknown: false,
+            });
+            assert.equal(startedRuns.length, 1);
+            assert.equal(startedRuns[0].deployment_run_id, 'exec-pass-1');
+        },
+    );
+});
+
+test('DeploymentWorkflow Non-Admin Re-check & Deploy clears adminHandoff on unknown preflight and completes step 2 with frozen namespace', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    const permissionCheckPayloads = [];
+    const approvePayloads = [];
+    const startedRuns = [];
+    await withWorkflowDom(
+        t,
+        async (url, options = {}) => {
+            if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+            if (url === '/api/v1/deployments/permission-check') {
+                const payload = JSON.parse(options.body);
+                permissionCheckPayloads.push(payload);
+                if (payload.prepared_plan_id === 'prep-unk-1') {
+                    return jsonResponse({
+                        sufficient: true,
+                        status: 'sufficient',
+                        namespace: 'llmd-frozen-1',
+                    });
+                }
+                return jsonResponse({
+                    sufficient: false,
+                    status: 'admin_required',
+                    namespace: 'llmd-bootstrapped-1',
+                    identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
+                    adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
+                });
+            }
+            if (url === '/api/v1/deployments/permission-remediation') {
+                return jsonResponse({
+                    script: '#!/usr/bin/env bash\nkubectl apply -f -',
+                    namespace: 'llmd-bootstrapped-1',
+                    bootstrapDigest: 'digest-unk-1',
+                });
+            }
+            if (url === '/api/v1/deployments/admin-handoff/verify') {
+                return jsonResponse({
+                    verified: true,
+                    status: 'verified',
+                    namespace: 'llmd-bootstrapped-1',
+                });
+            }
+            if (url === '/api/agentic-deployments/run-plan-1/approve') {
+                const payload = JSON.parse(options.body);
+                approvePayloads.push(payload);
+                if (!payload.prepared_plan_id) {
+                    return jsonResponse({
+                        ...planRun,
+                        configuration_plan: {
+                            ...planRun.configuration_plan,
+                            validation: {
+                                ...planRun.configuration_plan.validation,
+                                preparedDeployment: {
+                                    id: 'prep-unk-1',
+                                    digest: 'sha256:prep-unk-1',
+                                    preflight: {
+                                        status: 'unknown',
+                                        errors: [],
+                                        unmodeled: ['RuntimeClass inspection is restricted (403)'],
+                                    },
+                                    cases: [{ namespace: 'llmd-frozen-1' }],
+                                },
+                            },
+                        },
+                    });
+                }
+                return jsonResponse({ ...planRun, status: 'deploying', deployment_run_id: 'exec-unk-1' }, 202);
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        },
+        async ({ root, findButton, clickButton }) => {
+            await act(async () => {
+                root.render(
+                    <AuthContext.Provider value={{ can: () => true }}>
+                        <DeploymentWorkflow
+                            draft={workflowDraft}
+                            mode="manual"
+                            embedded
+                            onDeploymentStarted={(result) => startedRuns.push(result)}
+                        />
+                    </AuthContext.Provider>,
+                );
+            });
+            await clickButton(/Review & deploy/);
+            await clickButton(/^Confirm deployment$/);
+            await clickButton(/Re-check & Deploy/);
+
+            assert.equal(findButton(/Re-check & Deploy/), null, 'Expected adminHandoff to clear after unknown prepared plan returns');
+            const acceptBtn = findButton(/^Accept risks and deploy$/);
+            const backBtn = findButton(/Back to edit/);
+            assert.ok(acceptBtn);
+            assert.ok(backBtn);
+            assert.equal(Boolean(reactProps(acceptBtn).disabled), false);
+            assert.equal(Boolean(reactProps(backBtn).disabled), false);
+
+            await clickButton(/^Accept risks and deploy$/);
+
+            assert.equal(permissionCheckPayloads.length, 2);
+            assert.equal(permissionCheckPayloads[1].prepared_plan_id, 'prep-unk-1');
+            assert.equal(permissionCheckPayloads[1].namespace, 'llmd-frozen-1');
+            assert.equal(approvePayloads.length, 2);
+            assert.deepEqual(approvePayloads[1], {
+                configuration_checksum: 'checksum-1',
+                endpoint: 'inference-gateway:80',
+                namespace: 'llmd-frozen-1',
+                prepared_plan_id: 'prep-unk-1',
+                expected_plan_digest: 'sha256:prep-unk-1',
+                acknowledge_unknown: true,
+            });
+            assert.equal(startedRuns.length, 1);
+            assert.equal(startedRuns[0].deployment_run_id, 'exec-unk-1');
+        },
+    );
+});
+
+test('DeploymentWorkflow clears adminHandoff and blocks confirm when prepared plan preflight fails', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    await withWorkflowDom(
+        t,
+        async (url) => {
+            if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+            if (url === '/api/v1/deployments/permission-check') {
+                return jsonResponse({
+                    sufficient: false,
+                    status: 'admin_required',
+                    namespace: 'llmd-bootstrapped-1',
+                    identity: { kind: 'ServiceAccount', name: 'deployer', namespace: 'team-ns', overrideRequired: false },
+                    adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
+                });
+            }
+            if (url === '/api/v1/deployments/permission-remediation') {
+                return jsonResponse({ script: '#!/usr/bin/env bash', namespace: 'llmd-bootstrapped-1' });
+            }
+            if (url === '/api/v1/deployments/admin-handoff/verify') {
+                return jsonResponse({ verified: true, status: 'verified', namespace: 'llmd-bootstrapped-1' });
+            }
+            if (url === '/api/agentic-deployments/run-plan-1/approve') {
+                return jsonResponse({
+                    ...planRun,
+                    configuration_plan: {
+                        ...planRun.configuration_plan,
+                        validation: {
+                            ...planRun.configuration_plan.validation,
+                            preparedDeployment: {
+                                id: 'prep-fail-1',
+                                digest: 'sha256:prep-fail-1',
+                                preflight: {
+                                    status: 'fail',
+                                    errors: [{ code: 'REQUIRED_CRD_UNAVAILABLE', message: 'DisaggregatedSet CRD is not installed' }],
+                                    unmodeled: [],
+                                },
+                                cases: [{ namespace: 'llmd-bootstrapped-1' }],
+                            },
+                        },
+                    },
+                });
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        },
+        async ({ root, findButton, clickButton, alerts }) => {
+            await act(async () => {
+                root.render(
+                    <AuthContext.Provider value={{ can: () => true }}>
+                        <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                    </AuthContext.Provider>,
+                );
+            });
+            await clickButton(/Review & deploy/);
+            await clickButton(/^Confirm deployment$/);
+            await clickButton(/Re-check & Deploy/);
+
+            assert.equal(findButton(/Re-check & Deploy/), null);
+            assert.equal(Boolean(reactProps(findButton(/^Confirm deployment$/)).disabled), true);
+            assert.equal(Boolean(reactProps(findButton(/Back to edit/)).disabled), false);
+            assert.ok(alerts().some((text) => text.includes('DisaggregatedSet CRD is not installed')));
+        },
+    );
+});
+
+test('DeploymentPermissionHandoff renders optional Dismiss button only when onDismiss is provided', () => {
+    const withoutDismiss = renderToStaticMarkup(
+        <DeploymentPermissionHandoff mode="bootstrap" namespace="llmd-test" onPrimaryAction={() => {}} />,
+    );
+    assert.doesNotMatch(withoutDismiss, />Dismiss<\/button>/);
+
+    const withDismiss = renderToStaticMarkup(
+        <DeploymentPermissionHandoff mode="bootstrap" namespace="llmd-test" onPrimaryAction={() => {}} onDismiss={() => {}} />,
+    );
+    assert.match(withDismiss, />Dismiss<\/button>/);
+});
+
+test('DeploymentWorkflow step-2 auto-confirm forwards frozenNamespace and preserves preparedPlanId on 403 deployment_admin_setup_required', async (t) => {
+    const planRun = makeRestoredPlanRun();
+    const approvePayloads = [];
+    const remediationPayloads = [];
+    const verifyPayloads = [];
+    const startedRuns = [];
+    let step2Attempts = 0;
+    await withWorkflowDom(
+        t,
+        async (url, options = {}) => {
+            if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(planRun);
+            if (url === '/api/v1/deployments/permission-check') {
+                return jsonResponse({
+                    sufficient: true,
+                    status: 'sufficient',
+                    namespace: 'llmd-precheck-1',
+                });
+            }
+            if (url === '/api/agentic-deployments/run-plan-1/approve') {
+                const payload = JSON.parse(options.body);
+                approvePayloads.push(payload);
+                if (!payload.prepared_plan_id) {
+                    return jsonResponse({
+                        ...planRun,
+                        configuration_plan: {
+                            ...planRun.configuration_plan,
+                            validation: {
+                                ...planRun.configuration_plan.validation,
+                                preparedDeployment: {
+                                    id: 'prep-frozen-pass',
+                                    digest: 'sha256:prep-frozen-pass',
+                                    preflight: { status: 'pass', errors: [], unmodeled: [] },
+                                    cases: [{ namespace: 'llmd-frozen-pass' }],
+                                },
+                            },
+                        },
+                    });
+                }
+                step2Attempts += 1;
+                if (step2Attempts === 1) {
+                    return jsonResponse({
+                        code: 'deployment_admin_setup_required',
+                        detail: 'Orchestration administrator setup required.',
+                        identity: { kind: 'ServiceAccount', name: 'lens-edit', namespace: 'lens-edit', overrideRequired: false },
+                        adminOperations: [{ id: 'ns.create', title: 'Create namespace' }],
+                    }, 403);
+                }
+                return jsonResponse({ ...planRun, status: 'deploying', deployment_run_id: 'exec-frozen-pass' }, 202);
+            }
+            if (url === '/api/v1/deployments/permission-remediation') {
+                remediationPayloads.push(JSON.parse(options.body));
+                return jsonResponse({
+                    script: '#!/usr/bin/env bash\nkubectl apply -f -',
+                    namespace: 'llmd-frozen-pass',
+                    bootstrapDigest: 'digest-frozen-pass',
+                });
+            }
+            if (url === '/api/v1/deployments/admin-handoff/verify') {
+                verifyPayloads.push(JSON.parse(options.body));
+                return jsonResponse({
+                    verified: true,
+                    status: 'verified',
+                    namespace: 'llmd-frozen-pass',
+                });
+            }
+            throw new Error(`Unexpected fetch: ${url}`);
+        },
+        async ({ root, findButton, clickButton }) => {
+            await act(async () => {
+                root.render(
+                    <AuthContext.Provider value={{ can: () => true }}>
+                        <DeploymentWorkflow
+                            draft={workflowDraft}
+                            mode="manual"
+                            embedded
+                            onDeploymentStarted={(result) => startedRuns.push(result)}
+                        />
+                    </AuthContext.Provider>,
+                );
+            });
+            await clickButton(/Review & deploy/);
+            await clickButton(/^Confirm deployment$/);
+
+            assert.equal(approvePayloads.length, 2);
+            assert.equal(approvePayloads[1].namespace, 'llmd-frozen-pass');
+            assert.equal(approvePayloads[1].prepared_plan_id, 'prep-frozen-pass');
+            assert.equal(remediationPayloads.length, 1);
+            assert.equal(remediationPayloads[0].prepared_plan_id, 'prep-frozen-pass');
+            assert.equal(remediationPayloads[0].namespace, 'llmd-frozen-pass');
+            assert.ok(findButton(/Re-check & Deploy/));
+
+            await clickButton(/Re-check & Deploy/);
+
+            assert.equal(verifyPayloads.length, 1);
+            assert.equal(verifyPayloads[0].prepared_plan_id, 'prep-frozen-pass');
+            assert.equal(verifyPayloads[0].namespace, 'llmd-frozen-pass');
+            assert.equal(approvePayloads.length, 3);
+            assert.equal(approvePayloads[2].prepared_plan_id, 'prep-frozen-pass');
+            assert.equal(startedRuns.length, 1);
+            assert.equal(startedRuns[0].deployment_run_id, 'exec-frozen-pass');
+        },
+    );
+});
+
+test('DeploymentSummary disables Recheck resources while adminHandoff is generating or verifying', () => {
+    for (const flag of [{ generating: true }, { verifying: true }]) {
+        const html = renderToStaticMarkup(
+            <DeploymentSummary
+                run={summaryRun()}
+                draft={summaryDraft}
+                adminHandoff={{
+                    namespace: 'llmd-test',
+                    report: { status: 'admin_required', adminOperations: [{ id: 'ns.create', title: 'Create namespace' }] },
+                    ...flag,
+                }}
+            />,
+        );
+        assert.match(html, /<button[^>]*disabled=""[^>]*>Recheck resources<\/button>/);
+    }
+});
+
+test('DeploymentSummary renders collapsed preflight scope notes without configuration warning alert when warnings are empty', () => {
+    const notes = [
+        'Node capacity derived from Prometheus metrics (cluster-wide Kubernetes read restricted).',
+        'Admission, quota, competing scheduling and rollout surge are not reserved or simulated',
+    ];
+    for (const planPatch of [
+        { validation: { status: 'resources_checked', warnings: [], unmodeled: [...notes, notes[0]] } },
+        { validation: { status: 'resources_checked', warnings: [], hardware: { unmodeled: notes } } },
+        {
+            validation: { status: 'resources_checked', warnings: [] },
+            source_bundle: { files: [{ name: 'deployment.yaml', content: 'manifest' }], validation: { unmodeled: notes } },
+        },
+        {
+            validation: { status: 'resources_checked', warnings: [] },
+            source_bundle: { files: [{ name: 'deployment.yaml', content: 'manifest' }], validation: { hardware: { unmodeled: notes } } },
+        },
+    ]) {
+        const run = {
+            ...summaryRun(),
+            configuration_plan: {
+                ...summaryRun().configuration_plan,
+                ...planPatch,
+            },
+        };
+        const html = renderToStaticMarkup(<DeploymentSummary run={run} draft={summaryDraft} endpoint="inference:80" />);
+        assert.doesNotMatch(html, /configuration warning/);
+        assert.match(html, /<details class="deployment-check deployment-tone-neutral flex-col"><summary[^>]*>.*?Preflight scope notes \(2\)<\/summary>/);
+        assert.doesNotMatch(html, /<details class="deployment-check deployment-tone-neutral flex-col"[^>]*open/);
+        for (const note of notes) {
+            assert.match(html, new RegExp(note.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+        }
+    }
+});
+
+test('DeploymentSummary sanitizes malformed unmodeled entries and merges distinct notes across locations', () => {
+    const run = {
+        ...summaryRun(),
+        configuration_plan: {
+            ...summaryRun().configuration_plan,
+            validation: {
+                status: 'resources_checked',
+                warnings: [],
+                unmodeled: [null, '', '   ', '\t', { bad: true }, '  Note from validation  '],
+                hardware: { unmodeled: ['Note from validation', 'Note from validation hardware'] },
+            },
+            source_bundle: {
+                files: [{ name: 'deployment.yaml', content: 'manifest' }],
+                validation: {
+                    unmodeled: ['  Note from bundle  ', 'Note from validation hardware'],
+                    hardware: { unmodeled: ['Note from bundle hardware', 42] },
+                },
+            },
+        },
+    };
+    const html = renderToStaticMarkup(<DeploymentSummary run={run} draft={summaryDraft} endpoint="inference:80" />);
+    assert.doesNotMatch(html, /configuration warning/);
+    assert.match(html, /Preflight scope notes \(4\)/);
+    assert.match(html, /<li>Note from validation<\/li>/);
+    assert.match(html, /<li>Note from validation hardware<\/li>/);
+    assert.match(html, /<li>Note from bundle<\/li>/);
+    assert.match(html, /<li>Note from bundle hardware<\/li>/);
+
+    const dirtyOnlyRun = {
+        ...summaryRun(),
+        configuration_plan: {
+            ...summaryRun().configuration_plan,
+            validation: {
+                status: 'resources_checked',
+                warnings: [],
+                unmodeled: 'not-an-array',
+                hardware: { unmodeled: [null, '', '   ', '\t', { bad: true }] },
+            },
+            source_bundle: {
+                files: [{ name: 'deployment.yaml', content: 'manifest' }],
+                validation: { unmodeled: 123 },
+            },
+        },
+    };
+    const dirtyHtml = renderToStaticMarkup(<DeploymentSummary run={dirtyOnlyRun} draft={summaryDraft} endpoint="inference:80" />);
+    assert.doesNotMatch(dirtyHtml, /Preflight scope notes/);
+});
+
+test('DeploymentSummary renders N configuration warning(s) alongside preflight scope notes when warnings are non-empty', () => {
+    const run = summaryRun();
+    run.configuration_plan.validation = {
+        status: 'resources_checked',
+        warnings: ['Could not verify external PVC/weights (403 Forbidden).', 'Check storage access on each node.'],
+        unmodeled: ['Admission, quota, competing scheduling and rollout surge are not reserved or simulated'],
+    };
+    const html = renderToStaticMarkup(<DeploymentSummary run={run} draft={summaryDraft} />);
+    assert.match(html, /2 configuration warnings/);
+    assert.match(html, /Could not verify external PVC\/weights \(403 Forbidden\)\./);
+    assert.match(html, /Check storage access on each node\./);
+    assert.match(html, /<details class="deployment-check deployment-tone-neutral flex-col"><summary[^>]*>.*?Preflight scope notes \(1\)<\/summary>/);
+    assert.doesNotMatch(html, /<details class="deployment-check deployment-tone-neutral flex-col"[^>]*open/);
+});
+
+test('DeploymentPlanReview Checks tab falls back and merges sanitized preflight scope notes across validation and hardware', async (t) => {
+    await withWorkflowDom(
+        t,
+        async () => {
+            throw new Error('Unexpected fetch');
+        },
+        async ({ root, doc, clickButton }) => {
+            await act(async () => {
+                root.render(
+                    <DeploymentPlanReview
+                        content={'apiVersion: v1\nkind: Service\nmetadata:\n  name: endpoint'}
+                        validation={{
+                            status: 'resources_checked',
+                            warnings: [],
+                            unmodeled: [null, '   ', { bad: true }],
+                            hardware: {
+                                unmodeled: [
+                                    '  Admission, quota, competing scheduling and rollout surge are not reserved or simulated  ',
+                                    'Admission, quota, competing scheduling and rollout surge are not reserved or simulated',
+                                ],
+                            },
+                        }}
+                    />,
+                );
+            });
+            await clickButton(/^Checks$/);
+            const detailsList = findElements(doc.body, (el) => el.tagName === 'DETAILS');
+            const scopeDetails = detailsList.find((el) => /Preflight scope notes \(1\)/.test(el.textContent));
+            assert.ok(scopeDetails, 'Expected collapsed Preflight scope notes details element in Checks tab');
+            assert.equal(scopeDetails.hasAttribute('open'), false);
+            assert.match(scopeDetails.textContent, /Admission, quota, competing scheduling and rollout surge are not reserved or simulated/);
+            assert.equal(detailsList.some((el) => /warnings/.test(el.textContent)), false);
+
+            await act(async () => {
+                root.render(
+                    <DeploymentPlanReview
+                        content={'apiVersion: v1\nkind: Service\nmetadata:\n  name: endpoint'}
+                        validation={{
+                            status: 'resources_checked',
+                            warnings: [],
+                            unmodeled: ['Top-level scope note'],
+                            hardware: { unmodeled: ['Top-level scope note', 'Hardware scope note'] },
+                        }}
+                    />,
+                );
+            });
+            const updatedDetails = findElements(doc.body, (el) => el.tagName === 'DETAILS');
+            const mergedScope = updatedDetails.find((el) => /Preflight scope notes \(2\)/.test(el.textContent));
+            assert.ok(mergedScope, 'Expected merged Preflight scope notes (2) in Checks tab');
+            assert.match(mergedScope.textContent, /Top-level scope note/);
+            assert.match(mergedScope.textContent, /Hardware scope note/);
+        },
+    );
 });

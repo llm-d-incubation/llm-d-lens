@@ -7,8 +7,9 @@ Session directly. Design references: sections 5, 7 and 8.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 
 from llm_d_lens.auth.contracts import Principal
@@ -29,6 +30,7 @@ from llm_d_lens.auth.records import (
     AuditLogRecord,
     GroupRecord,
     GroupRoleBindingRecord,
+    PersonalAccessTokenRecord,
     RoleRecord,
     SessionRecord,
     UserGroupRecord,
@@ -52,9 +54,11 @@ from llm_d_lens.core.exceptions import (
     UnauthenticatedError,
 )
 from llm_d_lens.db.dao.audit_log import AuditLogDao
+from llm_d_lens.db.dao.base import read_only_scope
 from llm_d_lens.db.dao.group import GroupDao, GroupRoleBindingDao, UserGroupDao
 from llm_d_lens.db.dao.identity_provider import IdentityGroupMappingDao, IdentityProviderDao
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao
+from llm_d_lens.db.dao.personal_access_token import PersonalAccessTokenDao
 from llm_d_lens.db.dao.role import RoleDao, RolePermissionDao, UserRoleBindingDao
 from llm_d_lens.db.dao.session import SessionDao
 from llm_d_lens.db.dao.user import UserDao
@@ -126,6 +130,7 @@ class AuthService:
         self.settings = settings or get_settings()
         self.user_dao = user_dao or UserDao()
         self.session_dao = session_dao or SessionDao()
+        self.personal_token_dao = PersonalAccessTokenDao()
         self.audit_dao = audit_dao or AuditLogDao()
         self.user_group_dao = user_group_dao or UserGroupDao()
         self.group_dao = group_dao or GroupDao()
@@ -367,6 +372,16 @@ class AuthService:
                 action = "deny"
             else:
                 action = "execute"
+        effective_permission = permission or (context.permission if context else None)
+        effective_detail = dict(detail) if detail is not None else None
+        if (
+            not permission
+            and context is not None
+            and context.required_permissions
+            and (effective_detail is None or "requiredPermissions" not in effective_detail)
+        ):
+            effective_detail = effective_detail or {}
+            effective_detail["requiredPermissions"] = list(context.required_permissions)
         try:
             self.audit_dao.append(
                 AuditLogRecord(
@@ -378,14 +393,14 @@ class AuthService:
                     actor_username=actor.username
                     if actor
                     else (actor_username or (context.actor_username if context else "")),
-                    permission=permission or (context.permission if context else None),
+                    permission=effective_permission,
                     method=method or (context.method if context else None),
                     path=path or (context.path if context else None),
                     target_type=target_type,
                     target_id=target_id,
                     target_name=target_name,
                     cluster_id=cluster_id or (context.cluster_id if context else None),
-                    detail=detail,
+                    detail=effective_detail,
                     ip=ip or (context.ip if context else None),
                     source=source or (context.source if context else "system"),
                     action=action,
@@ -515,17 +530,21 @@ class AuthService:
     def validate(self, raw_token: str) -> Principal | None:
         if not raw_token:
             return None
-        session = self.session_dao.get_by_token_hash(hash_session_token(raw_token))
-        if session is None or session.revoked_at is not None:
-            return None
+        if raw_token.startswith("lens-pat-"):
+            return self.validate_personal_token(raw_token)
         now = utcnow()
-        if session.expires_at is None or session.idle_expires_at is None:
-            return None
-        if now >= session.expires_at or now >= session.idle_expires_at:
-            return None
-        user = self.user_dao.get(session.user_id)
-        if user is None or user.status != "active":
-            return None
+        with read_only_scope():
+            session = self.session_dao.get_by_token_hash(hash_session_token(raw_token))
+            if session is None or session.revoked_at is not None:
+                return None
+            if session.expires_at is None or session.idle_expires_at is None:
+                return None
+            if now >= session.expires_at or now >= session.idle_expires_at:
+                return None
+            user = self.user_dao.get(session.user_id)
+            if user is None or user.status != "active":
+                return None
+            principal = self.principal_for(user)
         stale = (
             session.last_seen_at is None
             or (now - session.last_seen_at).total_seconds() > self.settings.session_touch_interval_seconds
@@ -536,7 +555,7 @@ class AuthService:
                 idle_expires_at=now + timedelta(seconds=self.settings.session_idle_seconds),
                 last_seen_at=now,
             )
-        return self.principal_for(user)
+        return principal
 
     def principal_from_token(self, raw_token: str) -> Principal:
         principal = self.validate(raw_token)
@@ -570,6 +589,59 @@ class AuthService:
             self.audit("logout", target_type="user", target_id=session.user_id)
 
     # --- sessions ------------------------------------------------------------
+    def create_personal_token(
+        self, principal: Principal, name: str, expires_in_days: int
+    ) -> tuple[PersonalAccessTokenRecord, str]:
+        if principal.credential_type != "session":
+            raise ForbiddenError("a login session is required to manage credentials")
+        user = self.user_dao.get(principal.user_id)
+        if user is None or user.status != "active" or user.must_change_password:
+            raise ForbiddenError("an active account with a completed password change is required")
+        name = name.strip()
+        if not name or len(name) > 100 or type(expires_in_days) is not int or not 1 <= expires_in_days <= 365:
+            raise DomainValidationError("name must contain 1-100 characters and expiry must be 1-365 days")
+        raw = "lens-pat-" + secrets.token_urlsafe(32)
+        record = self.personal_token_dao.create(
+            PersonalAccessTokenRecord(
+                user_id=user.id,
+                name=name,
+                token_prefix=raw[:16],
+                token_hash=hash_session_token(raw),
+                expires_at=utcnow() + timedelta(days=expires_in_days),
+            )
+        )
+        self.audit("personal_token_created", actor=user, target_type="personal_access_token", target_id=record.id)
+        return record, raw
+
+    def validate_personal_token(self, raw: str) -> Principal | None:
+        now = utcnow()
+        with read_only_scope():
+            record = self.personal_token_dao.get_by_hash(hash_session_token(raw))
+            if record is None or record.revoked_at is not None or record.expires_at <= now:
+                return None
+            user = self.user_dao.get(record.user_id)
+            if user is None or user.status != "active" or user.must_change_password:
+                return None
+            if user.password_changed_at and record.created_at <= user.password_changed_at:
+                return None
+            principal = replace(self.principal_for(user), credential_type="personal_access_token")
+        if record.last_used_at is None or (now - record.last_used_at).total_seconds() >= 60:
+            self.personal_token_dao.touch(record.id, now)
+        return principal
+
+    def revoke_personal_token(self, principal: Principal, token_id: str) -> None:
+        if principal.credential_type != "session":
+            raise ForbiddenError("a login session is required to manage credentials")
+        if not self.personal_token_dao.revoke(token_id, principal.user_id):
+            raise NotFoundError("personal access token not found")
+        self.audit(
+            "personal_token_revoked",
+            actor_user_id=principal.user_id,
+            actor_username=principal.username,
+            target_type="personal_access_token",
+            target_id=token_id,
+        )
+
     def list_sessions(self, user_id: str, *, include_revoked: bool = False) -> list[SessionRecord]:
         return self.session_dao.list_for_user(user_id, include_revoked=include_revoked)
 
@@ -620,6 +692,7 @@ class AuthService:
             if session is not None and session.user_id == user_id:
                 keep_session_id = session.id
         self.session_dao.revoke_user_sessions(user_id, keep_session_id=keep_session_id)
+        self.personal_token_dao.revoke_for_user(user_id)
         self.audit("password_changed", actor=user)
 
     # --- bootstrap & built-in roles -----------------------------------------
@@ -696,6 +769,7 @@ class AuthService:
         saved = self.user_dao.save(user)
         if saved.status != "active":
             self.session_dao.revoke_user_sessions(user_id)
+            self.personal_token_dao.revoke_for_user(user_id)
         self.audit("user_updated", target_type="user", target_id=user_id, detail={"fields": sorted(updates)})
         return saved
 
@@ -731,6 +805,7 @@ class AuthService:
         self.user_dao.save(user)
         self.session_dao.revoke_user_sessions(user_id)
         self.audit("password_reset", target_type="user", target_id=user_id)
+        self.personal_token_dao.revoke_for_user(user_id)
 
     def _guard_last_admin(self, user_id: str) -> None:
         admin_role = self.role_dao.get_by_name(BUILTIN_ROLE_ADMIN)

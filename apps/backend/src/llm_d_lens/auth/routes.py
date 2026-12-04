@@ -16,7 +16,7 @@ from dataclasses import dataclass
 PUBLIC: None = None
 AUTHENTICATED = ""
 
-_PARAM_ALLOW_SLASH = {"repo_id", "rest"}
+_PARAM_ALLOW_SLASH = {"repo_id", "rest", "name"}
 
 #: Methods Envoy's HTTP ext_authz may forward to the authorize endpoint.
 _EXT_AUTH_METHODS = ("POST", "PUT", "PATCH", "DELETE", "GET")
@@ -27,6 +27,8 @@ class RoutePermission:
     method: str
     path: str
     permission: str | tuple[str, ...] | None
+    #: Manages credentials: only a login session may call it, never a token, an internal call or an assistant.
+    session_only: bool = False
 
 
 def _regex_for(path_template: str) -> re.Pattern[str]:
@@ -43,8 +45,11 @@ def _regex_for(path_template: str) -> re.Pattern[str]:
 
 ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/api/config", PUBLIC),
-    RoutePermission("POST", "/api/mcp", ("mcp:tool:invoke", "playground:chat:use")),
+    RoutePermission("POST", "/api/assistant/mcp", ("mcp:tool:invoke", "playground:chat:use")),
     RoutePermission("POST", "/api/playground/chat", "playground:chat:use"),
+    RoutePermission("GET", "/api/assistant/mcp", ("mcp:tool:invoke", "playground:chat:use")),
+    RoutePermission("DELETE", "/api/assistant/mcp", ("mcp:tool:invoke", "playground:chat:use")),
+    RoutePermission("POST", "/api/mcp", ("mcp:tool:invoke", "playground:chat:use")),
     RoutePermission("GET", "/api/mcp", ("mcp:tool:invoke", "playground:chat:use")),
     RoutePermission("DELETE", "/api/mcp", ("mcp:tool:invoke", "playground:chat:use")),
     # --- public ---
@@ -61,18 +66,21 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     # --- auth session ---
     RoutePermission("POST", "/api/v1/auth/logout", AUTHENTICATED),
     RoutePermission("GET", "/api/v1/auth/session", AUTHENTICATED),
-    RoutePermission("POST", "/api/v1/auth/password", AUTHENTICATED),
-    RoutePermission("GET", "/api/v1/auth/sessions", AUTHENTICATED),
+    RoutePermission("POST", "/api/v1/auth/password", AUTHENTICATED, session_only=True),
+    RoutePermission("GET", "/api/v1/auth/sessions", AUTHENTICATED, session_only=True),
+    RoutePermission("GET", "/api/v1/auth/access-tokens", AUTHENTICATED, session_only=True),
+    RoutePermission("POST", "/api/v1/auth/access-tokens", AUTHENTICATED, session_only=True),
+    RoutePermission("DELETE", "/api/v1/auth/access-tokens/{token_id}", AUTHENTICATED, session_only=True),
     RoutePermission("GET", "/api/v1/auth/permissions", "role:role:read"),
-    RoutePermission("GET", "/api/v1/sessions", AUTHENTICATED),
-    RoutePermission("DELETE", "/api/v1/sessions/{session_id}", AUTHENTICATED),
+    RoutePermission("GET", "/api/v1/sessions", AUTHENTICATED, session_only=True),
+    RoutePermission("DELETE", "/api/v1/sessions/{session_id}", AUTHENTICATED, session_only=True),
     # --- users ---
     RoutePermission("GET", "/api/v1/users", "user:user:read"),
-    RoutePermission("POST", "/api/v1/users", "user:user:create"),
+    RoutePermission("POST", "/api/v1/users", "user:user:create", session_only=True),
     RoutePermission("GET", "/api/v1/users/{user_id}", "user:user:read"),
     RoutePermission("PATCH", "/api/v1/users/{user_id}", "user:user:update"),
     RoutePermission("DELETE", "/api/v1/users/{user_id}", "user:user:delete"),
-    RoutePermission("POST", "/api/v1/users/{user_id}/password", "user:user:reset-password"),
+    RoutePermission("POST", "/api/v1/users/{user_id}/password", "user:user:reset-password", session_only=True),
     RoutePermission("GET", "/api/v1/users/{user_id}/groups", "group:group:manage-members"),
     RoutePermission("PUT", "/api/v1/users/{user_id}/groups", "group:group:manage-members"),
     RoutePermission("GET", "/api/v1/users/{user_id}/role-bindings", "role:binding:manage"),
@@ -97,13 +105,15 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("DELETE", "/api/v1/roles/{role_id}", "role:role:delete"),
     RoutePermission("PUT", "/api/v1/roles/{role_id}/permissions", "role:role:update"),
     # --- identity providers ---
-    RoutePermission("GET", "/api/v1/identity-providers", "idp:provider:read"),
-    RoutePermission("POST", "/api/v1/identity-providers", "idp:provider:configure"),
-    RoutePermission("GET", "/api/v1/identity-providers/{provider_id}", "idp:provider:read"),
-    RoutePermission("PATCH", "/api/v1/identity-providers/{provider_id}", "idp:provider:configure"),
-    RoutePermission("DELETE", "/api/v1/identity-providers/{provider_id}", "idp:provider:configure"),
-    RoutePermission("POST", "/api/v1/identity-providers/{provider_id}/test", "idp:provider:configure"),
-    RoutePermission("POST", "/api/v1/identity-providers/{provider_id}/sync", "idp:sync:execute"),
+    RoutePermission("GET", "/api/v1/identity-providers", "idp:provider:read", session_only=True),
+    RoutePermission("POST", "/api/v1/identity-providers", "idp:provider:configure", session_only=True),
+    RoutePermission("GET", "/api/v1/identity-providers/{provider_id}", "idp:provider:read", session_only=True),
+    RoutePermission("PATCH", "/api/v1/identity-providers/{provider_id}", "idp:provider:configure", session_only=True),
+    RoutePermission("DELETE", "/api/v1/identity-providers/{provider_id}", "idp:provider:configure", session_only=True),
+    RoutePermission(
+        "POST", "/api/v1/identity-providers/{provider_id}/test", "idp:provider:configure", session_only=True
+    ),
+    RoutePermission("POST", "/api/v1/identity-providers/{provider_id}/sync", "idp:sync:execute", session_only=True),
     # --- audit ---
     RoutePermission("GET", "/api/v1/audit-logs", "audit:log:read"),
     # --- access management ---
@@ -133,21 +143,40 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/api/v1/speech-models/{rest}", "playground:chat:use"),
     RoutePermission("GET", "/api/cluster/clusters", "cluster:cluster:read"),
     RoutePermission("POST", "/api/cluster/clusters", "cluster:cluster:create"),
+    RoutePermission("GET", "/api/cluster/clusters/{cluster_id}", "cluster:cluster:read"),
+    RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/plan", "cluster:cluster:read"),
+    RoutePermission("PUT", "/api/cluster/clusters/{cluster_id}/plan", "cluster:cluster:update"),
+    RoutePermission("PUT", "/api/cluster/clusters/{cluster_id}/kubeconfig", "cluster:cluster:update"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-check", "cluster:cluster:read"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-remediation", "cluster:cluster:update"),
+    RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/admin-handoff/status", "cluster:cluster:read"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/admin-handoff/verify", "cluster:cluster:update"),
+    RoutePermission(
+        "POST",
+        "/api/cluster/clusters/{cluster_id}/operations/{operation_id}/execute",
+        "cluster:cluster:update",
+    ),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/execution/cancel", "cluster:cluster:update"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/execution/complete", "cluster:cluster:update"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/cleanup", "cluster:cluster:delete"),
     RoutePermission("DELETE", "/api/cluster/clusters/{cluster_id}", "cluster:cluster:delete"),
     RoutePermission("PATCH", "/api/cluster/clusters/{cluster_id}", "cluster:cluster:update"),
-    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/hf-token-secrets", "cluster:hf-token:create"),
-    RoutePermission("PUT", "/api/cluster/clusters/{cluster_id}/hf-token-secret", "cluster:hf-token:update"),
+    RoutePermission(
+        "PUT", "/api/cluster/clusters/{cluster_id}/draft-hf-token", "cluster:cluster:update", session_only=True
+    ),
+    RoutePermission(
+        "PUT", "/api/cluster/clusters/{cluster_id}/hf-token-secret", "cluster:hf-token:update", session_only=True
+    ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/nodes/cordon", "cluster:node:operate"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/nodes/uncordon", "cluster:node:operate"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/software-downloads", "cluster:cluster:read"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/software-downloads", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/images/prepull", "cluster:cluster:read"),
-    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/images/prepull", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/crds", "cluster:cluster:read"),
-    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/crds", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/lws", "cluster:cluster:read"),
-    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/lws", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/kubernetes-version", "cluster:cluster:read"),
+    RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/topology", "cluster:cluster:read"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/placement/probe", "cluster:cluster:read"),
     RoutePermission("GET", "/api/cluster/endpoints", "cluster:endpoint:read"),
     RoutePermission("GET", "/api/cluster/lens-hosts", "cluster:cluster:read"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/gateway-port-check", "cluster:cluster:update"),
@@ -175,20 +204,27 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/simulation/tasks", "simulation:task:create"),
     RoutePermission("DELETE", "/api/simulation/tasks/{task_id}", "simulation:task:delete"),
     RoutePermission("GET", "/api/simulation/tasks/{task_id}", "simulation:task:read"),
+    RoutePermission("POST", "/api/simulation/tasks/{task_id}/ai-analysis", "simulation:task:read"),
     RoutePermission("GET", "/api/simulation/tasks/{task_id}/artifacts/{kind}", "simulation:artifact:download"),
+    RoutePermission("GET", "/api/simulation/tasks/{task_id}/live-telemetry", "simulation:task:read"),
     RoutePermission("POST", "/api/simulation/tasks/{task_id}/rerun", "simulation:task:rerun"),
     RoutePermission("GET", "/api/simulation/tasks/{task_id}/response-code-issues", "simulation:task:read"),
     RoutePermission("POST", "/api/simulation/tasks/{task_id}/stop", "simulation:task:stop"),
+    RoutePermission("GET", "/api/simulation/tasks/{task_id}/telemetry", "simulation:task:read"),
     RoutePermission("GET", "/api/simulation/trace-datasets", "simulation:task:read"),
     RoutePermission("POST", "/api/simulation/trace-datasets/download", "simulation:dataset:download"),
     RoutePermission("GET", "/api/simulation/trace-datasets/{dataset_name}/timeline", "simulation:task:read"),
     # --- AI providers ---
+    RoutePermission("GET", "/api/v1/model-catalog", "model-catalog:entry:read"),
+    RoutePermission("POST", "/api/v1/model-catalog", "model-catalog:entry:create"),
+    RoutePermission("PUT", "/api/v1/model-catalog/{entry_id}", "model-catalog:entry:update"),
+    RoutePermission("DELETE", "/api/v1/model-catalog/{entry_id}", "model-catalog:entry:delete"),
     RoutePermission("GET", "/api/v1/ai-providers", "ai-provider:provider:read"),
-    RoutePermission("POST", "/api/v1/ai-providers", "ai-provider:provider:create"),
+    RoutePermission("POST", "/api/v1/ai-providers", "ai-provider:provider:create", session_only=True),
     RoutePermission("POST", "/api/v1/ai-providers/test", "ai-provider:provider:test"),
-    RoutePermission("DELETE", "/api/v1/ai-providers/{provider_id}", "ai-provider:provider:delete"),
+    RoutePermission("DELETE", "/api/v1/ai-providers/{provider_id}", "ai-provider:provider:delete", session_only=True),
     RoutePermission("GET", "/api/v1/ai-providers/{provider_id}", "ai-provider:provider:read"),
-    RoutePermission("PUT", "/api/v1/ai-providers/{provider_id}", "ai-provider:provider:update"),
+    RoutePermission("PUT", "/api/v1/ai-providers/{provider_id}", "ai-provider:provider:update", session_only=True),
     RoutePermission("POST", "/api/v1/ai-providers/{provider_id}/chat/completions", "ai-provider:provider:chat"),
     RoutePermission("POST", "/api/v1/ai-providers/{provider_id}/test", "ai-provider:provider:test"),
     # --- AIC / candidate ---
@@ -238,7 +274,18 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/api/v1/deployments/executions", "deployment:run:read"),
     RoutePermission("DELETE", "/api/v1/deployments/executions/{execution_id}", "deployment:execution:delete"),
     RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}", "deployment:run:read"),
+    RoutePermission(
+        "POST", "/api/v1/deployments/executions/{execution_id}/verifications", "deployment:execution:connect"
+    ),
+    RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}/verifications", "deployment:run:read"),
+    RoutePermission(
+        "GET", "/api/v1/deployments/executions/{execution_id}/verifications/{verification_id}", "deployment:run:read"
+    ),
     RoutePermission("PATCH", "/api/v1/deployments/executions/{execution_id}", "deployment:execution:update"),
+    RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}/runtime-config", "deployment:run:read"),
+    RoutePermission(
+        "PATCH", "/api/v1/deployments/executions/{execution_id}/runtime-config", "deployment:execution:update"
+    ),
     RoutePermission("POST", "/api/v1/deployments/executions/{execution_id}/scale", "deployment:execution:scale"),
     RoutePermission("POST", "/api/v1/deployments/executions/{execution_id}/endpoint", "deployment:execution:connect"),
     RoutePermission("GET", "/api/v1/deployments/executions/{execution_id}/pods", "deployment:run:read"),
@@ -266,6 +313,12 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/api/v1/deployments/runtime-classes", "deployment:run:read"),
     RoutePermission("GET", "/api/v1/deployments/orphans", "deployment:run:read"),
     RoutePermission("POST", "/api/v1/deployments/orphans/clean", "deployment:execution:delete"),
+    RoutePermission("POST", "/api/v1/deployments/permission-check", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/permission-remediation", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/admin-handoff/verify", "deployment:run:create"),
+    RoutePermission(
+        "POST", "/api/v1/deployments/executions/{execution_id}/cleanup-verify", "deployment:execution:delete"
+    ),
     # --- deployment resource sharing ---
     # --- evaluate ---
     RoutePermission("GET", "/api/v1/evaluate/benchmark-defaults", "evaluate:run:read"),
@@ -277,6 +330,8 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("DELETE", "/api/v1/evaluate/runs/{run_id}", "evaluate:run:delete"),
     RoutePermission("GET", "/api/v1/evaluate/runs/{run_id}", "evaluate:run:read"),
     RoutePermission("POST", "/api/v1/evaluate/runs/{run_id}/cancel", "evaluate:run:cancel"),
+    RoutePermission("GET", "/api/v1/evaluate/runs/{run_id}/artifacts", "evaluate:run:read"),
+    RoutePermission("GET", "/api/v1/evaluate/runs/{run_id}/artifacts/{name}", "evaluate:run:read"),
     RoutePermission("GET", "/api/v1/evaluate/workflow-runs", "evaluate:run:read"),
     RoutePermission("POST", "/api/v1/evaluate/workflow-runs", "evaluate:workflow:create"),
     RoutePermission("DELETE", "/api/v1/evaluate/workflow-runs/{workflow_id}", "evaluate:run:delete"),
@@ -302,6 +357,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/api/v1/hardware/capabilities", "hardware:profile:read"),
     # --- monitoring: accelerators ---
     RoutePermission("GET", "/api/v1/monitoring/accelerators", "monitoring:accelerator:read"),
+    RoutePermission("GET", "/api/v1/monitoring/accelerators/{accelerator}/admin-script", "monitoring:accelerator:read"),
     RoutePermission(
         "POST", "/api/v1/monitoring/accelerators/{accelerator}/installations", "monitoring:accelerator:install"
     ),
@@ -316,14 +372,17 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
         "/api/v1/monitoring/accelerators/{accelerator}/operations/{operation_id}",
         "monitoring:operation:read",
     ),
+    RoutePermission("POST", "/api/v1/monitoring/accelerators/{accelerator}/recheck", "monitoring:accelerator:read"),
     RoutePermission("GET", "/api/v1/monitoring/accelerators/{accelerator}/status", "monitoring:accelerator:read"),
     # --- monitoring: cluster stack ---
+    RoutePermission("GET", "/api/v1/monitoring/cluster-stack/admin-script", "monitoring:cluster-stack:read"),
     RoutePermission("POST", "/api/v1/monitoring/cluster-stack/installations", "monitoring:cluster-stack:install"),
     RoutePermission(
         "POST", "/api/v1/monitoring/cluster-stack/installations/preflight", "monitoring:cluster-stack:install"
     ),
     RoutePermission("GET", "/api/v1/monitoring/cluster-stack/links", "monitoring:cluster-stack:read"),
     RoutePermission("GET", "/api/v1/monitoring/cluster-stack/operations/{operation_id}", "monitoring:operation:read"),
+    RoutePermission("POST", "/api/v1/monitoring/cluster-stack/recheck", "monitoring:cluster-stack:read"),
     RoutePermission("GET", "/api/v1/monitoring/cluster-stack/status", "monitoring:cluster-stack:read"),
     # --- monitoring: deployments / gpu / profiling ---
     RoutePermission("GET", "/api/v1/monitoring/deployments", "monitoring:deployment:read"),
@@ -338,23 +397,29 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/api/v1/storage/volume-resource-status", "storage:volume:read"),
     RoutePermission("GET", "/api/v1/storage/volumes", "storage:volume:read"),
     RoutePermission("POST", "/api/v1/storage/volumes", "storage:volume:create"),
+    RoutePermission("POST", "/api/v1/storage/volumes/preflight", "storage:volume:create"),
+    RoutePermission("POST", "/api/v1/storage/volumes/verify-create", "storage:volume:create"),
     RoutePermission("DELETE", "/api/v1/storage/volumes/{volume_id}", "storage:volume:delete"),
     RoutePermission("GET", "/api/v1/storage/volumes/{volume_id}", "storage:volume:read"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/acknowledge-nodes", "storage:volume:acknowledge"),
+    RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/delete-preflight", "storage:volume:delete"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/scan-models", "storage:volume:scan"),
+    RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/verify-delete", "storage:volume:delete"),
     # --- system ---
     RoutePermission("GET", "/api/v1/system/database", "system:database:read"),
     RoutePermission("POST", "/api/v1/system/database", "system:database:configure"),
-    RoutePermission("GET", "/api/v1/system/secret-key", "system:secret:read"),
-    RoutePermission("POST", "/api/v1/system/secret-key/rotate", "system:secret:manage"),
-    RoutePermission("DELETE", "/api/v1/system/secret-key/old", "system:secret:manage"),
+    RoutePermission("GET", "/api/v1/system/secret-key", "system:secret:read", session_only=True),
+    RoutePermission("POST", "/api/v1/system/secret-key/rotate", "system:secret:manage", session_only=True),
+    RoutePermission("DELETE", "/api/v1/system/secret-key/old", "system:secret:manage", session_only=True),
     # --- versions ---
     RoutePermission("GET", "/api/v1/versions", AUTHENTICATED),
     # --- model service: user ---
-    RoutePermission("GET", "/api/v1/model-service/tokens", "model-service:token:manage"),
-    RoutePermission("POST", "/api/v1/model-service/tokens", "model-service:token:manage"),
-    RoutePermission("POST", "/api/v1/model-service/tokens/regenerate", "model-service:token:manage"),
-    RoutePermission("DELETE", "/api/v1/model-service/tokens/{token_id}", "model-service:token:manage"),
+    RoutePermission("GET", "/api/v1/model-service/tokens", "model-service:token:manage", session_only=True),
+    RoutePermission("POST", "/api/v1/model-service/tokens", "model-service:token:manage", session_only=True),
+    RoutePermission("POST", "/api/v1/model-service/tokens/regenerate", "model-service:token:manage", session_only=True),
+    RoutePermission(
+        "DELETE", "/api/v1/model-service/tokens/{token_id}", "model-service:token:manage", session_only=True
+    ),
     RoutePermission("GET", "/api/v1/model-service/models", "model-service:inference:use"),
     RoutePermission("GET", "/api/v1/model-service/connection", "model-service:inference:use"),
     RoutePermission("GET", "/api/v1/model-service/usage/records", "model-service:usage:read"),
@@ -388,6 +453,35 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/api/v1/model-service/admin/gateway/status", "model-service:gateway:read"),
     RoutePermission("POST", "/api/v1/model-service/admin/gateway/reconcile", "model-service:gateway:manage"),
     RoutePermission("POST", "/api/v1/model-service/admin/gateway/reconcile/stream", "model-service:gateway:reconcile"),
+    RoutePermission(
+        "GET",
+        "/api/v1/model-service/admin/gateway/remediation",
+        ("model-service:gateway:read", "model-service:group:read", "model-service:member:manage"),
+    ),
+    RoutePermission(
+        "POST",
+        "/api/v1/model-service/admin/gateway/remediation",
+        (
+            "model-service:gateway:reconcile",
+            "model-service:gateway:manage",
+            "model-service:member:manage",
+            "model-service:group:manage",
+            "model-service:group:toggle",
+            "model-service:group:remove",
+        ),
+    ),
+    RoutePermission(
+        "POST",
+        "/api/v1/model-service/admin/gateway/remediation/verify",
+        (
+            "model-service:gateway:reconcile",
+            "model-service:gateway:manage",
+            "model-service:member:manage",
+            "model-service:group:manage",
+            "model-service:group:toggle",
+            "model-service:group:remove",
+        ),
+    ),
     RoutePermission("POST", "/api/v1/model-service/admin/gateway/probe", "model-service:gateway:manage"),
     RoutePermission("POST", "/api/v1/model-service/admin/gateway/usage/sync", "model-service:gateway:manage"),
     RoutePermission("GET", "/api/v1/model-service/admin/gateway/ipp-config", "model-service:gateway:read"),
@@ -411,18 +505,62 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("GET", "/v1/models", PUBLIC),
 )
 
+_EXT_AUTHZ_PREFIX = "/api/v1/internal/model-gateway/authorize"
+_EXT_AUTHZ_PREFIX_SLASH = _EXT_AUTHZ_PREFIX + "/"
+_EXT_AUTH_METHODS_SET = frozenset(_EXT_AUTH_METHODS)
+
 _COMPILED: tuple[tuple[str, re.Pattern[str], str | tuple[str, ...] | None], ...] = tuple(
     (entry.method, _regex_for(entry.path), entry.permission) for entry in ROUTE_PERMISSIONS
 )
+_SESSION_ONLY: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (entry.method, _regex_for(entry.path)) for entry in ROUTE_PERMISSIONS if entry.session_only
+)
+
+
+def _group_compiled_by_method(
+    entries: tuple[tuple[str, re.Pattern[str], str | tuple[str, ...] | None], ...],
+) -> dict[str, tuple[tuple[re.Pattern[str], str | tuple[str, ...] | None], ...]]:
+    grouped: dict[str, list[tuple[re.Pattern[str], str | tuple[str, ...] | None]]] = {}
+    for method, pattern, permission in entries:
+        grouped.setdefault(method, []).append((pattern, permission))
+    return {method: tuple(items) for method, items in grouped.items()}
+
+
+def _group_session_by_method(
+    entries: tuple[tuple[str, re.Pattern[str]], ...],
+) -> dict[str, tuple[re.Pattern[str], ...]]:
+    grouped: dict[str, list[re.Pattern[str]]] = {}
+    for method, pattern in entries:
+        grouped.setdefault(method, []).append(pattern)
+    return {method: tuple(items) for method, items in grouped.items()}
+
+
+_COMPILED_BY_METHOD = _group_compiled_by_method(_COMPILED)
+_SESSION_ONLY_BY_METHOD = _group_session_by_method(_SESSION_ONLY)
 
 
 def resolve_route_permission(method: str, path: str) -> tuple[bool, str | tuple[str, ...] | None]:
     """Return ``(found, permission)`` for a concrete request path."""
     upper = method.upper()
-    for entry_method, pattern, permission in _COMPILED:
-        if entry_method == upper and pattern.match(path):
+    if (
+        upper in _EXT_AUTH_METHODS_SET
+        and "\n" not in path
+        and (
+            path == _EXT_AUTHZ_PREFIX
+            or (path.startswith(_EXT_AUTHZ_PREFIX_SLASH) and len(path) > len(_EXT_AUTHZ_PREFIX_SLASH))
+        )
+    ):
+        return True, PUBLIC
+    for pattern, permission in _COMPILED_BY_METHOD.get(upper, ()):
+        if pattern.match(path):
             return True, permission
     return False, None
+
+
+def route_requires_login_session(method: str, path: str) -> bool:
+    """Whether a registered route manages credentials and so accepts only a login session."""
+    upper = method.upper()
+    return any(pattern.match(path) for pattern in _SESSION_ONLY_BY_METHOD.get(upper, ()))
 
 
 #: Routes that are not part of the OpenAPI schema but are still served.
@@ -435,6 +573,9 @@ _NON_SCHEMA_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/simulation/openapi.json"),
     ("GET", "/docs/oauth2-redirect"),
     ("GET", "/api/config"),
+    ("GET", "/api/assistant/mcp"),
+    ("POST", "/api/assistant/mcp"),
+    ("DELETE", "/api/assistant/mcp"),
     ("GET", "/api/mcp"),
     ("POST", "/api/mcp"),
     ("DELETE", "/api/mcp"),
