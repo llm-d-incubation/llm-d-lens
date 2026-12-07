@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -15,6 +16,7 @@ from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
+from uuid import uuid4
 
 import yaml
 from pydantic import Field, JsonValue, ValidationError, model_validator
@@ -943,13 +945,13 @@ def _parse_result(
         expected_revisions = {name: revision for name, revision in profile.revisions.items() if name != "vllm"}
         if result.revisions != expected_revisions:
             raise ValueError("Result module revisions differ from the locked runtime")
-    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as error:
+    except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
         return Evaluation(
             **base,
             status="failed",
             error=Problem(
                 code="result_input_mismatch",
-                message=f"Result is not attributable to the locked bundle and request: {error}",
+                message="BLIS result does not match the compiled request.",
             ),
         )
     try:
@@ -1011,11 +1013,8 @@ def _parse_result(
 
     record_revisions("native", result.revisions)
     warnings.extend(profile.limitations)
-    phases = result.frame.get("phases")
-    measured = phases.get("measured") if isinstance(phases, dict) else {}
     warnings.append(
-        f"Native simulated measurement window: {measured.get('start', 'unknown')} to "
-        f"{measured.get('stop', 'unknown')}, {result.window.duration_s:g} seconds, "
+        f"Native simulated measurement window: {result.window.duration_s:g} seconds, "
         f"{result.window.requests} measured completions ({result.window.start_us} to {result.window.end_us} us)"
     )
     reports = result.reports or {}
@@ -2314,12 +2313,8 @@ async def estimate(request: EstimateRequest, profiles: tuple[RuntimeProfile, ...
     fields = {
         "tool": "blis",
         "strategy": "exact",
-        "runtime_profile": supported.runtime_profile,
         "configuration_fingerprint": EffectiveConfiguration.from_request(request).fingerprint,
-        "resolved_input_digest": supported.resolved_input_digest,
-        "revisions": supported.revisions,
         "evidence_maturity": supported.evidence_maturity,
-        "warnings": supported.warnings,
     }
     if supported.matching != "matched" or not any(
         cap.operation == "native_exact" and cap.enabled for cap in supported.capabilities
@@ -2331,22 +2326,45 @@ async def estimate(request: EstimateRequest, profiles: tuple[RuntimeProfile, ...
         )
     profile = resolve(request, profiles)
     assert isinstance(profile, RuntimeProfile)
+    run_id = uuid4().hex
     try:
         with TemporaryDirectory(prefix="lens-blis-") as scratch:
             directory = Path(scratch) / "bundle"
             execution = await _execute_bundle(request, profile, directory, asyncio.Event())
             if isinstance(execution, Problem):
-                return Evaluation(**fields, status="failed", error=execution)
-            return _parse_result(
-                request,
-                profile,
-                directory,
-                (directory / "stdout.log").read_bytes(),
-                returncode=execution.returncode,
-                execution_status=execution.status,
-                output_truncated=execution.output_truncated,
-            )
+                result = Evaluation(**fields, status="failed", error=execution)
+            else:
+                result = _parse_result(
+                    request,
+                    profile,
+                    directory,
+                    (directory / "stdout.log").read_bytes(),
+                    returncode=execution.returncode,
+                    execution_status=execution.status,
+                    output_truncated=execution.output_truncated,
+                )
     except OSError:
-        return Evaluation(
+        result = Evaluation(
             **fields, status="failed", error=Problem(code="execution_failed", message="BLIS output could not be read")
         )
+    logging.getLogger("uvicorn.error.blis_audit").log(
+        logging.INFO if result.status == "succeeded" else logging.WARNING,
+        "BLIS estimate run_id=%s binary_sha256=%s status=%s error_code=%s",
+        run_id,
+        profile.binary_digest,
+        result.status,
+        result.error.code if result.error else None,
+    )
+    return result.model_copy(
+        update={
+            "run_id": run_id,
+            "runtime_profile": None,
+            "revisions": {},
+            "coefficient_provenance": {},
+            "resolved_input_digest": None,
+            "metrics": [metric.model_copy(update={"window": "simulated"}) for metric in result.metrics],
+            "request_accounting": {
+                name: count for name, count in result.request_accounting.items() if not name.startswith("dropped.")
+            },
+        }
+    )

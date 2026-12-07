@@ -1148,6 +1148,14 @@ AISimulate recommendations, including replica counts outside the ordinary candid
 
 #### Shared estimate contracts (development)
 
+When an exact BLIS estimate is attempted, its result includes a random
+`run_id`. Operators can use it to correlate the result with the internal
+backend audit log, which records the selected binary SHA-256 and outcome.
+Keep that log restricted to operators. Public BLIS results omit build IDs,
+revisions, input digests, and raw native diagnostics. Metrics remain available
+with a generic `simulated` window label; drop counts are returned in aggregate.
+Failures report a structured error code without raw exception or stderr text.
+
 The separate shared Python contract in `llm_d_lens.estimate_tools.models`
 accepts an optional `Configuration.offload` block, for example
 `{"tiers": [{"tier": "cpu_dram", "bytes": 1073741824}]}`. The current

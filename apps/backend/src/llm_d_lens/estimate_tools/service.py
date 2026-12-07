@@ -19,19 +19,19 @@ def _profiles(profiles: tuple[RuntimeProfile, ...]) -> tuple[RuntimeProfile, ...
     return profiles
 
 
+def _public_blis_support(result: ToolSupport) -> ToolSupport:
+    return result.model_copy(update={"runtime_profile": None, "resolved_input_digest": None, "revisions": {}})
+
+
 def discover(*, blis_profiles: tuple[RuntimeProfile, ...] = ()) -> list[ToolSupport]:
     from .aic import adapter
     from .blis import service as blis
 
     profiles = _profiles(blis_profiles)
-    return (
-        [adapter.availability(), *(blis.availability(profile) for profile in profiles)]
-        if profiles
-        else [
-            adapter.availability(),
-            blis.availability(),
-        ]
-    )
+    return [
+        adapter.availability(),
+        *(_public_blis_support(blis.availability(profile)) for profile in profiles or (None,)),
+    ]
 
 
 async def support(
@@ -50,7 +50,7 @@ async def support(
         else:
             from .blis import service as blis
 
-            results.append(blis.support(request, profiles))
+            results.append(_public_blis_support(blis.support(request, profiles)))
     return results
 
 
