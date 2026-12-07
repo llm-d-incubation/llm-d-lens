@@ -184,6 +184,21 @@ class SearchBudget(Contract):
     cross_evaluations: Annotated[int, Field(strict=True, ge=0)] = 0
 
 
+class RoleSearchGrid(Contract):
+    tp: list[PositiveInt] = Field(default_factory=list)
+    pp: list[PositiveInt] = Field(default_factory=list)
+    dp: list[PositiveInt] = Field(default_factory=list)
+    replicas: list[PositiveInt] = Field(default_factory=list)
+    expert_parallel: list[Annotated[bool, Field(strict=True)]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_axes(self) -> Self:
+        axes = self.model_dump().values()
+        if not any(axes) or any(len(set(axis)) != len(axis) for axis in axes):
+            raise ValueError("Role grids require at least one axis and distinct values")
+        return self
+
+
 class SearchSpace(Contract):
     mode: Literal["find_configuration", "find_capacity"]
     tensor_parallel: list[PositiveInt] = Field(default_factory=list)
@@ -193,15 +208,36 @@ class SearchSpace(Contract):
 
     @model_validator(mode="after")
     def check_grid(self) -> Self:
+        return self._check_grid(has_role_grids=False)
+
+    def _check_grid(self, *, has_role_grids: bool) -> Self:
         for values in (self.tensor_parallel, self.replicas, self.request_rates, self.concurrencies):
             if len(set(values)) != len(values):
                 raise ValueError("Search grids must not contain duplicates")
         if self.mode == "find_configuration":
-            if not self.tensor_parallel or not self.replicas or self.request_rates or self.concurrencies:
-                raise ValueError("Configuration search requires only explicit TP and replica grids")
-        elif bool(self.request_rates) == bool(self.concurrencies) or self.tensor_parallel or self.replicas:
+            if (
+                bool(self.tensor_parallel) != bool(self.replicas)
+                or not (self.tensor_parallel or has_role_grids)
+                or self.request_rates
+                or self.concurrencies
+            ):
+                raise ValueError("Configuration search requires a TP/replica grid or role grids")
+        elif (
+            bool(self.request_rates) == bool(self.concurrencies)
+            or self.tensor_parallel
+            or self.replicas
+            or has_role_grids
+        ):
             raise ValueError("Capacity search requires exactly one rate or concurrency grid at fixed topology")
         return self
+
+
+class RecommendationSpace(SearchSpace):
+    role_grids: dict[Literal["colocated", "prefill", "decode"], RoleSearchGrid] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_grid(self) -> Self:
+        return self._check_grid(has_role_grids=bool(self.role_grids))
 
 
 class ToolSelection(Contract):
@@ -248,8 +284,25 @@ class OptimizeRequest(Request):
 
 class RecommendationRequest(OptimizeRequest):
     tools: list[ToolId] = Field(default_factory=lambda: ["aisimulate", "blis"], min_length=2, max_length=2)
+    space: RecommendationSpace
     aisimulate_ttft_target_ms: PositiveFloat = 2000
     aisimulate_tpot_target_ms: PositiveFloat = 30
+    aisimulate_e2e_target_ms: PositiveFloat | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_capacity_load(cls, value):
+        if isinstance(value, dict) and isinstance(space := value.get("space"), dict):
+            workload = value.get("workload", {"distribution": "constant"})
+            if (
+                space.get("mode") == "find_capacity"
+                and isinstance(workload, dict)
+                and not ({"concurrency", "request_rate"} & workload.keys())
+            ):
+                for axis, field in (("request_rates", "request_rate"), ("concurrencies", "concurrency")):
+                    if isinstance(loads := space.get(axis), list) and loads:
+                        return {**value, "workload": {"distribution": "constant", **workload, field: loads[0]}}
+        return value
 
     def evaluation_limit(self, tool: ToolId) -> int:
         attempts = min(self.budget.max_evaluations, 256)
@@ -257,17 +310,40 @@ class RecommendationRequest(OptimizeRequest):
 
     @model_validator(mode="after")
     def check_recommendation_scope(self) -> Self:
-        if self.space.mode != "find_configuration" or self.configuration.mode != "agg":
-            raise ValueError("Dual-tool recommendation supports only aggregated topology search")
+        if self.aisimulate_e2e_target_ms is not None and self.model_fields_set & {
+            "aisimulate_ttft_target_ms",
+            "aisimulate_tpot_target_ms",
+        }:
+            raise ValueError("AISimulate E2E SLA cannot be combined with explicit TTFT or TPOT SLAs")
         if self.workload.distribution != "constant":
             raise ValueError("Dual-tool recommendation requires constant tokens and an explicit load")
         if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
         if self.budget.cross_evaluations:
             raise ValueError("Candidate union does not automatically cross-evaluate candidates")
-        if len(self.space.tensor_parallel) * len(self.space.replicas) > 4096:
+        axes_by_role = self.recommendation_axes()
+        if math.prod(max(1, len(axis)) for axes in axes_by_role.values() for axis in axes.values()) > 4096:
             raise ValueError("Recommendation topology grid exceeds the server limit of 4096")
+        if max(len(self.space.request_rates), len(self.space.concurrencies)) > 4096:
+            raise ValueError("Recommendation load grid exceeds the server limit of 4096")
         return self
+
+    def recommendation_axes(self) -> dict[str, dict[str, list]]:
+        axes_by_role = {
+            role.role: {
+                "tp": self.space.tensor_parallel or [role.tp],
+                "pp": [role.pp],
+                "dp": [role.dp],
+                "replicas": self.space.replicas or [role.replicas],
+                "expert_parallel": [role.expert_parallel],
+            }
+            for role in self.configuration.roles
+        }
+        if self.space.role_grids.keys() - axes_by_role.keys():
+            raise ValueError("Role grids must match the configured serving mode")
+        for name, grid in self.space.role_grids.items():
+            axes_by_role[name].update({key: axis for key, axis in grid.model_dump().items() if axis})
+        return axes_by_role
 
 
 class EffectiveConfiguration(Contract):

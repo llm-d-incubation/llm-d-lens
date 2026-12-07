@@ -1200,17 +1200,40 @@ is retained only in backend logs, not exposed in API results.
     manifest model, topology and runtime arguments; declared hardware and version
     remain assumptions, not cluster measurements.
 
-    `RecommendationRequest` defaults to both tools and requires aggregated
-    topology, constant token lengths, one explicit QPS or concurrency target,
-    and a `space` with `mode: "find_configuration"`, `tensor_parallel` and
-    `replicas` grids. Supply a BLIS `objective` and a `budget` with at least two
+    `RecommendationRequest` uses both tools and constant token lengths.
+    Supply an `objective` for BLIS and a `budget` with at least two
     `max_evaluations`, two `parallelism` slots and `wall_duration_s`. The service
     caps attempts at 256 and splits them between the tools, giving BLIS any odd
     attempt. AISimulate uses one slot; BLIS uses up to four of the remaining slots.
-    `configuration` (apart from the engine name), `run` (apart from the overall
-    wall timeout), and metric constraints are BLIS-specific. AISimulate searches
-    the requested grid without guaranteeing exhaustive coverage and uses `aisimulate_ttft_target_ms`
-    and `aisimulate_tpot_target_ms` mean limits (defaults: 2000 and 30 ms).
+    AISimulate supports two search modes:
+
+    - `find_configuration`: set one workload QPS or concurrency target. Use
+      `tensor_parallel` and `replicas` for a shared grid, or `space.role_grids`
+      for role-specific axes: `tp`, `pp`, `dp`, `replicas`, and `expert_parallel`.
+      Use `colocated` for aggregated serving or `prefill` and `decode` for P/D.
+      Role axes override the shared grid; unspecified axes keep the role's
+      configured values. The native runtime decides which shapes are feasible.
+      The pinned AISimulate real-silicon search limits PP to 1; a PP value above
+      1 is expressible in the request but does not produce a candidate there.
+    - `find_capacity`: fix `configuration.roles` and supply exactly one grid,
+      `space.request_rates` or `space.concurrencies`. No separate workload load
+      is needed. The result reports the highest feasible load actually tested,
+      as `tested_request_rate` or `tested_concurrency`, not a capacity guarantee.
+
+    AISimulate uses `aisimulate_ttft_target_ms` and `aisimulate_tpot_target_ms`
+    (default means: 2000 and 30 ms) during the native search. Alternatively,
+    set `aisimulate_e2e_target_ms` for a mean end-to-end latency limit, without
+    specifying either of those two fields. Coverage is bounded, not exhaustive.
+
+    `configuration.engine_version`, vLLM `model.precision` or
+    `model.quantization`, and component settings such as `gemm_dtype` and
+    `kv_cache_dtype` are fixed inputs, not search axes. Scheduler settings such
+    as `max_num_seqs`, `max_num_batched_tokens`, and `gpu_memory_utilization`
+    can be set globally and overridden under `engine_settings.prefill` or
+    `engine_settings.decode`. BLIS recommendation still requires the original
+    aggregated TP/replica grid without PP, DP, or EP; other searches return a
+    separate BLIS `unsupported` result. Generic metric constraints and replay
+    run controls, apart from the overall wall timeout, remain BLIS-specific.
 
     Each candidate lists `generated_by` and separate tool `evaluations`. Only
     matching effective configurations merge; the same TP and replicas with a
