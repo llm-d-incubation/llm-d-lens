@@ -1,4 +1,8 @@
-"""Profiles are trusted server configuration, not a file-presence support probe."""
+"""BLIS tests with separate opt-in assets for Result v1 and Result v4.
+
+Result v1 compatibility: LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS.
+Result v4 acceptance: LENS_TEST_BLIS_V4_BINARY and LENS_TEST_BLIS_V4_INPUTS.
+"""
 
 import asyncio
 import csv
@@ -53,6 +57,38 @@ from llm_d_lens.estimate_tools.models import (
     RunControls,
     Workload,
 )
+
+
+@pytest.fixture
+def locked_v4_profile():
+    binary = os.environ.get("LENS_TEST_BLIS_V4_BINARY")
+    inputs = os.environ.get("LENS_TEST_BLIS_V4_INPUTS")
+    if not binary and not inputs:
+        pytest.skip("Set LENS_TEST_BLIS_V4_BINARY and LENS_TEST_BLIS_V4_INPUTS for Result v4 acceptance")
+    assert binary and inputs, "Set both Result v4 asset paths"
+    profile = baseline_profile(binary=Path(binary).resolve(), inputs=Path(inputs).resolve())
+    profile.id = "test-blis-result-v4-f88ac149"
+    profile.native_result_version = 4
+    profile.binary_digest = "5ea09fca37cc41a436c8a1d4c812d19d34b7f06fe8dc2443c3865c417db96d0d"
+    profile.catalog_digest = "2252479bdb5bd482464a0088a8acfe12fa27c799252264bbb44ca95aa793fdb5"
+    profile.registry_digest = "85680c2855c5d86f8621bae9f4f205f2e66c0ef540b9a7d89ec5af303e6c05f3"
+    profile.inputs_digest = "580dee30fea0c3aa9366341fe6ca5b5c2b7e25cf11c3e70cfbf61a6c186e5793"
+    profile.result_digest = None
+    revision = "v0.0.0-20261202084555-f88ac149d857+f88ac149d8571507276d580567e67b5e0378baca"
+    profile.revisions = {
+        "simulator": revision,
+        "substrate": revision,
+        "router": "v1.0.0-blis.6",
+        "llm_d": "b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92",
+        "engine_module": revision,
+        "vllm": "0fda86a35419c9c70dbfada224c838c10fbb62ad",
+    }
+    configuration = profile.verified_request.configuration
+    configuration.engine_version = "0.34.0+0fda86a35419"
+    configuration.engine_settings["moe_backend"] = "marlin"
+    supported = availability(profile)
+    assert supported.available, supported.reason
+    return profile
 
 
 @pytest.fixture
@@ -967,13 +1003,10 @@ async def test_joint_sweep_automatic_topologies_with_locked_runtime(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_joint_sweep_with_locked_runtime(topology_request, tmp_path, monkeypatch):
+async def test_joint_sweep_with_locked_runtime(topology_request, locked_v4_profile, tmp_path, monkeypatch):
     from llm_d_lens.estimate_tools.blis import service as blis
 
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).absolute(), inputs=Path(inputs).absolute())
+    profile = locked_v4_profile
     profile.fabric_mappings = {"ib-400g": "ib-400g"}
     profile.cpu_offload_enabled = True
     request = _JointSweepRequest.model_validate(
@@ -1698,11 +1731,8 @@ async def test_capacity_sweep_with_locked_runtime(topology_request, tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_topology_search_with_locked_runtime(tmp_path, monkeypatch):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).absolute(), inputs=Path(inputs).absolute())
+async def test_topology_search_with_locked_runtime(locked_v4_profile, tmp_path, monkeypatch):
+    profile = locked_v4_profile
     request = OptimizeRequest.model_validate(
         {
             **profile.verified_request.model_dump(exclude={"operation"}),
@@ -2792,11 +2822,8 @@ def test_explicit_pd_placement_refuses_infeasible_or_unsupported(disagg_request,
 
 
 @pytest.fixture
-def locked_disagg_case():
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).absolute(), inputs=Path(inputs).absolute())
+def locked_disagg_case(locked_v4_profile):
+    profile = locked_v4_profile
     profile.disagg_enabled = True
     payload = profile.verified_request.model_dump()
     payload["hardware"]["nodes"] = 4
@@ -3592,11 +3619,10 @@ def test_bundle_cannot_write_into_managed_inputs_through_parent_segments(bundle_
         (8, 1, 2, 2, 8, 1, 32, 8192),
     ],
 )
-def test_generated_bundle_with_locked_runtime(tmp_path, tp, pp, dp, nodes, devices, replicas, max_seqs, max_tokens):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).absolute(), inputs=Path(inputs).absolute())
+def test_generated_bundle_with_locked_runtime(
+    locked_v4_profile, tmp_path, tp, pp, dp, nodes, devices, replicas, max_seqs, max_tokens
+):
+    profile = locked_v4_profile
     request = profile.verified_request.model_copy(deep=True)
     request.hardware.nodes, request.hardware.devices_per_node = nodes, devices
     role = request.configuration.roles[0]
@@ -3691,12 +3717,18 @@ def test_result_parser_with_locked_incomplete_and_single_token_runs(tmp_path, ca
 )
 @pytest.mark.parametrize("seed,num_requests,horizon_s,deadline_s", [(42, 8, 60, 30), (0, 5, 60.25, 30.125)])
 def test_compiled_workload_with_locked_runtime(
-    tmp_path, load, includes_prefix, input_tokens, prefix_tokens, seed, num_requests, horizon_s, deadline_s
+    locked_v4_profile,
+    tmp_path,
+    load,
+    includes_prefix,
+    input_tokens,
+    prefix_tokens,
+    seed,
+    num_requests,
+    horizon_s,
+    deadline_s,
 ):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).resolve(), inputs=Path(inputs).resolve())
+    profile = locked_v4_profile
     request = profile.verified_request.model_copy(deep=True)
     request.workload = Workload(
         distribution="constant",

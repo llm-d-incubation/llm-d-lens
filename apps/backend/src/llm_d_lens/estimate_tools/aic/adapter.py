@@ -11,13 +11,17 @@ from llm_d_lens.hardware.errors import HardwareProfileNotFoundError
 from llm_d_lens.hardware.registry import get_profile
 
 from ..models import (
+    Candidate,
     Capability,
+    Configuration,
     EffectiveConfiguration,
     EstimateRequest,
     Evaluation,
     Metric,
     Problem,
+    RecommendationRequest,
     Request,
+    ToolRecommendations,
     ToolSupport,
 )
 from . import service
@@ -55,9 +59,57 @@ def system_name(request: Request) -> str | None:
     return profile.planning.aic_system_for_models([request.hardware.model])
 
 
+def replay_engine_settings(request: Request, role: str | None = None, *, overrides_only: bool = False) -> dict:
+    settings = {
+        key: value
+        for key, value in request.configuration.engine_settings.items()
+        if key not in (*service.BATCH_SIZE_FIELDS, "prefill", "decode")
+    }
+    if role is not None:
+        overrides = request.configuration.engine_settings.get(role, {}) if role != "colocated" else {}
+        if not isinstance(overrides, dict):
+            raise ValueError(f"{role} engine settings must be an object")
+        if role == "decode":
+            settings.pop("enable_chunked_prefill", None)
+        if role == "decode" and "enable_chunked_prefill" in overrides:
+            raise ValueError("enable_chunked_prefill cannot be set for decode")
+        overrides = dict(overrides)
+        topology = next(item for item in request.configuration.roles if item.role == role)
+        if topology.expert_parallel:
+            cp_size = overrides.get("cp_size", settings.get("cp_size", 1))
+            if type(cp_size) is not int or cp_size < 1:
+                raise ValueError("cp_size must be a positive integer")
+            width = topology.tp * topology.dp * cp_size
+            if width == 1:
+                raise ValueError("expert_parallel requires more than one rank per pipeline stage")
+            for key, expected in {"moe_tp_size": 1, "moe_ep_size": width}.items():
+                if overrides.get(key, settings.get(key, expected)) != expected:
+                    raise ValueError(f"expert_parallel conflicts with explicit {key}")
+                overrides[key] = expected
+        if overrides_only:
+            return overrides
+        settings.update(overrides)
+    for name, value in (("precision", request.model.precision), ("quantization", request.model.quantization)):
+        if value is None:
+            continue
+        value = value.lower()
+        if name == "precision":
+            if value not in {"bf16", "bfloat16"}:
+                raise ValueError("AISimulate model precision supports bfloat16; use dtype settings for quantization")
+            value = "bfloat16"
+        if name == "precision" and request.model.quantization is not None:
+            continue
+        if "gemm_dtype" in settings and settings["gemm_dtype"] != value:
+            raise ValueError(f"{name} conflicts with gemm_dtype")
+        settings["gemm_dtype"] = value
+    return settings
+
+
 def representation_problem(request: Request) -> Problem | None:
     configuration, workload = request.configuration, request.workload
     is_estimate = isinstance(request, EstimateRequest)
+    vllm_replay = is_estimate and configuration.engine == "vllm"
+    sglang_replay = is_estimate and configuration.engine == "sglang"
     if configuration.pod_placement is not None:
         return Problem(code="placement_not_representable", message="The legacy AIC API cannot represent Pod placement")
     if configuration.offload is not None:
@@ -66,36 +118,58 @@ def representation_problem(request: Request) -> Problem | None:
         return Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
     if system_name(request) is None:
         return Problem(code="hardware_mapping_missing", message="No AISimulate mapping for this hardware profile/model")
-    if request.model.precision is not None or request.model.quantization is not None:
+    if not vllm_replay and (request.model.precision is not None or request.model.quantization is not None):
         return Problem(
             code="precision_mapping_missing", message="Explicit precision requires a verified AISimulate model mapping"
         )
     if any(configuration.engine_settings.get(name) is not None for name in service.BATCH_SIZE_FIELDS):
         return Problem(code="batch_size_not_supported", message=service.BATCH_SIZE_UNSUPPORTED)
+    allowed_settings = set(service.BATCH_SIZE_FIELDS)
+    if vllm_replay:
+        allowed_settings |= service.VLLM_ENGINE_SETTINGS
+    elif sglang_replay:
+        allowed_settings |= service.SGLANG_CONTEXT_SETTINGS
+    if (vllm_replay or sglang_replay) and configuration.mode == "disagg":
+        allowed_settings |= {"prefill", "decode"}
+    allowed_router = vllm_replay and configuration.router_settings == {"policy": "round_robin"}
     if (
-        configuration.engine_version is not None
-        or set(configuration.engine_settings) - set(service.BATCH_SIZE_FIELDS)
-        or configuration.router_settings
+        (not vllm_replay and configuration.engine_version is not None)
+        or configuration.engine_settings.keys() - allowed_settings
+        or (configuration.router_settings and not allowed_router)
     ):
         return Problem(
             code="settings_not_representable", message="AIC cannot verify these explicit engine/router settings"
         )
-    distributions = ("native_mean", "constant") if is_estimate else ("native_mean",)
-    if workload.distribution not in distributions or workload.prefix_tokens:
+    if vllm_replay or sglang_replay:
+        try:
+            settings_by_role = (
+                [replay_engine_settings(request, "colocated")]
+                if configuration.mode == "agg"
+                else [replay_engine_settings(request, role) for role in ("prefill", "decode")]
+            )
+        except ValueError as error:
+            return Problem(code="precision_mapping_missing", message=str(error))
+        for settings in settings_by_role:
+            if sglang_replay and settings.keys() - service.SGLANG_CONTEXT_SETTINGS:
+                return Problem(code="settings_not_representable", message="SGLang replay only accepts context settings")
+            if problem := service.vllm_settings_problem(settings):
+                return Problem(code="settings_not_representable", message=problem)
+    distributions = ("native_mean", "constant", "native_random") if is_estimate else ("native_mean",)
+    if workload.distribution not in distributions or (not is_estimate and workload.prefix_tokens):
         return Problem(
             code="workload_not_representable",
             message="AISimulate cannot represent this workload distribution/prefix",
         )
-    controls = request.run.model_dump(exclude={"num_requests"} if is_estimate else set())
+    controls = request.run.model_dump(exclude={"num_requests", "seed"} if is_estimate else set())
     if any(value is not None for value in controls.values()):
         return Problem(
             code="run_controls_not_representable", message="The legacy AIC API cannot honor these run controls"
         )
-    if any(role.dp != 1 or role.expert_parallel for role in configuration.roles):
+    if not vllm_replay and any(role.expert_parallel or role.dp != 1 for role in configuration.roles):
         return Problem(
             code="parallelism_not_representable", message="The legacy AIC API cannot verify DP or EP settings"
         )
-    if any(role.pp != 1 for role in configuration.roles):
+    if not vllm_replay and any(role.pp != 1 for role in configuration.roles):
         return Problem(
             code="parallelism_not_representable", message="The legacy AIC response cannot verify this PP topology"
         )
@@ -153,6 +227,94 @@ async def search_native(request: AICRequest):
     return await service.search(request)
 
 
+async def recommend(request: RecommendationRequest) -> ToolRecommendations:
+    available = availability()
+    if not available.available:
+        return ToolRecommendations(tool="aisimulate", status="unavailable", reason=available.reason)
+    if request.runtime_profiles.get("aisimulate", PROFILE_ID) != PROFILE_ID:
+        problem = Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
+    elif system_name(request) is None:
+        problem = Problem(code="hardware_mapping_missing", message="No AISimulate mapping for this hardware")
+    elif request.workload.prefix_tokens or request.model.precision or request.model.quantization:
+        problem = Problem(
+            code="inputs_not_representable", message="AISimulate search cannot verify explicit prefix or precision"
+        )
+    else:
+        problem = None
+    if problem:
+        return ToolRecommendations(tool="aisimulate", status="unsupported", reason=problem)
+
+    native = legacy_request(request).model_copy(
+        update={
+            "gpu_count": min(request.hardware.device_count, request.constraints.max_devices or 128, 128),
+            "ttft_target_ms": request.aisimulate_ttft_target_ms,
+            "tpot_target_ms": request.aisimulate_tpot_target_ms,
+            "max_evaluations": request.evaluation_limit("aisimulate"),
+        }
+    )
+    response = service.search_sync(native, topology_grid=(request.space.tensor_parallel, request.space.replicas))
+    candidates = []
+    for item in response.configs:
+        settings = item["engine_configuration"]
+        configuration = Configuration(
+            engine=request.configuration.engine,
+            engine_version=settings.get("backend_version"),
+            roles=[{"role": "colocated", "tp": item["tp"], "replicas": item["replicas"]}],
+            engine_settings={
+                key.removeprefix("agg_"): value for key, value in settings.items() if key.startswith("agg_")
+            },
+        )
+        if item["num_total_gpus"] != configuration.roles[0].device_count:
+            continue
+        identity = EffectiveConfiguration(
+            model=request.model,
+            hardware=request.hardware.model_copy(update={"fabric": None}),
+            configuration=configuration,
+        )
+        accounting = item["replay_metrics"]
+        evaluation = Evaluation(
+            tool="aisimulate",
+            strategy="native_recommendation",
+            runtime_profile=PROFILE_ID,
+            configuration_fingerprint=identity.fingerprint,
+            status="succeeded",
+            metrics=[
+                Metric(
+                    name=name,
+                    value=item[name],
+                    unit=unit,
+                    statistic=statistic,
+                    formula=f"aisimulate_engine_replay_{name}",
+                    population="completed_requests",
+                    window=f"replay_duration_ms={accounting['duration_ms']}",
+                )
+                for name, unit, statistic in (
+                    ("ttft_ms", "ms", "mean"),
+                    ("tpot_ms", "ms", "mean"),
+                    ("throughput_tokens_per_sec", "token/s", "rate"),
+                )
+            ],
+            request_accounting={
+                "submitted": int(accounting["num_requests"]),
+                "completed": int(accounting["completed_requests"]),
+            },
+        )
+        candidates.append(
+            Candidate(effective_configuration=identity, generated_by=["aisimulate"], evaluations=[evaluation])
+        )
+    return ToolRecommendations(
+        tool="aisimulate",
+        status="succeeded",
+        search_complete=response.search_complete,
+        candidates=candidates,
+        warnings=[
+            *response.warnings,
+            "AISimulate searches the requested TP/replica grid without guaranteeing exhaustive coverage.",
+            "BLIS-specific engine settings, fabric, run controls and metric constraints do not apply to AISimulate.",
+        ],
+    )
+
+
 async def experiments_native(request: AICExperimentRequest):
     return await service.experiments(request)
 
@@ -175,14 +337,32 @@ async def estimate(request: EstimateRequest) -> Evaluation:
             error=Problem(code="missing_dependency", message="AISimulate is not installed"),
         )
     roles = {role.role: role for role in request.configuration.roles}
-    used = sum(role.device_count for role in roles.values())
+    role_settings = {name: replay_engine_settings(request, name) for name in roles}
+    used = sum(role.device_count * role_settings[name].get("cp_size", 1) for name, role in roles.items())
+    if used > request.hardware.device_count:
+        return Evaluation(
+            **base,
+            status="unsupported",
+            error=Problem(code="hardware_capacity_exceeded", message=f"Replay topology requires {used} GPUs"),
+        )
     arguments = {
         "model_name": request.model.name,
         "scenario": "inference_scheduling" if request.configuration.mode == "agg" else "pd_disaggregation",
         "gpu_count": used,
         "aic_system_name": system_name(request),
         "aic_backend_name": request.configuration.engine,
-        "mean_input_tokens": request.workload.input_tokens,
+        "engine_version": request.configuration.engine_version,
+        "engine_settings": role_settings["colocated"] if "colocated" in roles else replay_engine_settings(request),
+        "role_engine_settings": {
+            role: replay_engine_settings(request, role, overrides_only=True) for role in ("prefill", "decode")
+        }
+        if request.configuration.mode == "disagg" and request.configuration.engine in {"vllm", "sglang"}
+        else {},
+        "mean_input_tokens": request.workload.input_tokens
+        + (0 if request.workload.input_includes_prefix else request.workload.prefix_tokens),
+        "cached_prefix_tokens": request.workload.prefix_tokens,
+        "random_range_ratio": request.workload.random_range_ratio or 1.0,
+        "seed": request.run.seed,
         "mean_output_tokens": request.workload.output_tokens,
         "target_concurrency": request.workload.concurrency,
         "target_request_rate": request.workload.request_rate,
@@ -190,10 +370,12 @@ async def estimate(request: EstimateRequest) -> Evaluation:
     }
     if request.configuration.mode == "agg":
         role = roles["colocated"]
-        arguments.update(tp=role.tp, pp=role.pp, replicas=role.replicas)
+        arguments.update(tp=role.tp, pp=role.pp, dp=role.dp, replicas=role.replicas)
     else:
         for name in ("prefill", "decode"):
             arguments[f"{name}_tp"] = roles[name].tp
+            arguments[f"{name}_pp"] = roles[name].pp
+            arguments[f"{name}_dp"] = roles[name].dp
             arguments[f"{name}_replicas"] = roles[name].replicas
     try:
         raw = await service.estimate(AICEstimateRequest(**arguments))
