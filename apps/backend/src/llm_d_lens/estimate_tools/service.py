@@ -19,13 +19,19 @@ from llm_d_lens.infrastructure.storage.paths import storage_path
 from .blis import RuntimeProfile
 from .models import (
     BatchResult,
+    Candidate,
     EffectiveConfiguration,
     EstimateRequest,
     Evaluation,
     ExecutionStatus,
     OptimizeRequest,
     Problem,
+    RecommendationRequest,
+    RecommendationResult,
+    RunControls,
+    SearchOutcome,
     ToolId,
+    ToolRecommendations,
     ToolSupport,
 )
 
@@ -36,6 +42,15 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
     encoded = request.model_dump_json().encode()
     if len(encoded) > 1024 * 1024:
         raise ValueError("Estimate input exceeds the worker input limit")
+    proxy = (
+        {
+            name: os.environ[name]
+            for name in ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+            if name in os.environ
+        }
+        if operation == "recommend"
+        else {}
+    )
     launch = asyncio.create_task(
         spawn(
             [sys.executable, "-m", "llm_d_lens.estimate_tools.service", operation],
@@ -44,6 +59,7 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
                 "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
                 "HOME": str(Path.home()),
                 "LANG": "C.UTF-8",
+                **proxy,
             },
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -118,7 +134,7 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
         output = await reader
         if await process.wait() != 0:
             raise ValueError("AISimulate worker failed")
-        result_type = Evaluation if operation == "estimate" else ToolSupport
+        result_type = {"estimate": Evaluation, "support": ToolSupport, "recommend": ToolRecommendations}[operation]
         result = result_type.model_validate_json(output)
         return result
     finally:
@@ -385,6 +401,116 @@ class EstimateService:
             if interrupted:
                 raise asyncio.CancelledError
 
+    async def _recommend_blis(self, request: RecommendationRequest, deadline: float) -> ToolRecommendations:
+        from .blis import service as blis
+
+        profile = blis.resolve(request, self.profiles)
+        if isinstance(profile, Problem):
+            status = "unavailable" if profile.code == "runtime_not_configured" else "unsupported"
+            return ToolRecommendations(tool="blis", status=status, reason=profile)
+        available = blis.availability(profile)
+        if not available.available:
+            return ToolRecommendations(tool="blis", status="unavailable", reason=available.reason)
+        if not profile.catalog_execution or profile.kernel_construction != "confirmed" or not profile.result_digest:
+            return ToolRecommendations(
+                tool="blis",
+                status="unsupported",
+                reason=Problem(code="search_not_verified", message="BLIS search requires a verified catalog profile"),
+            )
+        scratch = storage_path("scratch", "estimate-tools")
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        sweep = OptimizeRequest.model_validate(request.model_dump(include=set(OptimizeRequest.model_fields)))
+        sweep.run = RunControls.model_validate(
+            {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}
+        )
+        sweep.budget.wall_duration_s = remaining
+        sweep.budget.max_evaluations = request.evaluation_limit("blis")
+        sweep.budget.parallelism = request.budget.parallelism - 1
+        with TemporaryDirectory(prefix="recommend-", dir=scratch) as temporary:
+            result = await blis._search_topologies(sweep, profile, Path(temporary), asyncio.Event())
+        if isinstance(result, Problem):
+            return ToolRecommendations(tool="blis", status="unsupported", reason=result)
+        evaluations = [evaluation for candidate in result.candidates for evaluation in candidate.evaluations]
+        if not any(evaluation.status == "succeeded" for evaluation in evaluations):
+            status = (
+                "unsupported" if evaluations and all(item.status == "unsupported" for item in evaluations) else "failed"
+            )
+            return ToolRecommendations(
+                tool="blis",
+                status=status,
+                search_complete=result.search_complete,
+                reason=result.termination_reason or next((item.error for item in evaluations if item.error), None),
+            )
+        indexed = {candidate.effective_configuration.fingerprint: candidate for candidate in result.candidates}
+        warnings = ["Only BLIS candidates satisfying the requested constraints and objective definition are included."]
+        if unsuccessful := sum(evaluation.status != "succeeded" for evaluation in evaluations):
+            warnings.append(f"{unsuccessful} BLIS evaluations did not succeed.")
+        return ToolRecommendations(
+            tool="blis",
+            status="succeeded",
+            search_complete=result.search_complete,
+            reason=result.termination_reason,
+            candidates=[indexed[fingerprint] for fingerprint in result.ranked_fingerprints],
+            warnings=warnings,
+        )
+
+    async def _recommend_one(
+        self, request: RecommendationRequest, tool: ToolId, deadline: float
+    ) -> ToolRecommendations:
+        try:
+            if tool == "blis":
+                return await self._recommend_blis(request, deadline)
+            async with asyncio.timeout_at(deadline):
+                return await self._aisimulate(request, "recommend")
+        except TimeoutError:
+            return ToolRecommendations(
+                tool=tool,
+                status="timed_out",
+                reason=Problem(code="search_timed_out", message="Search deadline exceeded"),
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("%s recommendation failed", tool)
+            return ToolRecommendations(
+                tool=tool, status="failed", reason=Problem(code="tool_search_failed", message=f"{tool} search failed")
+            )
+
+    async def recommend(self, request: RecommendationRequest | dict) -> RecommendationResult:
+        request = RecommendationRequest.model_validate(request)
+        if self._active >= self.max_active:
+            return RecommendationResult(
+                outcome="failed",
+                candidates=[],
+                search_complete=False,
+                searches=[
+                    SearchOutcome(
+                        tool=tool,
+                        status="failed",
+                        reason=Problem(code="estimate_busy", message="Estimate admission limit reached"),
+                    )
+                    for tool in request.tools
+                ],
+            )
+        deadline = asyncio.get_running_loop().time() + min(
+            request.budget.wall_duration_s, request.run.wall_timeout_s or self.wall_timeout_s, self.wall_timeout_s
+        )
+        self._active += 1
+        try:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(self._recommend_one(request, tool, deadline)) for tool in request.tools]
+            results = [task.result() for task in tasks]
+        finally:
+            self._active -= 1
+        successes = sum(result.status == "succeeded" for result in results)
+        return RecommendationResult(
+            outcome="succeeded" if successes == len(results) else "partial" if successes else "failed",
+            searches=[SearchOutcome.model_validate(result.model_dump(exclude={"candidates"})) for result in results],
+            search_complete=all(result.status == "succeeded" and result.search_complete for result in results),
+            candidates=Candidate.union(candidate for result in results for candidate in result.candidates),
+        )
+
 
 _default: EstimateService | None = None
 
@@ -424,9 +550,13 @@ if __name__ == "__main__":
     from .aic import adapter
 
     operation = sys.argv[1]
-    if operation not in {"estimate", "support"}:
+    if operation not in {"estimate", "support", "recommend"}:
         raise SystemExit(2)
-    request = TypeAdapter(EstimateRequest | OptimizeRequest).validate_json(sys.stdin.buffer.read(1024 * 1024 + 1))
+    payload = sys.stdin.buffer.read(1024 * 1024 + 1)
     with redirect_stdout(sys.stderr):
-        result = asyncio.run(adapter.estimate(request) if operation == "estimate" else adapter.support(request))
+        if operation == "recommend":
+            result = asyncio.run(adapter.recommend(RecommendationRequest.model_validate_json(payload)))
+        else:
+            request = TypeAdapter(EstimateRequest | OptimizeRequest).validate_json(payload)
+            result = asyncio.run(adapter.estimate(request) if operation == "estimate" else adapter.support(request))
     sys.stdout.write(result.model_dump_json())

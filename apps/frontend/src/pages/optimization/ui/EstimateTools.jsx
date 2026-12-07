@@ -9,9 +9,21 @@ import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from '
 
 const TOOLS = [{ id: 'aisimulate', label: 'AISimulate' }, { id: 'blis', label: 'BLIS' }];
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
+const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
+const VLLM_REPLAY_SETTINGS = [
+    'block_size', 'max_num_seqs', 'max_num_batched_tokens', 'max_model_len', 'num_gpu_blocks',
+    'enable_prefix_caching', 'enable_chunked_prefill', 'gpu_memory_utilization',
+    'gemm_dtype', 'moe_dtype', 'fmha_dtype', 'kv_cache_dtype', 'comm_dtype',
+    ...AISIMULATE_ONLY_SETTINGS,
+];
 const splitEngineSettings = settings => Object.fromEntries(['native', 'blis'].map(mode => [mode,
-    Object.fromEntries(Object.entries(settings).filter(([key]) => BATCH_SIZE_FIELDS.includes(key) === (mode === 'native'))),
+    Object.fromEntries(Object.entries(settings).filter(([key]) => mode === 'native'
+        ? BATCH_SIZE_FIELDS.includes(key) || VLLM_REPLAY_SETTINGS.includes(key)
+        : !BATCH_SIZE_FIELDS.includes(key) && !AISIMULATE_ONLY_SETTINGS.includes(key))),
 ]));
+const hasBatchSizes = text => {
+    try { return BATCH_SIZE_FIELDS.some(key => JSON.parse(text)?.[key] != null); } catch { return false; }
+};
 const numberOrNull = value => value === '' ? null : Number(value);
 const emptyHardware = { profile_id: '', model: '', nodes: '', devices_per_node: '', fabric: '' };
 const defaultBlisRouterSettings = JSON.stringify({
@@ -42,7 +54,7 @@ function initialEstimateDraft(engineSettings = {}, routerSettings = {}) {
         engineSettings: JSON.stringify(engineSettings, null, 2),
         blisRouterSettings: managedRouter ? JSON.stringify(routerSettings, null, 2) : defaultBlisRouterSettings,
         distribution: 'constant', inputTokens: 4000, outputTokens: 1000,
-        prefixTokens: 0, includesPrefix: true,
+        prefixTokens: 0, includesPrefix: true, randomRangeRatio: 0.75,
         loadMode: 'rate', load: 1,
         seed: 42, numRequests: 100, horizon: 300,
         deadline: '', timeout: '',
@@ -185,14 +197,16 @@ export function estimateCardTopology(count, capacities, declared) {
 export function estimateSemanticProblems(effective, selection, draft) {
     if (!selection.tools.includes('aisimulate')) return [];
     const problems = [];
-    if (effective.model.precision || effective.model.quantization) problems.push('AISimulate cannot verify explicit precision or quantization.');
+    const vllm = effective.configuration.engine === 'vllm';
+    const replaySettings = vllm ? VLLM_REPLAY_SETTINGS : effective.configuration.engine === 'sglang' ? ['cp_size', 'dcp_size', 'prefill', 'decode'] : [];
+    if (!vllm && (effective.model.precision || effective.model.quantization)) problems.push('Explicit precision and quantization require vLLM replay.');
     let settings;
     try { settings = JSON.parse(draft.engineSettings); } catch { settings = null; }
     if (BATCH_SIZE_FIELDS.some(key => settings?.[key] != null)) problems.push('AISimulate engine replay does not support explicit batch sizes.');
-    if (effective.configuration.engine_version || Object.keys(settings || {}).some(key => !BATCH_SIZE_FIELDS.includes(key)) || Object.keys(effective.configuration.router_settings || {}).length) problems.push('AISimulate cannot verify explicit engine versions, engine settings or router settings.');
-    if (effective.configuration.roles.some(role => (role.pp ?? 1) !== 1 || (role.dp ?? 1) !== 1 || role.expert_parallel)) problems.push('AISimulate exact estimates require PP 1, DP 1 and expert parallel disabled.');
-    if (!['native_mean', 'constant'].includes(draft.distribution) || Number(draft.prefixTokens)) problems.push('AISimulate engine replay supports fixed token lengths without shared prefixes.');
-    if (['seed', 'horizon', 'deadline', 'timeout'].some(key => draft[key] !== '' && draft[key] != null)) problems.push('AISimulate cannot honor explicit BLIS run controls.');
+    if (!vllm && effective.configuration.engine_version || Object.keys(settings || {}).some(key => !BATCH_SIZE_FIELDS.includes(key) && !replaySettings.includes(key))) problems.push('AISimulate cannot verify these explicit engine settings.');
+    if (!vllm && effective.configuration.roles.some(role => role.expert_parallel || (role.pp ?? 1) !== 1 || (role.dp ?? 1) !== 1)) problems.push('AISimulate cannot represent this parallel topology.');
+    if (!['native_mean', 'constant', 'native_random'].includes(draft.distribution)) problems.push('AISimulate estimates require a synthetic workload.');
+    if (['horizon', 'deadline', 'timeout'].some(key => draft[key] !== '' && draft[key] != null)) problems.push('AISimulate cannot honor explicit BLIS run controls.');
     return problems;
 }
 
@@ -225,9 +239,7 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     if (['nodes', 'devices_per_node'].some(key => !Number.isInteger(effective.hardware[key]) || effective.hardware[key] < 1)) throw new Error('Declare a positive whole number of nodes and devices per node.');
     const declaredSettings = JSON.parse(draft.engineSettings);
     if (!declaredSettings || typeof declaredSettings !== 'object' || Array.isArray(declaredSettings)) throw new Error('Engine settings must be a JSON object.');
-    const engineSettings = mode === 'native_defaults'
-        ? Object.fromEntries(Object.entries(declaredSettings).filter(([key, value]) => BATCH_SIZE_FIELDS.includes(key) && value != null))
-        : declaredSettings;
+    const engineSettings = declaredSettings;
     for (const key of mode === 'native_defaults' ? [] : BATCH_SIZE_FIELDS) {
         const value = engineSettings[key];
         if (value != null && (!Number.isSafeInteger(value) || value < 1)) throw new Error(`${key} must be a positive whole number.`);
@@ -246,6 +258,7 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
         workload: {
             distribution: draft.distribution, input_tokens: Number(draft.inputTokens), output_tokens: Number(draft.outputTokens),
             prefix_tokens: Number(draft.prefixTokens), input_includes_prefix: draft.includesPrefix,
+            ...(draft.distribution === 'native_random' ? { random_range_ratio: Number(draft.randomRangeRatio) } : {}),
             request_rate: draft.loadMode === 'rate' ? numberOrNull(draft.load) : null,
             concurrency: draft.loadMode === 'concurrency' ? numberOrNull(draft.load) : null,
         },
@@ -260,15 +273,14 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     };
     if (mode === 'native_defaults') {
         if (selection.tools.length !== 1 || selection.tools[0] !== 'aisimulate') throw new Error('Native defaults require AISimulate-only selection.');
-        request.model = { name: effective.model.name, precision: null, quantization: null };
         request.hardware.fabric = null;
         request.configuration = {
-            ...configuration, engine_version: null, router_settings: {},
-            roles: configuration.roles.map(role => ({ ...role, pp: 1, dp: 1, expert_parallel: false })),
+            ...configuration,
+            engine_version: draft.nativeEngineVersion === undefined ? configuration.engine_version : draft.nativeEngineVersion || null,
+            router_settings: draft.nativeRouterPolicy ? { policy: draft.nativeRouterPolicy } : {},
         };
         delete request.configuration.pod_placement;
-        request.workload = { ...request.workload, distribution: 'constant', prefix_tokens: 0, input_includes_prefix: true };
-        request.run = { ...request.run, seed: null, horizon_s: null, request_deadline_s: null, wall_timeout_s: null };
+        request.run = { ...request.run, horizon_s: null, request_deadline_s: null, wall_timeout_s: null };
     }
     finite(request);
     return request;
@@ -284,15 +296,30 @@ export function buildEstimateRequests(effective, selection, draft, nativeDraft) 
         throw new Error('Enter a positive request rate or a positive whole number for concurrency.');
     }
     if (selection.tools.includes('aisimulate') && Number(draft.numRequests) > 100000) throw new Error('AISimulate supports at most 100,000 requests.');
+    if (draft.distribution === 'native_random' && selection.tools.includes('blis')) throw new Error('Select only AISimulate to run randomized lengths.');
+    if (draft.distribution === 'native_random' && !(Number(draft.randomRangeRatio) > 0 && Number(draft.randomRangeRatio) < 1)) throw new Error('Minimum length ratio must be between 0 and 1.');
     return Object.fromEntries(selection.tools.map(tool => [tool, buildEstimateRequest(effective, {
         tools: [tool], runtime_profiles: selection.runtime_profiles?.[tool] ? { [tool]: selection.runtime_profiles[tool] } : {},
-    }, tool === 'aisimulate' ? { ...draft, engineSettings: nativeDraft?.engineSettings ?? (selection.tools.includes('blis') ? '{}' : draft.engineSettings) } : draft,
+    }, tool === 'aisimulate' ? {
+        ...draft,
+        engineSettings: nativeDraft?.engineSettings ?? (selection.tools.includes('blis') ? '{}' : draft.engineSettings),
+        nativeEngineVersion: nativeDraft?.nativeEngineVersion,
+        nativeRouterPolicy: nativeDraft?.nativeRouterPolicy ?? draft.nativeRouterPolicy,
+    } : draft,
     tool === 'aisimulate' ? 'native_defaults' : 'deployment_exact')]));
+}
+
+export function canRunEstimate(outcome) {
+    return outcome.status === 'supported' || (
+        outcome.tool === 'blis' && outcome.status === 'unknown' && outcome.available === true &&
+        outcome.matching === 'matched' &&
+        outcome.capabilities?.some(capability => capability.operation === 'native_exact' && capability.enabled === true)
+    );
 }
 
 export function EstimateOutcome({ tool, state, result, support, request }) {
     const status = result?.status || state || support?.status || 'not_run';
-    const reason = result?.error || support?.reason || (support && support.status !== 'supported' ? {
+    const reason = result ? result.error : support?.reason || (support && support.status !== 'supported' ? {
         code: support.status,
         message: 'The support check did not return a reason for this status.',
     } : null);
@@ -365,7 +392,11 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     const [drafts, setDrafts] = useState(() => {
         const settings = splitEngineSettings(initialConfiguration?.configuration?.engine_settings || context.configuration.engine_settings || {});
         const router = initialConfiguration?.configuration?.router_settings ?? context.configuration.router_settings ?? {};
-        return { native: { engineSettings: JSON.stringify(settings.native, null, 2) }, blis: initialEstimateDraft(settings.blis, router) };
+        return { native: {
+            engineSettings: JSON.stringify(settings.native, null, 2),
+            nativeEngineVersion: (initialConfiguration?.configuration ?? context.configuration).engine_version ?? '',
+            nativeRouterPolicy: (initialConfiguration?.configuration ?? context.configuration).router_settings?.policy ?? '',
+        }, blis: initialEstimateDraft(settings.blis, router) };
     });
     const draft = drafts.blis;
     const setDraft = update => setDrafts(current => ({ ...current, blis: update(current.blis) }));
@@ -408,7 +439,11 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         } }));
         const settings = splitEngineSettings(context.configuration.engine_settings || {});
         setDrafts(current => ({
-            native: { ...current.native, engineSettings: JSON.stringify(settings.native, null, 2) },
+            native: {
+                engineSettings: JSON.stringify(settings.native, null, 2),
+                nativeEngineVersion: context.configuration.engine_version ?? '',
+                nativeRouterPolicy: context.configuration.router_settings?.policy ?? '',
+            },
             blis: { ...current.blis, engineSettings: JSON.stringify(settings.blis, null, 2) },
         }));
     }, [contextKey]);
@@ -473,8 +508,9 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                     if (!outcome) throw new Error('The support check did not return a result for this tool.');
                     setSupport(items => [...items.filter(item => item.tool !== tool), outcome]);
                     const { status } = outcome;
-                    setStates(items => ({ ...items, [tool]: status === 'supported' && !probeOnly ? 'running' : status }));
-                    if (!probeOnly && status === 'supported') {
+                    const shouldEstimate = !probeOnly && canRunEstimate(outcome);
+                    setStates(items => ({ ...items, [tool]: shouldEstimate ? 'running' : status }));
+                    if (shouldEstimate) {
                         const batch = await estimateConfiguration(request, { signal: controller.signal });
                         if (!current()) return;
                         setResults(items => [...items.filter(item => item.tool !== tool), ...batch.evaluations]);
@@ -545,6 +581,11 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                 {field('Requests', 'numRequests', { type: 'number', min: 1, step: 1, required: true, help: 'Number of requests to generate. BLIS may stop earlier at its simulated time limit.' })}
                 <div><Label htmlFor={`${fieldId}-loadMode`}>Load target</Label><Select id={`${fieldId}-loadMode`} aria-label="Load target" value={draft.loadMode} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, loadMode: event.target.value }))}><option value="rate">Requests / second</option><option value="concurrency">Concurrency</option></Select></div>
                 {field(draft.loadMode === 'rate' ? 'Requests / second' : 'Concurrency', 'load', { type: 'number', min: draft.loadMode === 'rate' ? 0.000001 : 1, step: draft.loadMode === 'rate' ? 'any' : 1, required: true })}
+                {field('Prefix tokens', 'prefixTokens', { type: 'number', min: 0, step: 1 })}
+                <Checkbox label="Input tokens include prefix" checked={draft.includesPrefix} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, includesPrefix: event.target.checked }))} />
+                {selection.tools.includes('aisimulate') && (!hasBlis || draft.distribution === 'native_random') && <Checkbox label="Randomize token lengths" checked={draft.distribution === 'native_random'} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, distribution: event.target.checked ? 'native_random' : 'constant' }))} />}
+                {draft.distribution === 'native_random' && field('Minimum length ratio', 'randomRangeRatio', { type: 'number', min: 0.001, max: 0.999, step: 'any' })}
+                {selection.tools.includes('aisimulate') && field('Random seed', 'seed', { type: 'number', min: 0, step: 1 })}
             </div>
         </fieldset>
         {hasBlis && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer">Advanced workload controls (optional)</summary>
@@ -553,27 +594,30 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                     {hardwareField('Fabric', 'fabric', { help: 'BLIS requires a managed fabric for multiple nodes. For a single node, this can be left blank.' })}
                     {field('Wall timeout (s)', 'timeout', { type: 'number', min: 0.001, max: 120, step: 'any', placeholder: 'Server default: 120', help: 'Optional. Real elapsed-time limit for execution, capped at 120 seconds. Blank uses the server limit; it does not change simulated time.' })}
                     {field('Request deadline (s)', 'deadline', { type: 'number', min: 0.000001, step: 'any', placeholder: 'No deadline', help: 'Optional. Per-request simulated timeout. Blank disables request deadlines. Microsecond precision.' })}
-                    {field('Prefix tokens', 'prefixTokens', { type: 'number', min: 0, step: 1, help: 'Optional. Shared prompt prefix length; default 0 means no shared prefix. Nonzero prefixes are not supported with concurrency.' })}
             </div>
-            <Checkbox label="Input tokens include prefix" checked={draft.includesPrefix} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, includesPrefix: event.target.checked }))} />
         </details>}
-        {selection.tools.includes('aisimulate') && BATCH_SIZE_FIELDS.some(key => JSON.parse(drafts.native.engineSettings)[key] != null) && <div className="my-3 flex flex-wrap items-center gap-2 text-xs text-theme-text">
+        {selection.tools.includes('aisimulate') && hasBatchSizes(drafts.native.engineSettings) && <div className="my-3 flex flex-wrap items-center gap-2 text-xs text-theme-text">
             <span>AISimulate engine replay does not support explicit batch sizes.</span>
-            <Button disabled={disabled || busy} onClick={() => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: '{}' } }))}>Clear batch sizes</Button>
+            <Button disabled={disabled || busy} onClick={() => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(current.native.engineSettings)).filter(([key]) => !BATCH_SIZE_FIELDS.includes(key))), null, 2) } }))}>Clear batch sizes</Button>
         </div>}
-        {hasBlis && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer">BLIS runtime declarations</summary>
-            {hasBlis && <><div className="my-3 grid gap-3 sm:grid-cols-2">{effective.configuration.roles.map((role, index) => <fieldset key={role.role} className="min-w-0 border-l border-theme-border pl-3">
+        <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer">Runtime declarations</summary>
+            <div className="my-3 grid gap-3 sm:grid-cols-2">{effective.configuration.roles.map((role, index) => <fieldset key={role.role} className="min-w-0 border-l border-theme-border pl-3">
                 <legend className="text-xs text-theme-muted">{role.role} · TP {role.tp} · replicas {role.replicas}</legend>
                 <div className="grid grid-cols-2 gap-3">{['pp', 'dp'].map(key => <Label key={key}>{key.toUpperCase()}<Input aria-label={`${role.role} ${key.toUpperCase()}`} type="number" min="1" step="1" value={role[key] ?? 1} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, configuration: { ...current.configuration, roles: current.configuration.roles.map((item, roleIndex) => roleIndex === index ? { ...item, [key]: Number(event.target.value) } : item) } }))} /></Label>)}</div>
                 <Checkbox label={`${role.role} expert parallel`} checked={Boolean(role.expert_parallel)} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, configuration: { ...current.configuration, roles: current.configuration.roles.map((item, roleIndex) => roleIndex === index ? { ...item, expert_parallel: event.target.checked } : item) } }))} />
             </fieldset>)}</div>
             <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 {['precision', 'quantization'].map(key => <div key={key}><Label>{key}<Input aria-label={key} value={effective.model[key] || ''} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, model: { ...current.model, [key]: event.target.value || null } }))} /></Label></div>)}
-                <div><Label>Engine version<Input aria-label="Engine version" value={effective.configuration.engine_version || ''} disabled={disabled || busy} onChange={event => { editedEngineVersion.current = true; setEffective(current => ({ ...current, configuration: { ...current.configuration, engine_version: event.target.value || null } })); }} /></Label></div>
-            </div></>}
-            <Label className="mt-3">Engine settings (JSON)<Textarea aria-label="Engine settings (JSON)" rows={5} value={draft.engineSettings} disabled={disabled || busy} onChange={event => { editedEngineSettings.current = true; setDraft(current => ({ ...current, engineSettings: event.target.value })); }} /></Label>
+                {hasBlis && <div><Label>Engine version<Input aria-label="Engine version" value={effective.configuration.engine_version || ''} disabled={disabled || busy} onChange={event => { editedEngineVersion.current = true; setEffective(current => ({ ...current, configuration: { ...current.configuration, engine_version: event.target.value || null } })); }} /></Label></div>}
+                {selection.tools.includes('aisimulate') && <div><Label>AISimulate engine version<Input aria-label="AISimulate engine version" value={drafts.native.nativeEngineVersion} disabled={disabled || busy} onChange={event => setDrafts(current => ({ ...current, native: { ...current.native, nativeEngineVersion: event.target.value } }))} /></Label></div>}
+            </div>
+            {selection.tools.includes('aisimulate') && <>
+                <Label className="mt-3">AISimulate engine settings (JSON)<Textarea aria-label="AISimulate engine settings (JSON)" rows={5} value={drafts.native.engineSettings} disabled={disabled || busy} onChange={event => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: event.target.value } }))} /></Label>
+                {effective.configuration.engine === 'vllm' && <Label className="mt-3">AISimulate routing policy<Select value={drafts.native.nativeRouterPolicy} disabled={disabled || busy} onChange={event => setDrafts(current => ({ ...current, native: { ...current.native, nativeRouterPolicy: event.target.value } }))}><option value="">Native default</option><option value="round_robin">Round robin</option></Select></Label>}
+            </>}
+            {hasBlis && <Label className="mt-3">Engine settings (JSON)<Textarea aria-label="Engine settings (JSON)" rows={5} value={draft.engineSettings} disabled={disabled || busy} onChange={event => { editedEngineSettings.current = true; setDraft(current => ({ ...current, engineSettings: event.target.value })); }} /></Label>}
             {hasBlis && effective.configuration.mode === 'disagg' && <Label className="mt-3" help="Declare endpoint_picker_config as a path relative to the selected BLIS runtime inputs, or supply epp_flags.">BLIS managed router settings (JSON)<Textarea aria-label="BLIS managed router settings (JSON)" rows={5} value={draft.blisRouterSettings} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, blisRouterSettings: event.target.value }))} /></Label>}
-        </details>}
+        </details>
         <div className="flex flex-wrap gap-2">
             <Button type="button" variant="secondary" disabled={disabled || busy} onClick={() => run(true)}><Check size={14} aria-hidden="true" />Check support</Button>
             <Button type="button" disabled={disabled || busy} onClick={() => run()}><Play size={14} aria-hidden="true" />Estimate</Button>

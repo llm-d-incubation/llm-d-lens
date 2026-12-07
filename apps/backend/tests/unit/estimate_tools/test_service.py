@@ -10,7 +10,15 @@ from pydantic import ValidationError
 
 from llm_d_lens.estimate_tools import service
 from llm_d_lens.estimate_tools.aic import adapter
-from llm_d_lens.estimate_tools.models import EffectiveConfiguration, EstimateRequest, Evaluation, Problem
+from llm_d_lens.estimate_tools.models import (
+    Candidate,
+    EffectiveConfiguration,
+    EstimateRequest,
+    Evaluation,
+    Problem,
+    RecommendationRequest,
+    ToolRecommendations,
+)
 
 
 def payload(**changes):
@@ -19,6 +27,120 @@ def payload(**changes):
         "hardware": {"profile_id": "nvidia", "model": "H100", "nodes": 1, "devices_per_node": 8},
         **changes,
     }
+
+
+def recommendation_payload():
+    return payload(
+        workload={"distribution": "constant", "request_rate": 2},
+        budget={"max_evaluations": 5, "parallelism": 2, "wall_duration_s": 5},
+        space={"mode": "find_configuration", "tensor_parallel": [1, 2, 4], "replicas": [1]},
+        objective={
+            "metric": {
+                "name": "ttft_mean_ms",
+                "unit": "ms",
+                "statistic": "mean",
+                "formula": "ttft",
+                "population": "completed_requests",
+                "window": "simulated",
+            },
+            "direction": "minimize",
+            "tie_breaks": ["device_count"],
+        },
+    )
+
+
+def tool_candidates(request, tool, tps):
+    candidates = []
+    for tp in tps:
+        effective = EffectiveConfiguration.from_request(request).model_copy(deep=True)
+        effective.configuration.roles[0].tp = tp
+        evidence = Evaluation(
+            tool=tool, status="succeeded", strategy=tool, configuration_fingerprint=effective.fingerprint
+        )
+        candidates.append(Candidate(effective_configuration=effective, generated_by=[tool], evaluations=[evidence]))
+    return ToolRecommendations(tool=tool, status="succeeded", search_complete=True, candidates=candidates)
+
+
+@pytest.mark.asyncio
+async def test_recommend_runs_concurrently_and_returns_attributed_union(monkeypatch):
+    estimator = service.EstimateService()
+    aisimulate_started, blis_started = asyncio.Event(), asyncio.Event()
+
+    async def aisimulate(request, operation):
+        assert operation == "recommend"
+        assert request.evaluation_limit("aisimulate") == 2
+        aisimulate_started.set()
+        await blis_started.wait()
+        return tool_candidates(request, "aisimulate", [1, 2])
+
+    async def blis(request, deadline):
+        assert request.evaluation_limit("blis") == 3
+        blis_started.set()
+        await aisimulate_started.wait()
+        return tool_candidates(request, "blis", [2, 4])
+
+    monkeypatch.setattr(estimator, "_aisimulate", aisimulate)
+    monkeypatch.setattr(estimator, "_recommend_blis", blis)
+    result = await estimator.recommend(recommendation_payload())
+    assert result.search_complete and result.outcome == "succeeded"
+    assert [candidate.effective_configuration.configuration.roles[0].tp for candidate in result.candidates] == [1, 2, 4]
+    assert [candidate.generated_by for candidate in result.candidates] == [
+        ["aisimulate"],
+        ["aisimulate", "blis"],
+        ["blis"],
+    ]
+    assert [evaluation.tool for evaluation in result.candidates[1].evaluations] == ["aisimulate", "blis"]
+
+
+@pytest.mark.asyncio
+async def test_aisimulate_recommendation_keeps_native_identity_and_integer_counts(monkeypatch):
+    request = RecommendationRequest.model_validate(recommendation_payload())
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+    native = adapter.service.AICSearchResponse(
+        configs=[
+            {
+                "tp": 2,
+                "replicas": 1,
+                "num_total_gpus": 2,
+                "engine_configuration": {"backend_version": "0.24.0", "agg_block_size": 64},
+                "ttft_ms": 10.0,
+                "tpot_ms": 2.0,
+                "throughput_tokens_per_sec": 30.0,
+                "replay_metrics": {"num_requests": 32.0, "completed_requests": 32.0, "duration_ms": 1000.0},
+            }
+        ]
+    )
+    monkeypatch.setattr(adapter.service, "search_sync", lambda *_args, **_kwargs: native)
+    result = await adapter.recommend(request)
+    (candidate,) = result.candidates
+    assert candidate.generated_by == ["aisimulate"]
+    configuration = candidate.effective_configuration.configuration
+    assert configuration.engine_version == "0.24.0"
+    assert configuration.engine_settings == {"block_size": 64}
+    assert candidate.evaluations[0].request_accounting == {"submitted": 32, "completed": 32}
+
+
+@pytest.mark.asyncio
+async def test_recommend_timeout_preserves_other_result_and_cleans_up(monkeypatch):
+    estimator = service.EstimateService(wall_timeout_s=0.05)
+    cleaned = asyncio.Event()
+
+    async def aisimulate(request, operation):
+        try:
+            await asyncio.Future()
+        finally:
+            cleaned.set()
+
+    async def blis(request, deadline):
+        return tool_candidates(request, "blis", [2])
+
+    monkeypatch.setattr(estimator, "_aisimulate", aisimulate)
+    monkeypatch.setattr(estimator, "_recommend_blis", blis)
+    result = await estimator.recommend(RecommendationRequest.model_validate(recommendation_payload()))
+    assert result.outcome == "partial" and not result.search_complete
+    assert [search.status for search in result.searches] == ["timed_out", "succeeded"]
+    assert result.candidates[0].generated_by == ["blis"]
+    assert cleaned.is_set() and estimator._active == 0
 
 
 @pytest.fixture(autouse=True)

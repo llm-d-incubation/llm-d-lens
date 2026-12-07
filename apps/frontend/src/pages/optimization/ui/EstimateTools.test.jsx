@@ -5,9 +5,25 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import EstimateTools, { buildEstimateRequest, buildEstimateRequests, clusterEstimateHardware, editorEstimateContext, estimateCardCapacities, estimateCardSelection, estimateCardTopology, estimateHardwareOptions, estimateSemanticProblems, EstimateOutcome, prefillEstimateEngine, prefillEstimateHardware, prefillEstimateSettings, selectedEstimateTools } from './EstimateTools.jsx';
 import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from './OptimizationWorkspace/configurationBackend.js';
 import { loadClusterOverview } from './OptimizationWorkspace/clusterBackend.js';
+import { canRunEstimate } from './EstimateTools.jsx';
 
 const context = { model: { name: 'test/model' }, hardware: { profile_id: 'test', model: 'device', nodes: 2, devices_per_node: 4 }, configuration: { mode: 'agg', engine: 'vllm', roles: [{ role: 'colocated', tp: 4, pp: 2, replicas: 1 }] } };
 const draft = { engineSettings: '{}', distribution: 'constant', inputTokens: '128', outputTokens: '32', prefixTokens: 0, includesPrefix: true, loadMode: 'rate', load: '2', seed: '42', numRequests: '8', horizon: '60', deadline: '30', timeout: '120' };
+
+test('matched BLIS without prior execution evidence can run only when native exact is enabled', () => {
+    const outcome = { tool: 'blis', status: 'unknown', available: true, matching: 'matched', capabilities: [{ operation: 'native_exact', enabled: true }] };
+    assert.equal(canRunEstimate(outcome), true);
+    for (const denied of [{ available: false }, { matching: 'unsupported' }, { capabilities: [] }, { tool: 'aisimulate' }]) {
+        assert.equal(Boolean(canRunEstimate({ ...outcome, ...denied })), false);
+    }
+    assert.equal(canRunEstimate({ status: 'supported' }), true);
+    const html = renderToStaticMarkup(createElement(EstimateOutcome, {
+        tool: 'blis', result: { status: 'succeeded' },
+        support: { ...outcome, reason: { code: 'execution_not_verified', message: 'Static check only' } },
+    }));
+    assert.match(html, /succeeded/);
+    assert.doesNotMatch(html, /execution_not_verified/);
+});
 
 test('selection preserves independent tools and removes deselected profiles', () => {
     const selection = { tools: ['aisimulate', 'blis'], runtime_profiles: { blis: 'locked' } };
@@ -28,26 +44,30 @@ test('request retains explicit workload, topology, run and selected tools', () =
     assert.throws(() => buildEstimateRequest(context, { tools: ['blis'] }, { ...draft, engineSettings: '[]' }), /JSON object/);
 });
 
-test('native defaults clear unsupported estimate inputs without mutating deployment declarations', () => {
+test('replay preserves shared prefixes and runtime settings while projecting BLIS-only run controls', () => {
     const deployment = { ...context, model: { name: 'test/model', precision: 'fp16', quantization: 'nvfp4' }, configuration: {
         ...context.configuration, engine_version: '1.0', engine_settings: { max_model_len: 4096 }, router_settings: { policy: 'custom' }, pod_placement: 'spread',
         roles: [{ role: 'colocated', tp: 4, pp: 2, dp: 2, replicas: 1, expert_parallel: true }],
     } };
     const original = JSON.stringify(deployment);
-    const request = buildEstimateRequest(deployment, { tools: ['aisimulate'] }, { ...draft, engineSettings: '{"max_model_len":4096}' }, 'native_defaults');
-    assert.deepEqual(request.model, { name: 'test/model', precision: null, quantization: null });
-    assert.equal(request.configuration.engine_version, null);
-    assert.deepEqual(request.configuration.engine_settings, {});
-    assert.deepEqual(request.configuration.router_settings, {});
+    const { aisimulate: request, blis } = buildEstimateRequests(deployment, { tools: ['aisimulate', 'blis'] }, { ...draft, prefixTokens: 16, includesPrefix: false }, {
+        engineSettings: '{"max_model_len":4096}', nativeEngineVersion: '0.27.1', nativeRouterPolicy: 'round_robin',
+    });
+    assert.deepEqual(request.model, deployment.model);
+    assert.equal(request.configuration.engine_version, '0.27.1');
+    assert.equal(blis.configuration.engine_version, '1.0');
+    assert.deepEqual(request.configuration.engine_settings, { max_model_len: 4096 });
+    assert.deepEqual(request.configuration.router_settings, { policy: 'round_robin' });
     assert.equal(request.configuration.pod_placement, undefined);
     assert.equal(deployment.configuration.pod_placement, 'spread');
-    assert.deepEqual(request.configuration.roles, [{ role: 'colocated', tp: 4, pp: 1, dp: 1, replicas: 1, expert_parallel: false }]);
+    assert.deepEqual(request.configuration.roles, deployment.configuration.roles);
     assert.equal(request.workload.input_tokens, 128);
     assert.equal(request.workload.distribution, 'constant');
     assert.equal(request.workload.request_rate, 2);
-    assert.equal(request.workload.prefix_tokens, 0);
-    assert.deepEqual(request.run, { seed: null, num_requests: 8, horizon_s: null, request_deadline_s: null, wall_timeout_s: null });
-    assert.deepEqual(estimateSemanticProblems(request, { tools: ['aisimulate'] }, { ...draft, engineSettings: '{}', distribution: 'native_mean', prefixTokens: 0, loadMode: 'none', seed: '', numRequests: '', horizon: '', deadline: '', timeout: '' }), []);
+    assert.equal(request.workload.prefix_tokens, 16);
+    assert.equal(request.workload.input_includes_prefix, false);
+    assert.deepEqual(request.workload, blis.workload);
+    assert.deepEqual(request.run, { seed: 42, num_requests: 8, horizon_s: null, request_deadline_s: null, wall_timeout_s: null });
     assert.equal(JSON.stringify(deployment), original);
     assert.throws(() => buildEstimateRequests(deployment, { tools: ['aisimulate'] }, { ...draft, engineSettings: 'not JSON', timeout: 'invalid' }));
     const strict = buildEstimateRequest(deployment, { tools: ['aisimulate'] }, draft);
@@ -58,6 +78,14 @@ test('native defaults clear unsupported estimate inputs without mutating deploym
     assert.doesNotMatch(html, /AISimulate options|AISimulate estimation mode|Native defaults: .* excluded/);
     assert.doesNotMatch(html, /Runtime capabilities and confirmed configurations|Native-default estimate, not verification|No additional deployment overrides/);
     assert.doesNotMatch(html, /AISimulate semantic incompatibility/);
+});
+
+test('randomized lengths are submitted only for an AISimulate estimate', () => {
+    const randomized = { ...draft, distribution: 'native_random', randomRangeRatio: '0.75' };
+    const { aisimulate } = buildEstimateRequests(context, { tools: ['aisimulate'] }, randomized);
+    assert.equal(aisimulate.workload.distribution, 'native_random');
+    assert.equal(aisimulate.workload.random_range_ratio, 0.75);
+    assert.throws(() => buildEstimateRequests(context, { tools: ['aisimulate', 'blis'] }, randomized), /only AISimulate/);
 });
 
 test('replay sends legacy batch settings for explicit refusal without offering batch inputs', () => {
@@ -86,7 +114,7 @@ test('BLIS P/D sends an explicit managed router independently of AISimulate', ()
     assert.equal(deployment.configuration.router_settings, undefined);
     assert.throws(() => buildEstimateRequests(deployment, selection, { ...draft, blisRouterSettings: '[]' }), /non-empty JSON object/);
     const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialSelection: selection }));
-    assert.match(html, /<details class="[^"]*"><summary[^>]*>BLIS runtime declarations<\/summary>(?:(?!<\/details>)[\s\S])*aria-label="BLIS managed router settings \(JSON\)"(?:(?!<\/details>)[\s\S])*always-disagg-pd-decider/);
+    assert.match(html, /<details class="[^"]*"><summary[^>]*>Runtime declarations<\/summary>(?:(?!<\/details>)[\s\S])*aria-label="BLIS managed router settings \(JSON\)"(?:(?!<\/details>)[\s\S])*always-disagg-pd-decider/);
     const saved = { ...deployment, configuration: { ...deployment.configuration, router_settings: router } };
     const savedHtml = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialConfiguration: saved, initialSelection: selection }));
     assert.match(savedHtml, /router\/epp\.yaml/);
@@ -132,17 +160,17 @@ test('BLIS defaults include required controls while deadlines and execution time
     assert.match(html, /Simulated time limit, not real elapsed time/);
     assert.match(html, /Server default: 120/);
     assert.doesNotMatch(html, /aria-label="Seed"|Horizon \(s\)/);
-    assert.doesNotMatch(html.split('BLIS runtime declarations')[1], /<pre/);
+    assert.doesNotMatch(html.split('Runtime declarations')[1], /<pre/);
 });
 
 test('AISimulate-only exposes the shared workload without a duplicate topology or BLIS controls', () => {
     const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
-    for (const label of ['Distribution', 'Wall timeout (s)', 'Simulation duration (s)', 'Seed', 'Prefix tokens', 'Hardware profile ID']) {
+    for (const label of ['Distribution', 'Wall timeout (s)', 'Simulation duration (s)', 'Seed', 'Hardware profile ID']) {
         assert.ok(!html.includes(`aria-label="${label}"`), label);
     }
     assert.doesNotMatch(html, /aria-label="Batch size"/);
     assert.doesNotMatch(html, /aria-label="Engine settings \(JSON\)"/);
-    for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests / second', 'Requests']) {
+    for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests / second', 'Requests', 'Prefix tokens', 'Random seed']) {
         assert.ok(html.includes(`aria-label="${label}"`), label);
     }
     assert.doesNotMatch(html, /Mean (input|output) tokens|Effective model and topology|Advanced workload controls|BLIS runtime declarations/);
@@ -244,7 +272,7 @@ test('hardware options are profile-driven and include observed and custom models
 test('dual selection uses native AISimulate inputs and preserves BLIS declarations', () => {
     const selection = { tools: ['aisimulate', 'blis'] };
     const problems = estimateSemanticProblems(context, selection, draft);
-    assert.ok(problems.some(problem => problem.includes('PP 1')));
+    assert.ok(problems.every(problem => !problem.includes('parallel topology')));
     assert.ok(problems.every(problem => !problem.includes('request-rate or concurrency')));
     const request = buildEstimateRequest(context, selection, draft);
     assert.equal(request.workload.distribution, 'constant');
@@ -253,8 +281,8 @@ test('dual selection uses native AISimulate inputs and preserves BLIS declaratio
     assert.deepEqual(requests.aisimulate.tools, ['aisimulate']);
     assert.deepEqual(requests.aisimulate.workload, requests.blis.workload);
     assert.equal(requests.aisimulate.run.num_requests, requests.blis.run.num_requests);
-    assert.equal(requests.aisimulate.run.seed, null);
-    assert.equal(requests.aisimulate.configuration.roles[0].pp, 1);
+    assert.equal(requests.aisimulate.run.seed, 42);
+    assert.equal(requests.aisimulate.configuration.roles[0].pp, 2);
     assert.deepEqual(requests.blis.tools, ['blis']);
     assert.equal(requests.blis.workload.distribution, 'constant');
     assert.equal(requests.blis.run.seed, 42);
@@ -268,7 +296,8 @@ test('dual selection uses native AISimulate inputs and preserves BLIS declaratio
         assert.equal(html.split(`aria-label="${label}"`).length - 1, 1, label);
     }
     assert.doesNotMatch(html, /AISimulate runtime declarations/);
-    assert.match(html, /BLIS runtime declarations/);
+    assert.match(html, /Runtime declarations/);
+    assert.match(html, /AISimulate engine settings \(JSON\)/);
     assert.doesNotMatch(html, /AISimulate semantic incompatibility|AISimulate estimation mode|Native defaults:|aria-label="Seed"/);
     assert.match(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /aria-label="blis estimate result"/);

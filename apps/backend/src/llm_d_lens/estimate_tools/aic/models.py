@@ -10,7 +10,7 @@
 
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, JsonValue, model_validator
 
 DEFAULT_INPUT_TOKENS = 4000
 DEFAULT_OUTPUT_TOKENS = 1000
@@ -53,6 +53,9 @@ class AICEstimateRequest(BaseModel):
     scenario: Literal["inference_scheduling", "pd_disaggregation"]
     gpu_count: int = Field(ge=1)
     mean_input_tokens: int = Field(default=4096, ge=1)
+    cached_prefix_tokens: int = Field(default=0, ge=0)
+    random_range_ratio: float = Field(default=1.0, strict=True, gt=0, le=1)
+    seed: int | None = Field(default=None, strict=True, ge=0, le=2**64 - 1)
     mean_output_tokens: int = Field(default=256, ge=1)
     target_concurrency: int | None = Field(default=None, ge=1)
     target_request_rate: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -67,16 +70,28 @@ class AICEstimateRequest(BaseModel):
     decode_batch_size: int | None = Field(default=None, strict=True, ge=1)
     tp: int = Field(default=1, ge=1)
     pp: int = Field(default=1, ge=1)
+    dp: int = Field(default=1, ge=1)
     replicas: int = Field(default=1, ge=1)
     prefill_tp: int = Field(default=1, ge=1)
+    prefill_pp: int = Field(default=1, ge=1)
+    prefill_dp: int = Field(default=1, ge=1)
     prefill_replicas: int = Field(default=1, ge=1)
     decode_tp: int = Field(default=1, ge=1)
+    decode_pp: int = Field(default=1, ge=1)
+    decode_dp: int = Field(default=1, ge=1)
     decode_replicas: int = Field(default=1, ge=1)
+    engine_version: str | None = None
+    engine_settings: dict[str, JsonValue] = Field(default_factory=dict)
+    role_engine_settings: dict[Literal["prefill", "decode"], dict[str, JsonValue]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_load_target(self) -> Self:
         if self.target_concurrency is not None and self.target_request_rate is not None:
             raise ValueError("Choose one replay load target: concurrency or request rate")
+        min_input = int(self.mean_input_tokens * self.random_range_ratio)
+        min_output = int(self.mean_output_tokens * self.random_range_ratio)
+        if min_input < 1 or min_output < 1 or self.cached_prefix_tokens >= min_input:
+            raise ValueError("Replay lengths must leave at least one non-prefix input and one output token")
         return self
 
 
