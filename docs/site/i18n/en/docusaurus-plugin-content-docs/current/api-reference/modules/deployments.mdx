@@ -1275,7 +1275,9 @@ sets remain server-owned; the native kernel performs final construction,
 coefficient and memory checks during bounded execution. A successful support
 check does not guarantee execution, full workload completion or SLO satisfaction.
 `approved_inputs` records reference configurations, not an exhaustive catalog
-whitelist. `execution_confirmed` is true only for the exact recorded baseline;
+whitelist. A matching request with an available runtime and exact execution
+enabled is `supported` even without prior execution evidence.
+`execution_confirmed` is true only for the exact recorded baseline;
 other accepted requests remain unconfirmed until their own execution result.
 Results retain the declared configuration fingerprint and resolved catalog
 model/hardware/fabric plus native coefficient provenance. Artifact digests remain

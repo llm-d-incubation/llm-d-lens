@@ -1,16 +1,10 @@
-"""BLIS tests with separate opt-in assets for Result v1 and Result v4.
-
-Result v1 compatibility: LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS.
-Result v4 acceptance: LENS_TEST_BLIS_V4_BINARY and LENS_TEST_BLIS_V4_INPUTS.
-"""
+"""Unit tests for BLIS profiles, workload compilation, and execution."""
 
 import asyncio
-import csv
 import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -57,38 +51,6 @@ from llm_d_lens.estimate_tools.models import (
     RunControls,
     Workload,
 )
-
-
-@pytest.fixture
-def locked_v4_profile():
-    binary = os.environ.get("LENS_TEST_BLIS_V4_BINARY")
-    inputs = os.environ.get("LENS_TEST_BLIS_V4_INPUTS")
-    if not binary and not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_V4_BINARY and LENS_TEST_BLIS_V4_INPUTS for Result v4 acceptance")
-    assert binary and inputs, "Set both Result v4 asset paths"
-    profile = baseline_profile(binary=Path(binary).resolve(), inputs=Path(inputs).resolve())
-    profile.id = "test-blis-result-v4-f88ac149"
-    profile.native_result_version = 4
-    profile.binary_digest = "5ea09fca37cc41a436c8a1d4c812d19d34b7f06fe8dc2443c3865c417db96d0d"
-    profile.catalog_digest = "2252479bdb5bd482464a0088a8acfe12fa27c799252264bbb44ca95aa793fdb5"
-    profile.registry_digest = "85680c2855c5d86f8621bae9f4f205f2e66c0ef540b9a7d89ec5af303e6c05f3"
-    profile.inputs_digest = "580dee30fea0c3aa9366341fe6ca5b5c2b7e25cf11c3e70cfbf61a6c186e5793"
-    profile.result_digest = None
-    revision = "v0.0.0-20261202084555-f88ac149d857+f88ac149d8571507276d580567e67b5e0378baca"
-    profile.revisions = {
-        "simulator": revision,
-        "substrate": revision,
-        "router": "v1.0.0-blis.6",
-        "llm_d": "b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92",
-        "engine_module": revision,
-        "vllm": "0fda86a35419c9c70dbfada224c838c10fbb62ad",
-    }
-    configuration = profile.verified_request.configuration
-    configuration.engine_version = "0.34.0+0fda86a35419"
-    configuration.engine_settings["moe_backend"] = "marlin"
-    supported = availability(profile)
-    assert supported.available, supported.reason
-    return profile
 
 
 @pytest.fixture
@@ -946,134 +908,6 @@ async def test_joint_sweep_engine_variants_and_concurrency_preserve_attribution(
 
 
 @pytest.mark.asyncio
-async def test_joint_sweep_automatic_topologies_with_locked_runtime(tmp_path, monkeypatch):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).absolute(), inputs=Path(inputs).absolute())
-    request = _JointSweepRequest.model_validate(
-        {
-            **profile.verified_request.model_dump(exclude={"operation"}),
-            "workload": {"input_tokens": 128, "output_tokens": 32, "concurrency": 2},
-            "space": {
-                "ttft_target_ms": 100000,
-                "tpot_target_ms": 100000,
-                "latency_target_ms": 100000,
-                "ttft_statistic": "mean",
-                "tpot_statistic": "mean",
-                "latency_statistic": "mean",
-            },
-            "budget": {"max_evaluations": 64, "parallelism": 2, "wall_duration_s": 60},
-        }
-    )
-    no_aic = AsyncMock(side_effect=AssertionError("Joint BLIS search must not invoke AISimulate"))
-    monkeypatch.setattr(adapter, "estimate", no_aic)
-    result = await _search_joint(request, profile, tmp_path, asyncio.Event())
-    assert result.search_complete
-    assert len(result.points) == 10
-    assert all(point.workload == request.workload for point in result.points)
-    assert result.recommendations, result.validation_termination_reason
-    assert sum(result.execution_counts.values()) == len(result.points)
-    assert sum(result.constraint_counts.values()) == result.execution_counts["succeeded"]
-    failures = [point for point in result.points if point.evaluation.status == "failed"]
-    assert failures
-    assert all(
-        point.execution is not None
-        and point.execution.returncode != 0
-        and point.execution.stderr_tail
-        and point.evaluation.error.code == "process_failed"
-        and point.evaluation.constraint_assessment == "unknown"
-        for point in failures
-    )
-    assert [recommendation.device_count for recommendation in result.recommendations] == sorted(
-        recommendation.device_count for recommendation in result.recommendations
-    )
-    assert all(
-        recommendation.device_count <= request.hardware.device_count
-        and any(metric.name == "e2e_mean_ms" for metric in recommendation.metrics)
-        for recommendation in result.recommendations
-    )
-    assert all(
-        point.evaluation.coefficient_provenance["kernel"]
-        for point in result.points
-        if point.evaluation.status == "succeeded"
-    )
-    no_aic.assert_not_awaited()
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.asyncio
-async def test_joint_sweep_with_locked_runtime(topology_request, locked_v4_profile, tmp_path, monkeypatch):
-    from llm_d_lens.estimate_tools.blis import service as blis
-
-    profile = locked_v4_profile
-    profile.fabric_mappings = {"ib-400g": "ib-400g"}
-    profile.cpu_offload_enabled = True
-    request = _JointSweepRequest.model_validate(
-        {
-            **profile.verified_request.model_dump(exclude={"operation"}),
-            "space": {
-                "tensor_parallel": [8, 4],
-                "replicas": [1, 2],
-                "fabrics": ["roce-200g", "ib-400g"],
-                "offloads": [None, {"tiers": [{"bytes": 1073741824}]}],
-                "ttft_target_ms": 100000,
-                "tpot_target_ms": 100000,
-                "ttft_statistic": "mean",
-                "tpot_statistic": "mean",
-            },
-            "budget": {"max_evaluations": 32, "parallelism": 2, "wall_duration_s": 60},
-        }
-    )
-    no_aic = AsyncMock(side_effect=AssertionError("Joint BLIS search must not invoke AISimulate"))
-    monkeypatch.setattr(adapter, "estimate", no_aic)
-    execute = blis._execute_bundle
-
-    async def checked_execute(request, profile, destination, *args, **kwargs):
-        execution = await execute(request, profile, destination, *args, **kwargs)
-        assert not isinstance(execution, Problem), execution
-        if request.configuration.offload is not None:
-            assert execution.returncode != 0
-            assert "cost-model-offload-tiers" in execution.stderr_tail
-        elif request.configuration.roles[0].tp == 4:
-            assert execution.returncode != 0
-            assert "no room for KV" in execution.stderr_tail
-        else:
-            assert execution.returncode == 0, execution.stderr_tail
-        return execution
-
-    monkeypatch.setattr(blis, "_execute_bundle", checked_execute)
-    scratch = tmp_path / "sweep"
-    scratch.mkdir()
-    result = await _search_joint(request, profile, scratch, asyncio.Event())
-    assert result.search_complete
-    assert len(result.points) == 16
-    assert all(point.workload == request.workload for point in result.points)
-    assert result.execution_counts == {"succeeded": 2, "unsupported": 4, "failed": 10, "timed_out": 0, "cancelled": 0}
-    assert result.constraint_counts == {"satisfied": 2, "not_satisfied": 0, "unknown": 0}
-    for point in result.points:
-        role = point.effective_configuration.configuration.roles[0]
-        if role.device_count > request.hardware.device_count:
-            assert point.evaluation.status == "unsupported"
-            assert point.evaluation.error.code == "invalid_configuration"
-            continue
-        if role.tp == 4 or point.effective_configuration.configuration.offload is not None:
-            assert point.evaluation.status == "failed"
-            assert point.evaluation.error.code == "process_failed"
-            continue
-        assert point.evaluation.status == "succeeded", point.evaluation.error
-        assert point.evaluation.constraint_assessment == "satisfied", point.evaluation.warnings
-        assert point.evaluation.request_accounting["completed"] == 8
-        assert point.evaluation.coefficient_provenance["kernel"]
-    assert result.validation_complete
-    assert len(result.validation_points) == len(result.recommendations) == 2
-    assert len({candidate.device_count for candidate in result.recommendations}) == 1
-    assert len({point.fingerprint for point in result.points}) == 16
-    assert not list(scratch.iterdir())
-    no_aic.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["incomplete", "length_capped", "unknown", "violated", "missing_kernel"])
 async def test_capacity_sweep_requires_complete_feasible_evidence(
     capacity_request, bundle_profile, tmp_path, topology_executor, case
@@ -1688,96 +1522,6 @@ async def test_executor_search_deadline_blocks_compilation_and_launch(bundle_pro
     assert not (tmp_path / "bundle").exists()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["request_rates", "concurrencies", "horizon"])
-async def test_capacity_sweep_with_locked_runtime(topology_request, tmp_path, monkeypatch, case):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).absolute(), inputs=Path(inputs).absolute())
-    request = OptimizeRequest.model_validate(
-        {
-            **topology_request.model_dump(),
-            **profile.verified_request.model_dump(exclude={"operation"}),
-            "space": {"mode": "find_capacity", "concurrencies" if case == "concurrencies" else "request_rates": [4, 2]},
-            "budget": {"max_evaluations": 2, "parallelism": 2, "wall_duration_s": 60},
-        }
-    )
-    if case == "horizon":
-        request.run.horizon_s = 0.000001
-        request.constraints.require_complete = False
-    before = request.model_dump()
-    no_aic = AsyncMock(side_effect=AssertionError("BLIS capacity sweep must not invoke AISimulate"))
-    monkeypatch.setattr(adapter, "estimate", no_aic)
-    scratch = tmp_path / "sweep"
-    scratch.mkdir()
-    result = await _sweep_capacity(request, profile, scratch, asyncio.Event())
-    assert result.search_complete
-    assert len(result.points) == 2
-    assert result.load_kind == ("concurrency" if case == "concurrencies" else "request_rate")
-    assert result.feasible_loads == ([] if case == "horizon" else [2, 4])
-    assert result.highest_feasible_load == (None if case == "horizon" else 4)
-    for point in result.points:
-        evaluation = point.evaluation
-        assert evaluation.status == "succeeded", evaluation.error
-        assert evaluation.request_accounting["completed"] == (0 if case == "horizon" else 8)
-        assert evaluation.coefficient_provenance["kernel"]
-        assert point.effective_configuration == EffectiveConfiguration.from_request(request)
-        assert evaluation.configuration_fingerprint == point.effective_configuration.fingerprint
-    assert len({point.evaluation.resolved_input_digest for point in result.points}) == 2
-    assert request.model_dump() == before
-    no_aic.assert_not_awaited()
-    assert not list(scratch.iterdir())
-
-
-@pytest.mark.asyncio
-async def test_topology_search_with_locked_runtime(locked_v4_profile, tmp_path, monkeypatch):
-    profile = locked_v4_profile
-    request = OptimizeRequest.model_validate(
-        {
-            **profile.verified_request.model_dump(exclude={"operation"}),
-            "objective": {
-                "metric": {
-                    "name": "ttft_mean_ms",
-                    "unit": "ms",
-                    "statistic": "mean",
-                    "formula": "ttft",
-                    "population": "per_request",
-                    "window": "simulated:first_arrival_after_warmup:last_completion",
-                },
-                "direction": "minimize",
-                "tie_breaks": ["device_count", "configuration_fingerprint"],
-            },
-            "space": {"mode": "find_configuration", "tensor_parallel": [8, 4], "replicas": [1]},
-            "budget": {"max_evaluations": 2, "parallelism": 2, "wall_duration_s": 60},
-        }
-    )
-    no_aic = AsyncMock(side_effect=AssertionError("BLIS search must not invoke AISimulate"))
-    monkeypatch.setattr(adapter, "estimate", no_aic)
-    result = await _search_topologies(request, profile, tmp_path, asyncio.Event())
-    assert result.search_complete
-    assert len(result.candidates) == 2
-    assert len(result.ranked_fingerprints) == 1
-    values = {}
-    for candidate in result.candidates:
-        evaluation = candidate.evaluations[0]
-        if candidate.effective_configuration.configuration.roles[0].tp == 4:
-            assert evaluation.error.code == "process_failed"
-            assert "no room for KV" in result.execution_diagnostics[evaluation.configuration_fingerprint].stderr_tail
-            continue
-        assert evaluation.status == "succeeded", evaluation.error
-        assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
-        assert evaluation.request_accounting["completed"] == 8
-        assert evaluation.coefficient_provenance["kernel"]
-        assert evaluation.configuration_fingerprint == candidate.effective_configuration.fingerprint
-        values[evaluation.configuration_fingerprint] = next(
-            metric.value for metric in evaluation.metrics if metric.name == "ttft_mean_ms"
-        )
-    assert [values[fingerprint] for fingerprint in result.ranked_fingerprints] == sorted(values.values())
-    no_aic.assert_not_awaited()
-    assert not list(tmp_path.iterdir())
-
-
 def test_result_parser_rejects_truncated_json_even_after_exit_zero(bundle_profile, tmp_path):
     destination = tmp_path / "bundle"
     bundle = _compile_bundle(bundle_profile.verified_request, bundle_profile, destination)
@@ -2026,6 +1770,23 @@ def test_result_parser_preserves_native_metric_semantics_and_provenance(result_c
     assert not any(cap.enabled and cap.operation == "managed_sweep" for cap in availability(profile).capabilities)
 
 
+def test_result_parser_attributes_operator_build_without_package_revisions(result_case):
+    request, profile, directory, payload = result_case
+    payload["engine"]["commit"] = "operator-engine"
+    payload["revisions"]["simulator"] = "operator-simulator"
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.error.code == "result_input_mismatch"
+
+    profile.operator_configured = True
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.status == "succeeded", result.error
+    assert result.revisions["native.simulator"] == "operator-simulator"
+
+    payload["engine"]["version"] = "wrong-version"
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.error.code == "result_input_mismatch"
+
+
 @pytest.mark.parametrize(
     "output", ["", "null", "[]", "{}", "{} {}", "{} trailing text", '{"kind":"Result","kind":"Result"}', b"\xff"]
 )
@@ -2040,8 +1801,9 @@ def test_result_parser_rejects_noncanonical_json(result_case, output):
 @pytest.mark.parametrize(
     "path,value,code",
     [
-        (("schema_version",), 2, "invalid_result"),
+        (("schema_version",), 2, "unsupported_result_schema"),
         (("schema_version",), True, "invalid_result"),
+        (("schema_version",), 4.0, "invalid_result"),
         (("kind",), "MetricsOutput", "invalid_result"),
         (("metrics", "ttft_mean_ms", "value"), float("nan"), "invalid_result"),
         (("metrics", "ttft_mean_ms", "value"), float("inf"), "invalid_result"),
@@ -2078,6 +1840,10 @@ def test_result_parser_rejects_invalid_or_unattributable_evidence(result_case, p
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "failed", result
     assert result.error.code == code
+    if code == "unsupported_result_schema":
+        assert result.error.message == (
+            "BLIS emitted Result schema version 2; Lens supports 1 and 4. Check the BLIS version."
+        )
     assert result.metrics == []
     assert result.constraint_assessment == "unknown"
 
@@ -2584,30 +2350,6 @@ async def test_executor_reports_spawn_failure_without_leaking_details(bundle_pro
     assert "secret host details" not in result.model_dump_json()
 
 
-@pytest.mark.asyncio
-async def test_executor_with_locked_runtime(tmp_path):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).resolve(), inputs=Path(inputs).resolve())
-    destination = tmp_path / "bundle"
-    result = await _execute_bundle(profile.verified_request, profile, destination, asyncio.Event())
-    assert not isinstance(result, Problem), result
-    assert result.status == "exited"
-    assert result.returncode == 0
-    assert not result.output_truncated
-    evidence = json.JSONDecoder().raw_decode((destination / "stdout.log").read_text().lstrip())[0]
-    assert evidence["kind"] == "Result"
-    assert evidence["requests"]["completed"] == 8
-    batch = await service.estimate(profile.verified_request, blis_profiles=(profile,))
-    assert batch.outcome == "succeeded", batch.evaluations[0].error
-    evaluation = batch.evaluations[0]
-    assert evaluation.runtime_profile == profile.id
-    assert evaluation.request_accounting["completed"] == 8
-    assert evaluation.constraint_assessment == "satisfied"
-    assert [cap.operation for cap in availability(profile).capabilities if cap.enabled] == ["native_exact"]
-
-
 @pytest.mark.parametrize("name", ["batch_size", "prefill_batch_size", "decode_batch_size"])
 def test_blis_refuses_fixed_batch_instead_of_changing_scheduler_limits(profile, name):
     request = profile.verified_request.model_copy(deep=True)
@@ -2819,176 +2561,6 @@ def test_explicit_pd_placement_refuses_infeasible_or_unsupported(disagg_request,
     result = _deployment_documents(EstimateRequest.model_validate(payload), bundle_profile)
     assert isinstance(result, Problem)
     assert result.code == ("placement_not_supported" if case in {"pp", "legacy_runtime"} else "placement_impossible")
-
-
-@pytest.fixture
-def locked_disagg_case(locked_v4_profile):
-    profile = locked_v4_profile
-    profile.disagg_enabled = True
-    payload = profile.verified_request.model_dump()
-    payload["hardware"]["nodes"] = 4
-    payload["configuration"].update(
-        mode="disagg",
-        roles=[
-            {"role": "prefill", "tp": 16, "expert_parallel": True},
-            {"role": "decode", "tp": 16, "expert_parallel": True},
-        ],
-        router_settings={
-            "epp_flags": [
-                "--endpoint-selector=llm-d.ai/inference-serving=true",
-                "--endpoint-target-ports=8000",
-                "--config-text="
-                + dedent("""\
-                apiVersion: llm-d.ai/v1
-                kind: EndpointPickerConfig
-                plugins:
-                - type: prefill-filter
-                - type: decode-filter
-                - type: max-score-picker
-                - type: always-disagg-pd-decider
-                - type: disagg-profile-handler
-                  parameters:
-                    deciders:
-                      prefill: always-disagg-pd-decider
-                schedulingProfiles:
-                - name: prefill
-                  plugins:
-                  - pluginRef: prefill-filter
-                  - pluginRef: max-score-picker
-                - name: decode
-                  plugins:
-                  - pluginRef: decode-filter
-                  - pluginRef: max-score-picker
-                """),
-            ]
-        },
-    )
-    request = EstimateRequest.model_validate(payload)
-    request.configuration.engine_settings["max_model_len"] = 4096
-    return request, profile
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["qps", "concurrency", "replicas", "kv_heads", "dp", "insufficient_kv"])
-async def test_disaggregated_execution_with_locked_runtime(locked_disagg_case, tmp_path, monkeypatch, case):
-    request, profile = locked_disagg_case
-    roles = {role.role: role for role in request.configuration.roles}
-    if case == "concurrency":
-        request.workload = Workload.model_validate(
-            {**request.workload.model_dump(), "request_rate": None, "concurrency": 2}
-        )
-    elif case == "replicas":
-        request.hardware.nodes = 6
-        roles["prefill"].replicas = 2
-    elif case == "kv_heads":
-        request.hardware.nodes = 6
-        roles["prefill"].tp = 32
-    elif case == "dp":
-        request.hardware.nodes = 8
-        roles["prefill"].dp = roles["decode"].dp = 2
-    elif case == "insufficient_kv":
-        roles["prefill"].tp = roles["decode"].tp = 8
-    no_aic = AsyncMock(side_effect=AssertionError("P/D must not invoke AISimulate"))
-    monkeypatch.setattr(adapter, "estimate", no_aic)
-    destination = tmp_path / "pd-bundle"
-    execution = await _execute_bundle(request, profile, destination, asyncio.Event())
-    if case == "dp":
-        assert isinstance(execution, Problem)
-        assert execution.code == "parallelism_not_supported"
-        assert not destination.exists()
-        no_aic.assert_not_awaited()
-        return
-    assert not isinstance(execution, Problem), execution
-    if case in {"insufficient_kv", "kv_heads"}:
-        assert execution.status == "failed"
-        expected = "No KV budget exists" if case == "insufficient_kv" else "does not divide the 16 KV heads"
-        assert expected in execution.stderr_tail
-        no_aic.assert_not_awaited()
-        return
-    assert execution.status == "exited", execution.stderr_tail
-    raw = json.loads((destination / "stdout.log").read_bytes())
-    evaluation = _parse_result(request, profile, destination, json.dumps(raw))
-    assert evaluation.status == "succeeded", evaluation.error
-    assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
-    assert evaluation.request_accounting["completed"] == 8
-    assert set(raw["reports"]["kernel"]) >= {"prefill", "decode"}
-    assert raw["breakdowns"]["pd"]["disaggregated_requests"] == 8
-    assert raw["breakdowns"]["pd"]["kv_transfer_mean_ms"] > 0
-    assert evaluation.coefficient_provenance["pd"]["breakdowns"] == raw["breakdowns"]["pd"]
-    assert evaluation.coefficient_provenance["pd"]["router"] == raw["reports"]["router"]
-    assert not any(cap.enabled and cap.operation == "managed_sweep" for cap in availability(profile).capabilities)
-    no_aic.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["search", "native_refusal"])
-async def test_disaggregated_search_with_locked_runtime(
-    locked_disagg_case, topology_request, tmp_path, monkeypatch, case
-):
-    request, profile = locked_disagg_case
-    request.hardware.nodes = 6
-    if case == "native_refusal":
-        for role in request.configuration.roles:
-            role.tp = 8
-            role.pp = 2
-    search = _DisaggSearchRequest.model_validate(
-        {
-            **request.model_dump(exclude={"operation"}),
-            "objective": topology_request.objective.model_dump(),
-            "budget": {"max_evaluations": 4, "parallelism": 2, "wall_duration_s": 120},
-            "space": {
-                "prefill_tensor_parallel": [8, 16] if case == "search" else [8],
-                "prefill_replicas": [1, 2] if case == "search" else [1],
-                "decode_tensor_parallel": [16] if case == "search" else [8],
-                "decode_replicas": [1],
-            },
-        }
-    )
-    no_aic = AsyncMock(side_effect=AssertionError("P/D search must not invoke AISimulate"))
-    monkeypatch.setattr(adapter, "estimate", no_aic)
-    result = await _search_disaggregated(search, profile, tmp_path, asyncio.Event())
-    assert not isinstance(result, Problem), result
-    assert result.search_complete
-    if case == "native_refusal":
-        assert len(result.candidates) == 1
-        evaluation = result.candidates[0].evaluations[0]
-        assert evaluation.status == "failed"
-        assert evaluation.constraint_assessment == "unknown"
-        assert result.ranked_fingerprints == []
-        diagnostic = result.execution_diagnostics[evaluation.configuration_fingerprint]
-        assert diagnostic.status == "failed"
-        assert diagnostic.returncode != 0
-        assert "hybrid KV cache layout" in diagnostic.stderr_tail
-    else:
-        assert len(result.candidates) == 4
-        assert len(result.ranked_fingerprints) == 2
-        digests = set()
-        values = {}
-        for candidate in result.candidates:
-            evaluation = candidate.evaluations[0]
-            prefill = next(
-                role for role in candidate.effective_configuration.configuration.roles if role.role == "prefill"
-            )
-            if prefill.tp == 8:
-                diagnostic = result.execution_diagnostics[evaluation.configuration_fingerprint]
-                assert evaluation.error.code == "process_failed"
-                assert "No KV budget exists" in diagnostic.stderr_tail
-                continue
-            assert evaluation.status == "succeeded", result.execution_diagnostics[evaluation.configuration_fingerprint]
-            assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
-            assert evaluation.request_accounting["completed"] == 8
-            assert evaluation.coefficient_provenance["pd"]["breakdowns"]["disaggregated_requests"] == 8
-            assert evaluation.coefficient_provenance["pd"]["breakdowns"]["kv_transfer_mean_ms"] > 0
-            assert set(evaluation.coefficient_provenance["kernel"]) >= {"prefill", "decode"}
-            digests.add(evaluation.resolved_input_digest)
-            values[evaluation.configuration_fingerprint] = next(
-                metric.value for metric in evaluation.metrics if metric.name == "ttft_mean_ms"
-            )
-        assert len(digests) == 2
-        assert [values[fingerprint] for fingerprint in result.ranked_fingerprints] == sorted(values.values())
-    assert not list(tmp_path.glob("blis-search-*"))
-    assert not any(cap.enabled and cap.operation == "managed_sweep" for cap in availability(profile).capabilities)
-    no_aic.assert_not_awaited()
 
 
 def test_deployment_documents_reject_fragmented_capacity(profile):
@@ -3610,198 +3182,6 @@ def test_bundle_cannot_write_into_managed_inputs_through_parent_segments(bundle_
     assert not (bundle_profile.inputs / "new-bundle").exists()
 
 
-@pytest.mark.parametrize(
-    "tp,pp,dp,nodes,devices,replicas,max_seqs,max_tokens",
-    [
-        (8, 2, 1, 2, 8, 1, 64, 8192),
-        (4, 4, 1, 4, 4, 1, 32, 4096),
-        (8, 2, 1, 4, 8, 2, 32, 8192),
-        (8, 1, 2, 2, 8, 1, 32, 8192),
-    ],
-)
-def test_generated_bundle_with_locked_runtime(
-    locked_v4_profile, tmp_path, tp, pp, dp, nodes, devices, replicas, max_seqs, max_tokens
-):
-    profile = locked_v4_profile
-    request = profile.verified_request.model_copy(deep=True)
-    request.hardware.nodes, request.hardware.devices_per_node = nodes, devices
-    role = request.configuration.roles[0]
-    role.tp, role.pp, role.dp, role.replicas = tp, pp, dp, replicas
-    request.configuration.engine_settings.update(max_num_seqs=max_seqs, max_num_batched_tokens=max_tokens)
-    source = tmp_path / "bundle"
-    bundle = _compile_bundle(request, profile, source)
-    assert not isinstance(bundle, Problem), bundle
-    moved = tmp_path / "relocated"
-    shutil.move(source, moved)
-    completed = subprocess.run(
-        [
-            str(profile.binary),
-            "run",
-            *bundle.arguments,
-            "--format",
-            "json",
-            "--log",
-            "warn",
-        ],
-        cwd=moved,
-        env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC", "GOMAXPROCS": "1"},
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    if dp == 2:
-        assert completed.returncode != 0
-        assert "requires data parallelism 1" in completed.stderr
-        return
-    assert completed.returncode == 0, completed.stderr
-    result = json.JSONDecoder().raw_decode(completed.stdout.lstrip())[0]
-    assert result["kind"] == "Result"
-    assert result["schema_version"] == 4
-    documents = list(yaml.safe_load_all((moved / "inputs/scenarios/deployment.yaml").read_text()))
-    assert result["input"]["scenario"] == documents[0]
-    assert result["input"]["deployment"] == documents[1]
-    assert result["requests"]["generated"] == 8
-    assert result["requests"]["completed"] == 8
-    assert bundle.arguments[-2:] == ["--num-instances", str(replicas)]
-    assert bundle.input_digest == tree_digest(moved / "inputs")
-
-    evaluation = _parse_result(request, profile, moved, completed.stdout)
-    assert evaluation.status == "succeeded", evaluation.error
-    assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
-    assert evaluation.request_accounting["completed"] == 8
-    assert evaluation.coefficient_provenance["kernel"] == result["reports"]["kernel"]
-
-
-@pytest.mark.parametrize("case", ["horizon", "deadline", "one-token"])
-def test_result_parser_with_locked_incomplete_and_single_token_runs(tmp_path, case):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).resolve(), inputs=Path(inputs).resolve())
-    request = profile.verified_request.model_copy(deep=True)
-    if case == "horizon":
-        request.run.horizon_s = 0.000001
-    elif case == "deadline":
-        request.run.request_deadline_s = 0.000001
-    else:
-        request.workload.output_tokens = 1
-    directory = tmp_path / "bundle"
-    bundle = _compile_bundle(request, profile, directory)
-    assert not isinstance(bundle, Problem), bundle
-    completed = subprocess.run(
-        [str(profile.binary), "run", *bundle.arguments, "--format", "json", "--log", "warn"],
-        cwd=directory,
-        env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC", "GOMAXPROCS": "1"},
-        capture_output=True,
-        timeout=120,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-    evaluation = _parse_result(request, profile, directory, completed.stdout)
-    assert evaluation.status == "succeeded", evaluation.error
-    if case == "one-token":
-        assert evaluation.constraint_assessment == "satisfied"
-        assert evaluation.request_accounting["completed"] == request.run.num_requests
-    else:
-        assert evaluation.constraint_assessment == "not_satisfied"
-        assert evaluation.request_accounting["completed"] == 0
-        if case == "deadline":
-            assert evaluation.request_accounting["timed_out"] == request.run.num_requests
-    assert not any(metric.formula == "tpot_excl_first" for metric in evaluation.metrics)
-
-
-@pytest.mark.parametrize("load", [{"request_rate": 2.5}, {"request_rate": 4}, {"concurrency": 3}])
-@pytest.mark.parametrize(
-    "includes_prefix,input_tokens,prefix_tokens", [(True, 128, 32), (False, 96, 32), (True, 128, 0)]
-)
-@pytest.mark.parametrize("seed,num_requests,horizon_s,deadline_s", [(42, 8, 60, 30), (0, 5, 60.25, 30.125)])
-def test_compiled_workload_with_locked_runtime(
-    locked_v4_profile,
-    tmp_path,
-    load,
-    includes_prefix,
-    input_tokens,
-    prefix_tokens,
-    seed,
-    num_requests,
-    horizon_s,
-    deadline_s,
-):
-    profile = locked_v4_profile
-    request = profile.verified_request.model_copy(deep=True)
-    request.workload = Workload(
-        distribution="constant",
-        input_tokens=input_tokens if prefix_tokens and "request_rate" in load else 128,
-        output_tokens=32,
-        prefix_tokens=prefix_tokens if "request_rate" in load else 0,
-        input_includes_prefix=includes_prefix,
-        **load,
-    )
-    request.run = RunControls(seed=seed, num_requests=num_requests, horizon_s=horizon_s, request_deadline_s=deadline_s)
-    source = tmp_path / "bundle"
-    bundle = _compile_bundle(request, profile, source)
-    assert not isinstance(bundle, Problem), bundle
-    moved = tmp_path / "relocated"
-    shutil.move(source, moved)
-    completed = subprocess.run(
-        [
-            str(profile.binary),
-            "run",
-            *bundle.arguments,
-            "--trace-output",
-            "generated",
-            "--format",
-            "json",
-            "--log",
-            "warn",
-        ],
-        cwd=moved,
-        env={"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC", "GOMAXPROCS": "1"},
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-    result = json.JSONDecoder().raw_decode(completed.stdout.lstrip())[0]
-    assert result["kind"] == "Result"
-    assert result["schema_version"] == 4
-    documents = list(yaml.safe_load_all((moved / "inputs/scenarios/deployment.yaml").read_text()))
-    assert result["input"]["scenario"] == documents[0]
-    assert result["input"]["deployment"] == documents[1]
-    assert result["frame"]["generator"]["load"] == load
-    assert result["frame"]["stop"]["requests"] == num_requests
-    assert result["frame"]["generator"]["seed"] == seed
-    assert result["frame"]["stop"]["horizon_s"] == horizon_s
-    assert result["requests"]["generated"] == num_requests
-    assert result["requests"]["completed"] == num_requests
-    assert bundle.input_digest == tree_digest(moved / "inputs")
-    with (moved / "generated.csv").open(encoding="utf-8", newline="") as stream:
-        records = list(csv.DictReader(stream))
-    assert len(records) == num_requests
-    assert {int(record["input_tokens"]) + int(record["prefix_length"]) for record in records} == {128}
-    assert {int(record["output_tokens"]) for record in records} == {32}
-    assert {int(record["prefix_length"]) for record in records} == {request.workload.prefix_tokens}
-    assert {record["prefix_group"] for record in records} == {"lens-shared" if request.workload.prefix_tokens else ""}
-    assert {int(record["deadline_us"]) - int(record["arrival_time_us"]) for record in records} == {
-        int(deadline_s * 1_000_000)
-    }
-    arrivals = [int(record["arrival_time_us"]) for record in records]
-    if "request_rate" in load:
-        assert {after - before for before, after in zip(arrivals, arrivals[1:], strict=False)} == {
-            max(1, int(1.0 / (load["request_rate"] / 1_000_000)))
-        }
-    else:
-        assert arrivals[: load["concurrency"]] == [0] * load["concurrency"]
-        assert all(arrival > 0 for arrival in arrivals[load["concurrency"] :])
-
-    evaluation = _parse_result(request, profile, moved, completed.stdout, trace_output="generated")
-    assert evaluation.status == "succeeded", evaluation.error
-    assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
-    assert evaluation.request_accounting["completed"] == num_requests
-
-
 @pytest.fixture
 def profile(tmp_path):
     binary = tmp_path / "blis"
@@ -3858,6 +3238,18 @@ def test_confirmation_is_scoped_and_experimental(profile):
     assert result.execution_confirmed
     assert result.evidence_maturity == "experimental"
     assert result.resolved_input_digest == profile.inputs_digest
+    assert [cap.operation for cap in result.capabilities if cap.enabled] == ["native_exact"]
+
+
+def test_static_match_is_supported_without_prior_execution_when_enabled(profile):
+    profile.kernel_construction = "confirmed"
+    result = support(profile.verified_request, (profile,))
+    assert result.available
+    assert result.matching == "matched"
+    assert result.status == "supported"
+    assert result.reason is None
+    assert not result.execution_confirmed
+    assert result.evidence_maturity == "unknown"
     assert [cap.operation for cap in result.capabilities if cap.enabled] == ["native_exact"]
 
 

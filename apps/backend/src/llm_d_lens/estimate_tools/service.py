@@ -523,11 +523,15 @@ def default_estimator() -> EstimateService:
             raise ValueError("LENS_BLIS_BINARY and LENS_BLIS_INPUTS must be configured together")
         profiles = ()
         if binary and inputs:
-            from .blis.service import provisioned_profile
+            from .blis.service import configured_profile
 
             profiles = (
-                provisioned_profile(
-                    binary=Path(binary).expanduser().absolute(), inputs=Path(inputs).expanduser().absolute()
+                configured_profile(
+                    binary=Path(binary).expanduser().absolute(),
+                    inputs=Path(inputs).expanduser().absolute(),
+                    inputs_digest=os.environ.get("LENS_BLIS_INPUTS_SHA256"),
+                    engine_version=os.environ.get("LENS_BLIS_V4_ENGINE_VERSION"),
+                    enable_pd_validation=os.environ.get("LENS_BLIS_V4_VALIDATE_PD") == "1",
                 ),
             )
         else:

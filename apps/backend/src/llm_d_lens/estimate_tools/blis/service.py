@@ -135,6 +135,7 @@ class RuntimeProfile(Contract):
     explicit_placement_enabled: bool = False
     coefficient_ids: list[NonemptyString] = Field(default_factory=list)
     catalog_execution: bool = False
+    operator_configured: bool = False
     native_result_version: Literal[1, 4] = 4
     verified_request: EstimateRequest
     kernel_construction: Literal["unknown", "refused", "confirmed"] = "unknown"
@@ -247,6 +248,50 @@ def provisioned_profile(*, binary: Path, inputs: Path) -> RuntimeProfile:
     except (OSError, ValueError):
         pass
     return baseline_profile(binary=binary, inputs=inputs)
+
+
+def configured_profile(
+    *,
+    binary: Path,
+    inputs: Path,
+    inputs_digest: str | None = None,
+    engine_version: str | None = None,
+    enable_pd_validation: bool = False,
+) -> RuntimeProfile:
+    """Snapshot an operator-selected binary without requiring the package digest."""
+    profile = provisioned_profile(binary=binary, inputs=inputs)
+    if bool(inputs_digest) != bool(engine_version):
+        raise ValueError("LENS_BLIS_INPUTS_SHA256 and LENS_BLIS_V4_ENGINE_VERSION must be configured together")
+    if inputs_digest and engine_version:
+        if tree_digest(inputs) != inputs_digest:
+            raise ValueError("Operator-configured BLIS inputs differ from LENS_BLIS_INPUTS_SHA256")
+        profile.id = "blis-v4-operator"
+        profile.native_result_version = 4
+        profile.catalog_execution = enable_pd_validation
+        profile.disagg_enabled = enable_pd_validation
+        profile.explicit_placement_enabled = enable_pd_validation
+        profile.verified_request.configuration.engine_version = engine_version
+        profile.inputs_digest = inputs_digest
+        profile.catalog_digest = tree_digest(inputs / "catalog")
+        profile.registry_digest = tree_digest(inputs / "registry")
+    try:
+        digest = file_digest(binary)
+    except (OSError, ValueError):
+        return profile
+    if digest == profile.binary_digest and not inputs_digest:
+        return profile
+    return profile.model_copy(
+        update={
+            "id": profile.id if inputs_digest else f"{profile.id}-operator",
+            "operator_configured": True,
+            "binary_digest": digest,
+            "result_digest": None,
+            "revisions": (
+                {} if inputs_digest else {name: profile.revisions[name] for name in ("blis-catalog", "blis-registry")}
+            ),
+            "limitations": [*profile.limitations, "Operator-configured BLIS build is not installation-verified"],
+        }
+    )
 
 
 def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> RuntimeProfile | Problem:
@@ -1509,7 +1554,21 @@ def _parse_result(
 
     try:
         raw = json.loads(output, object_pairs_hook=unique_object)
-        if isinstance(raw, dict) and raw.get("schema_version") == 1:
+        version = raw.get("schema_version") if isinstance(raw, dict) else None
+        if type(version) is not int:
+            raise ValueError("Result schema_version must be an integer")
+        if version not in (1, 4):
+            return Evaluation(
+                **base,
+                status="failed",
+                error=Problem(
+                    code="unsupported_result_schema",
+                    message=(
+                        f"BLIS emitted Result schema version {version}; Lens supports 1 and 4. Check the BLIS version."
+                    ),
+                ),
+            )
+        if version == 1:
             return _parse_result_v1(request, profile, directory, output)
         result = _NativeResult.model_validate(raw)
     except (ValueError, TypeError, RecursionError):
@@ -1640,11 +1699,11 @@ def _parse_result(
         if (
             result.engine.kind != request.configuration.engine
             or result.engine.version != request.configuration.engine_version
-            or result.engine.commit != profile.revisions.get("vllm")
+            or (not profile.operator_configured and result.engine.commit != profile.revisions.get("vllm"))
         ):
             raise ValueError("Result engine differs from the requested engine")
         expected_revisions = {name: revision for name, revision in profile.revisions.items() if name != "vllm"}
-        if result.revisions != expected_revisions:
+        if not profile.operator_configured and result.revisions != expected_revisions:
             raise ValueError("Result module revisions differ from the locked runtime")
     except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as error:
         return Evaluation(
@@ -3035,7 +3094,7 @@ def support(request: Request, profiles: tuple[RuntimeProfile, ...] = ()) -> Tool
     result.matching = "matched"
     if not result.available:
         return result
-    if resolved.kernel_construction != "confirmed" or resolved.result_digest is None:
+    if resolved.kernel_construction != "confirmed":
         result.reason = Problem(
             code="execution_not_verified", message="Static matching alone does not confirm BLIS execution support"
         )
@@ -3043,13 +3102,15 @@ def support(request: Request, profiles: tuple[RuntimeProfile, ...] = ()) -> Tool
     result.status = "supported"
     expected = resolved.verified_request
     result.execution_confirmed = (
-        EffectiveConfiguration.from_request(request) == EffectiveConfiguration.from_request(expected)
+        resolved.result_digest is not None
+        and EffectiveConfiguration.from_request(request) == EffectiveConfiguration.from_request(expected)
         and request.workload == expected.workload
         and request.run.model_dump(exclude={"wall_timeout_s"}) == expected.run.model_dump(exclude={"wall_timeout_s"})
     )
     if not result.execution_confirmed:
         result.warnings.append("This exact input has not been execution-confirmed; prediction accuracy is unvalidated")
-    result.evidence_maturity = "experimental"
+    if resolved.result_digest is not None:
+        result.evidence_maturity = "experimental"
     return result
 
 
