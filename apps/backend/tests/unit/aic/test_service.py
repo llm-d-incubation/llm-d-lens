@@ -310,12 +310,38 @@ def test_dual_tool_search_pins_aggregated_grid(monkeypatch):
     assert response.configs == []
     assert response.search_complete
     assert captured[0].search_space.deployment_mode == ["agg"]
+    assert captured[0].goal.sla.itl_ms == 30
     assert [(shape["tp"], shape["replicas"]) for shape in captured[0].search_space.parallel_configs] == [
         (1, 1),
         (1, 2),
         (2, 1),
         (2, 2),
     ]
+
+
+def test_recommend_capacity_uses_native_e2e_and_discrete_load_domain(monkeypatch):
+    captured = sweep_stub(
+        monkeypatch,
+        used_gpus=2,
+        topology={"deployment_mode": "agg", "tp": 2, "replicas": 1, "traffic_load": 64},
+        mean_e2e_latency_ms=200,
+        num_e2e_latency_samples=128,
+    )
+    request = service.AICRequest(model_name="model", aic_system_name="system")
+    response = service.search_sync(
+        request,
+        search_space={"deployment_mode": ["agg"], "parallel_configs": [{"tp": 2}]},
+        load_domain=("concurrency", [32, 64]),
+        e2e_target_ms=250,
+    )
+    (config,) = captured
+    assert config.goal.sla.e2e_ms == 250
+    assert config.goal.sla.ttft_ms is config.goal.sla.itl_ms is None
+    assert config.workload.load_search_field == "concurrency"
+    assert config.workload.load_choices == [32, 64]
+    assert config.workload.request_count == 128
+    assert response.configs[0]["load"] == 64
+    assert response.configs[0]["e2e_ms"] == 200
 
 
 def test_recommend_preserves_pd_worker_allocation(monkeypatch):

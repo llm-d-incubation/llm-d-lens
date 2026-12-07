@@ -121,6 +121,88 @@ async def test_aisimulate_recommendation_keeps_native_identity_and_integer_count
 
 
 @pytest.mark.asyncio
+async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(monkeypatch):
+    data = recommendation_payload()
+    data.update(
+        model={"name": "example/model", "precision": "bf16", "quantization": "fp8"},
+        configuration={
+            "mode": "disagg",
+            "engine_version": "0.24.0",
+            "roles": [{"role": "prefill", "tp": 2}, {"role": "decode", "tp": 2}],
+            "engine_settings": {"max_num_seqs": 16, "moe_dtype": "fp8", "decode": {"max_num_seqs": 32}},
+        },
+        space={
+            "mode": "find_configuration",
+            "role_grids": {"prefill": {"pp": [1, 2], "expert_parallel": [True]}, "decode": {"dp": [2]}},
+        },
+    )
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+
+    def search(native, *, search_space, load_domain, e2e_target_ms):
+        assert native.tpot_target_ms == 30
+        assert load_domain is e2e_target_ms is None
+        assert search_space["backend_version"] == "0.24.0"
+        assert search_space["gemm_quant_mode"] == search_space["moe_quant_mode"] == "fp8"
+        assert search_space["prefill_max_num_seqs"] == [16]
+        assert search_space["decode_max_num_seqs"] == [32]
+        domains = search_space["parallel_custom_configs_by_mode"]["disagg"]
+        assert [shape["pp"] for shape in domains["prefill"]] == [1, 2]
+        assert domains["prefill"][1]["moe_ep"] == 2
+        assert domains["decode"][0]["attention_dp"] == 2
+        return adapter.service.AICSearchResponse(
+            configs=[
+                {
+                    "prefill_tp": 2,
+                    "prefill_replicas": 1,
+                    "prefill_pp": 2,
+                    "prefill_moe_ep": 2,
+                    "decode_tp": 2,
+                    "decode_replicas": 1,
+                    "decode_attention_dp": 2,
+                    "num_total_gpus": 8,
+                    "engine_configuration": {
+                        "backend_version": "0.24.0",
+                        "prefill_max_num_seqs": 16,
+                        "decode_max_num_seqs": 32,
+                    },
+                    "ttft_ms": 10.0,
+                    "tpot_ms": 2.0,
+                    "throughput_tokens_per_sec": 30.0,
+                    "replay_metrics": {"num_requests": 32, "completed_requests": 32, "duration_ms": 1000.0},
+                }
+            ]
+        )
+
+    monkeypatch.setattr(adapter.service, "search_sync", search)
+    (candidate,) = (await adapter.recommend(request)).candidates
+    configuration = candidate.effective_configuration.configuration
+    decode, prefill = configuration.roles
+    assert (configuration.mode, decode.dp, prefill.pp, prefill.expert_parallel) == ("disagg", 2, 2, True)
+    assert configuration.engine_settings == {
+        "gemm_dtype": "fp8",
+        "moe_dtype": "fp8",
+        "prefill": {"max_num_seqs": 16},
+        "decode": {"max_num_seqs": 32},
+    }
+    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+
+
+def test_capacity_request_does_not_require_a_separate_workload_target():
+    data = recommendation_payload()
+    data.update(
+        workload={"distribution": "constant"},
+        space={"mode": "find_capacity", "concurrencies": [4, 8]},
+        aisimulate_e2e_target_ms=500,
+    )
+    request = RecommendationRequest.model_validate(data)
+    worker_payload = request.model_dump_json(exclude_unset=True)
+    assert RecommendationRequest.model_validate_json(worker_payload).workload.concurrency == 4
+    with pytest.raises(ValidationError, match="cannot be combined"):
+        RecommendationRequest.model_validate({**data, "aisimulate_tpot_target_ms": 30})
+
+
+@pytest.mark.asyncio
 async def test_recommend_timeout_preserves_other_result_and_cleans_up(monkeypatch):
     estimator = service.EstimateService(wall_timeout_s=0.05)
     cleaned = asyncio.Event()
