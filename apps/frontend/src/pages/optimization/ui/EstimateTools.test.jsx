@@ -88,6 +88,17 @@ test('randomized lengths are submitted only for an AISimulate estimate', () => {
     assert.throws(() => buildEstimateRequests(context, { tools: ['aisimulate', 'blis'] }, randomized), /only AISimulate/);
 });
 
+test('native cutoff and hardware system stay in the AISimulate request', () => {
+    const selection = { tools: ['aisimulate', 'blis'] };
+    const { aisimulate, blis } = buildEstimateRequests(context, selection, {
+        ...draft, horizon: '300', aisimulateHorizon: '0.125', aisimulateSystem: 'h100_sxm',
+    });
+    assert.equal(aisimulate.run.horizon_s, 0.125);
+    assert.equal(aisimulate.hardware.aisimulate_system, 'h100_sxm');
+    assert.equal(blis.run.horizon_s, 300);
+    assert.equal(blis.hardware.aisimulate_system, undefined);
+});
+
 test('replay sends legacy batch settings for explicit refusal without offering batch inputs', () => {
     const settings = { max_num_seqs: 256 };
     const nativeSettings = { batch_size: 8, prefill_batch_size: 2, decode_batch_size: 4 };
@@ -114,7 +125,10 @@ test('BLIS P/D sends an explicit managed router independently of AISimulate', ()
     assert.equal(deployment.configuration.router_settings, undefined);
     assert.throws(() => buildEstimateRequests(deployment, selection, { ...draft, blisRouterSettings: '[]' }), /non-empty JSON object/);
     const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialSelection: selection }));
-    assert.match(html, /<details class="[^"]*"><summary[^>]*>Runtime declarations<\/summary>(?:(?!<\/details>)[\s\S])*aria-label="BLIS managed router settings \(JSON\)"(?:(?!<\/details>)[\s\S])*always-disagg-pd-decider/);
+    assert.match(html, /BLIS advanced workload controls<\/summary>(?:(?!<\/details>)[\s\S])*aria-label="BLIS managed router settings \(JSON\)"(?:(?!<\/details>)[\s\S])*always-disagg-pd-decider/);
+    for (const role of ['prefill', 'decode']) {
+        assert.match(html, new RegExp(`<legend[^>]*>${role} [^<]*<\\/legend>(?:(?!<\\/fieldset>)[\\s\\S])*${role} expert parallel`));
+    }
     const saved = { ...deployment, configuration: { ...deployment.configuration, router_settings: router } };
     const savedHtml = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialConfiguration: saved, initialSelection: selection }));
     assert.match(savedHtml, /router\/epp\.yaml/);
@@ -153,7 +167,7 @@ test('BLIS defaults include required controls while deadlines and execution time
     for (const label of ['Request deadline \\(s\\)', 'Wall timeout \\(s\\)']) {
         assert.match(html, new RegExp(`aria-label="${label}"[^>]*value=""`));
     }
-    assert.match(html, /Advanced workload controls \(optional\)<\/summary>(?:(?!<\/details>)[\s\S])*aria-label="Simulation duration \(s\)"/);
+    assert.match(html, /BLIS advanced workload controls<\/summary>(?:(?!<\/details>)[\s\S])*aria-label="Simulation duration \(s\)"/);
     assert.doesNotMatch(html, /BLIS run controls/);
     assert.match(html, /role="tooltip"/);
     assert.match(html, /Blank disables request deadlines/);
@@ -169,11 +183,13 @@ test('AISimulate-only exposes the shared workload without a duplicate topology o
         assert.ok(!html.includes(`aria-label="${label}"`), label);
     }
     assert.doesNotMatch(html, /aria-label="Batch size"/);
-    assert.doesNotMatch(html, /aria-label="Engine settings \(JSON\)"/);
+    assert.doesNotMatch(html, /aria-label="BLIS engine (?:version|settings \(JSON\))"/);
     for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests / second', 'Requests', 'Prefix tokens', 'Random seed']) {
         assert.ok(html.includes(`aria-label="${label}"`), label);
     }
-    assert.doesNotMatch(html, /Mean (input|output) tokens|Effective model and topology|Advanced workload controls|BLIS runtime declarations/);
+    assert.doesNotMatch(html, /Mean (input|output) tokens|Effective model and topology|BLIS advanced workload controls|BLIS runtime declarations/);
+    assert.match(html, /AISimulate advanced workload controls<\/summary>(?:(?!<\/details>)[\s\S])*Randomize token lengths/);
+    assert.doesNotMatch(html, /aria-label="Minimum length ratio"/);
 });
 
 const profiles = [{ id: 'vendor', display_name: 'Readable accelerator', accelerator_keys: ['device-key'], planning: { aic_system_models: [{ pattern: '\\bchip\\b', system: 'chip_pcie' }] } }];
@@ -290,14 +306,23 @@ test('dual selection uses native AISimulate inputs and preserves BLIS declaratio
     assert.throws(() => buildEstimateRequests(context, { tools: [] }, draft), /at least one/);
     const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: selection }));
     assert.match(html, /Common inputs/);
-    assert.match(html, /Advanced workload controls \(optional\)/);
+    assert.match(html, /BLIS advanced workload controls/);
+    assert.match(html, /AISimulate advanced workload controls/);
+    assert.match(html, /aria-label="Virtual time limit \(s\)"/);
+    assert.match(html, /aria-label="AISimulate hardware system ID"/);
+    assert.match(html, /<input[^>]*type="checkbox"[^>]*disabled=""[^>]*aria-describedby="[^"]*random-length-note"[^>]*\/><span>Randomize token lengths<\/span>/);
+    assert.match(html, /Requires AISimulate-only selection\./);
+    assert.doesNotMatch(html, /aria-label="Minimum length ratio"/);
     assert.match(html, /lg:grid-cols-2[^>]*aria-live="polite"/);
     for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests']) {
         assert.equal(html.split(`aria-label="${label}"`).length - 1, 1, label);
     }
     assert.doesNotMatch(html, /AISimulate runtime declarations/);
     assert.match(html, /Runtime declarations/);
-    assert.match(html, /AISimulate engine settings \(JSON\)/);
+    for (const tool of ['BLIS', 'AISimulate']) {
+        assert.ok(html.includes(`aria-label="${tool} engine version"`));
+        assert.ok(html.includes(`aria-label="${tool} engine settings (JSON)"`));
+    }
     assert.doesNotMatch(html, /AISimulate semantic incompatibility|AISimulate estimation mode|Native defaults:|aria-label="Seed"/);
     assert.match(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /aria-label="blis estimate result"/);
@@ -355,7 +380,7 @@ test('all tool selections keep Cancel visible and checked tool controls enabled'
     for (const tools of [['aisimulate'], ['blis'], ['aisimulate', 'blis']]) {
         const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools } }));
         assert.match(html, /<button[^>]*disabled=""[^>]*>.*?Cancel<\/button>/);
-        assert.doesNotMatch(html, /type="checkbox"[^>]*disabled=""/);
+        assert.doesNotMatch(html, /type="checkbox"[^>]*disabled=""[^>]*\/><span>(?:AISimulate|BLIS)<\/span>/);
         assert.doesNotMatch(html, /Constraints: unknown/);
     }
 });

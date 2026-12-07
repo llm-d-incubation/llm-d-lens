@@ -572,6 +572,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                 "isl": payload.mean_input_tokens,
                 "osl": payload.mean_output_tokens,
                 "request_count": payload.num_requests,
+                **({"max_sim_time_ms": payload.max_virtual_time_s * 1000} if payload.max_virtual_time_s else {}),
                 **({"cached_prefix_tokens": payload.cached_prefix_tokens} if payload.cached_prefix_tokens else {}),
                 **({"random_seed": payload.seed, "arrival_seed": payload.seed} if payload.seed is not None else {}),
                 **(
@@ -598,11 +599,21 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
         metrics = report.metrics
         for name in ("num_requests", "completed_requests", "num_ttft_samples", "num_tpot_samples", "duration_ms"):
             value = metrics.get(name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise AICError(f"Engine replay returned invalid {name}")
-        if metrics["completed_requests"] != payload.num_requests or metrics["num_requests"] != payload.num_requests:
-            raise AICError("Engine replay did not complete every requested request")
-        for name in ("mean_ttft_ms", "mean_tpot_ms", "output_throughput_tok_s"):
+            if name != "duration_ms" and value != int(value):
+                raise AICError(f"Engine replay returned invalid {name}")
+        if not 0 <= metrics["completed_requests"] <= metrics["num_requests"] <= payload.num_requests:
+            raise AICError("Engine replay returned inconsistent request counts")
+        if payload.max_virtual_time_s is None:
+            if metrics["completed_requests"] != payload.num_requests:
+                raise AICError("Engine replay did not complete every requested request")
+            if metrics["duration_ms"] == 0:
+                raise AICError("Engine replay returned invalid duration_ms")
+        sample_counts = {"mean_ttft_ms": "num_ttft_samples", "mean_tpot_ms": "num_tpot_samples"}
+        for name in (*sample_counts, "output_throughput_tok_s"):
+            if name in sample_counts and not metrics[sample_counts[name]]:
+                continue
             value = metrics.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise AICError(f"Engine replay returned invalid {name}")
@@ -610,8 +621,8 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "mode": mode,
             "execution_mode": "engine_replay",
             "num_total_gpus": required_gpus,
-            "ttft_ms": metrics.get("mean_ttft_ms"),
-            "tpot_ms": metrics.get("mean_tpot_ms"),
+            "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
+            "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
             "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s"),
             "replay_metrics": dict(metrics),
         }

@@ -52,6 +52,8 @@ def availability() -> ToolSupport:
 
 
 def system_name(request: Request) -> str | None:
+    if isinstance(request, EstimateRequest) and request.hardware.aisimulate_system is not None:
+        return request.hardware.aisimulate_system
     try:
         profile = get_profile(request.hardware.profile_id)
     except HardwareProfileNotFoundError:
@@ -160,7 +162,7 @@ def representation_problem(request: Request) -> Problem | None:
             code="workload_not_representable",
             message="AISimulate cannot represent this workload distribution/prefix",
         )
-    controls = request.run.model_dump(exclude={"num_requests", "seed"} if is_estimate else set())
+    controls = request.run.model_dump(exclude={"num_requests", "seed", "horizon_s"} if is_estimate else set())
     if any(value is not None for value in controls.values()):
         return Problem(
             code="run_controls_not_representable", message="The legacy AIC API cannot honor these run controls"
@@ -363,6 +365,7 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         "cached_prefix_tokens": request.workload.prefix_tokens,
         "random_range_ratio": request.workload.random_range_ratio or 1.0,
         "seed": request.run.seed,
+        "max_virtual_time_s": request.run.horizon_s,
         "mean_output_tokens": request.workload.output_tokens,
         "target_concurrency": request.workload.concurrency,
         "target_request_rate": request.workload.request_rate,
@@ -435,6 +438,14 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         request_accounting={
             "submitted": int(accounting["num_requests"]),
             "completed": int(accounting["completed_requests"]),
+            **(
+                {
+                    "planned": arguments["num_requests"],
+                    "incomplete": arguments["num_requests"] - int(accounting["completed_requests"]),
+                }
+                if request.run.horizon_s is not None
+                else {}
+            ),
         },
         revisions={"aisimulate": revision},
         warnings=[
