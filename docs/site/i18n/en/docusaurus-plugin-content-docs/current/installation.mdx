@@ -255,8 +255,13 @@ to stop and start the application. Runtime discovery is process-cached.
 
 Alternatively, explicitly set **both** `LENS_BLIS_BINARY` and `LENS_BLIS_INPUTS`
 in the backend service environment to administrator-managed absolute paths and
-restart it. These paths take precedence over the installed cache and must satisfy
-the same locks. Neither `PATH` nor `LENS_TEST_BLIS_*` enables product execution.
+restart it. These paths take precedence over the installed cache. The input
+locks still apply, but a locally built executable need not match the package
+digest. Lens records the executable's actual digest and rejects later changes
+until the backend is restarted. Output must match a supported Result schema
+(v1 or v4); `unsupported_result_schema` reports the received and supported
+versions. The executable must also support the selected profile's input format.
+Neither `PATH` nor `LENS_TEST_BLIS_*` enables product execution.
 To disable the optional runtime, stop the backend, unset both explicit paths,
 move the managed runtime directory outside this discovery location and restart.
 Moving files does not affect an already running process.
