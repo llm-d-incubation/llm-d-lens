@@ -1,11 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Check, Play, Square } from 'lucide-react';
+import { Check, Download, Play, Square } from 'lucide-react';
 import { Badge } from '../../../shared/ui/Badge';
 import { Button } from '../../../shared/ui/Button';
 import { Checkbox, Input, Label, Select, Textarea } from '../../../shared/ui/FormControls';
 import { usePolling } from '../../../shared/lib/usePolling';
 import { profileForKey } from '@repo/shared/hardware/profiles';
-import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
+import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
 
 const TOOLS = [{ id: 'aisimulate', label: 'AISimulate' }, { id: 'blis', label: 'BLIS' }];
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
@@ -290,7 +290,76 @@ export function buildEstimateRequests(effective, selection, draft, nativeDraft) 
     tool === 'aisimulate' ? 'native_defaults' : 'deployment_exact')]));
 }
 
-export function EstimateOutcome({ tool, state, result, support, request }) {
+function BlisRuntimeSetup({ onInstalled }) {
+    const methodName = useId();
+    const [method, setMethod] = useState('');
+    const [settings, setSettings] = useState({});
+    const [sourceMode, setSourceMode] = useState('main');
+    const [customRef, setCustomRef] = useState('');
+    const [installation, setInstallation] = useState({ status: 'idle', message: '' });
+    const mounted = useRef(false);
+    useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
+    const sourceRef = sourceMode === 'main' ? 'main' : customRef.trim();
+    const sourceLocked = ['installing', 'installed'].includes(installation.status);
+    const fields = [
+        ['LENS_BLIS_BINARY', 'BLIS executable path', '/opt/blis/blis'],
+        ['LENS_BLIS_INPUTS', 'BLIS input directory', '/opt/blis/inputs'],
+        ['LENS_BLIS_INPUTS_SHA256', 'Input tree SHA-256', ''],
+        ['LENS_BLIS_V4_ENGINE_VERSION', 'Simulated vLLM version', ''],
+    ];
+    const validPaths = settings.LENS_BLIS_BINARY?.startsWith('/') && settings.LENS_BLIS_INPUTS?.startsWith('/');
+    const validMapping = validPaths && /^[a-f0-9]{64}$/.test(settings.LENS_BLIS_INPUTS_SHA256 || '') && settings.LENS_BLIS_V4_ENGINE_VERSION?.trim();
+    const environment = validMapping ? fields.map(([name]) => `export ${name}='${settings[name].replaceAll("'", "'\"'\"'")}'`).join('\n') : '';
+    const installRuntime = async () => {
+        setInstallation({ status: 'installing', message: 'Downloading, building, and verifying BLIS source...' });
+        try {
+            const installed = await installManagedBlis(sourceRef);
+            if (!mounted.current) return;
+            setInstallation({ status: 'installed', message: `BLIS installed (${installed.runtime_profile}).` });
+        } catch (error) {
+            if (mounted.current) setInstallation({ status: 'failed', message: error.message });
+            return;
+        }
+        onInstalled?.();
+    };
+    return <fieldset className="mt-3 min-w-0 space-y-3">
+        <legend className="text-xs font-medium text-theme-text">BLIS setup method</legend>
+        <div className="flex flex-wrap gap-x-4 gap-y-2">
+            {[['managed', 'Install a Lens-managed BLIS runtime'], ['configured', 'Configure a self-built BLIS v4 runtime']].map(([value, label]) => <label key={value} className="flex items-center gap-2 text-sm text-theme-text">
+                <input type="radio" name={methodName} value={value} checked={method === value} onChange={() => setMethod(value)} />
+                {label}
+            </label>)}
+        </div>
+        {method === 'managed' && <>
+            <Label>BLIS source<Select value={sourceMode} disabled={sourceLocked} onChange={event => setSourceMode(event.target.value)}>
+                <option value="main">main (validated snapshot)</option>
+                <option value="custom">Branch or commit</option>
+            </Select></Label>
+            {sourceMode === 'custom' && <Label>Branch name or full commit SHA<Input value={customRef} maxLength={200}
+                disabled={sourceLocked} onChange={event => setCustomRef(event.target.value)}
+            /></Label>}
+            <Button type="button" className="gap-2" isLoading={installation.status === 'installing'} disabled={installation.status === 'installed' || !sourceRef} onClick={installRuntime}>
+                {installation.status !== 'installing' && <Download className="h-3.5 w-3.5" aria-hidden="true" />}Download and install BLIS
+            </Button>
+            {installation.message && <p role={installation.status === 'failed' ? 'alert' : 'status'} className="break-words text-xs text-theme-text">{installation.message}</p>}
+        </>}
+        {method === 'configured' && <>
+            <div className="grid gap-3 sm:grid-cols-2">
+                {fields.map(([name, label, placeholder]) => <Label key={name}>{label}<Input
+                    value={settings[name] || ''} placeholder={placeholder}
+                    onChange={event => setSettings(current => ({ ...current, [name]: event.target.value }))}
+                /></Label>)}
+            </div>
+            <p className="text-xs text-theme-muted">Use absolute paths visible to the Lens backend and the Lens input tree digest. An administrator must apply the configuration and restart the backend before you check support again.</p>
+            {environment && <Label>Backend shell environment (not applied)<Textarea readOnly rows={4} value={environment} /></Label>}
+        </>}
+    </fieldset>;
+}
+
+export function EstimateOutcome({ tool, state, result, support, request, explicitSupportCheck = false, onBlisInstalled }) {
     const status = result?.status || state || support?.status || 'not_run';
     const reason = result?.error || support?.reason || (support && support.status !== 'supported' ? {
         code: support.status,
@@ -304,7 +373,8 @@ export function EstimateOutcome({ tool, state, result, support, request }) {
         </div>
         {reason && <p className="mt-2 break-words text-xs text-theme-muted">{reason.code}: {reason.message}</p>}
         {tool === 'aisimulate' && reason?.code === 'model_backend_unsupported' && request && <p className="mt-2 break-words text-xs text-theme-muted">Model: {request.model.name} · Accelerator: {request.hardware.model} · Engine: {request.configuration.engine} · Serving mode: {request.configuration.mode}</p>}
-        {tool === 'blis' && reason?.code === 'runtime_not_configured' && <p role="status" className="mt-2 break-words text-xs text-theme-text">BLIS installation and activation required. Ask your administrator to install and register the managed BLIS runtime, then restart the backend to activate it and check support again. Selecting vLLM does not install BLIS.</p>}
+        {tool === 'blis' && reason?.code === 'runtime_not_configured' && <p role="status" className="mt-2 break-words text-xs text-theme-text">Ask your administrator to install the managed runtime or configure a self-built runtime. Selecting vLLM does not install BLIS.</p>}
+        {tool === 'blis' && explicitSupportCheck && support?.reason?.code === 'runtime_not_configured' && <BlisRuntimeSetup onInstalled={onBlisInstalled} />}
         {result && <>
             {result.metrics?.length > 0 && <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs">
                 <thead><tr>{['Metric', 'Value', 'Definition'].map(label => <th key={label} className="border-b border-theme-border p-2 font-medium text-theme-muted">{label}</th>)}</tr></thead>
@@ -373,6 +443,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     const [discoveryError, setDiscoveryError] = useState('');
     const [states, setStates] = useState({});
     const [support, setSupport] = useState([]);
+    const [explicitSupportCheck, setExplicitSupportCheck] = useState(false);
     const [results, setResults] = useState([]);
     const [lastRequest, setLastRequest] = useState(null);
     const [error, setError] = useState('');
@@ -419,6 +490,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         setBusy(false);
         setStates({});
         setSupport([]);
+        setExplicitSupportCheck(false);
         setResults([]);
         setLastRequest(null);
         setError('');
@@ -456,6 +528,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         }
         catch (failure) { setError(failure.message); return; }
         setLastRequest(requests);
+        setExplicitSupportCheck(probeOnly);
         const controller = new AbortController();
         active.current = controller;
         const current = () => active.current === controller && !controller.signal.aborted;
@@ -580,6 +653,6 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             <Button type="button" variant="secondary" disabled={!busy} onClick={cancel}><Square size={14} aria-hidden="true" />Cancel</Button>
         </div>
         {error && <p role="alert" className="mt-3 break-words text-xs text-theme-text">{error}</p>}
-        <div className={`mt-3 grid gap-3 ${dual ? 'lg:grid-cols-2' : ''}`} aria-live="polite" aria-busy={busy}>{selection.tools.map(tool => <EstimateOutcome key={tool} tool={tool} state={states[tool]} support={support.find(item => item.tool === tool)} result={results.find(item => item.tool === tool)} request={lastRequest?.[tool]} />)}</div>
+        <div className={`mt-3 grid gap-3 ${dual ? 'lg:grid-cols-2' : ''}`} aria-live="polite" aria-busy={busy}>{selection.tools.map(tool => <EstimateOutcome key={tool} tool={tool} state={states[tool]} support={support.find(item => item.tool === tool)} result={results.find(item => item.tool === tool)} request={lastRequest?.[tool]} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={() => { void refresh(); void run(true); }} />)}</div>
     </section>;
 }

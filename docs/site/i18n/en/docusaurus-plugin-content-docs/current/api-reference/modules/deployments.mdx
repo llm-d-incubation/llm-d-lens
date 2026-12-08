@@ -1140,10 +1140,18 @@ Saving a configuration automatically retains the declared estimator model,
 hardware and inference settings, without a separate opt-in checkbox. Workload
 token lengths, load targets, run controls and estimate results are not saved.
 
-If Check support reports `runtime_not_configured` for BLIS, the result prompts
-an administrator to install and register the managed runtime, restart the backend
-to activate it, and check support again. Selecting vLLM does not install BLIS;
-support checks never install or activate runtimes automatically.
+If **Check support** reports `runtime_not_configured` for BLIS, choose one setup method:
+
+- **Install a Lens-managed BLIS runtime** lets a global administrator select the
+  validated `main` snapshot, another official branch, or a full commit SHA. Lens
+  builds and verifies the resolved commit on the backend before installation.
+  This option needs no administrator-published bundle or browser-supplied paths.
+- **Configure a self-built BLIS v4 runtime** drafts backend environment variables
+  from the backend-visible paths, input tree digest, and simulated vLLM version.
+
+After a successful managed installation from the page, Lens activates the runtime
+and automatically checks support again. For a self-built runtime, restart the
+backend after applying the generated environment, then check support again.
 
 Support checks establish input mappings and known constraints, not successful
 native execution. Exact AISimulate calls declare MoE TP equal to the role's TP
@@ -1238,8 +1246,11 @@ Results retain the declared configuration fingerprint and resolved catalog
 model/hardware/fabric plus native coefficient provenance. Artifact digests remain
 locked, and no request installs a runtime or modifies its catalog.
 
-BLIS P/D, search, capacity, replay and merged rankings remain unsupported. Independent exact
-Agentic evidence does not change recommendation scoring or authorize deployment.
+The managed BLIS baseline does not support P/D or explicit placement. Both are
+enabled by default for operator-configured v4 profiles, subject to runtime and
+request validation. BLIS search, capacity, replay and merged rankings remain
+unsupported. Independent exact Agentic evidence does not change recommendation
+scoring or authorize deployment.
 
 ### Search or size an AISimulate workload
 

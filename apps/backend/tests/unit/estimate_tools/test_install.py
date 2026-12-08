@@ -1,11 +1,127 @@
 """Provisioning is explicit, locked, verified and separate from request handling."""
 
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from llm_d_lens.estimate_tools import service
 from llm_d_lens.estimate_tools.blis import install
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["main", "branch", "commit", "foreign_commit", "old_go", "wrong_revision", "url"])
+async def test_managed_install_builds_only_the_pinned_source(monkeypatch, tmp_path, case):
+    selected_revision = "a" * 40 if case in {"commit", "foreign_commit"} else install.service.MANAGED_SOURCE_REVISION
+    source_ref = {
+        "branch": "release/test",
+        "commit": selected_revision,
+        "foreign_commit": selected_revision,
+        "url": "https://example.test/repo",
+    }.get(case, "main")
+    root = tmp_path / "managed"
+    monkeypatch.setattr(install, "installation_root", lambda: root)
+    monkeypatch.setattr(install.shutil, "which", lambda name: name)
+    commands = []
+
+    def run(command, *, cwd, **_options):
+        commands.append(command)
+        match command[:2]:
+            case ["go", "env"]:
+                return SimpleNamespace(stdout="go1.22.2" if case == "old_go" else "go1.27.2")
+            case ["go", "version"]:
+                return SimpleNamespace(
+                    stdout=json.dumps(
+                        {
+                            "Settings": [
+                                {"Key": "vcs.revision", "Value": selected_revision},
+                                {"Key": "vcs.modified", "Value": "false"},
+                            ]
+                        }
+                    )
+                )
+            case ["git", "for-each-ref"]:
+                return SimpleNamespace(stdout="" if case == "foreign_commit" else "refs/remotes/upstream/main")
+            case ["git", "rev-parse"]:
+                return SimpleNamespace(stdout="unexpected" if case == "wrong_revision" else selected_revision)
+            case ["go", "build"]:
+                binary = cwd.parent / "blis"
+                binary.write_bytes(b"locally built binary")
+                for name in (
+                    "catalog/models",
+                    "catalog/hardware",
+                    "catalog/networks",
+                    "catalog/routers",
+                    "catalog/devices",
+                    "catalog/workloads",
+                    "registry/coefficients",
+                    "registry/inputs",
+                    "registry/acceptance",
+                    "registry/routing",
+                ):
+                    (cwd / "substrate" / name).mkdir(parents=True)
+            case [binary, "version"] if binary.endswith("/blis"):
+                return SimpleNamespace(
+                    stdout=json.dumps(
+                        {
+                            "inference_sim": "revision",
+                            "substrate": "revision",
+                            "llm_d": {"router_fork": "fork", "commit": "llm-d"},
+                            "engines": [{"kind": "vllm", "version": "test", "commit": "vllm"}],
+                        }
+                    )
+                )
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(install.subprocess, "run", run)
+
+    async def verify(profile, destination, *, revision):
+        assert revision == selected_revision and destination == root
+        assert profile.binary_digest == install.service.file_digest(profile.binary)
+        assert (profile.inputs / "catalog/models").is_dir()
+        return profile
+
+    installer = AsyncMock(side_effect=verify)
+    monkeypatch.setattr(install, "_install_profile", installer)
+    if case in {"main", "branch", "commit"}:
+        profile = await install.install_from_source(source_ref)
+        assert profile.native_result_version == 4
+        if case == "commit":
+            assert ["git", "checkout", "--quiet", "--detach", selected_revision] in commands
+        else:
+            target = "refs/heads/release/test" if case == "branch" else selected_revision
+            assert ["git", "fetch", "--no-tags", "--depth=1", install.SOURCE_REPOSITORY, target] in commands
+        installer.assert_awaited_once()
+    else:
+        with pytest.raises(ValueError, match="requires Go|pinned source|Enter a branch|official upstream branch"):
+            await install.install_from_source(source_ref)
+        assert not any(command[:2] == ["go", "build"] for command in commands)
+        installer.assert_not_awaited()
+
+
+def test_managed_source_record_preserves_the_built_binary_digest(tmp_path):
+    revision = install.service.MANAGED_SOURCE_REVISION
+    inputs = tmp_path / "inputs"
+    for name in ("catalog", "registry"):
+        (inputs / name).mkdir(parents=True)
+    profile = install.service.managed_source_profile(
+        binary=tmp_path / "blis",
+        inputs=inputs,
+        binary_digest="a" * 64,
+        revision=revision,
+        engine_version="test",
+        revisions=dict.fromkeys(("simulator", "substrate", "engine_module", "router", "llm_d", "vllm"), "test"),
+    )
+    profile.result_digest = "b" * 64
+    profile.kernel_construction = "confirmed"
+    record = install._installation_record(profile, revision=revision)
+    manifest = tmp_path / "installation.json"
+    manifest.write_text(json.dumps(record))
+    assert install.installed_profile(tmp_path) == profile
+    manifest.write_text(json.dumps({**record, "source_revision": "unexpected"}))
+    with pytest.raises(ValueError, match="invalid source metadata"):
+        install.installed_profile(tmp_path)
 
 
 def test_missing_installation_is_not_provisioned(tmp_path):

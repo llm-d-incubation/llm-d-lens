@@ -369,18 +369,27 @@ test('both tools receive the same concurrency and request count, with BLIS contr
     assert.throws(() => buildEstimateRequests(nativeContext, selection, { ...scenario, numRequests: '100001' }), /at most 100,000/);
 });
 
-test('missing BLIS runtime prompts installation, registration and activation for support and estimates', () => {
+test('missing BLIS runtime prompts setup for support and estimates', () => {
     const reason = { code: 'runtime_not_configured', message: 'No managed BLIS runtime is configured' };
     for (const outcome of [{ support: { reason } }, { result: { status: 'unavailable', error: reason } }]) {
         const html = renderToStaticMarkup(createElement(EstimateOutcome, { tool: 'blis', ...outcome }));
-        assert.match(html, /install and register the managed BLIS runtime/);
-        assert.match(html, /restart the backend to activate it and check support again/);
+        assert.match(html, /install the managed runtime or configure a self-built runtime/);
+        assert.doesNotMatch(html, /restart the backend/);
         assert.match(html, /Selecting vLLM does not install BLIS/);
         assert.match(html, /runtime_not_configured/);
+        assert.doesNotMatch(html, /BLIS setup method/);
     }
+    const checked = renderToStaticMarkup(createElement(EstimateOutcome, { tool: 'blis', support: { reason }, explicitSupportCheck: true }));
+    assert.match(checked, /Install a Lens-managed BLIS runtime/);
+    assert.match(checked, /Configure a self-built BLIS v4 runtime/);
+    const radioNames = [...checked.matchAll(/<input[^>]*type="radio"[^>]*name="([^"]+)"/g)].map(([, name]) => name);
+    assert.equal(radioNames.length, 2);
+    assert.equal(radioNames[0], radioNames[1]);
+    assert.doesNotMatch(checked, /BLIS executable path/);
     for (const props of [{ tool: 'aisimulate', support: { reason } }, { tool: 'blis', support: { reason: { code: 'hardware_mapping_missing', message: 'Unsupported hardware' } } }]) {
-        const html = renderToStaticMarkup(createElement(EstimateOutcome, props));
-        assert.doesNotMatch(html, /BLIS installation and activation required/);
+        const html = renderToStaticMarkup(createElement(EstimateOutcome, { ...props, explicitSupportCheck: true }));
+        assert.doesNotMatch(html, /install the managed runtime or configure a self-built runtime/);
+        assert.doesNotMatch(html, /BLIS setup method/);
     }
 });
 

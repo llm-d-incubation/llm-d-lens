@@ -238,6 +238,36 @@ def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = Fal
     )
 
 
+MANAGED_SOURCE_REVISION = "a4207bedc7ecc372391f4bc81620793387300b02"
+
+
+def managed_source_profile(
+    *, binary: Path, inputs: Path, binary_digest: str, revision: str, engine_version: str, revisions: dict[str, str]
+) -> RuntimeProfile:
+    profile = baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
+    profile.verified_request.configuration.engine_version = engine_version
+    return profile.model_copy(
+        update={
+            "id": f"blis-{revision[:8]}-managed-source-experimental",
+            "binary_digest": binary_digest,
+            "inputs_digest": tree_digest(inputs),
+            "catalog_digest": tree_digest(inputs / "catalog"),
+            "registry_digest": tree_digest(inputs / "registry"),
+            "native_result_version": 4,
+            "disagg_enabled": True,
+            "explicit_placement_enabled": True,
+            "kernel_construction": "unknown",
+            "result_digest": None,
+            "revisions": revisions,
+            "limitations": [
+                "Experimental local build; integration evidence is not prediction accuracy validation.",
+                "Explicit P/D placement requires PP=DP=1 and TP contained within one physical node.",
+                "CPU KV offload is not verified for this build.",
+            ],
+        }
+    )
+
+
 def provisioned_profile(*, binary: Path, inputs: Path) -> RuntimeProfile:
     """Select only a known input lock; availability still verifies every artifact."""
     complete = baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
@@ -1642,6 +1672,8 @@ def _parse_result(
             if option.source != "command_line" or option.name in option_values:
                 raise ValueError("Result options are duplicated or not from the compiled command")
             option_values[option.name] = option.value
+        if "seed" not in option_values:
+            expected_options.pop("seed", None)
         if option_values != expected_options:
             raise ValueError("Result options differ from the compiled command")
         files = result.input.get("files")
