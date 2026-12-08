@@ -129,3 +129,22 @@ test('standalone rate sweeps use stage results and retain measured zeros', () =>
     assert.match(html, /Saved stage range/);
     assert.doesNotMatch(html, /9,999/);
 });
+
+test('task card surfaces Best SLO operating load, boundary badge and real dataset label', () => {
+    const html = render({
+        ...workflow,
+        cases: [{
+            id: 'c1',
+            status: 'succeeded',
+            configuration: { guide: 'pd-disaggregation', model: 'Qwen/Qwen3-8B' },
+            benchmark: { harness: 'aiperf', dataset_source: { kind: 'registered_trace', dataset_name: 'bailian-coder' } },
+            metrics: {
+                throughput_tps: 1850,
+                operating_points: { unit: 'concurrency', recommended_load: 275, slo_configured: true, slo_boundary_located: true },
+            },
+        }],
+    });
+    assert.match(html, /Dataset · bailian-coder/);
+    assert.match(html, /Best @ 275 conc\./);
+    assert.match(html, /Boundary located/);
+});

@@ -1894,8 +1894,10 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
 
     def resolved(text):
-        if re.search(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE", text):
-            raise GuideError("Final YAML contains unresolved source placeholders.")
+        placeholders = re.findall(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE", text)
+        if placeholders:
+            names = ", ".join(dict.fromkeys(placeholders))
+            raise GuideError(f"Final YAML contains unresolved source placeholders: {names}.")
         return text
 
     transform(parsed, resolved)

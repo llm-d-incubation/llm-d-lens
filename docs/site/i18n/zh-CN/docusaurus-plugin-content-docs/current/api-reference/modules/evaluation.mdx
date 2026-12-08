@@ -140,6 +140,34 @@ preview = ingest_evaluate_run(saved_run, apply=False)
 `--hardware-vram-per-gpu-gib` 和 `--hardware-count-from-configuration`。
 预览仍不写入；`--apply` 保存声明及标准化记录，不改变仅存档的来源属性。
 
+### 场景目录、确定性瓶颈诊断与 AI 诊断接口
+
+Evaluation 提供场景与数据集目录接口（`GET /api/v1/evaluate/scenarios`），返回领域场景模板、
+兼容的 ShareGPT 与注册 AIPerf `0.14.0` 生产轨迹（支持并发槽回放以及可选的
+`trajectory_start_min_ratio` / `trajectory_start_max_ratio` Agent 轨迹起始窗口控制）及执行器能力。
+
+已完成的独立运行与工作流用例会自动补全 `metrics.forensics`（`schema_version: 1`）：
+
+- `stage_latency_breakdown`：多阶段服务端/路由延迟分解（`epp_bounded`、`unbounded_residual`
+  或 `client_only`），结合 EPP 请求/插件延迟、vLLM 队列/Prefill/Decode 阶段耗时、NIXL KV 传输延迟、
+  时钟偏移校准标记及面向堆叠图的 `e2e_components_ms` 字段。
+- `pod_skew`：按 Prefill / Decode 角色隔离的副本负载倾斜分析（`triggered`、`max_skew_ratio`、`pools`），
+  避免异构 P/D 角色间产生误报。
+- `verdict` 与 `findings`：按影响排序的确定性瓶颈结论，覆盖请求失败饱和、引擎排队、Prefill 算力、
+  NIXL 传输、HBM KV 压力与 Decode 卡顿。
+- `report.comparisons[].differential_forensics`：候选方案与基线之间的瓶颈转移及推荐容量变化摘要。
+
+基于硬件拓扑与实测证据的 AI 瓶颈诊断与多配置选型接口：
+
+- **`POST /api/v1/evaluate/workflow-runs/{workflow_id}/ai-diagnosis`**（`diagnose_evaluation_workflow_with_ai`）
+- **`POST /api/v1/evaluate/runs/{run_id}/ai-diagnosis`**（`diagnose_evaluate_run_with_ai`）
+
+两个接口均接收 `EvaluationAIDiagnosisRequest`（`provider_id`，可选 `case_id`、`finding_id`、
+`question`、`messages`、`force_refresh`），要求对目标记录具备 `evaluate:run:read` 权限并拥有
+`ai-provider:provider:chat` 权限；后端会构造并脱敏压缩遥测与硬件证据包、为推理模型启用至少 180 秒超时，
+并将首次单轮诊断结果持久化缓存于记录的 `ai_diagnoses` 字段（传入 `force_refresh=true` 或多轮追问时跳过缓存）。
+响应模型为 `EvaluationAIDiagnosisResponse`。
+
 ### 获取基准测试默认值
 
 获取 Lens Evaluate 将使用的 llm-d-benchmark 默认仓库和运行时设置。
@@ -227,6 +255,67 @@ HTTP 可调用对象为 `await llm_d_lens.evaluation.router.estimate_benchmark_t
 
   </TabItem>
 </Tabs>
+
+`BenchmarkSpec.shared_prefix.stages` 接受 1 至 50 个速率阶段。当 `auto_tune.enabled` 为 `true` 且 `auto_tune.axis` 为 `rate` 时，调优器会生成阶段，此时可以省略 `stages` 或传入 `[]`。
+
+### 列出基准测试场景与数据集目录
+
+列出内置的 Evaluation 场景画像（`chat`、`coding`、`coding-agent`、`rag`、`reasoning`）、公开或已注册真实数据集（`sharegpt` 及 `TraceRegistry` 条目）以及支持的压测执行器（`inference-perf`、`aiperf`）。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/evaluate/scenarios`**
+
+    需要 `evaluate:run:read` 权限。返回 HTTP `200` 及 `BenchmarkScenarioCatalogResponse`（包含 `scenarios`、`datasets`、`harnesses`）。
+
+    ```json
+    {
+      "scenarios": [
+        {
+          "id": "coding",
+          "name": "Code completion & editing",
+          "category": "coding",
+          "description": "Repository-context code generation with medium-long prompts (4K mean) and concise code diffs.",
+          "benchmark": {
+            "scenario_preset": "coding",
+            "api_type": "chat",
+            "ignore_eos": false,
+            "matrix": [{"isl": 4096, "isl_stdev": 1024, "isl_min": 1024, "isl_max": 8192, "osl": 384, "osl_stdev": 192, "osl_min": 64, "osl_max": 1024}],
+            "concurrency_stages": [{"concurrency": 1, "num_requests": 16}, {"concurrency": 8, "num_requests": 48}, {"concurrency": 16, "num_requests": 64}]
+          },
+          "sla_targets": {"ttft_ms": 1000, "ttft_percentile": "p95", "tpot_ms": 25, "tpot_percentile": "p95", "success_rate_min_percent": 99},
+          "compatible_datasets": ["bailian-coder", "weka-claude-code"]
+        }
+      ],
+      "datasets": [
+        {"name": "sharegpt", "scenario": "chat", "trace_format": "sharegpt", "downloaded": true, "source_type": "public_dataset", "supported_harnesses": ["inference-perf", "aiperf"]}
+      ],
+      "harnesses": [
+        {"name": "inference-perf", "display_name": "inference-perf", "supports_auto_tune": true, "supports_distributions": true, "supports_datasets": ["sharegpt"]},
+        {"name": "aiperf", "display_name": "AIPerf", "supports_auto_tune": true, "supports_distributions": true, "supports_datasets": ["sharegpt", "registered_trace"]}
+      ]
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+```python
+import asyncio
+
+from llm_d_lens.evaluation.router import list_benchmark_scenarios
+
+
+async def main() -> None:
+    catalog = await list_benchmark_scenarios()
+    print([item["id"] for item in catalog["scenarios"]])
+
+
+asyncio.run(main())
+```
+  </TabItem>
+</Tabs>
+
+`BenchmarkSpec` 同时支持可选的 `scenario_preset`、`api_type`（`completion` 或 `chat`）、`ignore_eos`、`dataset_seed`、`dataset_seed_increment`、单点 token 长度分布（`isl_stdev`、`isl_min`、`isl_max`、`osl_stdev`、`osl_min`、`osl_max`）、真实数据集来源 `dataset_source`（`sharegpt` 或配合 `harness="aiperf"` 的 `registered_trace`）以及自适应负载寻优 `auto_tune`（在 `concurrency` 或 `rate` 轴上执行指数倍增框定区间与二分搜索）。`BenchmarkSlaTargets` 支持 `ttft`、`tpot`、`e2e` 的 `mean`、`p50`、`p90`、`p95`、`p99` 聚合阈值及显式 `slo_{avg,p95,p99}_{ttft,tpot,e2e}_ms` 约束。多阶段扫描完成后会持久化 `metrics.operating_points`（`recommended_load`、`slo_met_load`、`slo_boundary_located`、`first_breach_load`、`first_breach_reasons`、`peak_load`、`peak_total_tps`）、覆盖度校验 `metrics.validity`（`sufficient`、`stop_reason`、`warnings`），并在采集到逐请求流式时间戳时计算分块解码卡顿分布 `metrics.latency_distributions.itl_per_chunk`。
 
 ### 启动一次基准测试运行
 

@@ -1119,7 +1119,8 @@ start_one() {
     fi
     mkdir -p "$PID_DIR" "$LOG_DIR"
     log "starting $name..."
-    local run_log="$name-$(date -u +%Y%m%dT%H%M%S%NZ)-$$.log"
+    local run_log
+    run_log="$name-$(date -u +%Y%m%dT%H%M%S%NZ)-$$.log"
     ln -sfn "$run_log" "$LOG_DIR/$name.log"
     nohup "$@" > "$LOG_DIR/$run_log" 2>&1 &
     local pid="$!"

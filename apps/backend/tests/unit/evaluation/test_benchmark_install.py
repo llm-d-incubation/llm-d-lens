@@ -165,6 +165,22 @@ def test_rendered_harness_repairs_client_before_running_original_command(tmp_pat
         assert configuration.read_text(encoding="utf-8").count("self.no_proxy = None") == 1
 
 
+def test_sharegpt_compatibility_upgrades_existing_harness_template(tmp_path):
+    template = _write_harness_template(tmp_path)
+    anchor = "{{ harness_command }}"
+    proxy = router._harness_kubernetes_no_proxy_command()
+    template.write_text(
+        "{# Lens: preserve Kubernetes client NO_PROXY in the harness image. #}\n"
+        + template.read_text().replace(anchor, f"{proxy} {anchor}")
+    )
+    router._patch_harness_kubernetes_no_proxy(tmp_path)
+    router._patch_harness_kubernetes_no_proxy(tmp_path)
+    patched = template.read_text()
+    assert patched.count(proxy) == 1
+    assert patched.count(router._harness_sharegpt_chat_command()) == 1
+    assert patched.endswith(anchor + "\n")
+
+
 def test_harness_does_not_continue_after_bootstrap_failure(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

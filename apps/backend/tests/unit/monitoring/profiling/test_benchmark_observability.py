@@ -1614,7 +1614,9 @@ async def test_collect_benchmark_observability_stage_histograms_use_1m_lookback(
     )
     for metric in stage_metrics:
         qs = [q for q in seen_queries if metric in q]
-        assert len(qs) == 3, f"Expected P50, P90, and P99 queries for {metric}, got {len(qs)}"
+        assert sorted(query.partition(",")[0] for query in qs) == [
+            f"histogram_quantile({quantile}" for quantile in ("0.50", "0.90", "0.95", "0.99")
+        ]
         assert all("[1m]" in q for q in qs), f"Expected [1m] lookback on {metric}: {qs}"
         assert all("[30s]" not in q for q in qs), f"Unexpected [30s] lookback on {metric}: {qs}"
 

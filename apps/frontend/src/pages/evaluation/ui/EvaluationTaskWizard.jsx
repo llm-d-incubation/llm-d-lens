@@ -40,7 +40,7 @@ import {
 } from "../../deployment/api/agenticDeploymentBackend";
 import { listModelNames } from "../../model-service";
 import { loadGuideCatalog } from "../../optimization";
-import { createBenchmarkRun, createEvaluation, confirmEvaluationPlans, evaluationPlanReview } from "../model/client";
+import { createBenchmarkRun, createEvaluation, confirmEvaluationPlans, evaluationPlanReview, listBenchmarkScenarios } from "../model/client";
 import {
     applyRecommendedWorkload, benchmarkWorkloadMode, configurationSummary,
 } from "../model/capabilities";
@@ -402,7 +402,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [yamlText, setYamlText] = useState("");
     const [yamlLoading, setYamlLoading] = useState(false);
     const [yamlSaving, setYamlSaving] = useState(false);
-    const [optimizationSelections, setOptimizationSelections] = useState({});
+    const [optimizationSelections, setOptimizationSelections] = useState(() => returningIntent?.optimization_selections || {});
     const [sharedModel, setSharedModel] = useState(returningIntent?.workloads?.[0]?.model || "Qwen/Qwen3-0.6B");
     const [storageVolumeId, setStorageVolumeId] = useState(returningIntent?.runtime?.storage_volume_id || "");
     const modelSource = storageVolumeId ? "auto-cache" : "huggingface";
@@ -434,9 +434,20 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [storageReloadToken, setStorageReloadToken] = useState(0);
     const [cachedModelIds, setCachedModelIds] = useState([]);
     const [cachedModelsLoading, setCachedModelsLoading] = useState(false);
-    const [customBenchmark, setCustomBenchmark] = useState(null);
-    const [slaTargets, setSlaTargets] = useState({ success_rate_min_percent: 99, ttft_ms: "", ttft_percentile: "p99", tpot_ms: "", tpot_percentile: "p99" });
-    const [workloadMode, setWorkloadMode] = useState("profile");
+    const [customBenchmark, setCustomBenchmark] = useState(() => returningIntent?.cloned_benchmark ? structuredClone(returningIntent.cloned_benchmark) : null);
+    const [slaTargets, setSlaTargets] = useState(() => ({
+        success_rate_min_percent: 99,
+        ttft_ms: "",
+        ttft_percentile: "p99",
+        tpot_ms: "",
+        tpot_percentile: "p99",
+        e2e_ms: "",
+        e2e_percentile: "p99",
+        ...(returningIntent?.cloned_sla_targets || {}),
+    }));
+    const [workloadMode, setWorkloadMode] = useState(() => returningIntent?.cloned_benchmark ? benchmarkWorkloadMode(returningIntent.cloned_benchmark) : "profile");
+    const [scenarioCatalog, setScenarioCatalog] = useState(null);
+    const [suiteScenarios, setSuiteScenarios] = useState(() => Array.isArray(returningIntent?.cloned_scenarios) ? structuredClone(returningIntent.cloned_scenarios) : []);
     const preserveDeployment = false;
     const [configurationEditor, setConfigurationEditor] = useState(null);
     const [existingConfigurationsOpen, setExistingConfigurationsOpen] = useState(false);
@@ -473,9 +484,9 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         if (!quiet) setClusterHardwareLoading(true);
         let hardware = null;
         let failure;
-        await hardwareRequest.run(() => loadClusterOverview(selectedClusterId), {
+        await hardwareRequest.run((signal) => loadClusterOverview(selectedClusterId, { signal }), {
             onSuccess: (overview) => {
-                hardware = overview?.kubernetes?.hardware || null;
+                hardware = overview?.kubernetes?.hardware ? { ...overview.kubernetes.hardware, nodeSummaries: overview.kubernetes.nodes || [] } : null;
                 setClusterHardware(hardware);
                 const workers = (overview?.kubernetes?.nodes || []).filter((node) => node.ready && !node.schedulingDisabled);
                 const sharedImages = workers.length
@@ -724,7 +735,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
     const recommendedBenchmark = benchmarkFor(provider);
     const effectiveBenchmark = customBenchmark || recommendedBenchmark;
-    const tests = [benchmarkScenario(effectiveBenchmark, slaTargets)];
+    const tests = suiteScenarios.length ? suiteScenarios : [benchmarkScenario(effectiveBenchmark, slaTargets)];
     const benchmarkErrors = [
         ...(targetMode === 'configurations' && selectedArtifacts.length > MAX_EVALUATION_CONFIGURATIONS ? [`An Evaluation supports at most ${MAX_EVALUATION_CONFIGURATIONS} configurations. Remove configurations before continuing.`] : []),
         ...benchmarkIssues(effectiveBenchmark, slaTargets, configurationContextLimit(selectedArtifacts)),
@@ -737,8 +748,19 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     });
     const runCount = targetMode === "existing" ? tests.length : selectedArtifacts.reduce((sum, artifact) => sum + selectionFor(artifact).length, 0) * tests.length;
     const artifactSummaries = configurationPage.pagedItems.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
+    const preservedCloneRef = useRef(Boolean(returningIntent?.cloned_benchmark));
 
     useEffect(() => {
+        let active = true;
+        listBenchmarkScenarios().then((payload) => { if (active) setScenarioCatalog(payload); }).catch(() => null);
+        return () => { active = false; };
+    }, []);
+
+    useEffect(() => {
+        if (preservedCloneRef.current) {
+            preservedCloneRef.current = false;
+            return;
+        }
         setCustomBenchmark(null);
         setWorkloadMode("profile");
         const nextGuide = catalog.find((item) => item.id === template);
@@ -1376,7 +1398,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             const current = baseBenchmark || previous || recommendedBenchmark;
             return ({
             ...current,
-            workload: mode === "matrix" || mode === "shared-prefix" ? "sanity_random.yaml" : current.workload,
+            workload: ["matrix", "shared-prefix", "dataset"].includes(mode) ? "sanity_random.yaml" : current.workload,
             matrix: mode === "matrix" ? current?.matrix?.length ? current.matrix : baseBenchmark?.matrix?.length ? baseBenchmark.matrix : [{ isl: 1024, osl: 128 }] : [],
             concurrency_stages: mode === "matrix" ? current?.concurrency_stages?.length ? current.concurrency_stages : baseBenchmark?.concurrency_stages?.length ? baseBenchmark.concurrency_stages : [{ concurrency: 1, num_requests: 32 }] : [],
             shared_prefix: mode === "shared-prefix" ? current?.shared_prefix || baseBenchmark?.shared_prefix || {
@@ -1384,8 +1406,30 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                 question_len: 256, output_len: 256, enable_multi_turn_chat: false,
                 stages: [{ rate: 1, duration: 60 }],
             } : null,
+            dataset_source: mode === "dataset" ? current?.dataset_source || {
+                kind: "sharegpt", dataset_name: "sharegpt", duration_seconds: 60, concurrency: 4,
+            } : null,
             workload_yaml: mode === "yaml" ? current?.workload_yaml || "load:\n  type: constant\n  stages:\n    - rate: 1\n      duration: 30\napi:\n  type: completion\n  streaming: true\ndata:\n  type: random\n  input_distribution: {min: 1024, max: 1024, mean: 1024, std_dev: 0}\n  output_distribution: {min: 128, max: 128, mean: 128, std_dev: 0}\n" : null,
         }); });
+    };
+
+    const addSuiteScenario = () => {
+        const idx = suiteScenarios.length + 1;
+        const presetLabel = effectiveBenchmark.scenario_preset
+            ? (scenarioCatalog?.scenarios || []).find(s => s.id === effectiveBenchmark.scenario_preset)?.name || effectiveBenchmark.scenario_preset
+            : workloadMode === 'dataset'
+                ? (effectiveBenchmark.dataset_source?.dataset_name || 'Dataset')
+                : `Scenario ${idx}`;
+        const id = `${(effectiveBenchmark.scenario_preset || workloadMode || 'scenario').replace(/[^A-Za-z0-9_-]/g, '-')}-${idx}-${shortUuid().slice(0, 4)}`;
+        const entry = benchmarkScenario(structuredClone(effectiveBenchmark), structuredClone(slaTargets), {
+            id,
+            name: `${presetLabel} #${idx}`,
+        });
+        setSuiteScenarios((current) => [...current, entry]);
+    };
+
+    const removeSuiteScenario = (scenarioId) => {
+        setSuiteScenarios((current) => current.filter((item) => item.id !== scenarioId));
     };
 
     const create = async () => {
@@ -1408,17 +1452,19 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     ...test.benchmark,
                     deployment_execution_id: null,
                     model_service_group_id: resolvedTargetId,
-                    wait_timeout_seconds: effectiveBenchmark.wait_timeout_seconds,
+                    wait_timeout_seconds: test.benchmark?.wait_timeout_seconds ?? effectiveBenchmark.wait_timeout_seconds,
                     harness_memory_gib: Number(test.benchmark?.harness_memory_gib ?? effectiveBenchmark.harness_memory_gib ?? 32),
-                    sla_targets: benchmarkScenario(effectiveBenchmark, slaTargets).sla_targets,
+                    sla_targets: test.sla_targets || benchmarkScenario(effectiveBenchmark, slaTargets).sla_targets,
                     harness: test.benchmark?.harness || effectiveBenchmark.harness,
                     workload: test.benchmark?.workload || effectiveBenchmark.workload,
                     parallelism: Number(test.benchmark?.parallelism ?? effectiveBenchmark.parallelism ?? 1),
-                    matrix: test.benchmark?.matrix || effectiveBenchmark.matrix || [],
-                    concurrency_stages: test.benchmark?.concurrency_stages || effectiveBenchmark.concurrency_stages || [],
+                    matrix: test.benchmark?.matrix || [],
+                    concurrency_stages: test.benchmark?.concurrency_stages || [],
                     warmup_requests: Number(test.benchmark?.warmup_requests ?? effectiveBenchmark.warmup_requests ?? 2),
-                    shared_prefix: test.benchmark?.shared_prefix || effectiveBenchmark?.shared_prefix || undefined,
-                    workload_yaml: test.benchmark?.workload_yaml || effectiveBenchmark?.workload_yaml || null,
+                    shared_prefix: test.benchmark?.shared_prefix || undefined,
+                    dataset_source: test.benchmark?.dataset_source || undefined,
+                    auto_tune: test.benchmark?.auto_tune || undefined,
+                    workload_yaml: test.benchmark?.workload_yaml || null,
                     api_key: apiToken.trim() || null,
                 })));
                 window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { benchmarkRuns: createdRuns } }));
@@ -1594,12 +1640,12 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                         </div>
                         {selectedArtifacts.length > 6 && <PaginationControls page={configurationPage.currentPage} totalPages={configurationPage.totalPages} total={selectedArtifacts.length} pageStart={configurationPage.pageStart} pageEnd={configurationPage.pageEnd} itemLabel="selected configurations" onPageChange={page => setConfigurationPageState({ key: configurationPageKey, page })} />}
                         <details open={existingConfigurationsOpen} onToggle={(event) => setExistingConfigurationsOpen(event.currentTarget.open)} className="configuration-saved-panel group overflow-hidden rounded-2xl border border-slate-800/80 bg-slate-950/30 shadow-lg shadow-black/5"><summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-4 py-3.5 transition hover:bg-slate-900/50"><div className="flex items-center gap-3"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-700/70 bg-slate-900 text-slate-400 transition group-hover:text-cyan-300"><Code2 className="h-4 w-4" /></span><div><div className="flex flex-wrap items-center gap-2"><h3 className="text-xs font-semibold text-slate-200">Add from saved configurations</h3><span className="rounded-full border border-slate-700/70 bg-slate-900/80 px-2 py-0.5 text-[8px] font-semibold text-slate-500">{compatibleSavedArtifacts.length} available</span></div><p className="mt-1 text-[9px] text-slate-500">Optional · Reuse a compatible setup from this cluster.</p></div></div><ChevronDown className="h-4 w-4 shrink-0 text-slate-500 transition group-open:rotate-180 group-hover:text-cyan-300" /></summary><div className="h-64 space-y-2 overflow-y-auto overscroll-contain border-t border-slate-800/70 bg-black/10 p-3">{compatibleSavedArtifacts.length ? compatibleSavedArtifacts.map((item) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const selected = artifactIds.includes(item.artifact_id); return <div key={item.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 transition ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-950/35 hover:border-slate-700 hover:bg-slate-900/50"}`}><button type="button" onClick={() => selectSavedConfiguration(item.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:opacity-40"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <Check className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate font-mono text-[10px] font-semibold text-cyan-200">{item.configuration_file?.file_name || item.artifact_id}</span><span className="mt-1 block text-[9px] text-slate-500">{facts.guide} · {facts.topology} · {facts.model} · {artifactCluster(item).name || "Unknown cluster"}</span></span></button><button type="button" onClick={() => editConfiguration(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />Edit YAML</button><button type="button" title="Delete deployed configuration" aria-label={`Delete ${item.configuration_file?.file_name || item.artifact_id}`} onClick={() => removeArtifact(item)} className="shrink-0 rounded-lg border border-red-500/25 p-1.5 text-red-300 hover:bg-red-500/10"><Trash2 className="h-3 w-3" /></button></div>; }) : <p className="flex h-full items-center justify-center rounded-lg border border-dashed border-slate-700 text-center text-xs text-slate-500">No saved configurations.</p>}</div></details>
-                        {selectedArtifacts.length > 0 && <section className="rounded-xl border border-violet-500/25 bg-violet-500/[0.04] p-4">
-                            <h3 className="flex items-center gap-2 text-xs font-bold"><GitCompareArrows className="h-4 w-4 text-violet-300" />Comparison configurations</h3>
+                        {selectedArtifacts.length > 0 && <details className="rounded-xl border border-theme-border p-4">
+                            <summary className="cursor-pointer text-xs font-bold">Add a separate comparison configuration</summary>
                             <p className="mt-1 text-[10px] text-slate-400">Create and validate another Guide using the first configuration's runtime controls and shared setup. Saved comparisons appear in the selected configurations above. Prefill-only overrides are omitted for single-pool Guides.</p>
                             <div className="mt-3 flex flex-wrap gap-2">{comparisonGuideOptions.map(guide => <button type="button" key={guide.id} disabled={editorBusy || Boolean(configurationEditor)} onClick={() => addComparisonConfiguration(guide.id)} className="rounded-lg border border-violet-500/30 px-3 py-2 text-xs text-violet-200 disabled:opacity-40">Add {guide.label || guide.id}</button>)}</div>
 
-                        </section>}
+                        </details>}
                         {selectedArtifacts.length > 1 && <section className="rounded-xl border border-slate-800 p-4"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><h3 className="text-xs font-bold">Configuration Differences <span className="text-theme-muted">(current page)</span></h3></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">Parameter</th>{artifactSummaries.map((_, index) => <th key={index}>Configuration {configurationPage.pageStart + index}</th>)}</tr></thead><tbody className="divide-y divide-slate-800"><tr><td className="py-2 text-slate-500">Guide</td>{artifactSummaries.map((item, index) => <td key={index}>{item.guide}</td>)}</tr><tr><td className="py-2 text-slate-500">Model</td>{artifactSummaries.map((item, index) => <td key={index}>{item.model}</td>)}</tr><tr><td className="py-2 text-slate-500">Topology</td>{artifactSummaries.map((item, index) => <td key={index}>{item.topology}</td>)}</tr><tr><td className="py-2 text-slate-500">Accelerators</td>{configurationPage.pagedItems.map((item, index) => <td key={index}>{configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)).gpu || '—'}</td>)}</tr></tbody></table></div></section>}
                 </div>}
 
@@ -1613,6 +1659,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     issues={benchmarkErrors} recommendedBenchmark={recommendedBenchmark}
                     fullBenchmark={provider?.evaluation?.full_workload?.shared_prefix}
                     sliceSweep={sliceSweepSelected}
+                    scenarioCatalog={scenarioCatalog}
+                    suiteScenarios={suiteScenarios}
+                    onAddSuiteScenario={addSuiteScenario}
+                    onRemoveSuiteScenario={removeSuiteScenario}
                 />}
 
                 {!deployOnPublish && step === 3 && <EvaluationPlan

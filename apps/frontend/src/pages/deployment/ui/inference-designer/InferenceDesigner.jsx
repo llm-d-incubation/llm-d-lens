@@ -15,6 +15,7 @@ import { InferenceFlowMap2D } from './InferenceFlowMap2D';
 import { InferenceGuidePresets } from './InferenceGuidePresets';
 import { InferenceSourceComposer } from './InferenceSourceComposer';
 import { InferenceDeploymentParameters } from './InferenceDeploymentParameters';
+import { InferenceParameterField } from './InferenceParameterField';
 import { InferenceParameterInput } from './InferenceParameterInput';
 import { InferenceSliceParameters } from './InferenceSliceParameters';
 import { formatTpCapacityIssue, isDisaggregatedDraft } from '../../model/inference-designer/sliceLayout';
@@ -81,6 +82,8 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     const blocked = Object.fromEntries(graph.capabilities.map(cap => {
         const patch = capabilityTogglePatch(cap, draft, catalog);
         return [cap.id, !catalog ? 'Source catalog unavailable.'
+            : cap.id === 'cache' && isDisaggregatedDraft(draft) ? 'CPU KV offload is automatically disabled for P/D deployments.'
+            : cap.id === 'cache' && !cap.enabled && draft.nativeCpuCacheGiB && draft.capabilityOverrides.prefix === false ? 'Enable prefix caching before restoring CPU KV cache.'
             : cap.required ? 'Required by the selected configuration. Change the dependent optimization or source recipe first.'
             : cap.selection === 'recipe' || cap.selection === 'parameter' ? 'Controlled by source parameters; edit this node or its Guide in Technical details.'
                 : ['external-operation', 'requires-adapter', 'unavailable'].includes(cap.generation)
@@ -88,13 +91,13 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     }));
     // A compatible optimization that is off can be enabled and edited in one step.
     const enableable = item => item?.kind === 'capability' && !item.enabled && !blocked[item.id] && Boolean(capabilityTogglePatch(item, draft));
-    const canConfigure = item => nodeParameterPaths(item, draft).length > 0
+    const canConfigure = item => !(item?.id === 'cache' && isDisaggregatedDraft(draft)) && (nodeParameterPaths(item, draft).length > 0
         || plan?.choices?.some(choice => choice.guide === item?.guide) || ['prefix', 'chunked'].includes(item?.id)
         || (item?.id === 'cache' && (draft.nativeCpuCacheGiB != null || enableable(item)))
         || (isDisaggregatedDraft(draft) && item?.id === 'transfer')
         || (Boolean(draft.runtimeConfiguration) && (item?.enabled || item?.inPlan || enableable(item))
             && (item?.kind === 'capability' ? Boolean(nodeResourceKinds(item)) || ['cache', 'index'].includes(item.id)
-                : ['prefill', 'decode', 'prefill-worker', 'decode-worker', 'serving-worker', 'pods'].includes(item?.id)));
+                : ['prefill', 'decode', 'prefill-worker', 'decode-worker', 'serving-worker', 'pods'].includes(item?.id))));
     const change = (patch, automatic = false, { silent = false } = {}) => {
         if (locked) return false;
         // Metadata resolved by previews (e.g. chart pins) is not a user edit.
@@ -244,7 +247,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
         : state?.action;
     const inspector = entity && <aside id="deployment-optimization-settings" aria-label="Optimization settings" className="space-y-4">
         {error && <FormError message={error} />}
-        <div className="space-y-3 rounded-xl border border-theme-border p-4">
+        <div className="space-y-2.5 rounded-lg bg-theme-bg/60 p-3.5">
             {state && <div className="flex items-center gap-2"><span className="inference-status-dot" style={{ background: state.color }} /><Badge tone={state.tone}>{state.label}</Badge>{stateHint && <span className="text-xs text-theme-muted">{stateHint}</span>}</div>}
             {entity.detail && <p className="text-sm">{entity.detail}</p>}
             <Reason text={reason} />
@@ -254,14 +257,26 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
             </div>}
         </div>
         {parameters === 'node' && <fieldset disabled={locked} className="min-w-0 space-y-4">
-            {entity.id === 'cache' && draft.nativeCpuCacheGiB != null && <label className="block text-sm">CPU KV cache per replica (GiB)
-                <InferenceParameterInput key={draft.nativeCpuCacheGiB} leaf={{ key: 'nativeCpuCacheGiB', title: 'CPU KV cache per replica (GiB)', value: draft.nativeCpuCacheGiB, type: 'number' }} onCommit={raw => {
-                    const value = Number(raw);
-                    if (!Number.isFinite(value) || value <= 0 || value > 1024) { setError('CPU KV cache must be greater than zero and at most 1024 GiB per replica.'); return; }
-                    change({ nativeCpuCacheGiB: value });
-                }} />
-                <span className="mt-1 block text-xs text-theme-muted">Total host memory is checked across all serving replicas when you apply.</span>
-            </label>}
+            {entity.id === 'cache' && draft.nativeCpuCacheGiB != null && (
+                <InferenceParameterField
+                    field={{
+                        key: 'nativeCpuCacheGiB',
+                        title: 'CPU KV cache per replica',
+                        sourceKey: 'nativeCpuCacheGiB',
+                        hint: 'Host RAM reserved per replica for KV cache offloading. Total host memory is checked across all serving replicas when you apply.',
+                    }}
+                >
+                    <InferenceParameterInput
+                        key={draft.nativeCpuCacheGiB}
+                        leaf={{ key: 'nativeCpuCacheGiB', title: 'CPU KV cache per replica (GiB)', value: draft.nativeCpuCacheGiB, type: 'number', inputType: 'number', min: 1, max: 1024, step: 1, unit: 'GiB' }}
+                        onCommit={raw => {
+                            const value = Number(raw);
+                            if (!Number.isFinite(value) || value <= 0 || value > 1024) { setError('CPU KV cache must be greater than zero and at most 1024 GiB per replica.'); return; }
+                            change({ nativeCpuCacheGiB: value });
+                        }}
+                    />
+                </InferenceParameterField>
+            )}
             {isDisaggregatedDraft(draft) && entity.id === 'transfer' && <InferenceSliceParameters draft={draft} change={change} disabled={locked} recommendation={initialResult?.sliceLayout?.recommended || draft.sliceRecommendation} tpErrors={tpValidation.errors} tpChecking={tpValidation.checking} />}
             <InferenceSourceComposer key={`source:${entity.id}`} draft={draft} change={change} catalog={catalog} entity={entity} assetPaths={nodeParameterPaths(entity, draft)} loading={loading} error={error} controlsOnly={Boolean(draft.runtimeConfiguration)} onBusyChange={setSourceBusy} />
             {draft.runtimeConfiguration && nodeResourceKinds(entity)?.[0] !== 'values' && <InferenceDeploymentParameters key={`deployment:${entity.id}`} draft={draft} change={change} entity={entity} reviewedResult={selectionChanged ? null : initialResult} onBusyChange={setPreviewBusy} hideSliceTopologyFields={isDisaggregatedDraft(draft) && entity.id === 'transfer'} />}

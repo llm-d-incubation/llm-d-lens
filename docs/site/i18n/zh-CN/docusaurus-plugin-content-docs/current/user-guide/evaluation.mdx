@@ -48,6 +48,8 @@ DRA 或未知资源身份需显式指定副本数，不推断等设备预算。
 
 ## 比较多个部署配置
 
+使用官方源和 vLLM 时，打开 **Guide** 下拉框，直接勾选兼容的 Guide，即可在同一份部署中组合优化。例如，选择 P/D 分离、精确前缀缓存路由和分层前缀缓存，再填写每个副本的 CPU 缓存容量。P/D 会替换单池拓扑。保留 **Full Guide** 即可压测这套组合；需要独立运行另一份配置做对照时，才使用 **Add a separate comparison configuration**。
+
 1. 打开 **Evaluation → New Task**，选择 **Deploy configurations（部署配置）**。
 2. 在 **Select（选择）**中勾选要比较的配置，使用相同集群和模型。
 3. 还没有配置时，点击 **Create configuration（创建配置）**，选择[评测方案](/evaluation/guides)、设置资源并生成 YAML。
@@ -123,10 +125,12 @@ SLO 稳定请求率、单加速器请求率和吞吐量。输入目标负载后�
 1. 在 **Evaluation Setup（评估设置）**中填写 **Task name（任务名称）**，选择使用现有端点或设计配置。
 2. 测试现有服务时选择服务并填写令牌；创建部署时选择集群、模型和缓存存储。
 3. 在 **Configurations（配置）**中添加或创建待测配置，再点击 **Continue to Benchmark**。
-4. 在 **Benchmark** 中按[参数指南](/evaluation/parameters)设置负载和性能目标。
+4. 在 **Benchmark** 中选择 **Scenario archetype（场景模板）**（`Conversational chat`、`Code generation`、`Agentic coding`、`RAG & document QA`、`Deep reasoning`），或配置 token 长度分布、**Real dataset（真实数据集）**（`ShareGPT` 或通过 `AIPerf` 执行的注册生产轨迹）、**Auto-tune search（自适应负载寻优）**，也可点击 **Add to suite** 在同一次部署上串联测试多个场景。
 5. 进入 **Execution plan（执行计划）**，核对目标及执行顺序，点击 **Start Evaluation（开始评估）**。
 
 测试已有服务时会跳过配置设计，不创建部署。
+
+**Auto-tune search** 在并发或请求速率轴上通过指数倍增与二分搜索自动定位满足 SLO 的最高负载（区分真边界 `Boundary located` 与下界 `Lower bound only`）或吞吐峰值。展开 **Advanced execution settings** 可切换 `inference-perf` 与 `AIPerf` 执行器、选择 `/v1/chat/completions` 或 `/v1/completions` 接口、开关 `Ignore EOS`，并配置随机种子及跨阶段种子递增（防止后续高负载阶段误命中前一阶段的 Prefix Cache）。
 
 **Configurations（配置）**编辑器保留 Guide 选择、副本数 / TP 扫描、
 YAML 预览和 **Optimization comparisons（优化对比）**树。选择需要压测的
@@ -141,11 +145,12 @@ YAML 预览和 **Optimization comparisons（优化对比）**树。选择需要�
 
 ## 查看和比较结果
 
-1. 在 **Evaluation** 中按名称或状态找到任务，点击 **Results**。
-2. 在 **Benchmark results（基准测试结果）**中检查成功率、延迟和吞吐量。
-3. 在 **Compare** 中比较相同输入输出长度、并发数或请求速率的结果。
-4. 检查设定的性能目标是否通过，不要只看任务是否成功。
-5. 运行时查看 **Live monitoring（实时监控）**，结束后查看 **Recorded monitoring（历史监控）**，分析资源用量。
+1. 在 **Evaluation** 列表中可按 **Newest**、**Highest TPS**、**Best SLO load** 或 **Lowest TTFT P95** 排序查找任务，点击 **Results**。
+2. 在 **Benchmark results（基准测试结果）**的 **Primary outcomes** 卡片中直接查看满足 SLO 的最高实测负载、首个违约点及违约原因、吞吐峰值，以及覆盖度状态（`Boundary located` 与 `Lower bound only`）。
+3. 在 **Stages & exploration** 中切换 **Load comparison（按负载排序）**与 **Exploration process（按探索顺序）**，一键跳转至 SLO 边界或吞吐峰值点，或点击 **Compare adjacent load** 对比相邻负载差分。
+4. 展开 **Detailed diagnostic curves** 查看 **Latency composition**（支持在五段服务端/路由分解——Gateway/EPP、vLLM Queue、Prefill、KV Transfer、Decode——与客户端 `TTFT` + 生成耗时之间切换）、**Tail latency percentiles**（含用于捕获流式解码卡顿的 `Per-chunk ITL`）、**Throughput split**、**Load: configured vs achieved** 与 **Batching efficiency**，每张图均支持点击 **View data** 查看底层数据表。
+5. 打开 **Bottlenecks & AI** 页签（或在 **Benchmark results** 页直接查看 **Bottleneck forensics & AI advisor** 面板），查看主瓶颈结论、按 Prefill/Decode 角色隔离的 Pod 负载倾斜、A/B 差分归因、按优先级排序的调优建议，并点击 **Ask AI** 获取结合硬件拓扑与实测遥测的根因诊断、多配置选型建议及多轮追问。
+6. 在 **Compare** 中横向对比相同条件下的多组配置，或使用页面顶部的 **Clone**、**HTML Report** 与 **Download Report** 克隆复现实验或导出包含瓶颈分析与缓存 AI 诊断的自包含报告。
 
 | 指标 | 如何判断 |
 | --- | --- |

@@ -17,6 +17,7 @@ function workloadFacts(benchmark) {
     // is not the traffic source when an inline/generated workload is active.
     if (benchmark.matrix?.length) return { label: 'Token-length matrix', matrix: benchmark.matrix, concurrency: benchmark.concurrency_stages || [], rates: [] };
     if (benchmark.shared_prefix && Object.keys(benchmark.shared_prefix).length) return { label: 'Shared-prefix traffic', matrix: [], concurrency: [], rates: benchmark.shared_prefix.stages || [] };
+    if (benchmark.dataset_source && Object.keys(benchmark.dataset_source).length) return { label: `Dataset · ${benchmark.dataset_source.dataset_name || benchmark.dataset_source.kind}`, matrix: [], concurrency: [], rates: [] };
     if (benchmark.workload_yaml) return { label: 'Custom YAML', matrix: [], concurrency: [], rates: [] };
     return { label: benchmark.workload, matrix: [], concurrency: [], rates: [] };
 }
@@ -59,6 +60,10 @@ export default function EvaluationTaskCard({ task, onOpen, onAction }) {
     const shapes = unique(traffic.flatMap(item => item.matrix.map(point => `${point.isl ?? '—'} / ${point.osl ?? '—'}`)));
     const rates = unique(traffic.flatMap(item => item.rates.map(stage => stage.rate))).filter(finite);
     const rateStageCounts = unique(traffic.map(item => item.rates.length));
+    const bestOperating = (workflow ? cases.filter(c => c.kind !== 'baseline') : [task])
+        .map(item => item.metrics?.operating_points || item.metrics?.capacity_analysis?.operating_points)
+        .filter(ops => ops && finite(ops.recommended_load))
+        .sort((a, b) => Number(b.recommended_load) - Number(a.recommended_load))[0] || null;
     const succeeded = cases.filter(item => item.status === 'succeeded').length;
     const failed = cases.filter(item => ['failed', 'cancelled'].includes(item.status)).length;
     const finished = succeeded + failed;
@@ -97,8 +102,10 @@ export default function EvaluationTaskCard({ task, onOpen, onAction }) {
                     {(guideNames.length ? guideNames : [workflow ? 'Guide not recorded' : 'Existing endpoint']).map(guide => <span key={guide} className="eval-guide-chip rounded-md border border-[#037ffc]/20 bg-[#037ffc]/5 px-2 py-1 text-[#037ffc] dark:border-violet-500/20 dark:bg-violet-500/[0.07] dark:text-violet-200">{guide}</span>)}
                     {workloads.length > 0 && <span className="eval-workload-chip max-w-52 truncate rounded-md border border-slate-800 px-2 py-1 text-slate-400" title={workloads.join(', ')}>{workloads[0]}{workloads.length > 1 ? ` +${workloads.length - 1}` : ''}</span>}
                     {shapes.length > 0 && <span className="px-1 text-slate-500" title={`${shapes.join(', ')} input / output tokens`}>{shapes.length === 1 ? `ISL / OSL ${shapes[0]}` : `${shapes.length} token shapes`}</span>}
-                    {concurrency.length > 0 && <span className="px-1 text-[#037ffc]/80 dark:text-cyan-300/75" title="Configured closed-loop concurrency">C {range(concurrency)}</span>}
-                    {rates.length > 0 && <span className="px-1 text-[#037ffc]/80 dark:text-cyan-300/75" title="Configured open-loop arrival rates; not traffic-worker count">Offered {range(rates)} req/s · {range(rateStageCounts)} rate stages</span>}
+                    {concurrency.length > 0 && <span className="px-1 text-sky-600 dark:text-cyan-300/75" title="Configured closed-loop concurrency">C {range(concurrency)}</span>}
+                    {rates.length > 0 && <span className="px-1 text-sky-600 dark:text-cyan-300/75" title="Configured open-loop arrival rates; not traffic-worker count">Offered {range(rates)} req/s · {range(rateStageCounts)} rate stages</span>}
+                    {bestOperating && <span className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-300" title="Highest measured load meeting SLO or peak throughput">Best @ {number(bestOperating.recommended_load)} {bestOperating.unit === 'req/s' ? 'req/s' : 'conc.'}</span>}
+                    {bestOperating?.slo_configured && <span className="rounded-md border border-slate-700 px-2 py-0.5 text-slate-300">{bestOperating.slo_boundary_located ? 'Boundary located' : 'Lower bound'}</span>}
                 </div>
                 <div className="mt-3">
                     {progress.caseLabel && <p className="mb-1 text-[10px] font-medium tabular-nums text-[#037ffc] dark:text-cyan-300" title={progress.currentLabel}>{progress.caseLabel}</p>}

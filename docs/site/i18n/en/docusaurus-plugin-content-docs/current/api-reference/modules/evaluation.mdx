@@ -179,6 +179,39 @@ Explicit historical hardware declarations require `--run-id` and all of
 `--hardware-count-from-configuration`. Preview remains read-only; `--apply` persists
 the declaration and normalized records without changing their archive-only attribution.
 
+### Scenario catalog, deterministic forensics & AI diagnosis
+
+Evaluation provides a scenario/dataset catalog endpoint (`GET /api/v1/evaluate/scenarios`)
+returning domain archetypes, compatible ShareGPT and registered AIPerf `0.14.0` traces
+(including optional `trajectory_start_min_ratio` / `trajectory_start_max_ratio` agentic
+trajectory window controls and concurrency-slot replay), and harness capabilities.
+
+Completed runs and workflow cases are automatically enriched with `metrics.forensics`
+(schema version `1`):
+
+- `stage_latency_breakdown`: multi-stage server/router latency attribution (`epp_bounded`,
+  `unbounded_residual`, or `client_only`) combining EPP request/plugin histograms, vLLM
+  queue/prefill/decode stage times, NIXL KV-transfer latency, clock-offset alignment
+  metadata, and `e2e_components_ms` buckets for stacked charts.
+- `pod_skew`: role-isolated Prefill and Decode replica load-balance analysis (`triggered`,
+  `max_skew_ratio`, `pools`) so asymmetric P/D roles do not trigger false skew alerts.
+- `verdict` and `findings`: ranked deterministic bottleneck attribution across saturation,
+  queue buildup, prefill compute, NIXL transfer, KV cache pressure, and decode stalls.
+- `report.comparisons[].differential_forensics`: A/B bottleneck shift and operating-capacity
+  delta summary between candidate and baseline cases.
+
+Hardware-grounded AI bottleneck diagnosis and multi-configuration selection endpoints:
+
+- **`POST /api/v1/evaluate/workflow-runs/{workflow_id}/ai-diagnosis`** (`diagnose_evaluation_workflow_with_ai`)
+- **`POST /api/v1/evaluate/runs/{run_id}/ai-diagnosis`** (`diagnose_evaluate_run_with_ai`)
+
+Both endpoints accept `EvaluationAIDiagnosisRequest` (`provider_id`, optional `case_id`,
+`finding_id`, `question`, `messages`, `force_refresh`), require `evaluate:run:read` on the
+target record plus `ai-provider:provider:chat`, compress and redact the telemetry & hardware
+evidence pack, enforce a minimum 180-second provider timeout for reasoning models, and cache
+initial single-turn diagnoses on the record (`ai_diagnoses`) unless `force_refresh=true` or
+follow-up conversation turns are supplied. Response model: `EvaluationAIDiagnosisResponse`.
+
 ### Get benchmark defaults
 
 Get llm-d-benchmark default repository and runtime settings Lens Evaluate will use.
@@ -217,6 +250,67 @@ asyncio.run(main())
 ```
   </TabItem>
 </Tabs>
+
+`BenchmarkSpec.shared_prefix.stages` accepts 1 to 50 rate stages. When `auto_tune.enabled` is true and `auto_tune.axis` is `rate`, the tuner generates the stages, so you may omit `stages` or pass `[]`.
+
+### List benchmark scenarios and datasets
+
+List built-in Evaluation scenario archetypes (`chat`, `coding`, `coding-agent`, `rag`, `reasoning`), public/registered datasets (`sharegpt` and `TraceRegistry` entries), and supported harnesses (`inference-perf`, `aiperf`).
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/evaluate/scenarios`**
+
+    Requires `evaluate:run:read`. Returns HTTP `200` with `BenchmarkScenarioCatalogResponse` (`scenarios`, `datasets`, `harnesses`).
+
+    ```json
+    {
+      "scenarios": [
+        {
+          "id": "coding",
+          "name": "Code completion & editing",
+          "category": "coding",
+          "description": "Repository-context code generation with medium-long prompts (4K mean) and concise code diffs.",
+          "benchmark": {
+            "scenario_preset": "coding",
+            "api_type": "chat",
+            "ignore_eos": false,
+            "matrix": [{"isl": 4096, "isl_stdev": 1024, "isl_min": 1024, "isl_max": 8192, "osl": 384, "osl_stdev": 192, "osl_min": 64, "osl_max": 1024}],
+            "concurrency_stages": [{"concurrency": 1, "num_requests": 16}, {"concurrency": 8, "num_requests": 48}, {"concurrency": 16, "num_requests": 64}]
+          },
+          "sla_targets": {"ttft_ms": 1000, "ttft_percentile": "p95", "tpot_ms": 25, "tpot_percentile": "p95", "success_rate_min_percent": 99},
+          "compatible_datasets": ["bailian-coder", "weka-claude-code"]
+        }
+      ],
+      "datasets": [
+        {"name": "sharegpt", "scenario": "chat", "trace_format": "sharegpt", "downloaded": true, "source_type": "public_dataset", "supported_harnesses": ["inference-perf", "aiperf"]}
+      ],
+      "harnesses": [
+        {"name": "inference-perf", "display_name": "inference-perf", "supports_auto_tune": true, "supports_distributions": true, "supports_datasets": ["sharegpt"]},
+        {"name": "aiperf", "display_name": "AIPerf", "supports_auto_tune": true, "supports_distributions": true, "supports_datasets": ["sharegpt", "registered_trace"]}
+      ]
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+```python
+import asyncio
+
+from llm_d_lens.evaluation.router import list_benchmark_scenarios
+
+
+async def main() -> None:
+    catalog = await list_benchmark_scenarios()
+    print([item["id"] for item in catalog["scenarios"]])
+
+
+asyncio.run(main())
+```
+  </TabItem>
+</Tabs>
+
+`BenchmarkSpec` also accepts optional `scenario_preset`, `api_type` (`completion` or `chat`), `ignore_eos`, `dataset_seed`, `dataset_seed_increment`, per-point token distributions (`isl_stdev`, `isl_min`, `isl_max`, `osl_stdev`, `osl_min`, `osl_max`), `dataset_source` (`sharegpt` or `registered_trace` with `harness="aiperf"`), and `auto_tune` (adaptive geometric-doubling + bisection search over `concurrency` or `rate`). `BenchmarkSlaTargets` supports `mean`, `p50`, `p90`, `p95`, and `p99` percentiles for `ttft`, `tpot`, and `e2e`, plus explicit `slo_{avg,p95,p99}_{ttft,tpot,e2e}_ms` bounds. Completed multi-stage sweeps persist `metrics.operating_points` (`recommended_load`, `slo_met_load`, `slo_boundary_located`, `first_breach_load`, `first_breach_reasons`, `peak_load`, `peak_total_tps`), `metrics.validity` (`sufficient`, `stop_reason`, `warnings`), and pooled `metrics.latency_distributions.itl_per_chunk` when per-request token timestamps are available.
 
 ### Estimate benchmark timing
 

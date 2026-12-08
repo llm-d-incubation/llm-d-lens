@@ -70,6 +70,10 @@ export function buildExplorerRuns(details) {
         const baseLabel = record.name || `${model || 'Model'} · ${record.baseline_type || guide}`;
         const common = {
             caseId, guide, caseName: record.name || null, baselineType: record.baseline_type || null, kind: record.kind || 'guide', configuration: { ...configuration, benchmark }, caseObservability,
+            slaTargets: record.sla_targets || evaluation.sla_targets || null,
+            operatingPoints: caseMetrics.operating_points || caseMetrics.capacity_analysis?.operating_points || null,
+            validity: caseMetrics.validity || caseMetrics.capacity_analysis?.validity || null,
+            caseForensics: caseMetrics.forensics || null,
             // Detail API may refresh deployment_cases resource snapshots from live Kubernetes.
             // Only the case-completion snapshot is evidence of the recorded evaluation.
             resources: record.resource_snapshot || null,
@@ -96,17 +100,25 @@ export function buildExplorerRuns(details) {
             const loadKind = dimensions.caseSummary ? null : dimensions.loadKind ?? null;
             const load = dimensions.caseSummary ? null : finite(dimensions.load);
             const loadText = load === null ? '' : ` · ${load} ${loadKind === 'rate' ? 'offered req/s' : 'concurrent'}`;
-            runs.push({ ...common, id: `${caseId}${suffix}`, label: `${baseLabel}${dimensions.pointSummary ? ` · Full length point · ISL ${dimensions.isl} / OSL ${dimensions.osl}` : dimensions.caseSummary ? ' · Full case evidence' : ''}${dimensions.isl != null ? ` · ISL ${dimensions.isl} / OSL ${dimensions.osl ?? '—'}` : ''}${loadText}`, loadKind, load, isl: finite(dimensions.isl ?? benchmark.isl), osl: finite(dimensions.osl ?? benchmark.osl), metrics, observability, stage: isStage, window, scopeLabel: dimensions.pointSummary ? 'Length point · full run across load stages' : isStage ? (validWindow(observation.window) ? 'Stage · persisted telemetry window' : 'Stage · client summary only') : dimensions.telemetryOnly ? 'Case · full telemetry window; client aggregate unavailable' : 'Case · full run' });
+            const sequence = isStage ? (finite(data.sequence) ?? dimensions.sequence ?? null) : null;
+            const searchPhase = isStage ? (data.search_phase || null) : null;
+            const operatingPoints = dimensions.operatingPoints || common.operatingPoints || null;
+            const validity = dimensions.validity || common.validity || null;
+            const ownForensics = object(metrics.forensics).schema_version ? metrics.forensics : null;
+            const forensics = ownForensics || common.caseForensics || null;
+            runs.push({ ...common, operatingPoints, validity, ownForensics, forensics, sequence, searchPhase, id: `${caseId}${suffix}`, label: `${baseLabel}${dimensions.pointSummary ? ` · Full length point · ISL ${dimensions.isl} / OSL ${dimensions.osl}` : dimensions.caseSummary ? ' · Full case evidence' : ''}${dimensions.isl != null ? ` · ISL ${dimensions.isl} / OSL ${dimensions.osl ?? '—'}` : ''}${loadText}`, loadKind, load, isl: finite(dimensions.isl ?? benchmark.isl), osl: finite(dimensions.osl ?? benchmark.osl), metrics, observability, stage: isStage, window, scopeLabel: dimensions.pointSummary ? 'Length point · full run across load stages' : isStage ? (validWindow(observation.window) ? 'Stage · persisted telemetry window' : 'Stage · client summary only') : dimensions.telemetryOnly ? 'Case · full telemetry window; client aggregate unavailable' : 'Case · full run' });
         };
         const rateStages = array(record.rate_stage_results || evaluation.rate_stage_results);
         const matrix = array(record.matrix_results || evaluation.matrix_results);
         if (rateStages.length) {
-            rateStages.forEach((stage, index) => append(stage, `:rate-stage-${index}`, true, { loadKind: 'rate', load: stage.rate }));
+            rateStages.forEach((stage, index) => append(stage, `:rate-stage-${index}`, true, { loadKind: 'rate', load: stage.rate, sequence: index + 1 }));
             append(record, ':case-summary', false, { caseSummary: true });
         } else if (matrix.length) {
             matrix.forEach((point, pointIndex) => {
                 const stages = array(point.stage_metrics);
-                (stages.length ? stages : [point]).forEach((stage, index) => append(stage, `:matrix-${pointIndex}:stage-${index}`, true, { loadKind: 'concurrency', load: stage.concurrency, isl: point.isl, osl: point.osl }));
+                const pointOps = point.metrics?.operating_points || null;
+                const pointValidity = point.metrics?.validity || null;
+                (stages.length ? stages : [point]).forEach((stage, index) => append(stage, `:matrix-${pointIndex}:stage-${index}`, true, { loadKind: 'concurrency', load: stage.concurrency, isl: point.isl, osl: point.osl, sequence: index + 1, operatingPoints: pointOps, validity: pointValidity }));
                 if (point.metrics?.distinct_kv_working_set) append(point, `:matrix-${pointIndex}:summary`, false, {caseSummary: true, pointSummary: true, isl: point.isl, osl: point.osl});
             });
             // Matrix _metric_summary selects the latest lifecycle file, not a global aggregate.
@@ -139,10 +151,13 @@ export function readResultMetric(run, key, stat = 'p95') {
     const definitions = {
         ttft: 'Time from sending a request until its first response token.',
         itl: 'Time between successive output tokens as reported by the benchmark harness.',
+        itlChunk: 'Pooled inter-token chunk intervals across streamed responses; exposes individual decode stalls masked by per-request TPOT.',
         ntpot: 'Request latency normalized by output-token count, as recorded by the harness; distinct from TPOT and ITL.',
         tpot: 'Per-request average output-token time as reported by the harness; different from individual inter-token gaps.',
         e2e: 'Time from sending a request until its response completes.',
         throughput: 'Reported output tokens generated per second during the client measurement window.',
+        totalThroughput: 'Combined input and output tokens processed per second during the client measurement window.',
+        achievedConcurrency: 'Effective mean in-flight request concurrency observed during the measurement window.',
         requestRate: 'Reported achieved request throughput; not the configured offered request rate.',
         successRate: 'Percentage of benchmark requests recorded as successful. Execution completion is not an SLO verdict.',
         requestCount: 'Number of requests counted by the benchmark harness.',
@@ -165,6 +180,12 @@ export function readResultMetric(run, key, stat = 'p95') {
         // Only explicitly named statistics are safe across result schema versions.
         const value = finite(distribution?.[`${stat}_ms`]);
         return make(value, `${label} ${stat === 'mean' ? 'mean' : stat.toUpperCase()}`, 'ms', 'Client benchmark latency summary', 'observed', value === null ? `The ${stat} statistic was not recorded; other percentiles cannot substitute for it.` : '');
+    }
+    if (key === 'totalThroughput' && finite(metrics.total_throughput_tps) === null) {
+        const out = finite(metrics.throughput_tps), inp = finite(metrics.input_throughput_tps);
+        if (out !== null && inp !== null) {
+            return make(out + inp, 'Total throughput', 'tok/s', 'Client benchmark summary', 'calculated', '', 'throughput_tps + input_throughput_tps');
+        }
     }
     if (clientMetrics[key]) {
         const [field, label, unit] = clientMetrics[key];
@@ -226,4 +247,31 @@ export function readResultMetric(run, key, stat = 'p95') {
         return make(value, fraction ? 'Cached prompt fraction · ROUTER ESTIMATE' : 'Recomputed tokens · ROUTER ESTIMATE', fraction ? '%' : 'tokens', 'EPP cached/input token rate samples', 'estimated', 'Router estimates do not establish actual engine reuse or recomputation. Rate means are not exact counter deltas.', fraction ? 'mean(router cached token rate) / mean(router input token rate) × 100' : '(mean(router input rate) − mean(router cached rate)) × window seconds');
     }
     return make(null, key, '', 'No supported recorded source', 'unavailable', 'This metric has no supported source in the saved result.');
+}
+
+export function formatValidityWarning(warning) {
+    const code = warning?.code;
+    const params = warning?.params || {};
+    switch (code) {
+        case 'slo_never_met':
+            return 'No measured load point met the configured SLO targets; even the lowest tested load exceeded limits.';
+        case 'not_saturated':
+            return `Search reached ceiling (${params.upper_bound ?? 'upper bound'}) without breaching SLO or saturating; raise upper bound to locate the true edge.`;
+        case 'budget_exhausted':
+            return `Search stopped on budget (${params.stop_reason || 'max points / duration'}) before closing the boundary; increase max points or duration.`;
+        case 'saturated_at_lower_bound':
+            return `Lowest load (${params.lower_bound}) already saturated the server (sustained ${params.ceiling} req/s); lower the starting bound.`;
+        case 'slo_not_binding':
+            return `Throughput plateaued at ${params.floor} without breaching latency SLO; capacity is throughput-bound rather than latency-bound.`;
+        case 'throughput_decline':
+            return `Stopped on sustained total-throughput decline above ${params.floor}; highest passing load remains a lower bound.`;
+        case 'peak_at_floor':
+            return `Peak throughput occurred at the lowest tested load (${params.lower_bound}); lower the starting bound.`;
+        case 'point_high_error':
+            return `At least one load stage recorded overloaded failures (worst stage ${params.rate}% succeeded).`;
+        case 'few_points':
+            return `Only ${params.count ?? 'few'} load point(s) measured; add stages or enable Auto-tune to map saturation.`;
+        default:
+            return code ? `Coverage note: ${code}` : '';
+    }
 }

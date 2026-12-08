@@ -150,3 +150,38 @@ test('editing harness memory preserves the displayed workload before customizati
  assert.deepEqual(saved.concurrency_stages, benchmark.concurrency_stages);
  assert.equal(saved.wait_timeout_seconds, benchmark.wait_timeout_seconds);
 });
+
+test('supports scenario archetypes, real dataset selection, auto-tune search and benchmark suites', () => {
+ let benchmark = applyBenchmarkPreset('quick');
+ let sla = { success_rate_min_percent: 99, ttft_percentile: 'p95', tpot_percentile: 'p95' };
+ let mode = 'matrix';
+ const tree = inputTree({
+  benchmark,
+  workloadMode: mode,
+  slaTargets: sla,
+  suiteScenarios: [{ id: 's1', name: 'Code generation #1', benchmark: { harness: 'aiperf' } }],
+  onAddSuiteScenario() {},
+  onRemoveSuiteScenario() {},
+  selectWorkloadMode(nextMode) { mode = nextMode; },
+  setBenchmark(update) { benchmark = update(benchmark); },
+  setSlaTargets(update) { sla = update(sla); },
+ });
+ findElement(tree, node => node.props?.['aria-label'] === 'Scenario archetype').props.onChange({ target: { value: 'coding' } });
+ assert.equal(benchmark.scenario_preset, 'coding');
+ assert.equal(benchmark.matrix[0].isl, 4096);
+ assert.equal(sla.ttft_ms, 1000);
+
+ const autoTree = inputTree({ benchmark, workloadMode: mode, setBenchmark(update) { benchmark = update(benchmark); } });
+ findElement(autoTree, node => node.props?.['aria-label'] === 'Load schedule mode').props.onChange('auto-tune');
+ assert.equal(benchmark.auto_tune.enabled, true);
+ assert.equal(benchmark.auto_tune.axis, 'concurrency');
+
+ const dsTree = inputTree({
+  benchmark: { ...benchmark, matrix: [], dataset_source: { kind: 'registered_trace', dataset_name: 'bailian-coder', duration_seconds: 45 } },
+  workloadMode: 'dataset',
+  setBenchmark(update) { benchmark = update(benchmark); },
+ });
+ const dsHtml = renderToStaticMarkup(dsTree);
+ assert.match(dsHtml, /bailian-coder/);
+ assert.match(dsHtml, /Traffic duration/);
+});

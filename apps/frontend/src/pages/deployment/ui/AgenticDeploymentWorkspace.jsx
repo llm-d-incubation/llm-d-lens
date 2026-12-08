@@ -37,8 +37,61 @@ import { catalogCapability, deploymentEditorSnapshot, deploymentPlanManifest, re
 import { deploymentCapacityContext } from '../model/inference-designer/sliceLayout';
 import { defaultInferenceEndpoint } from '../model/inference-designer/compositionDeployment';
 import { PLANNING_STEPS, planningTimeline, rememberPlanningDurations } from '../model/planningSteps';
+import { useHardwareProfiles } from '../../../shared/lib/useHardwareProfiles';
+import { getHardwareProfiles } from '../../clusters';
+import EstimateTools, { editorEstimateContext } from '../../optimization/ui/EstimateTools';
+import { loadClusterOverview } from '../../optimization/ui/OptimizationWorkspace/clusterBackend';
 
 const InferenceDesigner = lazy(() => import('./inference-designer/InferenceDesigner').then(module => ({ default: module.InferenceDesigner })));
+
+export function manualPlanEstimateContext(run) {
+    const candidate = run.selected_candidate;
+    const roles = candidate.prefill_replicas
+        ? [{ role: 'prefill', tp: candidate.prefill_tensor_parallel_size, replicas: candidate.prefill_replicas },
+            { role: 'decode', tp: candidate.tensor_parallel_size, replicas: candidate.replicas }]
+        : [{ role: 'colocated', tp: candidate.tensor_parallel_size, replicas: candidate.replicas }];
+    const context = editorEstimateContext({
+        model: run.request.model, engine: 'vllm', roles,
+        overrides: ['max_model_len', 'gpu_memory_utilization', 'max_num_seqs', 'max_num_batched_tokens']
+            .filter(name => run.request[name] != null)
+            .map(name => ({ kind: 'argument', name, value: String(run.request[name]) })),
+    });
+    context.configuration.offload = !candidate.prefill_replicas && candidate.provider_ref !== 'pd-disaggregation' && candidate.native_cpu_cache_gib != null ? {
+        tiers: [{ tier: 'cpu_dram', bytes: Math.floor(candidate.native_cpu_cache_gib * 1024 ** 3) }],
+        connector: 'OffloadingConnector', spec: 'CPUOffloadingSpec', eviction_policy: 'lru',
+    } : null;
+    if (candidate.prefill_replicas) {
+        context.configuration.pod_placement = run.configuration_plan?.source_draft?.runtimeConfiguration?.podPlacement
+            ?? run.request.placement_replicas ?? 'prefer-same-node';
+    }
+    return context;
+}
+
+export function ManualPlanEstimates({ run, clusterId, disabled = false }) {
+    const hardwareProfiles = useHardwareProfiles(getHardwareProfiles);
+    const [hardware, setHardware] = useState(null), [hardwareError, setHardwareError] = useState('');
+    useEffect(() => {
+        if (!clusterId) return undefined;
+        const controller = new AbortController();
+        setHardware(null); setHardwareError('');
+        loadClusterOverview(clusterId, { signal: controller.signal }).then(overview => {
+            if (!controller.signal.aborted) setHardware(overview?.kubernetes?.hardware
+                ? { ...overview.kubernetes.hardware, nodeSummaries: overview.kubernetes.nodes || [] } : null);
+        }).catch(failure => { if (!controller.signal.aborted) setHardwareError(failure.message); });
+        return () => controller.abort();
+    }, [clusterId]);
+    const candidate = run?.selected_candidate;
+    if (!candidate || run.deployment_run_id) return null;
+    return <details aria-label="Manual plan estimates">
+        <summary className="cursor-pointer text-sm text-theme-muted">Estimate performance</summary>
+        <Panel title="Estimate configuration">
+            <div className="space-y-3">
+                {hardwareError && <FormError message={`Unable to load estimate hardware: ${hardwareError}`} />}
+                <EstimateTools key={`${run.id}:${clusterId}`} embedded context={manualPlanEstimateContext(run)} clusterHardware={hardware} hardwareProfiles={hardwareProfiles} disabled={disabled} />
+            </div>
+        </Panel>
+    </details>;
+}
 
 /** Clickable planning steps: each one reveals what runs internally and the events it reported. */
 export function PlanningTimeline({ events, live = false }) {
@@ -219,7 +272,7 @@ export function DeploymentSummary({
         [<Cpu key="cpu" size={16} />, 'Accelerators', required == null ? 'Unknown' : `${required}${resources.available_accelerators != null ? ` / ${resources.available_accelerators}` : ''}`, resources.available_accelerators != null ? 'required / available' : 'required', required != null && resources.available_accelerators != null && required > resources.available_accelerators ? 'danger' : 'info'],
         [<Layers key="layers" size={16} />, candidate?.prefill_replicas ? 'Prefill / Decode' : 'Serving', candidate ? candidate.prefill_replicas ? `${candidate.prefill_replicas}×TP${candidate.prefill_tensor_parallel_size} / ${candidate.replicas}×TP${candidate.tensor_parallel_size}` : `${candidate.replicas} × TP${candidate.tensor_parallel_size}` : 'Unknown', runtime?.slices > 1 ? `${runtime.slices} slices` : 'replicas × tensor parallel', 'info'],
         [<Server key="server" size={16} />, 'Cluster', draft.clusterName || draft.clusterId, resources.checked_at ? `checked ${formatTimestamp(resources.checked_at)}` : 'capacity re-checked on deploy', 'info'],
-        [<HardDrive key="cache" size={16} />, 'Model cache', draft.storageVolumeName || draft.storageVolumeId, candidate?.native_cpu_cache_gib ? `CPU KV cache ${candidate.native_cpu_cache_gib} GiB / replica` : run.request?.placement_replicas ? `placement: ${run.request.placement_replicas}${run.request.placement_node_label ? ` (${run.request.placement_node_label.value})` : ''}` : '', 'info'],
+        [<HardDrive key="cache" size={16} />, 'Model cache', draft.storageVolumeName || draft.storageVolumeId, candidate?.native_cpu_cache_gib ? `CPU KV cache ${candidate.native_cpu_cache_gib} GiB` : run.request?.placement_replicas ? `placement: ${run.request.placement_replicas}${run.request.placement_node_label ? ` (${run.request.placement_node_label.value})` : ''}` : '', 'info'],
     ];
     const checks = [
         [checked, checked ? 'Configuration and resource checks passed' : 'Configuration and resource checks pending'],
@@ -919,7 +972,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                         <h4 className="text-base font-semibold">{plan?.source_candidates?.[item.id] ? 'Source-composed configuration' : candidateLabel(item)}</h4>
                         <p className="my-4 text-2xl font-semibold">{item.required_gpus} <span className="text-sm font-normal text-theme-muted">accelerators</span></p>
                         <p className="text-sm text-theme-muted">{item.replicas} serving replicas / TP {item.tensor_parallel_size}{item.prefill_replicas ? `; prefill ${item.prefill_replicas} / TP ${item.prefill_tensor_parallel_size}` : ''}</p>
-                        {item.native_cpu_cache_gib && <p className="mt-2 text-sm text-theme-muted">CPU KV cache: {item.native_cpu_cache_gib} GiB per replica</p>}
+                        {item.native_cpu_cache_gib && <p className="mt-2 text-sm text-theme-muted">CPU KV cache: {item.native_cpu_cache_gib} GiB</p>}
                         <p className="my-4 text-sm">{item.slo_status === 'satisfied' ? 'Targets supported by prediction or history; not verified for this deployment.' : item.slo_status === 'not_satisfied' ? 'Available evidence does not meet your targets.' : 'Performance for your targets is not established.'}</p>
                         <details className="mb-5 text-sm"><summary className="cursor-pointer text-theme-muted">Technical details and evidence</summary>
                             <p className="mt-3 break-all">{plan?.source_candidates?.[item.id] ? 'Identity and optimizations come from the reviewed source resources.' : item.provider_ref}</p>
@@ -949,6 +1002,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             </div>
 
             </div>
+            {mode === 'manual' && !run.deployment_run_id && workspaceView === 'review' && <ManualPlanEstimates run={run} clusterId={draft.clusterId} disabled={locked || editing} />}
         </>}
         <Modal isOpen={Boolean(approval) && !sourceReview} onClose={() => { setApproval(null); setAdminHandoff(null); }} closeOnBackdrop={!busy && !adminHandoff?.verifying && !adminHandoff?.generating} closeOnEscape={!busy && !adminHandoff?.verifying && !adminHandoff?.generating} title="Review & deploy" size="xxl" footer={reviewFooter}>
             {run && <div className="space-y-4">

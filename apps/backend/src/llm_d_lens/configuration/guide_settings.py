@@ -146,6 +146,26 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
                 raise ValueError("Prefix routing requires its saved pinned plugin source.")
             donor = _merge(_mapping(layers["router-base.yaml"]), _mapping(layers["router-prefix-source.yaml"]))
         expected = compose_prefix_routing(expected, donor, routing)
+    precise_composed = bool((content.get("guideComposition") or {}).get("precisePrefixRouting"))
+    if precise_composed and guide != "precise-prefix-cache-routing":
+        from .guide_composition import compose_precise_router_values, composition_servers
+
+        if "router-precise-source.yaml" not in layers:
+            raise ValueError("Composed precise routing requires its saved pinned plugin source.")
+        composed_servers = [container for _, container in composition_servers(documents)]
+        sizes = {
+            _option(_invocation_tokens(container, "precise"), {"--block-size"}, "precise")
+            for container in composed_servers
+        }
+        if not composed_servers or len(sizes) != 1 or None in sizes:
+            raise ValueError("Precise routing requires one consistent model-server block size")
+        precise_donor = _merge(_mapping(layers["router-base.yaml"]), _mapping(layers["router-precise-source.yaml"]))
+        expected = compose_precise_router_values(
+            expected,
+            precise_donor,
+            model=content["model"]["name"],
+            block_size=int(next(iter(sizes))),
+        )
     effective = _mapping(layers["router-effective.yaml"])
     expected = compatible_router_values(expected, bundle["helm"]["version"])
     expected = configure_slice_routing(
@@ -177,36 +197,52 @@ def validate_configuration_extensions(content: dict[str, Any], manifest: str) ->
 
         from .guide_composition import composed_cache_config, composition_servers, runtime_probe
 
-        if (
-            not isinstance(composition, dict)
-            or set(composition) != {"nativeCpuCacheGiB"}
-            or source.get("guide") not in {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation"}
-        ):
+        allowed_keys = {"nativeCpuCacheGiB", "precisePrefixRouting"}
+        if not isinstance(composition, dict) or not composition or not set(composition) <= allowed_keys:
             raise ValueError("Unsupported Guide composition")
-        capacity = composition["nativeCpuCacheGiB"]
-        if (
-            isinstance(capacity, bool)
-            or not isinstance(capacity, (float, int))
-            or not math.isfinite(capacity)
-            or not 0 < capacity <= 1024
-        ):
-            raise ValueError("Invalid composed CPU cache budget")
         servers = composition_servers(list(yaml.safe_load_all(manifest)))
-        pd = source.get("guide") == "pd-disaggregation"
-        if pd and {w["role"] for w, _ in servers} != {"prefill", "decode"}:
-            raise ValueError("P/D composition requires both prefill and decode roles")
         if not servers:
             raise ValueError("Composed configuration requires model servers")
-        for workload, server in servers:
-            connector = json.loads(
-                _option(_invocation_tokens(server, "composition"), {"--kv-transfer-config"}, "composition") or "{}"
-            )
-            cache = composed_cache_config(connector, pd=pd)
-            if pd and runtime_probe(server, connector) not in workload["pod"].get("initContainers", []):
-                raise ValueError("P/D composition requires a matching runtime capability probe")
-            if cache.get("kv_connector_extra_config", {}).get("cpu_bytes_to_use") != int(capacity * 1024**3):
-                raise ValueError("Composed cache does not match the saved manifest")
-            if parse_quantity(str(server.get("resources", {}).get("requests", {}).get("memory", "0"))) < int(
-                capacity * 1024**3
+        if "precisePrefixRouting" in composition:
+            precise_flag = composition["precisePrefixRouting"]
+            if not isinstance(precise_flag, bool):
+                raise ValueError("precisePrefixRouting must be a boolean")
+            if precise_flag:
+                if source.get("guide") not in {
+                    "optimized-baseline",
+                    "precise-prefix-cache-routing",
+                    "pd-disaggregation",
+                    "tiered-prefix-cache",
+                }:
+                    raise ValueError("Unsupported Guide composition")
+                for _, server in servers:
+                    tokens = _invocation_tokens(server, "composition")
+                    if _option(tokens, {"--kv-events-config"}, "composition") is None:
+                        raise ValueError("Composed precise routing requires --kv-events-config on model servers")
+        if "nativeCpuCacheGiB" in composition:
+            if source.get("guide") not in {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation"}:
+                raise ValueError("Unsupported Guide composition")
+            capacity = composition["nativeCpuCacheGiB"]
+            if (
+                isinstance(capacity, bool)
+                or not isinstance(capacity, (float, int))
+                or not math.isfinite(capacity)
+                or not 0 < capacity <= 1024
             ):
-                raise ValueError("Composed cache host memory is not reserved")
+                raise ValueError("Invalid composed CPU cache budget")
+            pd = source.get("guide") == "pd-disaggregation"
+            if pd and {w["role"] for w, _ in servers} != {"prefill", "decode"}:
+                raise ValueError("P/D composition requires both prefill and decode roles")
+            for workload, server in servers:
+                connector = json.loads(
+                    _option(_invocation_tokens(server, "composition"), {"--kv-transfer-config"}, "composition") or "{}"
+                )
+                cache = composed_cache_config(connector, pd=pd)
+                if pd and runtime_probe(server, connector) not in workload["pod"].get("initContainers", []):
+                    raise ValueError("P/D composition requires a matching runtime capability probe")
+                if cache.get("kv_connector_extra_config", {}).get("cpu_bytes_to_use") != int(capacity * 1024**3):
+                    raise ValueError("Composed cache does not match the saved manifest")
+                if parse_quantity(str(server.get("resources", {}).get("requests", {}).get("memory", "0"))) < int(
+                    capacity * 1024**3
+                ):
+                    raise ValueError("Composed cache host memory is not reserved")

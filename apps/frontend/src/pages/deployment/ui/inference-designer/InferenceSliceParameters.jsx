@@ -76,7 +76,7 @@ export function InferenceSliceParameters({ draft, change, recommendation, disabl
     const conflict = podPlacementConflict(runtime.podPlacement, runtime.slices || 1, policy);
     const hostnameBlocked = podPlacementConflict(runtime.podPlacement, runtime.slices || 1, { type: 'ExclusiveSlice', topology: 'kubernetes.io/hostname' });
     const firstKey = keys.find(key => !(hostnameBlocked && key === 'kubernetes.io/hostname'));
-    return <section aria-label="P/D slice settings" className="space-y-3 rounded-lg border border-theme-border p-3">
+    return <section aria-label="P/D slice settings" className="space-y-3 pb-3 border-b border-theme-border">
         <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold">P/D slices and placement</h4><Badge tone={matches || auto ? 'success' : 'neutral'} size="xs">{auto ? 'Auto' : matches ? 'Recommended' : 'Custom'}</Badge></div>
         {recommendation && <div className="space-y-2 text-xs text-theme-muted">
             <p>Recommended: {recommendation.slices} slice{recommendation.slices > 1 ? 's' : ''} × {recommendation.prefillReplicas}P/{recommendation.replicas}D · {recommendation.placementPolicy?.type}{recommendation.placementPolicy?.topology ? ` on ${recommendation.placementPolicy.topology}` : ''}. {recommendation.reason}</p>

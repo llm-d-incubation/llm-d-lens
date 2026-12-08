@@ -35,6 +35,7 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
         const choice = choices.get(id);
         const decision = decisions.find(item => item.capability_id === id);
         const row = { id, label: fallbackLabel, selectable: true, toggleable: true, checked: choice ? choice.checked : !forbidden.has(id), parameters: optimizationParameters(id, candidate) };
+        if (id === 'external_kv_cache' && (candidate?.prefill_replicas || candidate?.provider_ref === 'pd-disaggregation')) return { ...row, checked: false, toggleable: false, configurable: false, parameters: [], state: 'Off', tone: 'neutral', reason: 'CPU KV offload is automatically disabled for P/D deployments.' };
         if (!row.checked) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
         if (ACTIVE_DECISIONS.has(decision?.status)) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
         if (mode === 'manual' && choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };

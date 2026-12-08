@@ -33,3 +33,33 @@ test('a zero reference does not produce infinite percentage gain',()=>{
  const html=renderToStaticMarkup(<BenchmarkOutcomes runs={[selected,reference]} selected={selected}/>);
  assert.match(html,/Change unavailable/);assert.doesNotMatch(html,/Infinity|NaN/);
 });
+
+test('renders executive SLO boundary, first breach reason, peak throughput and coverage validity', () => {
+ const selected = {
+  ...makeRun('selected', 7360, 466),
+  load: 275,
+  operatingPoints: {
+   load_axis: 'concurrency',
+   unit: 'concurrency',
+   slo_configured: true,
+   recommended_load: 275,
+   slo_met_load: 275,
+   slo_boundary_located: true,
+   first_breach_load: 276,
+   first_breach_reasons: ['TTFT Avg 545 > 500 ms'],
+   peak_load: 512,
+   peak_total_tps: 15180,
+  },
+  validity: {
+   coverage_applicable: true,
+   sufficient: true,
+   warnings: [],
+  },
+ };
+ const html = renderToStaticMarkup(<BenchmarkOutcomes runs={[selected]} selected={selected}/>);
+ assert.match(html, /Highest measured concurrency meeting SLO/);
+ assert.match(html, /Boundary located/);
+ assert.match(html, /275/);
+ assert.match(html, /First breach at 276 concurrency — TTFT Avg 545 &gt; 500 ms/);
+ assert.match(html, /15,180 tok\/s @ 512 concurrency/);
+});

@@ -94,7 +94,6 @@
 .inference-parameter label { font-size: 12px; font-weight: 600; }
 .inference-parameter code { font-size: 10px; color: var(--brand-accent); overflow-wrap: anywhere; }
 .inference-parameter small { font-size: 10px; line-height: 1.5; color: var(--text-muted); }
-.inference-parameter-group { font-size: 10px; letter-spacing: .12em; text-transform: uppercase; padding-top: 16px; color: var(--text-muted); }
 .inference-binding { display: grid; gap: 8px; font-size: 11px; line-height: 1.6; }
 .inference-binding a { color: var(--brand-accent); font-size: 10px; }
 .inference-flow-help { font-size: 10px; color: var(--text-muted); }
@@ -198,15 +197,19 @@
 .inference-detail-rows { max-height: none; }
 .inference-node-sources { display: grid; gap: 8px; padding: 0 12px 12px; }
 .inference-node-source { display: block; width: 100%; font-size: 10px; line-height: 1.5; color: var(--text-muted); overflow-wrap: anywhere; }
-.inference-owned-field { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--bg-primary); min-width: 0; }
-.inference-owned-field-label { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.inference-owned-field-label strong { font-size: 12px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.inference-owned-field-help { font-size: 11px; line-height: 1.4; color: var(--text-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.inference-owned-field-source { display: block; font-size: 10px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.inference-parameter-group { border: 1px solid var(--border-color); border-radius: 10px; }
-.inference-parameter-group > summary { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; cursor: pointer; font-size: 12px; font-weight: 600; list-style: none; }
-.inference-parameter-group[open] > summary { border-bottom: 1px solid var(--border-color); }
-.inference-parameter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; padding: 10px; max-height: 420px; overflow: auto; }
+.inference-owned-field { display: flex; flex-direction: column; gap: 5px; padding: 2px 0; min-width: 0; }
+.inference-owned-field-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; min-width: 0; }
+.inference-owned-field-label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.inference-owned-field-label strong { font-size: 13px; font-weight: 500; color: var(--text-primary); line-height: 1.3; }
+.inference-owned-field-tag { font-size: 11px; color: var(--text-muted); background: color-mix(in srgb, var(--text-muted) 10%, transparent); border-radius: 4px; padding: 1px 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inference-owned-field-help { font-size: 12px; line-height: 1.4; color: var(--text-muted); margin: 0; }
+.inference-owned-field-control { min-width: 0; }
+.inference-parameter-group { padding: 2px 0; }
+.inference-parameter-group > summary { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-primary); list-style: none; user-select: none; border-bottom: 1px solid var(--border-color); }
+.inference-parameter-group > summary::-webkit-details-marker { display: none; }
+.inference-parameter-chevron { transition: transform 150ms ease; transform: rotate(-90deg); }
+.inference-parameter-group[open] .inference-parameter-chevron { transform: rotate(0deg); }
+.inference-parameter-list { display: flex; flex-direction: column; gap: 14px; padding: 12px 0 4px; }
 .inference-status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; flex: none; }
 
 /* Quiet, screen-aligned annotations keep the scene readable while orbiting. */

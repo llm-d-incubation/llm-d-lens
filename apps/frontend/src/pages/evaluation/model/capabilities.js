@@ -30,6 +30,7 @@ export function applyRecommendedWorkload(current, provider) {
 }
 
 export function benchmarkWorkloadMode(benchmark) {
+    if (benchmark?.dataset_source) return "dataset";
     if (benchmark?.shared_prefix) return "shared-prefix";
     if (benchmark?.matrix?.length) return "matrix";
     if (benchmark?.workload_yaml) return "yaml";
@@ -43,7 +44,10 @@ export function configurationSummary(artifact, provider) {
     const prefill = content.prefill || {};
     const variant = content.guideVariant || content.officialGuide?.source?.variant || "";
     return {
-        guide: provider?.label || configuration.provider_ref || configuration.type || "Configuration",
+        guide: [provider?.label || configuration.provider_ref || configuration.type || "Configuration",
+            content.guideComposition?.precisePrefixRouting && 'Precise prefix-cache routing',
+            content.guideComposition?.nativeCpuCacheGiB && `CPU KV cache (${content.guideComposition.nativeCpuCacheGiB} GiB/replica)`,
+        ].filter(Boolean).join(' + '),
         model: content.model?.name || "Unknown model",
         topology: prefill.replicaCount != null
             ? `${prefill.replicaCount}P×TP${prefill.tensorParallelSize ?? "—"} / ${serving.replicaCount ?? "—"}D×TP${serving.tensorParallelSize ?? "—"}`

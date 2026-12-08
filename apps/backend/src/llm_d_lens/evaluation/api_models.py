@@ -22,6 +22,32 @@ class BenchmarkDefaultsResponse(BaseModel):
     localRuntimeConfigured: bool  # noqa: N815 - preserves the established JSON wire key
 
 
+class BenchmarkDatasetCatalogEntry(EvaluationResponse):
+    name: str
+    scenario: str | None = None
+    trace_format: str | None = None
+    description: str | None = None
+    downloaded: bool = False
+    source_type: str | None = None
+    supported_harnesses: list[str] = Field(default_factory=list)
+
+
+class BenchmarkScenarioPreset(EvaluationResponse):
+    id: str
+    name: str
+    category: str
+    description: str
+    benchmark: dict[str, Any]
+    sla_targets: dict[str, Any]
+    compatible_datasets: list[str] = Field(default_factory=list)
+
+
+class BenchmarkScenarioCatalogResponse(BaseModel):
+    scenarios: list[BenchmarkScenarioPreset]
+    datasets: list[BenchmarkDatasetCatalogEntry]
+    harnesses: list[dict[str, Any]]
+
+
 class BenchmarkPhaseTiming(BaseModel):
     lower_seconds: int
     upper_seconds: int
@@ -66,6 +92,7 @@ class BenchmarkRunResponse(EvaluationResponse):
     benchmark_context: dict[str, Any] | None = None
     benchmark_context_error: str | None = None
     benchmark_evidence: dict[str, Any] | None = None
+    ai_diagnoses: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -102,6 +129,7 @@ class EvaluationWorkflowResponse(EvaluationResponse):
     cases: list[EvaluationCaseResponse] | None = None
     pending_admin_cleanups: list[dict[str, Any]] | None = None
     report: dict[str, Any] | None = None
+    ai_diagnoses: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -145,6 +173,18 @@ class EvaluationDetailsResponse(EvaluationResponse):
 class EvaluationCancelResponse(BaseModel):
     id: str
     status: Literal["cancelled"]
+
+
+class EvaluationAIDiagnosisResponse(BaseModel):
+    scope: Literal["finding", "case", "comparison"]
+    provider_id: str
+    provider_name: str | None = None
+    model: str
+    cached: bool
+    generated_at: str
+    cache_key: str
+    telemetry_scope: str
+    answer: str
 
 
 class EvaluationProblem(BaseModel):

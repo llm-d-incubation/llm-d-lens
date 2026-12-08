@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { AuthContext } from '../../auth/AuthContext.js';
 import { EVALUATION_TRANSFER_KEYS } from '../model/transfer.js';
 import EvaluationDashboard from './EvaluationDashboard.jsx';
+import EvaluationConfigurationEditor from './EvaluationConfigurationEditor.jsx';
 import EvaluationTaskWizard, { DeploymentPlanReview } from './EvaluationTaskWizard.jsx';
 import OptimizationEvaluationDetails from './OptimizationEvaluationDetails.jsx';
 
@@ -358,6 +359,35 @@ function wizardJson(body, status = 200) {
     });
 }
 
+test('adding P/D retains both selected guide optimizations in one editor', async (context) => {
+    const ids = ['optimized-baseline', 'pd-disaggregation', 'precise-prefix-cache-routing', 'tiered-prefix-cache'];
+    const editorResources = {
+        catalog: { guides: ids.map(id => ({ id, accelerators: [{ id: 'test-device', modelServers: [{ id: 'vllm', variants: ['base'] }] }] })) },
+        capabilities: { providers: ids.map(id => ({ id, accelerators: ['test-device'] })) },
+    };
+    await withWizardDom(context, null, async url => baseWizardFetch(String(url)) || wizardJson({}), async ({ root, doc, clickButton }) => {
+        await act(async () => root.render(createElement(EvaluationConfigurationEditor, {
+            initialGuide: ids[0], editorResources, sharedContext: { model: 'test/model', modelServer: 'vllm' },
+        })));
+        const control = label => domReactProps(findDomElements(doc.body, element => domReactProps(element)['aria-label'] === label)[0]);
+        await clickButton(/^optimized-baseline$/);
+        const overlays = ids.slice(2);
+        for (const label of overlays) {
+            assert.equal(control(label).disabled, false);
+            await act(async () => control(label).onClick());
+        }
+        const topology = ids[1];
+        assert.equal(control(topology).disabled, false);
+        await act(async () => control(topology).onClick());
+        assert.equal(control(topology)['aria-checked'], true);
+        for (const label of overlays) assert.equal(control(label)['aria-checked'], true);
+        assert.equal(control('Composed CPU cache per replica (GiB)').value, '16');
+        await act(async () => control(overlays[1]).onClick());
+        assert.equal(control(overlays[1])['aria-checked'], false);
+        assert.equal(control(overlays[0])['aria-checked'], true);
+    });
+});
+
 function baseWizardFetch(url) {
     if (url.startsWith('/api/cluster/clusters')) {
         return wizardJson({
@@ -573,7 +603,12 @@ test('EvaluationTaskWizard preserves acknowledgeUnknown=true across 403 bootstra
                 await onPublished({ artifacts: [dsArtifact] });
             });
 
-            const checkbox = findDomElements(doc.body, (el) => el.tagName === 'INPUT' && (el.type === 'checkbox' || el.getAttribute('type') === 'checkbox'))[0];
+            const findAcknowledgementCheckbox = () => {
+                const checks = findDomElements(doc.body, (el) => el.getAttribute('aria-label') === 'Deployment checks')[0];
+                assert.ok(checks, 'Expected deployment checks');
+                return findDomElements(checks, (el) => el.tagName === 'INPUT' && (el.type === 'checkbox' || el.getAttribute('type') === 'checkbox'))[0];
+            };
+            const checkbox = findAcknowledgementCheckbox();
             assert.ok(checkbox, 'Expected unknown acknowledgement checkbox');
             await act(async () => {
                 domReactProps(checkbox).onChange({ target: { checked: true } });
@@ -581,7 +616,8 @@ test('EvaluationTaskWizard preserves acknowledgeUnknown=true across 403 bootstra
             await clickButton(/^Deploy$/);
             assert.equal(runAttempts, 1);
 
-            const handoffCheckbox = findDomElements(doc.body, (el) => el.tagName === 'INPUT' && (el.type === 'checkbox' || el.getAttribute('type') === 'checkbox'))[0];
+            const handoffCheckbox = findAcknowledgementCheckbox();
+            assert.ok(handoffCheckbox, 'Expected unknown acknowledgement checkbox during admin handoff');
             assert.equal(Boolean(domReactProps(handoffCheckbox).disabled), true, 'Expected acknowledgeUnknown checkbox to be disabled while adminHandoff is open');
 
             await clickButton(/Re-check & Deploy/);

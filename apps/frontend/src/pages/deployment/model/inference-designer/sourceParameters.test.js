@@ -1,7 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import yaml from 'js-yaml';
-import { sourceParameterLeaves, sourceParameterEdit, rebaseFinalConfiguration } from './sourceParameters.js';
+import {
+    sourceParameterLeaves,
+    sourceParameterEdit,
+    rebaseFinalConfiguration,
+    findModelServerTargets,
+    toggleContainerFlag,
+    upsertContainerArg,
+    removeContainerArg,
+    upsertContainerEnv,
+    removeContainerEnv,
+} from './sourceParameters.js';
 test('source fields retain numeric array indices and parameter types', () => {
     const leaves = sourceParameterLeaves([{ spec: { replicas: 2, enabled: false, args: ['--model', 'org/model'] } }]);
     const replica = leaves.find(x => x.key === '0.spec.replicas');
@@ -67,4 +77,30 @@ test('successive rebases retain edits without reintroducing a disabled optimizat
     const doc = yaml.load(next.content);
     assert.equal(doc.spec.replicas, 2);
     assert.deepEqual(doc.spec.template.spec.containers[0].args, ['--max-model-len', '8192', '--enable-chunked-prefill']);
+});
+
+test('container arg, flag toggle, and env helpers mutate model-server containers safely', () => {
+    const docs = [yaml.load(manifest(1, ['--model=org/m', '--enforce-eager', 'positional-arg', '--enable-prefix-caching', '--max-model-len', '4096']))];
+    const [target] = findModelServerTargets(docs, { id: 'parallel', kind: 'capability' });
+    assert.equal(target.containerName, 'modelserver');
+
+    const eagerOff = toggleContainerFlag(docs, target, '--enforce-eager', undefined, false);
+    assert.ok(eagerOff[0].spec.template.spec.containers[0].args.includes('positional-arg'));
+    assert.ok(!eagerOff[0].spec.template.spec.containers[0].args.includes('--enforce-eager'));
+
+    const toggledOff = toggleContainerFlag(eagerOff, target, '--enable-prefix-caching', '--no-enable-prefix-caching', false);
+    assert.deepEqual(toggledOff[0].spec.template.spec.containers[0].args, ['--model=org/m', 'positional-arg', '--max-model-len', '4096', '--no-enable-prefix-caching']);
+
+    const addedArg = upsertContainerArg(toggledOff, target, '--kv-cache-dtype', 'fp8');
+    assert.ok(addedArg[0].spec.template.spec.containers[0].args.includes('--kv-cache-dtype=fp8'));
+
+    const removedArg = removeContainerArg(addedArg, target, '--kv-cache-dtype');
+    assert.ok(!removedArg[0].spec.template.spec.containers[0].args.includes('--kv-cache-dtype=fp8'));
+    assert.throws(() => removeContainerArg(removedArg, target, '--model'), /required/);
+
+    const withEnv = upsertContainerEnv(removedArg, target, 'UCX_TLS', 'rc,sm');
+    assert.deepEqual(withEnv[0].spec.template.spec.containers[0].env, [{ name: 'UCX_TLS', value: 'rc,sm' }]);
+    const withoutEnv = removeContainerEnv(withEnv, target, 'UCX_TLS');
+    assert.deepEqual(withoutEnv[0].spec.template.spec.containers[0].env, []);
+    assert.throws(() => upsertContainerEnv(withoutEnv, target, 'HF_TOKEN', 'secret'), /protected/);
 });

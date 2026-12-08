@@ -18,7 +18,7 @@ import { Button } from './Button';
 import { Input } from './FormControls';
 import { cn } from '../lib/cn';
 
-export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel, className = '', searchable = false, searchPlaceholder = 'Search…', disabledOptions, optionDescription, optionGroup, inlineMenu = false, defaultOpen = false }) => {
+export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel, className = '', searchable = false, searchPlaceholder = 'Search…', disabledOptions, optionDescription, optionGroup, inlineMenu = false, defaultOpen = false, variant = 'filter' }) => {
     const [isOpen, setIsOpen] = useState(defaultOpen);
     const [query, setQuery] = useState('');
     const containerRef = useRef(null);
@@ -29,8 +29,17 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
                 setIsOpen(false);
             }
         };
+        const handleKeyDown = (event) => {
+            if (event.key === 'Escape') {
+                setIsOpen(false);
+            }
+        };
         document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
+        document.addEventListener('keydown', handleKeyDown);
+        return () => {
+            document.removeEventListener('mousedown', handleClickOutside);
+            document.removeEventListener('keydown', handleKeyDown);
+        };
     }, []);
 
     useEffect(() => {
@@ -38,14 +47,18 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
     }, [isOpen]);
 
     const safeSelected = selected || new Set();
+    const selectedList = options.filter((opt) => safeSelected.has(opt));
     const selectedCount = safeSelected.size;
+    const isField = variant === 'field';
+    const formatOption = (opt) => (formatLabel ? formatLabel(opt) : opt);
+    const firstSelectedLabel = selectedList.length > 0 ? formatOption(selectedList[0]) : (selectedCount > 0 ? formatOption([...safeSelected][0]) : '');
     const hasCounts = counts !== undefined && counts !== null;
     const visibleOptions = useMemo(() => {
         const needle = query.trim().toLowerCase();
         if (!needle) return options;
         return options.filter((opt) => {
-            const label = formatLabel ? formatLabel(opt) : opt;
-            return String(label).toLowerCase().includes(needle) || String(opt).toLowerCase().includes(needle);
+            const optLabel = formatLabel ? formatLabel(opt) : opt;
+            return String(optLabel).toLowerCase().includes(needle) || String(opt).toLowerCase().includes(needle);
         });
     }, [options, query, formatLabel]);
 
@@ -54,19 +67,36 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
             <Button variant="ghost"
                 type="button"
                 onClick={() => setIsOpen(!isOpen)}
+                aria-label={isField ? label : undefined}
                 aria-expanded={isOpen}
+                data-variant={variant}
                 data-has-selection={selectedCount > 0 ? 'true' : 'false'}
                 className={cn(
-                    'lens-multiselect-trigger w-full border border-theme-border text-theme-text text-xs rounded-xl px-3 py-2 flex items-center justify-between',
-                    selectedCount > 0 && 'dark:border-cyan-500/60 dark:bg-cyan-500/10',
+                    isField
+                        ? 'lens-multiselect-trigger mt-1 h-9 w-full rounded-none border border-slate-700 bg-slate-950 px-2.5 py-0 text-xs font-normal text-slate-100 hover:bg-slate-900/90 hover:border-slate-500 focus-visible:border-cyan-500 flex items-center justify-between'
+                        : 'lens-multiselect-trigger w-full border border-theme-border text-theme-text text-xs rounded-xl px-3 py-2 flex items-center justify-between',
+                    !isField && selectedCount > 0 && 'dark:border-cyan-500/60 dark:bg-cyan-500/10',
                     className
                 )}
-                title={`${label}: ${selectedCount > 0 ? [...safeSelected].join(', ') : 'All'}`}
+                title={`${label}: ${selectedCount > 0 ? [...safeSelected].map(formatOption).join(', ') : emptyLabel}`}
             >
-                <div className="flex items-center gap-2 truncate pr-2">
-                    <span className="font-semibold text-theme-muted">{label}</span>
+                <div className="flex min-w-0 items-center gap-2 truncate pr-2">
+                    {!isField && <span className="font-semibold text-theme-muted">{label}</span>}
                     {labelSuffix}
-                    {selectedCount > 0 ? (
+                    {isField ? (
+                        selectedCount > 0 ? (
+                            <>
+                                <span className="truncate text-slate-900 dark:text-slate-100">{firstSelectedLabel}</span>
+                                {selectedCount > 1 && (
+                                    <span className="inline-flex shrink-0 items-center rounded border border-[#037ffc]/30 bg-[#037ffc]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#037ffc] dark:border-cyan-500/30 dark:bg-cyan-500/15 dark:text-cyan-300">
+                                        +{selectedCount - 1}
+                                    </span>
+                                )}
+                            </>
+                        ) : (
+                            <span className="truncate text-slate-500 dark:text-slate-400">{emptyLabel}</span>
+                        )
+                    ) : selectedCount > 0 ? (
                         <span className="lens-multiselect-count inline-flex items-center rounded-full bg-cyan-500 px-1.5 py-0.5 text-[10px] font-semibold text-white shrink-0">
                             {selectedCount} selected
                         </span>
@@ -74,11 +104,11 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
                         <span className="truncate text-theme-text">{emptyLabel}</span>
                     )}
                 </div>
-                <ChevronDown size={12} className={cn('text-theme-muted transition-transform', isOpen && 'rotate-180')} />
+                <ChevronDown size={13} className={cn('shrink-0 text-theme-muted transition-transform', isOpen && 'rotate-180')} />
             </Button>
 
             {isOpen && (
-                <div role="group" aria-label={`${label} options`} className={cn('lens-multiselect-menu mt-2 max-h-80 overflow-y-auto bg-theme-card border border-theme-border rounded-xl shadow-2xl z-[100] p-2.5 space-y-1.5', inlineMenu ? 'relative w-full' : 'absolute top-full left-0 w-72')}>
+                <div role="group" aria-label={`${label} options`} className={cn('lens-multiselect-menu mt-1.5 max-h-80 overflow-y-auto bg-theme-card border border-theme-border rounded-xl shadow-2xl z-[100] p-2 space-y-1', inlineMenu ? 'relative w-full' : isField ? 'absolute top-full left-0 w-full min-w-[18rem]' : 'absolute top-full left-0 w-72')}>
                     {searchable && (
                         <div className="relative mb-1">
                             <Search size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500" />

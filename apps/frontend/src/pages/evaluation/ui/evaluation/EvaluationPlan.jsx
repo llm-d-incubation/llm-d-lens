@@ -3,7 +3,7 @@ import { Layers, Activity, Server } from 'lucide-react';
 import { benchmarkSummary } from '../../model/benchmarkSettings';
 import { comparisonName } from '../../model/domain';
 
-const panelClass = 'rounded-2xl border border-slate-700/60 bg-white p-4 shadow-lg shadow-black/10 sm:p-5 dark:border-slate-700/60 dark:bg-gradient-to-br dark:from-slate-900/80 dark:to-slate-950/40';
+const panelClass = 'rounded-2xl border border-slate-700/60 bg-white p-4 shadow-lg shadow-black/10 sm:p-5 dark:border-slate-700/60 dark:bg-slate-950/80 dark:bg-gradient-to-br dark:from-slate-900/80 dark:to-slate-950/40';
 const editClass = 'rounded-lg border border-slate-700 px-3 py-2 text-xs text-[#4b5563] hover:border-[#9ca3af] hover:text-[#374151] dark:text-cyan-200 dark:hover:border-cyan-500/50';
 
 export default function EvaluationPlan({
@@ -32,7 +32,7 @@ export default function EvaluationPlan({
             <button type="button" onClick={onEditSetup} className={editClass}>Edit setup</button>
         </header>
 
-        <section className="relative overflow-hidden rounded-2xl border border-cyan-400/25 bg-white p-5 sm:p-6 dark:border-cyan-400/25 dark:bg-gradient-to-br dark:from-cyan-500/15 dark:via-sky-500/5 dark:to-slate-950">
+        <section className="relative overflow-hidden rounded-2xl border border-cyan-400/25 bg-white p-5 sm:p-6 dark:border-cyan-400/25 dark:bg-slate-950 dark:bg-gradient-to-br dark:from-cyan-500/15 dark:via-sky-500/5 dark:to-slate-950">
             <p className="text-lg font-semibold text-[#037ffc] dark:text-cyan-100">{targets.length} benchmark {targets.length === 1 ? 'task' : 'tasks'}{!existing && ' · sequential'}</p>
             <p className="mt-2 text-xs leading-6 text-slate-300">
                 {hasStages ? `${targets.length} targets × ${matrix.length || 1} input/output points × ${stages.length} load stages = ${counts.measurements} measured combinations.` : 'Stage count and duration come from the workload.'}
@@ -74,16 +74,17 @@ export default function EvaluationPlan({
                 <h3 className="text-sm font-semibold">Performance targets</h3>
                 <button type="button" onClick={onEditBenchmark} className={editClass}>Edit benchmark</button>
             </div>
-            {matrix.length > 0 && <p className="mt-4 text-xs leading-6 text-slate-300">Input → output tokens: {matrix.map(point => `${point.isl} → ${point.osl}`).join(' · ')}. Run every load stage for each token pair.</p>}
+            {matrix.length > 0 && <p className="mt-4 text-xs leading-6 text-slate-300">Input → output tokens: {matrix.map(point => `${point.isl}${point.isl_stdev ? `±${point.isl_stdev}` : ''} → ${point.osl}${point.osl_stdev ? `±${point.osl_stdev}` : ''}`).join(' · ')}. Run every load stage for each token pair.</p>}
             {prefix && <p className="mt-4 text-xs leading-6 text-slate-300">Shared prefix: {prefix.num_groups} groups × {prefix.num_prompts_per_group} samples · {prefix.system_prompt_len} prefix + {prefix.question_len} unique input → {prefix.output_len} output tokens.</p>}
-            {hasStages ? <ol className="mt-3 flex flex-wrap gap-2" aria-label="Load stages">
+            {benchmark.dataset_source && <p className="mt-4 text-xs leading-6 text-slate-300">Real dataset: {benchmark.dataset_source.dataset_name || benchmark.dataset_source.kind} · {benchmark.dataset_source.duration_seconds || 60}s{benchmark.dataset_source.concurrency ? ` · C ${benchmark.dataset_source.concurrency}` : ''}.</p>}
+            {benchmark.auto_tune?.enabled ? <p className="mt-3 rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-600 dark:bg-slate-900 dark:text-slate-300">Auto-tune adaptive search ({benchmark.auto_tune.axis}): {benchmark.auto_tune.lower_bound} → {benchmark.auto_tune.upper_bound} · up to {benchmark.auto_tune.max_points} points ({benchmark.auto_tune.max_total_seconds}s budget)</p> : hasStages ? <ol className="mt-3 flex flex-wrap gap-2" aria-label="Load stages">
                 {stages.map((stage, index) => <li key={index} className="rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-600 dark:bg-slate-900 dark:text-slate-300"><span className="mr-2 text-slate-500">{index + 1}.</span>{prefix ? `${stage.rate} req/s · ${stage.duration}s` : `${stage.concurrency} concurrent · ${stage.num_requests} requests`}</li>)}
-            </ol> : benchmark.workload_yaml ? <details className="mt-4 text-xs text-slate-300"><summary className="cursor-pointer text-cyan-300">View workload YAML</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-100 p-3 dark:bg-slate-950">{benchmark.workload_yaml}</pre></details> : <p className="mt-4 text-xs text-slate-300">Repository profile: {benchmark.workload}</p>}
+            </ol> : benchmark.dataset_source ? null : benchmark.workload_yaml ? <details className="mt-4 text-xs text-slate-300"><summary className="cursor-pointer text-cyan-300">View workload YAML</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-100 p-3 dark:bg-slate-950">{benchmark.workload_yaml}</pre></details> : <p className="mt-4 text-xs text-slate-300">Repository profile: {benchmark.workload}</p>}
             <div className="mt-4 flex flex-wrap gap-x-6 gap-y-2 border-t border-slate-800 pt-4 text-xs text-slate-300">
                 <p>Minimum success: {slaTargets.success_rate_min_percent ?? '—'}%</p>
-                {['ttft', 'tpot'].map(key => <p key={key}>{key.toUpperCase()}: {slaTargets[`${key}_ms`] ? `${String(slaTargets[`${key}_percentile`] || 'p99').toUpperCase()} ≤ ${slaTargets[`${key}_ms`]} ms` : 'Measure only'}</p>)}
+                {['ttft', 'tpot', ...(slaTargets.e2e_ms ? ['e2e'] : [])].map(key => <p key={key}>{key.toUpperCase()}: {slaTargets[`${key}_ms`] ? `${String(slaTargets[`${key}_percentile`] || 'p99').toUpperCase()} ≤ ${slaTargets[`${key}_ms`]} ms` : 'Measure only'}</p>)}
             </div>
-            <p className="mt-3 text-xs leading-6 text-slate-500">Timeout: {benchmark.wait_timeout_seconds == null ? 'Automatic (workload-based)' : `${benchmark.wait_timeout_seconds}s`} · Parallel benchmark instances: {benchmark.parallelism ?? 1}{matrix.length > 0 && ` · Warm-up: ${benchmark.warmup_requests ?? 2} requests per task`}</p>
+            <p className="mt-3 text-xs leading-6 text-slate-500">Harness: {benchmark.harness || 'inference-perf'} · Timeout: {benchmark.wait_timeout_seconds == null ? 'Automatic (workload-based)' : `${benchmark.wait_timeout_seconds}s`} · Parallel benchmark instances: {benchmark.parallelism ?? 1}{benchmark.dataset_seed != null && ` · Seed: ${benchmark.dataset_seed}`}{matrix.length > 0 && ` · Warm-up: ${benchmark.warmup_requests ?? 2} requests per task`}</p>
         </section>
 
         <p className="text-xs leading-5 text-slate-500">This plan summarizes your selections. Deployment readiness is checked during execution.</p>

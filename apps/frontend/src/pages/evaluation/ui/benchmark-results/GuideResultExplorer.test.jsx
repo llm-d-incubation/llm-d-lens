@@ -111,3 +111,27 @@ test('Compare has public metrics across Guides and keeps the overview separate',
  assert.match(html,/EPP full/);
  assert.match(html,/P\/D/);
 });
+
+test('Requests view renders latency analysis and percentile fallback summary', () => {
+ const details = fixture('optimized-baseline');
+ details.cases[0].case.metrics.request_count = 100;
+ details.cases[0].case.metrics.success_count = 98;
+ details.cases[0].case.metrics.failure_count = 2;
+ const html = renderToStaticMarkup(<GuideResultExplorer details={details} view="requests" />);
+ assert.match(html, /aria-label="Request-level analysis"/);
+ assert.match(html, /Total requests/);
+ assert.match(html, /Recorded latency percentiles across metrics/);
+});
+
+test('Run snapshot view renders frozen configuration and SLO targets', () => {
+ const details = fixture('pd-disaggregation');
+ details.workflow.deployment_ownership = 'existing-endpoint';
+ details.workflow.endpoint_used = 'https://gateway.example/v1';
+ details.cases[0].case.sla_targets = { ttft_ms: 500, tpot_ms: 50, success_rate_min_percent: 99 };
+ const html = renderToStaticMarkup(<GuideResultExplorer details={details} view="config" />);
+ assert.match(html, /aria-label="Frozen configuration snapshot"/);
+ assert.match(html, /Existing endpoint/);
+ assert.match(html, /https:\/\/gateway\.example\/v1/);
+ assert.match(html, /500 ms/);
+ assert.match(html, /50 ms/);
+});

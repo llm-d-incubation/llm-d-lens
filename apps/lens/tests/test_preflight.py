@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,7 +9,7 @@ from lens.commands import plan as plan_command
 from lens.kube import Kube
 from lens.plan import Options, make_plan
 from lens.policy import PolicyContext, apply_policy
-from lens.preflight import preflight
+from lens.preflight import _check_permissions, preflight
 from lens.sources import resolve_source
 
 from .fakes import FakeCluster
@@ -118,6 +119,28 @@ def test_denied_permissions_are_reported(llmrepo, cluster):
     plan = checked(llmrepo, cluster)
     assert codes(plan) == ["permission-denied"]
     assert codes(plan, "warning") == ["permission-delete"]
+
+
+def test_rbac_permissions_are_checked_for_each_planned_name(cluster):
+    role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "planned-role"},
+    }
+    binding = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {"name": "planned-binding"},
+    }
+    plan = SimpleNamespace(namespace="team-a", documents=[role, binding], cluster={}, findings=[])
+    cluster.denied.add(("get", "roles.rbac.authorization.k8s.io", "planned-role"))
+
+    _check_permissions(Kube(runner=cluster), plan)
+
+    assert plan.cluster["permissions"] == {"get": ["roles.rbac.authorization.k8s.io/planned-role"]}
+    [finding] = plan.findings
+    assert finding.code == "permission-denied"
+    assert "roles.rbac.authorization.k8s.io/planned-role" in finding.message
 
 
 def test_an_object_another_tool_deployed_is_never_overwritten(llmrepo, cluster):

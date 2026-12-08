@@ -58,14 +58,47 @@ class ConcurrencyStage(BaseModel):
 class WorkloadMatrixPoint(BaseModel):
     """One (input length, output length) point of an ISL x OSL x concurrency sweep.
 
-    Each point runs as its own ``llmdbenchmark`` invocation against a generated, exact-length
-    inference-perf workload (``ignore_eos: true``, fixed input/output distributions); the
-    concurrency dimension is covered within that single invocation via multiple load stages,
-    whose per-stage results are read back individually.
+    Each point runs as its own benchmark invocation against a generated synthetic
+    workload. When distribution bounds or standard deviations are omitted, input and
+    output lengths are exact; when provided, lengths are sampled around ``isl``/``osl``.
     """
 
-    isl: int = Field(ge=1, le=1_000_000, description="Exact input sequence length in tokens")
-    osl: int = Field(ge=1, le=1_000_000, description="Exact output sequence length in tokens")
+    isl: int = Field(ge=1, le=1_000_000, description="Target/mean input sequence length in tokens")
+    osl: int = Field(ge=1, le=1_000_000, description="Target/mean output sequence length in tokens")
+    isl_stdev: int | None = Field(
+        default=None, ge=0, le=1_000_000, description="Optional input token standard deviation"
+    )
+    isl_min: int | None = Field(default=None, ge=1, le=1_000_000, description="Optional minimum input sequence length")
+    isl_max: int | None = Field(default=None, ge=1, le=1_000_000, description="Optional maximum input sequence length")
+    osl_stdev: int | None = Field(
+        default=None, ge=0, le=1_000_000, description="Optional output token standard deviation"
+    )
+    osl_min: int | None = Field(default=None, ge=1, le=1_000_000, description="Optional minimum output sequence length")
+    osl_max: int | None = Field(default=None, ge=1, le=1_000_000, description="Optional maximum output sequence length")
+
+    @model_validator(mode="after")
+    def validate_token_windows(self) -> WorkloadMatrixPoint:
+        if self.isl_min is not None and self.isl_max is not None and self.isl_min > self.isl_max:
+            raise ValueError("isl_min must not exceed isl_max")
+        if self.osl_min is not None and self.osl_max is not None and self.osl_min > self.osl_max:
+            raise ValueError("osl_min must not exceed osl_max")
+        if self.isl_min is not None and self.isl < self.isl_min:
+            raise ValueError("isl must be at least isl_min")
+        if self.isl_max is not None and self.isl > self.isl_max:
+            raise ValueError("isl must not exceed isl_max")
+        if self.osl_min is not None and self.osl < self.osl_min:
+            raise ValueError("osl must be at least osl_min")
+        if self.osl_max is not None and self.osl > self.osl_max:
+            raise ValueError("osl must not exceed osl_max")
+        return self
+
+
+class PrefixBucket(BaseModel):
+    """Weighted shared-prefix length bucket for mixed system-prompt / RAG traffic."""
+
+    prefix_tokens: int = Field(ge=1, le=1_000_000, description="Shared prefix length in tokens for this bucket")
+    prefix_count: int = Field(ge=1, le=100_000, description="Distinct shared prefixes in this bucket")
+    bucket_weight: float = Field(default=1.0, gt=0, le=1000, description="Relative sampling weight of this bucket")
 
 
 class RateStage(BaseModel):
@@ -91,7 +124,103 @@ class SharedPrefixWorkloadSpec(BaseModel):
     question_len: int = Field(ge=1, le=1_000_000, description="Per-request user question length in tokens")
     output_len: int = Field(ge=1, le=1_000_000, description="Generated output length in tokens")
     enable_multi_turn_chat: bool = False
-    stages: list[RateStage] = Field(min_length=1, max_length=50)
+    stages: list[RateStage] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Rate stages; may be empty or omitted only when rate auto-tuning is enabled.",
+    )
+    prefix_buckets: list[PrefixBucket] | None = Field(
+        default=None,
+        max_length=20,
+        description="Optional weighted prefix-length buckets when mixing short and long shared contexts.",
+    )
+
+
+class DatasetSourceSpec(BaseModel):
+    """Real conversation or production trace dataset configuration."""
+
+    kind: Literal["sharegpt", "registered_trace"] = Field(
+        description="Public ShareGPT dataset or a registered production trace dataset from the trace catalog."
+    )
+    dataset_name: str | None = Field(
+        default=None,
+        max_length=120,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+        description="Registered trace dataset identifier (for example 'bailian-coder' or 'mooncake-conversation').",
+    )
+    min_input_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_input_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
+    duration_seconds: int = Field(default=60, ge=1, le=14400)
+    concurrency: int | None = Field(default=None, ge=1, le=4096)
+    num_requests: int | None = Field(default=None, ge=1, le=100_000)
+    speedup_ratio: float = Field(default=1.0, gt=0, le=1000)
+    start_seconds: float = Field(default=0.0, ge=0)
+    end_seconds: float | None = Field(default=None, gt=0)
+    trajectory_start_min_ratio: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional minimum trajectory offset ratio (0.0-1.0) for multi-turn agent trace sampling.",
+    )
+    trajectory_start_max_ratio: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional maximum trajectory offset ratio (0.0-1.0) for multi-turn agent trace sampling.",
+    )
+
+    @model_validator(mode="after")
+    def validate_dataset_source(self) -> DatasetSourceSpec:
+        if self.kind == "registered_trace" and not self.dataset_name:
+            raise ValueError("registered_trace requires dataset_name")
+        if (
+            self.min_input_tokens is not None
+            and self.max_input_tokens is not None
+            and self.min_input_tokens > self.max_input_tokens
+        ):
+            raise ValueError("min_input_tokens must not exceed max_input_tokens")
+        if self.end_seconds is not None and self.end_seconds <= self.start_seconds:
+            raise ValueError("end_seconds must exceed start_seconds")
+        if (
+            self.trajectory_start_min_ratio is not None
+            and self.trajectory_start_max_ratio is not None
+            and self.trajectory_start_min_ratio > self.trajectory_start_max_ratio
+        ):
+            raise ValueError("trajectory_start_min_ratio must not exceed trajectory_start_max_ratio")
+        return self
+
+
+class AutoTuneSpec(BaseModel):
+    """Adaptive geometric-bracket + binary-search ramp to locate SLO capacity or peak throughput."""
+
+    enabled: bool = True
+    axis: Literal["concurrency", "rate"] = Field(
+        default="concurrency",
+        description="Load knob ramped by auto-tune: closed-loop concurrency or open-loop request rate.",
+    )
+    lower_bound: float = Field(default=4, gt=0, le=10_000, description="Starting load floor for Phase 1 doubling")
+    upper_bound: float = Field(default=512, gt=0, le=10_000, description="Maximum load ceiling for search")
+    max_points: int = Field(default=12, ge=3, le=50, description="Maximum measured load points per sweep")
+    max_total_seconds: int = Field(default=3600, ge=60, le=14400, description="Total search wall-clock budget")
+    stage_duration_seconds: int = Field(
+        default=30, ge=5, le=600, description="Per-point traffic duration when ramping open-loop request rate"
+    )
+    requests_per_unit: int = Field(
+        default=10, ge=1, le=500, description="Requests per concurrent stream when ramping closed-loop concurrency"
+    )
+    min_requests: int = Field(default=16, ge=4, le=10_000, description="Minimum requests per concurrency point")
+    stop_on_saturation: bool = Field(
+        default=True, description="Stop expanding once throughput plateaus or sustained decline is observed"
+    )
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> AutoTuneSpec:
+        if self.lower_bound >= self.upper_bound:
+            raise ValueError("auto_tune lower_bound must be less than upper_bound")
+        if self.axis == "concurrency" and (self.lower_bound % 1 != 0 or self.upper_bound % 1 != 0):
+            raise ValueError("auto_tune concurrency bounds must be integers")
+        return self
 
 
 class BenchmarkSpec(BaseModel):
@@ -101,6 +230,36 @@ class BenchmarkSpec(BaseModel):
         default=None,
         max_length=262_144,
         description="Optional inline workload YAML, scoped to this benchmark run.",
+    )
+    scenario_preset: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^[a-z0-9][a-z0-9_-]*$",
+        description="Optional scenario archetype identifier (for example 'chat', 'coding', 'rag', 'reasoning').",
+    )
+    api_type: Literal["completion", "chat"] = Field(
+        default="completion",
+        description="OpenAI endpoint family targeted by generated synthetic or public-dataset requests.",
+    )
+    ignore_eos: bool = Field(
+        default=True,
+        description="Instruct the model server to ignore EOS and emit up to the target output token count.",
+    )
+    dataset_seed: int | None = Field(
+        default=None,
+        ge=1,
+        le=2**31 - 1,
+        description="Optional RNG seed for reproducible synthetic prompts; incremented per stage when enabled.",
+    )
+    dataset_seed_increment: bool = Field(
+        default=True,
+        description="Offset synthetic prompt seed per load stage so later stages do not replay cached prompts.",
+    )
+    turns: int | None = Field(
+        default=None,
+        ge=1,
+        le=50,
+        description="Optional multi-turn conversation depth per session when supported by the harness.",
     )
     parallelism: int = Field(default=1, ge=1, le=32)
     wait_timeout_seconds: int | None = Field(
@@ -130,6 +289,24 @@ class BenchmarkSpec(BaseModel):
             "before the first measured point. 0 disables warm-up. Ignored when matrix is empty."
         ),
     )
+    cooldown_requests: int = Field(
+        default=0,
+        ge=0,
+        le=50,
+        description="Optional trailing uncounted requests per stage when supported by the harness.",
+    )
+    max_errors: int | None = Field(
+        default=None,
+        ge=0,
+        le=100_000,
+        description="Optional maximum tolerated failed requests before stopping an adaptive sweep.",
+    )
+    max_error_rate_percent: float | None = Field(
+        default=None,
+        gt=0,
+        lt=100,
+        description="Optional error-rate percentage ceiling (0-100 exclusive) for early sweep termination.",
+    )
     shared_prefix: SharedPrefixWorkloadSpec | None = Field(
         default=None,
         description=(
@@ -137,12 +314,39 @@ class BenchmarkSpec(BaseModel):
             "`matrix` for stressing prefix-cache reuse/offloading. Mutually exclusive with `matrix`."
         ),
     )
+    dataset_source: DatasetSourceSpec | None = Field(
+        default=None,
+        description="Optional real conversation or registered trace dataset source.",
+    )
+    auto_tune: AutoTuneSpec | None = Field(
+        default=None,
+        description="Optional adaptive ramp configuration to locate maximum SLO-compliant load or peak throughput.",
+    )
 
     @model_validator(mode="after")
     def exclusive_workload_generators(self) -> BenchmarkSpec:
-        generators = int(bool(self.matrix)) + int(self.shared_prefix is not None) + int(bool(self.workload_yaml))
+        generators = (
+            int(bool(self.matrix))
+            + int(self.shared_prefix is not None)
+            + int(bool(self.workload_yaml))
+            + int(self.dataset_source is not None)
+        )
         if generators > 1:
-            raise ValueError("matrix, shared_prefix, and workload_yaml are mutually exclusive workload generators")
+            raise ValueError(
+                "matrix, shared_prefix, dataset_source, and workload_yaml are mutually exclusive workload generators"
+            )
+        if (
+            self.shared_prefix is not None
+            and not self.shared_prefix.stages
+            and not (self.auto_tune and self.auto_tune.enabled and self.auto_tune.axis == "rate")
+        ):
+            raise ValueError("shared_prefix requires non-empty stages unless rate auto_tune is enabled")
+        if (
+            self.dataset_source is not None
+            and self.dataset_source.kind == "registered_trace"
+            and self.harness != "aiperf"
+        ):
+            raise ValueError("registered_trace datasets require harness='aiperf'")
         if self.workload_yaml:
             validate_inline_workload(self.workload_yaml)
         return self
@@ -181,15 +385,227 @@ class ComparisonCoreParameters(BaseModel):
     max_num_batched_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
 
 
+LatencyStatistic = Literal["mean", "p50", "p90", "p95", "p99"]
+
+
 class BenchmarkSlaTargets(BaseModel):
-    """Optional pass targets attached to one benchmark scenario."""
+    """Optional pass targets attached to one benchmark scenario.
+
+    Supports both primary percentile-selected targets (``ttft_ms`` + ``ttft_percentile``)
+    and simultaneous 3x3 aggregation bounds across Mean / P95 / P99 for TTFT, TPOT, and E2E.
+    """
 
     ttft_ms: float | None = Field(default=None, gt=0, le=3_600_000)
-    ttft_percentile: Literal["p50", "p90", "p95", "p99"] = "p99"
+    ttft_percentile: LatencyStatistic = "p99"
     tpot_ms: float | None = Field(default=None, gt=0, le=3_600_000)
-    tpot_percentile: Literal["p50", "p90", "p95", "p99"] = "p99"
+    tpot_percentile: LatencyStatistic = "p99"
+    e2e_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    e2e_percentile: LatencyStatistic = "p99"
+    slo_avg_ttft_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_p95_ttft_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_p99_ttft_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_avg_tpot_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_p95_tpot_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_p99_tpot_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_avg_e2e_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_p95_e2e_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    slo_p99_e2e_ms: float | None = Field(default=None, gt=0, le=3_600_000)
     throughput_min_tps: float | None = Field(default=None, ge=0)
     success_rate_min_percent: float | None = Field(default=None, ge=0, le=100)
+
+
+SCENARIO_PRESET_CATALOG: tuple[dict[str, object], ...] = (
+    {
+        "id": "chat",
+        "name": "Conversational chat",
+        "category": "chat",
+        "description": (
+            "Multi-turn conversational traffic with realistic prompt/response length variance "
+            "and interactive latency SLOs."
+        ),
+        "benchmark": {
+            "scenario_preset": "chat",
+            "api_type": "chat",
+            "ignore_eos": False,
+            "matrix": [
+                {
+                    "isl": 512,
+                    "isl_stdev": 256,
+                    "isl_min": 64,
+                    "isl_max": 2048,
+                    "osl": 256,
+                    "osl_stdev": 128,
+                    "osl_min": 32,
+                    "osl_max": 1024,
+                }
+            ],
+            "concurrency_stages": [
+                {"concurrency": 1, "num_requests": 20},
+                {"concurrency": 8, "num_requests": 64},
+                {"concurrency": 32, "num_requests": 128},
+            ],
+        },
+        "sla_targets": {
+            "ttft_ms": 500,
+            "ttft_percentile": "p95",
+            "tpot_ms": 30,
+            "tpot_percentile": "p95",
+            "success_rate_min_percent": 99,
+        },
+        "compatible_datasets": ["sharegpt", "mooncake-conversation", "burstgpt-conversation", "bailian-trace-a"],
+    },
+    {
+        "id": "coding",
+        "name": "Code completion & editing",
+        "category": "coding",
+        "description": "Repository-context code generation with medium-long prompts (4K mean) and concise code diffs.",
+        "benchmark": {
+            "scenario_preset": "coding",
+            "api_type": "chat",
+            "ignore_eos": False,
+            "matrix": [
+                {
+                    "isl": 4096,
+                    "isl_stdev": 1024,
+                    "isl_min": 1024,
+                    "isl_max": 8192,
+                    "osl": 384,
+                    "osl_stdev": 192,
+                    "osl_min": 64,
+                    "osl_max": 1024,
+                }
+            ],
+            "concurrency_stages": [
+                {"concurrency": 1, "num_requests": 16},
+                {"concurrency": 8, "num_requests": 48},
+                {"concurrency": 16, "num_requests": 64},
+            ],
+        },
+        "sla_targets": {
+            "ttft_ms": 1000,
+            "ttft_percentile": "p95",
+            "tpot_ms": 25,
+            "tpot_percentile": "p95",
+            "success_rate_min_percent": 99,
+        },
+        "compatible_datasets": ["bailian-coder", "weka-claude-code"],
+    },
+    {
+        "id": "coding-agent",
+        "name": "Agentic coding & tool use",
+        "category": "coding",
+        "description": (
+            "Long shared workspace prefixes with multi-turn agent loops stressing prefix-cache locality and KV reuse."
+        ),
+        "benchmark": {
+            "scenario_preset": "coding-agent",
+            "api_type": "chat",
+            "ignore_eos": False,
+            "shared_prefix": {
+                "num_groups": 16,
+                "num_prompts_per_group": 6,
+                "system_prompt_len": 8192,
+                "question_len": 512,
+                "output_len": 512,
+                "enable_multi_turn_chat": False,
+                "stages": [
+                    {"rate": 1.0, "duration": 45},
+                    {"rate": 4.0, "duration": 45},
+                    {"rate": 8.0, "duration": 45},
+                ],
+            },
+        },
+        "sla_targets": {
+            "ttft_ms": 1500,
+            "ttft_percentile": "p95",
+            "tpot_ms": 35,
+            "tpot_percentile": "p95",
+            "success_rate_min_percent": 99,
+        },
+        "compatible_datasets": [
+            "weka-claude-code",
+            "weka-claude-code-subagents-256k",
+            "bailian-coder",
+            "mooncake-toolagent",
+        ],
+    },
+    {
+        "id": "rag",
+        "name": "RAG & long-document QA",
+        "category": "rag",
+        "description": (
+            "Prefill-heavy retrieval-augmented prompts (8K-16K context) with grounded short-to-medium syntheses."
+        ),
+        "benchmark": {
+            "scenario_preset": "rag",
+            "api_type": "chat",
+            "ignore_eos": False,
+            "matrix": [
+                {
+                    "isl": 8192,
+                    "isl_stdev": 2048,
+                    "isl_min": 4096,
+                    "isl_max": 16384,
+                    "osl": 384,
+                    "osl_stdev": 128,
+                    "osl_min": 64,
+                    "osl_max": 1024,
+                }
+            ],
+            "concurrency_stages": [
+                {"concurrency": 1, "num_requests": 12},
+                {"concurrency": 4, "num_requests": 24},
+                {"concurrency": 16, "num_requests": 48},
+            ],
+        },
+        "sla_targets": {
+            "ttft_ms": 2500,
+            "ttft_percentile": "p95",
+            "tpot_ms": 40,
+            "tpot_percentile": "p95",
+            "success_rate_min_percent": 99,
+        },
+        "compatible_datasets": ["mooncake-arxiv", "sharegpt"],
+    },
+    {
+        "id": "reasoning",
+        "name": "Deep reasoning (long CoT)",
+        "category": "reasoning",
+        "description": (
+            "Decode-intensive chain-of-thought generation with compact prompts and multi-thousand-token outputs."
+        ),
+        "benchmark": {
+            "scenario_preset": "reasoning",
+            "api_type": "chat",
+            "ignore_eos": False,
+            "matrix": [
+                {
+                    "isl": 512,
+                    "isl_stdev": 256,
+                    "isl_min": 128,
+                    "isl_max": 2048,
+                    "osl": 2048,
+                    "osl_stdev": 768,
+                    "osl_min": 512,
+                    "osl_max": 4096,
+                }
+            ],
+            "concurrency_stages": [
+                {"concurrency": 1, "num_requests": 8},
+                {"concurrency": 8, "num_requests": 24},
+                {"concurrency": 16, "num_requests": 32},
+            ],
+        },
+        "sla_targets": {
+            "ttft_ms": 1000,
+            "ttft_percentile": "p95",
+            "tpot_ms": 45,
+            "tpot_percentile": "p95",
+            "success_rate_min_percent": 99,
+        },
+        "compatible_datasets": ["bailian-thinking"],
+    },
+)
 
 
 class BenchmarkScenario(BaseModel):
@@ -403,3 +819,44 @@ class EvaluateWorkflowRequest(BaseModel):
     harness: str = Field(default="inference-perf", pattern=r"^[a-z0-9][a-z0-9-]*$")
     workload: str = Field(default="sanity_random.yaml", pattern=r"^[A-Za-z0-9._-]+$")
     parallelism: int = Field(default=1, ge=1, le=32)
+
+
+class EvaluationAIMessage(BaseModel):
+    """One conversation turn for follow-up AI bottleneck and configuration Q&A."""
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=16_000)
+
+
+class EvaluationAIDiagnosisRequest(BaseModel):
+    """Hardware-grounded AI bottleneck diagnosis and multi-configuration advisor request."""
+
+    provider_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Identifier of a saved External AI Provider connection.",
+    )
+    case_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional evaluation case ID to diagnose; omit for cross-configuration comparison advice.",
+    )
+    finding_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional deterministic forensics finding ID to focus root-cause remediation on.",
+    )
+    question: str | None = Field(
+        default=None,
+        max_length=4000,
+        description="Optional custom user question grounded in the telemetry and hardware evidence pack.",
+    )
+    messages: list[EvaluationAIMessage] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Optional prior conversation turns for multi-turn follow-up diagnosis.",
+    )
+    force_refresh: bool = Field(
+        default=False,
+        description="Bypass cached initial diagnosis and request a fresh completion from the AI provider.",
+    )

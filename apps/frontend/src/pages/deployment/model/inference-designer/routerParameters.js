@@ -26,12 +26,19 @@ export function routerParameterDocument(text) {
 /** Preserve sibling plugins, array order, and scalar types when changing one source leaf. */
 export function changeRouterParameter(text, leaf, raw) {
     const { values, leaves } = routerParameterDocument(text);
-    const current = leaves.find(item => item.id === leaf.id);
+    const current = leaves.find(item => item.id === leaf.id) || (leaf.virtual ? leaf : null);
     if (!current) throw new Error('Router parameter no longer exists.');
     const value = current.type === 'boolean' ? raw === 'true' : current.type === 'number' ? Number(raw) : raw;
-    if (current.type === 'number' && (!raw.trim() || !Number.isFinite(value))) throw new Error('Enter a finite number.');
+    if (current.type === 'number' && (!String(raw).trim() || !Number.isFinite(value))) throw new Error('Enter a finite number.');
     const get = (root, path) => path.reduce((item, key) => item[key], root);
-    const set = (root, path, next) => { get(root, path.slice(0, -1))[path.at(-1)] = next; };
+    const set = (root, path, next) => {
+        let target = root;
+        for (const key of path.slice(0, -1)) {
+            if (target[key] == null || typeof target[key] !== 'object') target[key] = {};
+            target = target[key];
+        }
+        target[path.at(-1)] = next;
+    };
     if (current.embedded) {
         const plugin = yaml.load(get(values, current.embedded), { schema: yaml.JSON_SCHEMA });
         set(plugin, current.path, value);

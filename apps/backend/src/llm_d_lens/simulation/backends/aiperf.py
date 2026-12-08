@@ -1053,3 +1053,325 @@ class AIPerfBackend(CommandBackend):
             backend_metrics=redact_manifest_payload(raw),
             warnings=warnings,
         )
+
+
+def _quantile(sorted_values: list[float], q: float) -> float:
+    if not sorted_values:
+        return 0.0
+    index = min(len(sorted_values) - 1, max(0, math.ceil(len(sorted_values) * q) - 1))
+    return round(sorted_values[index], 3)
+
+
+def _distribution_from_samples(values: list[float]) -> dict[str, float]:
+    clean = sorted(v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v))
+    if not clean:
+        return {}
+    return {
+        "mean": round(sum(clean) / len(clean), 3),
+        "min": round(clean[0], 3),
+        "max": round(clean[-1], 3),
+        "p50": _quantile(clean, 0.50),
+        "p75": _quantile(clean, 0.75),
+        "p90": _quantile(clean, 0.90),
+        "p95": _quantile(clean, 0.95),
+        "p99": _quantile(clean, 0.99),
+    }
+
+
+def build_evaluation_aiperf_args(
+    *,
+    model_name: str,
+    endpoint_url: str,
+    artifact_dir: Path,
+    api_type: str = "chat",
+    api_key: str | None = None,
+    tokenizer: str | None = None,
+    random_seed: int | None = None,
+    warmup_requests: int = 0,
+    concurrency: int | None = None,
+    num_requests: int | None = None,
+    request_rate: float | None = None,
+    duration_seconds: int | None = None,
+    synthetic_point: dict | None = None,
+    shared_prefix: dict | None = None,
+    dataset_source: dict | None = None,
+) -> list[str]:
+    """Construct an ``aiperf profile`` CLI invocation for an Evaluation measurement point."""
+    endpoint_type = "chat" if api_type == "chat" else "completions"
+    extra_args: list[str] = []
+
+    if dataset_source:
+        kind = dataset_source.get("kind")
+        if kind == "sharegpt":
+            endpoint_type = "chat"
+            extra_args.extend(["--public-dataset", "sharegpt"])
+            if concurrency is not None or dataset_source.get("concurrency") is not None:
+                extra_args.extend(["--concurrency", str(int(concurrency or dataset_source["concurrency"]))])
+            if num_requests is not None or dataset_source.get("num_requests") is not None:
+                extra_args.extend(["--request-count", str(int(num_requests or dataset_source["num_requests"]))])
+            elif duration_seconds is not None or dataset_source.get("duration_seconds") is not None:
+                extra_args.extend(
+                    ["--benchmark-duration", str(int(duration_seconds or dataset_source["duration_seconds"]))]
+                )
+        elif kind == "registered_trace":
+            name = str(dataset_source["dataset_name"])
+            entry = trace_registry.get(name)
+            runtime_trace = trace_registry.resolve(entry["filename"], entry["trace_format"])
+            from ..models import SimulationTrace
+
+            eff_conc = concurrency or dataset_source.get("concurrency")
+            eff_duration = int(duration_seconds or dataset_source.get("duration_seconds") or 60)
+            uses_conc_slots = eff_conc is not None or entry["trace_format"] == "weka_public_dataset"
+            raw_end = dataset_source.get("end_seconds")
+            trace_spec = SimulationTrace(
+                path=str(entry["filename"]),
+                format=entry["trace_format"],
+                timeout_seconds=float(eff_duration + 30),
+                start_seconds=float(dataset_source.get("start_seconds") or 0.0),
+                end_seconds=float(raw_end) if raw_end is not None else None,
+                synthesis_speedup_ratio=float(dataset_source.get("speedup_ratio") or 1.0),
+                fixed_schedule=not uses_conc_slots,
+            )
+            options = {}
+            if entry["trace_format"] == "weka_public_dataset":
+                if eff_conc is not None:
+                    options["concurrency"] = int(eff_conc)
+                if dataset_source.get("max_input_tokens") is not None:
+                    options["max_context_length"] = int(dataset_source["max_input_tokens"])
+                endpoint_type, trace_args = AIPerfBackend()._trace_args(runtime_trace, trace_spec, options)
+                extra_args.extend(trace_args)
+            elif eff_conc is not None:
+                # AIPerf 0.14.0 concurrency-slot mode across file-backed traces
+                endpoint_type = "completions" if entry["trace_format"] == "baseten_trace" else "chat"
+                extra_args.extend(
+                    [
+                        "--input-file",
+                        str(runtime_trace.path),
+                        "--custom-dataset-type",
+                        entry["trace_format"],
+                        "--concurrency",
+                        str(int(eff_conc)),
+                    ]
+                )
+                if num_requests is not None or dataset_source.get("num_requests") is not None:
+                    extra_args.extend(["--request-count", str(int(num_requests or dataset_source["num_requests"]))])
+            else:
+                endpoint_type, trace_args = AIPerfBackend()._trace_args(runtime_trace, trace_spec, options)
+                extra_args.extend(trace_args)
+            for key, flag in (
+                ("trajectory_start_min_ratio", "--trajectory-start-min-ratio"),
+                ("trajectory_start_max_ratio", "--trajectory-start-max-ratio"),
+            ):
+                if dataset_source.get(key) is not None:
+                    extra_args.extend([flag, str(float(dataset_source[key]))])
+            eff_duration = int(duration_seconds or dataset_source.get("duration_seconds") or 60)
+            extra_args.extend(["--benchmark-duration", str(eff_duration), "--benchmark-grace-period", "30"])
+        else:
+            raise SimulationConfigurationError(f"Unsupported dataset_source kind '{kind}'")
+    elif shared_prefix:
+        extra_args.extend(
+            [
+                "--prefix-prompt-pool-size",
+                str(int(shared_prefix["num_groups"])),
+                "--prefix-prompt-length",
+                str(int(shared_prefix["system_prompt_len"])),
+                "--synthetic-input-tokens-mean",
+                str(int(shared_prefix["question_len"])),
+                "--synthetic-input-tokens-stddev",
+                "0",
+                "--output-tokens-mean",
+                str(int(shared_prefix["output_len"])),
+                "--output-tokens-stddev",
+                "0",
+            ]
+        )
+        if request_rate is not None:
+            extra_args.extend(["--request-rate", str(request_rate)])
+        if duration_seconds is not None:
+            extra_args.extend(["--benchmark-duration", str(int(duration_seconds))])
+    elif synthetic_point:
+        extra_args.extend(
+            [
+                "--synthetic-input-tokens-mean",
+                str(int(synthetic_point["isl"])),
+                "--synthetic-input-tokens-stddev",
+                str(int(synthetic_point.get("isl_stdev") or 0)),
+                "--output-tokens-mean",
+                str(int(synthetic_point["osl"])),
+                "--output-tokens-stddev",
+                str(int(synthetic_point.get("osl_stdev") or 0)),
+            ]
+        )
+        if concurrency is not None:
+            extra_args.extend(["--concurrency", str(int(concurrency))])
+        if num_requests is not None:
+            extra_args.extend(["--request-count", str(int(num_requests))])
+        if request_rate is not None:
+            extra_args.extend(["--request-rate", str(request_rate)])
+        if duration_seconds is not None:
+            extra_args.extend(["--benchmark-duration", str(int(duration_seconds))])
+
+    args = [
+        "profile",
+        "--model",
+        model_name,
+        "--url",
+        endpoint_url,
+        "--endpoint-type",
+        endpoint_type,
+        "--streaming",
+        "--artifact-dir",
+        str(artifact_dir),
+        "--profile-export-prefix",
+        "profile_export",
+        "--ui-type",
+        "none",
+        *extra_args,
+    ]
+    if warmup_requests > 0:
+        args.extend(["--warmup-request-count", str(int(warmup_requests))])
+    if tokenizer:
+        args.extend(["--tokenizer", tokenizer])
+    if random_seed is not None:
+        args.extend(["--random-seed", str(int(random_seed))])
+    if api_key:
+        args.extend(["--api-key", api_key])
+    return args
+
+
+def summarize_aiperf_evaluation_dir(artifact_root: Path) -> dict:
+    """Normalize an AIPerf artifact directory into Evaluation's ``metrics`` contract."""
+    summary_path = _find_artifact_file(artifact_root, "profile_export_aiperf.json")
+    if summary_path is None:
+        return {}
+    raw = _read_object(summary_path, "Invalid AIPerf summary")
+    requests_path = _find_artifact_file(artifact_root, "profile_export.jsonl")
+    isl_samples: list[float] = []
+    osl_samples: list[float] = []
+    e2e_samples: list[float] = []
+    ttft_samples: list[float] = []
+    itl_samples: list[float] = []
+    tpot_samples: list[float] = []
+    lifetimes: list[float] = []
+    starts: list[float] = []
+    ends: list[float] = []
+    success_count = 0
+    failure_count = 0
+
+    def visit(record: dict) -> None:
+        nonlocal success_count, failure_count
+        if not _aiperf_profiling_record(record):
+            return
+        metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
+        started = _number(metadata.get("request_start_ns"), float("nan")) / 1_000_000_000
+        completed = _number(metadata.get("request_end_ns"), float("nan")) / 1_000_000_000
+        if math.isfinite(started):
+            starts.append(started)
+        if math.isfinite(completed):
+            ends.append(completed)
+        if math.isfinite(started) and math.isfinite(completed) and completed >= started:
+            lifetimes.append(completed - started)
+        if record.get("error") or record.get("timeout"):
+            failure_count += 1
+            return
+        success_count += 1
+
+        def read_metric(key: str) -> float | None:
+            entry = metrics.get(key)
+            val = _number(entry.get("value") if isinstance(entry, dict) else entry, float("nan"))
+            return val if math.isfinite(val) else None
+
+        isl = read_metric("input_sequence_length")
+        osl = read_metric("output_sequence_length")
+        e2e = read_metric("request_latency")
+        ttft = read_metric("time_to_first_token")
+        itl = read_metric("inter_token_latency")
+        tpot = read_metric("time_per_output_token")
+        if isl is not None:
+            isl_samples.append(isl)
+        if osl is not None:
+            osl_samples.append(osl)
+        if e2e is not None:
+            e2e_samples.append(e2e)
+        if ttft is not None:
+            ttft_samples.append(ttft)
+        if itl is not None:
+            itl_samples.append(itl)
+        if tpot is not None:
+            tpot_samples.append(tpot)
+        elif itl is not None:
+            tpot_samples.append(itl)
+
+    if requests_path is not None:
+        _visit_json_lines(requests_path, "Invalid AIPerf record", visit)
+
+    if raw.get("request_count") is not None:
+        success_count = int(round(_average(raw, "request_count")))
+    if raw.get("error_request_count") is not None:
+        failure_count = int(round(_average(raw, "error_request_count")))
+    total_count = success_count + failure_count
+
+    def latency_dist(raw_key: str, samples: list[float]) -> dict[str, float]:
+        parsed = _metric(raw, raw_key) or {}
+        from_raw = {
+            k: round(float(v), 3) for k, v in parsed.items() if k.endswith("_ms") and isinstance(v, (int, float))
+        }
+        if samples:
+            sample_dist = {f"{k}_ms": v for k, v in _distribution_from_samples(samples).items()}
+            return {**sample_dist, **from_raw}
+        return from_raw
+
+    ttft_dist = latency_dist("time_to_first_token", ttft_samples)
+    itl_dist = latency_dist("inter_token_latency", itl_samples)
+    tpot_dist = latency_dist("time_per_output_token", tpot_samples) or dict(itl_dist)
+    e2e_dist = latency_dist("request_latency", e2e_samples)
+    distributions = {
+        "request_latency": e2e_dist,
+        "ttft": ttft_dist,
+        "itl": itl_dist,
+        "tpot": tpot_dist,
+        "ntpot": {},
+    }
+    duration = _average(raw, "benchmark_duration")
+    if (not duration or duration <= 0) and starts and ends and max(ends) > min(starts):
+        duration = max(ends) - min(starts)
+    effective_conc = _average(raw, "effective_concurrency")
+    if (not effective_conc or effective_conc <= 0) and duration and duration > 0 and lifetimes:
+        effective_conc = round(sum(lifetimes) / duration, 3)
+
+    total_input = _average(raw, "total_isl") or sum(isl_samples)
+    total_output = _average(raw, "total_osl") or _average(raw, "total_output_tokens") or sum(osl_samples)
+    out_tps = _average(raw, "output_token_throughput") or (total_output / duration if duration else None)
+    in_tps = _average(raw, "input_token_throughput") or (total_input / duration if duration else None)
+    tot_tps = _average(raw, "total_token_throughput") or (
+        (out_tps + in_tps) if out_tps is not None and in_tps is not None else None
+    )
+    rps = _average(raw, "request_throughput") or (success_count / duration if duration else None)
+
+    return {
+        "throughput_tps": round(out_tps, 3) if out_tps is not None else None,
+        "input_throughput_tps": round(in_tps, 3) if in_tps is not None else None,
+        "total_throughput_tps": round(tot_tps, 3) if tot_tps is not None else None,
+        "throughput_rps": round(rps, 3) if rps is not None else None,
+        "achieved_concurrency": round(effective_conc, 3) if effective_conc else None,
+        "ttft_ms": ttft_dist.get("p50_ms"),
+        "tpot_ms": tpot_dist.get("p50_ms"),
+        "itl_ms": itl_dist.get("p50_ms"),
+        "ntpot_ms": None,
+        "request_latency_ms": e2e_dist.get("p50_ms"),
+        "latency_distributions": distributions,
+        "token_distributions": {
+            "input": _distribution_from_samples(isl_samples),
+            "output": _distribution_from_samples(osl_samples),
+        },
+        "total_input_tokens": round(total_input) if total_input else 0,
+        "total_output_tokens": round(total_output) if total_output else 0,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "request_count": total_count,
+        "success_rate": round(success_count / total_count * 100, 3) if total_count else None,
+        "error_rate": round(failure_count / total_count * 100, 3) if total_count else None,
+        "benchmark_time_seconds": round(duration, 3) if duration else None,
+        "summary_path": str(summary_path),
+    }

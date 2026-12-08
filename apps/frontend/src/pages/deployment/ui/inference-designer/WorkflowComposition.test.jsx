@@ -7,6 +7,8 @@ import { MeasuredOptimizationControls } from '../MeasuredOptimizationControls';
 import { InferenceGuidePresets } from './InferenceGuidePresets';
 import { InferenceSourceComposer } from './InferenceSourceComposer';
 import { InferenceSliceParameters } from './InferenceSliceParameters';
+import { InferenceParameterField, ParameterGroups } from './InferenceParameterField';
+import { InferenceParameterInput } from './InferenceParameterInput';
 import { createBlueprint } from '../../model/inference-designer/blueprint';
 import { deploymentCapacityContext, formatTpCapacityIssue } from '../../model/inference-designer/sliceLayout';
 
@@ -150,4 +152,133 @@ test('InferenceSliceParameters renders inline TP validation errors under TP inpu
     );
     assert.equal((html.match(/Not enough KV cache memory for TP=1/g) || []).length, 2);
     assert.equal((html.match(/aria-invalid="true"/g) || []).length, 2);
+});
+
+test('ParameterGroups renders role tabs, switch controls, structured JSON editors, and add-parameter actions', () => {
+    const fields = [
+        { key: '1', title: 'Prefill Prefix caching', section: 'Core settings', role: 'prefill', sourceKey: '--enable-prefix-caching', inputType: 'boolean', value: true, removable: true },
+        { key: '2', title: 'Decode KV transfer configuration', section: 'Core settings', role: 'decode', sourceKey: '--kv-transfer-config', inputType: 'json', value: '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}', jsonFields: [{ key: 'kv_connector', label: 'KV connector', inputType: 'select', options: ['NixlConnector', 'MooncakeConnector'] }] },
+    ];
+    const html = renderToStaticMarkup(
+        <ParameterGroups
+            fields={fields}
+            allowRoleSplit
+            suggestions={{ targets: [{ id: '0', label: 'Prefill / modelserver', role: 'prefill' }], flags: [{ flag: '--block-size', label: 'KV block size', defaultValue: '64' }], envs: [{ name: 'UCX_TLS', label: 'UCX transports', defaultValue: 'rc,sm' }] }}
+            onAddArg={() => {}}
+            onAddEnv={() => {}}
+            render={field => (
+                <InferenceParameterField key={field.key} field={field} onRemove={() => {}}>
+                    <InferenceParameterInput leaf={field} onCommit={() => {}} />
+                </InferenceParameterField>
+            )}
+        />,
+    );
+    assert.match(html, /All roles/);
+    assert.match(html, /role="switch"/);
+    assert.match(html, /NixlConnector/);
+    assert.match(html, /Add parameter/);
+    assert.match(html, /Add env var/);
+
+    const withoutRoleSplit = renderToStaticMarkup(
+        <ParameterGroups
+            fields={fields}
+            suggestions={{ targets: [{ id: '0', label: 'Prefill / modelserver', role: 'prefill' }], flags: [{ flag: '--block-size', label: 'KV block size', defaultValue: '64' }], envs: [] }}
+            onAddArg={() => {}}
+            onAddEnv={() => {}}
+            render={field => (
+                <InferenceParameterField key={field.key} field={field}>
+                    <InferenceParameterInput leaf={field} onCommit={() => {}} />
+                </InferenceParameterField>
+            )}
+        />,
+    );
+    assert.doesNotMatch(withoutRoleSplit, /All roles/);
+    assert.doesNotMatch(withoutRoleSplit, /Add env var/);
+});
+
+test('InferenceSourceComposer exposes INFRA_PROVIDER variants, free-text inputs, read-only singletons, and isolates switch nodes', () => {
+    const catalog = {
+        commit: 'b'.repeat(40),
+        guides: [
+            {
+                id: 'pd-disaggregation',
+                title: 'P/D disaggregation',
+                variables: {
+                    INFRA_PROVIDER: { default: 'base', values: ['base', 'gke', 'rdma'] },
+                    MODEL_SERVER: { default: 'vllm', values: ['vllm'] },
+                },
+                support: {
+                    accelerators: {
+                        xpu: {
+                            providers: [
+                                { name: 'base', label: 'Kubernetes (base)' },
+                                { name: 'rdma', label: 'RDMA' },
+                            ],
+                        },
+                    },
+                },
+            },
+            {
+                id: 'tiered-prefix-cache',
+                title: 'Tiered prefix cache',
+                variables: {
+                    CONNECTOR: { default: 'native', values: ['native', 'lmcache-connector'] },
+                    STORAGE_CLASS: { default: '', comment: 'StorageClass for disk KV tier.' },
+                    MONITORING_VALUES: { default: '' },
+                    REPO_ROOT: '$(pwd)',
+                },
+            },
+        ],
+        assets: [],
+    };
+    const draft = {
+        ...createBlueprint(),
+        accelerator: 'xpu',
+        sourcePlan: { guides: ['pd-disaggregation'], choices: [], variables: { 'pd-disaggregation': { INFRA_PROVIDER: 'rdma' } } },
+        sourceRouter: { values: [] },
+        sourceUnits: [],
+    };
+    const pdHtml = renderToStaticMarkup(
+        <InferenceSourceComposer
+            draft={draft}
+            change={() => {}}
+            catalog={catalog}
+            entity={{ id: 'transfer', guide: 'pd-disaggregation', label: 'P/D disaggregation' }}
+            controlsOnly
+        />,
+    );
+    assert.match(pdHtml, /aria-label="INFRA PROVIDER"/);
+    assert.match(pdHtml, /value="base"/);
+    assert.match(pdHtml, /value="rdma"/);
+    assert.match(pdHtml, /RDMA \(rdma\)/);
+    assert.doesNotMatch(pdHtml, /value="gke"/);
+    // Single-option MODEL_SERVER renders as a read-only badge rather than a <select>
+    assert.match(pdHtml, /aria-label="MODEL SERVER"/);
+    assert.doesNotMatch(pdHtml, /<select[^>]*aria-label="MODEL SERVER"/);
+
+    const diskHtml = renderToStaticMarkup(
+        <InferenceSourceComposer
+            draft={draft}
+            change={() => {}}
+            catalog={catalog}
+            entity={{ id: 'disk-cache', guide: 'tiered-prefix-cache', label: 'Filesystem cache offloading' }}
+            controlsOnly
+        />,
+    );
+    assert.match(diskHtml, /<input[^>]*aria-label="STORAGE CLASS"/);
+    assert.match(diskHtml, /StorageClass for disk KV tier\./);
+    assert.doesNotMatch(diskHtml, /MONITORING VALUES|REPO ROOT/);
+
+    // Pure switch nodes must not leak unrelated Guide dropdowns or inputs
+    const prefixHtml = renderToStaticMarkup(
+        <InferenceSourceComposer
+            draft={draft}
+            change={() => {}}
+            catalog={catalog}
+            entity={{ id: 'prefix', guide: 'tiered-prefix-cache', label: 'Prefix caching' }}
+            controlsOnly
+        />,
+    );
+    assert.match(prefixHtml, /aria-label="Prefix caching"/);
+    assert.doesNotMatch(prefixHtml, /CONNECTOR|STORAGE CLASS/);
 });

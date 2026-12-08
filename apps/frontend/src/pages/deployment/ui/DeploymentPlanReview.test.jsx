@@ -5,7 +5,45 @@ import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AuthContext } from '../../auth/AuthContext.js';
 import { DeploymentPermissionHandoff, DeploymentPlanReview } from './DeploymentPlanReview.jsx';
-import { DeploymentSummary, DeploymentWorkflow } from './AgenticDeploymentWorkspace.jsx';
+import { DeploymentSummary, DeploymentWorkflow, ManualPlanEstimates, manualPlanEstimateContext } from './AgenticDeploymentWorkspace.jsx';
+test('manual plan restores independent AISimulate and BLIS estimates before deployment', () => {
+    const run = {
+        id: 'manual-plan', request: { model: 'test/model', max_model_len: 4096 },
+        selected_candidate: { replicas: 1, tensor_parallel_size: 2, prefill_replicas: 1, prefill_tensor_parallel_size: 1 },
+    };
+    const html = renderToStaticMarkup(<ManualPlanEstimates run={run} clusterId="cluster-a" />);
+    assert.match(html, /^<details aria-label="Manual plan estimates"><summary class="cursor-pointer text-sm text-theme-muted">Estimate performance<\/summary>/);
+    assert.match(html, /Estimate configuration/);
+    assert.doesNotMatch(html, /Exact estimates/);
+    assert.match(html, /AISimulate/);
+    assert.match(html, /BLIS/);
+    const context = manualPlanEstimateContext(run);
+    assert.equal(context.model.name, 'test/model');
+    assert.equal(context.configuration.mode, 'disagg');
+    assert.deepEqual(context.configuration.roles, [
+        { role: 'prefill', tp: 1, replicas: 1 }, { role: 'decode', tp: 2, replicas: 1 },
+    ]);
+    assert.equal(context.configuration.engine_settings.max_model_len, 4096);
+    assert.equal(context.configuration.offload, null);
+    const cached = manualPlanEstimateContext({ ...run, selected_candidate: { ...run.selected_candidate, native_cpu_cache_gib: 8 } });
+    assert.equal(cached.configuration.offload, null);
+    const aggregatedCache = manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 1, tensor_parallel_size: 2, native_cpu_cache_gib: 8 } });
+    assert.deepEqual(aggregatedCache.configuration.offload, {
+        tiers: [{ tier: 'cpu_dram', bytes: 8589934592 }],
+        connector: 'OffloadingConnector', spec: 'CPUOffloadingSpec', eviction_policy: 'lru',
+    });
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4, native_cpu_cache_gib: 0.5 } }).configuration.offload.tiers[0].bytes, 536870912);
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4, native_cpu_cache_gib: 8 } }).configuration.offload.tiers[0].bytes, 8589934592);
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { ...run.selected_candidate, native_cpu_cache_gib: null } }).configuration.offload, null);
+    assert.equal(run.selected_candidate.native_cpu_cache_gib, undefined);
+    assert.equal(context.configuration.pod_placement, 'prefer-same-node');
+    assert.equal(manualPlanEstimateContext({ ...run, request: { ...run.request, placement_replicas: 'spread' } }).configuration.pod_placement, 'spread');
+    assert.equal(manualPlanEstimateContext({ ...run, request: { ...run.request, placement_replicas: 'spread' }, configuration_plan: { source_draft: { runtimeConfiguration: { podPlacement: 'same-node' } } } }).configuration.pod_placement, 'same-node');
+    assert.equal(context.hardware, undefined);
+    assert.equal(context.configuration.router_settings, undefined);
+    assert.equal(manualPlanEstimateContext({ ...run, selected_candidate: { replicas: 2, tensor_parallel_size: 4 } }).configuration.mode, 'agg');
+    assert.equal(renderToStaticMarkup(<ManualPlanEstimates run={{ ...run, deployment_run_id: 'submitted' }} />), '');
+});
 test('default review keeps 2D editing and restores the 3D explorer', () => {
     const html = renderToStaticMarkup(<DeploymentPlanReview content={'apiVersion: v1\nkind: Service\nmetadata:\n  name: endpoint'} />);
     assert.match(html, /3D explorer/);
@@ -37,7 +75,8 @@ test('deployment summary distinguishes checked resources from startup and perfor
     const html = renderToStaticMarkup(<DeploymentSummary run={summaryRun()} draft={summaryDraft} />);
     assert.doesNotMatch(html, /Ready for your confirmation/);
     assert.match(html, /Accelerators<\/p><p[^>]*>6 \/ 8<\/p><p[^>]*>required \/ available/);
-    assert.match(html, /CPU KV cache 4 GiB \/ replica/);
+    assert.match(html, /CPU KV cache 4 GiB/);
+    assert.doesNotMatch(html, /CPU KV cache 4 GiB \/ replica/);
     assert.match(html, /Cluster admission and startup happen after confirmation/);
     assert.match(html, /Readiness does not verify workload performance/);
     assert.match(html, />Deploy<\/button>/);
@@ -156,6 +195,14 @@ test('optimization workflow includes all decisions and direct edit/disable actio
     assert.match(html, /aria-label="Enable CPU KV cache"/);
     assert.doesNotMatch(html, />(Edit|Disable|Enable)<\/button>/);
     assert.doesNotMatch(html, /Needs information/);
+    const pd = renderToStaticMarkup(<DeploymentPlanReview
+        candidate={{ replicas: 1, tensor_parallel_size: 1, prefill_replicas: 1, native_cpu_cache_gib: 8 }}
+        onRequirementsChange={() => {}}
+        decisions={[{ capability_id: 'external_kv_cache', label: 'CPU KV cache', status: 'enabled', reason: 'Legacy cache' }]}
+    />);
+    const cacheButtons = pd.match(/<button[^>]*aria-label="(?:Enable|Disable|Edit) CPU KV cache"[^>]*>/g) || [];
+    assert.ok(cacheButtons.length > 0);
+    assert.ok(cacheButtons.every(button => button.includes('disabled=""')));
 });
 
 test('workload overrides display actual context and capacity without inventing traffic', async () => {

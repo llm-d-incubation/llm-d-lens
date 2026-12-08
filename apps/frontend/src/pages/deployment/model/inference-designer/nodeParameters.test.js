@@ -1,18 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import yaml from 'js-yaml';
-import { nodeSourceFields, nodeRouterFields } from './nodeParameters.js';
+import { nodeSourceFields, nodeRouterFields, nodeSuggestedParameters } from './nodeParameters.js';
 import { routerParameterDocument, changeRouterParameter } from './routerParameters.js';
 
-test('node engine fields preserve flag syntax and omit model and unrelated controls', () => {
-    const docs = [{kind:'Deployment', spec:{template:{spec:{containers:[{name:'engine',args:['--model=org/model','--tensor-parallel-size=2','--max-num-seqs','64','--speculative-config={"num_speculative_tokens":3}','--enable-prefix-caching'],env:[{name:'HF_TOKEN',value:'private'}]}]}}}}];
+test('node engine fields preserve flag syntax, semantic order, and interactive boolean flags', () => {
+    const docs = [{kind:'Deployment', spec:{template:{spec:{containers:[{name:'engine',args:['--model=org/model','--max-num-seqs','64','--tensor-parallel-size=2','--enforce-eager','--speculative-config={"num_speculative_tokens":3}','--enable-prefix-caching'],env:[{name:'HF_TOKEN',value:'private'}]}]}}}}];
     const fields = nodeSourceFields(docs, {id:'parallel',kind:'capability'});
-    assert.deepEqual(fields.map(f=>f.sourceKey), ['--tensor-parallel-size','--max-num-seqs']);
+    assert.deepEqual(fields.map(f=>f.sourceKey), ['--tensor-parallel-size','--max-num-seqs','--enforce-eager']);
+    assert.equal(fields[0].section, 'Core settings');
+    assert.equal(fields[1].section, 'Performance tuning');
     assert.equal(fields[0].value,'2');
     assert.equal(fields[0].encode('4'),'--tensor-parallel-size=4');
     assert.equal(fields[1].encode('128'),'128');
-    assert.equal(fields[1].path.at(-1),3);
-    assert.equal(nodeSourceFields(docs,{id:'prefix',kind:'capability'})[0].readOnly,true);
+    assert.equal(fields[1].path.at(-1),2);
+    assert.equal(fields[2].readOnly, false);
+    assert.equal(fields[2].isFlagToggle, true);
+    assert.equal(fields[2].inputType, 'boolean');
+    assert.equal(fields[2].value, true);
+    // prefix toggle is managed by capabilityOverrides in Recipe options to avoid conflicting edits.
+    assert.equal(nodeSourceFields(docs,{id:'prefix',kind:'capability'})[0].readOnly, true);
+    const specField = nodeSourceFields(docs, {id:'speculation',kind:'capability'})[0];
+    assert.equal(specField.inputType, 'json');
+    assert.ok(Array.isArray(specField.jsonFields) && specField.jsonFields.some(item => item.key === 'num_speculative_tokens'));
 });
 test('worker fields respect the source role label', () => {
     const docs = ['prefill','decode'].map(role=>({kind:'Deployment',metadata:{labels:{'llm-d.ai/role':role}},spec:{replicas:role==='prefill'?2:4}}));
@@ -55,7 +65,7 @@ test('P/D controls include both role replicas and connector tuning without unrel
 test('service nodes expose endpoint fields without EPP plugin tuning', () => {
     const document = routerParameterDocument(yaml.dump({ router: { extraServicePorts: [{ name: 'http', port: 80 }], epp: { replicas: 2, pluginsCustomConfig: { 'plugins.yaml': yaml.dump({ plugins: [{ type: 'token-load-scorer', parameters: { loadWeight: 3 } }] }) } } } }));
     assert.deepEqual(nodeRouterFields(document, { id: 'service', kind: 'module' }).map(field => field.path.at(-1)), ['port']);
-    assert.deepEqual(nodeRouterFields(document, { id: 'load-routing', kind: 'capability' }).map(field => field.path.at(-1)), ['loadWeight']);
+    assert.deepEqual(nodeRouterFields(document, { id: 'load-routing', kind: 'capability' }).map(field => field.path.at(-1)), ['queueThresholdTokens', 'loadWeight']);
 });
 
 test('precise prefix-cache routing exposes active EPP ConfigMap plugin parameters alongside engine flags', () => {
@@ -98,4 +108,51 @@ test('precise prefix-cache routing exposes active EPP ConfigMap plugin parameter
     const reparsed = yaml.load(updatedYaml);
     assert.equal(reparsed.plugins[0].parameters.tokenProcessorConfig.blockSizeTokens, 128);
     assert.equal(reparsed.plugins[1].parameters.peakPrefillThroughput, 33821);
+});
+
+test('nodeSuggestedParameters provides scoped targets and curated flags/envs per optimization', () => {
+    const docs = ['prefill', 'decode'].map(role => ({
+        kind: 'Deployment',
+        metadata: { labels: { 'llm-d.ai/role': role } },
+        spec: { template: { spec: { containers: [{ name: 'modelserver', args: ['--model=org/m'] }, { name: 'epp-sidecar', args: [] }] } } },
+    }));
+    const transfer = nodeSuggestedParameters(docs, { id: 'transfer', kind: 'capability' });
+    assert.equal(transfer.targets.length, 2);
+    assert.ok(transfer.flags.some(item => item.flag === '--kv-transfer-config'));
+    assert.ok(transfer.envs.some(item => item.name === 'UCX_TLS'));
+
+    const prefillOnly = nodeSuggestedParameters(docs, { id: 'prefill', kind: 'module' });
+    assert.deepEqual(prefillOnly.targets.map(t => t.role), ['prefill']);
+
+    const routingOnly = nodeSuggestedParameters(docs, { id: 'affinity', kind: 'capability' });
+    assert.equal(routingOnly.targets.length, 0);
+    assert.equal(nodeSuggestedParameters(docs, { id: 'index', kind: 'capability' }).targets.length, 0);
+    assert.equal(nodeSuggestedParameters(docs, { id: 'scaling', kind: 'capability' }).targets.length, 0);
+    assert.equal(transfer.acceptsKey('--kv-transfer-config'), true);
+    assert.equal(transfer.acceptsKey('--max-model-len'), false);
+});
+
+test('bare token-load-scorer exposes editable upstream defaults and keeps siblings after editing one', () => {
+    const bareRouter = yaml.dump({
+        router: {
+            epp: {
+                pluginsConfigFile: 'optimized-baseline.yaml',
+                pluginsCustomConfig: {
+                    'optimized-baseline.yaml': yaml.dump({
+                        plugins: [{ type: 'inflight-load-producer' }, { type: 'token-load-scorer' }],
+                        schedulingProfiles: [{ name: 'default', plugins: [{ pluginRef: 'token-load-scorer' }] }],
+                    }),
+                },
+            },
+        },
+    });
+    const fields = nodeRouterFields(routerParameterDocument(bareRouter), { id: 'load-routing', kind: 'capability' });
+    assert.deepEqual(fields.map(f => f.path.at(-1)), ['queueThresholdTokens', 'addEstimatedOutputTokens', 'weight']);
+    const qField = fields.find(f => f.path.at(-1) === 'queueThresholdTokens');
+    assert.equal(qField.value, 4194304);
+    const updated = changeRouterParameter(bareRouter, qField, '2097152');
+    const reparsed = yaml.load(yaml.load(updated).router.epp.pluginsCustomConfig['optimized-baseline.yaml']);
+    assert.equal(reparsed.plugins[1].parameters.queueThresholdTokens, 2097152);
+    const afterEdit = nodeRouterFields(routerParameterDocument(updated), { id: 'load-routing', kind: 'capability' });
+    assert.deepEqual(afterEdit.map(f => f.path.at(-1)), ['queueThresholdTokens', 'addEstimatedOutputTokens', 'weight']);
 });

@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { applyRecommendedWorkload, benchmarkWorkloadMode, defaultGuideVariant, requiredBaselineTypes } from "./capabilities.js";
+import { applyRecommendedWorkload, benchmarkWorkloadMode, configurationSummary, defaultGuideVariant, requiredBaselineTypes } from "./capabilities.js";
+
+test('one saved P/D configuration identifies both composed optimizations', () => {
+    const artifact = { deployable_configuration: { provider_ref: 'pd-disaggregation', content: {
+        guideComposition: { precisePrefixRouting: true, nativeCpuCacheGiB: 8 },
+    } } };
+    assert.equal(configurationSummary(artifact).guide, 'pd-disaggregation + Precise prefix-cache routing + CPU KV cache (8 GiB/replica)');
+});
 
 test("guide defaults are read from capability metadata", () => {
     const provider = {

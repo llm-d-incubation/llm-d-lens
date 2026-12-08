@@ -1726,49 +1726,93 @@ async def plan_resources(request: Request, body: dict):
             raise GuideError(str(error)) from error
         composition = body.get("guideComposition")
         if composition:
-            from llm_d_lens.configuration.guide_composition import compose_native_cpu_cache
+            from llm_d_lens.configuration.guide_composition import (
+                compose_native_cpu_cache,
+                compose_precise_routing_servers,
+            )
 
-            if not isinstance(composition, dict) or set(composition) != {"nativeCpuCacheGiB"}:
-                raise GuideError("Unknown Guide composition; select a supported CPU cache composition.")
+            allowed_composition_keys = {"nativeCpuCacheGiB", "precisePrefixRouting"}
+            if not isinstance(composition, dict) or not composition or not set(composition) <= allowed_composition_keys:
+                raise GuideError("Unknown Guide composition; select supported composable Guide optimizations.")
             if body.get("modelServer") != "vllm" or (body.get("source") or {}).get("mode", "official") != "official":
                 raise GuideError("Guide composition requires a pinned official vLLM source.")
-            donor_request = {
-                **body,
-                "guide": "tiered-prefix-cache",
-                "guideVariant": "native/cpu",
-                "source": {"mode": "official"},
-            }
-            try:
-                donor = await load_selected_manifests(request, donor_request)
-            except GuideError as error:
-                if error.status != 404:
-                    raise
-                donor = await load_selected_manifests(request, {**donor_request, "guideVariant": "native/cpu/base"})
-            if donor["source"]["commit"] != manifest["source"]["commit"]:
-                raise GuideError("Composed Guides must come from the same source revision.")
-            try:
-                planned["documents"] = compose_native_cpu_cache(
-                    planned["documents"],
-                    list(yaml.safe_load_all(donor["rendered"])),
-                    guide=guide,
-                    capacity_gib=composition["nativeCpuCacheGiB"],
-                )
-            except (ValueError, TypeError) as error:
-                raise GuideError(str(error)) from error
-            optimization_decisions = [item for item in optimization_decisions if item["id"] != "tiered-prefix-cache"]
-            optimization_decisions.append(
-                {
-                    "id": "tiered-prefix-cache",
-                    "label": "Native CPU KV cache",
-                    "status": "composed",
-                    "reason": (
-                        f"Composed from the same source revision; {composition['nativeCpuCacheGiB']} GiB of "
-                        "additional host memory requested per model replica. Performance awaits measurement; "
-                        "NIXL P/D uses ordered transport and per-role local cache connectors, checked in the "
-                        "runtime image before startup."
-                    ),
+            if composition.get("precisePrefixRouting") is True and guide != "precise-prefix-cache-routing":
+                precise_request = {
+                    **body,
+                    "guide": "precise-prefix-cache-routing",
+                    "guideVariant": "vllm",
+                    "source": {"mode": "official"},
                 }
-            )
+                try:
+                    precise_donor = await load_selected_manifests(request, precise_request)
+                except GuideError as error:
+                    if error.status != 404:
+                        raise
+                    precise_donor = await load_selected_manifests(request, {**precise_request, "guideVariant": ""})
+                if precise_donor["source"]["commit"] != manifest["source"]["commit"]:
+                    raise GuideError("Composed Guides must come from the same source revision.")
+                try:
+                    planned["documents"] = compose_precise_routing_servers(
+                        planned["documents"],
+                        list(yaml.safe_load_all(precise_donor["rendered"])),
+                        model=model,
+                    )
+                except (ValueError, TypeError) as error:
+                    raise GuideError(str(error)) from error
+                optimization_decisions = [
+                    item for item in optimization_decisions if item["id"] != "precise-prefix-cache-routing"
+                ]
+                optimization_decisions.append(
+                    {
+                        "id": "precise-prefix-cache-routing",
+                        "label": "Precise prefix-cache routing",
+                        "status": "composed",
+                        "reason": (
+                            "Composed from the same source revision; KV-cache event emission, render Service, "
+                            "and precise EPP plugins merged onto this serving Guide."
+                        ),
+                    }
+                )
+            if composition.get("nativeCpuCacheGiB") is not None:
+                donor_request = {
+                    **body,
+                    "guide": "tiered-prefix-cache",
+                    "guideVariant": "native/cpu",
+                    "source": {"mode": "official"},
+                }
+                try:
+                    donor = await load_selected_manifests(request, donor_request)
+                except GuideError as error:
+                    if error.status != 404:
+                        raise
+                    donor = await load_selected_manifests(request, {**donor_request, "guideVariant": "native/cpu/base"})
+                if donor["source"]["commit"] != manifest["source"]["commit"]:
+                    raise GuideError("Composed Guides must come from the same source revision.")
+                try:
+                    planned["documents"] = compose_native_cpu_cache(
+                        planned["documents"],
+                        list(yaml.safe_load_all(donor["rendered"])),
+                        guide=guide,
+                        capacity_gib=composition["nativeCpuCacheGiB"],
+                    )
+                except (ValueError, TypeError) as error:
+                    raise GuideError(str(error)) from error
+                optimization_decisions = [
+                    item for item in optimization_decisions if item["id"] != "tiered-prefix-cache"
+                ]
+                optimization_decisions.append(
+                    {
+                        "id": "tiered-prefix-cache",
+                        "label": "Native CPU KV cache",
+                        "status": "composed",
+                        "reason": (
+                            f"Composed from the same source revision; {composition['nativeCpuCacheGiB']} GiB of "
+                            "additional host memory requested per model replica. Performance awaits measurement; "
+                            "NIXL P/D uses ordered transport and per-role local cache connectors, checked in the "
+                            "runtime image before startup."
+                        ),
+                    }
+                )
         ds_settings = normalize_disaggregated_set(body.get("disaggregatedSet"))
         apply_disaggregated_set(planned["documents"], ds_settings)
         if accelerator != resolved:
@@ -1813,7 +1857,8 @@ async def plan_resources(request: Request, body: dict):
             block_sizes = [
                 int(value) for container in servers if (value := runtime_argument(container, "block-size")) is not None
             ]
-            if guide == "precise-prefix-cache-routing" and (
+            precise_composed = bool((composition or {}).get("precisePrefixRouting"))
+            if (guide == "precise-prefix-cache-routing" or precise_composed) and (
                 len(block_sizes) != len(servers) or len(set(block_sizes)) != 1
             ):
                 raise ValueError("Precise routing requires matching block sizes on all model servers.")
@@ -1829,6 +1874,7 @@ async def plan_resources(request: Request, body: dict):
                         settings.get("routerValues", ""),
                         prefix_routing=body.get("prefixRouting"),
                         slice_routing=ds_settings.get("sliceRouting", "inherit"),
+                        precise_routing=precise_composed,
                     ),
                 )
             except (TypeError, ValueError) as error:

@@ -64,6 +64,7 @@ async def build_guide_deployment_bundle(
     router_values="",
     prefix_routing=None,
     slice_routing="inherit",
+    precise_routing: bool = False,
 ) -> dict:
     if guide not in ROUTER_PATHS:
         raise ValueError("This Guide does not have a supported deployment bundle.")
@@ -125,6 +126,18 @@ async def build_guide_deployment_bundle(
             routing_assets.append(asset("router-prefix-source.yaml", donor_text))
             donor = _merge(_mapping(base_text), _mapping(donor_text))
         values = compose_prefix_routing(values, donor, prefix_routing)
+    if precise_routing and guide != "precise-prefix-cache-routing":
+        from llm_d_lens.configuration.guide_composition import compose_precise_router_values
+
+        precise_text = await read_router("precise-prefix-cache-routing")
+        routing_assets.append(asset("router-precise-source.yaml", precise_text))
+        precise_donor = _merge(_mapping(base_text), _mapping(precise_text))
+        values = compose_precise_router_values(
+            values,
+            precise_donor,
+            model=model,
+            block_size=block_size,
+        )
     values = compatible_router_values(values, router_chart_version())
     values = configure_slice_routing(values, slice_routing, router_chart_version())
     bundle = {

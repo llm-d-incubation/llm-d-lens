@@ -4,7 +4,7 @@ import { Badge, Button, Spinner } from '../../../shared/ui';
 import { optimizationRows } from '../model/deploymentPlan';
 
 // Checked but not established by this plan; the reason is shown on the row.
-const NOT_APPLIED = { 'Auto: off': 'Not needed', 'Not selected': 'Not selected', Degraded: 'Not applied', 'Checks pending': 'Checks pending' };
+const NOT_APPLIED = { Off: 'Off', 'Auto: off': 'Not needed', 'Not selected': 'Not selected', Degraded: 'Not applied', 'Checks pending': 'Checks pending' };
 
 /** Every optimization of the plan in one list: check to enable, settings to adjust parameters. */
 export function OptimizationTable({ plan, candidate, mode = 'manual', disabled = false, compact = false, onOpen, onToggle, onExpand }) {
@@ -16,10 +16,10 @@ export function OptimizationTable({ plan, candidate, mode = 'manual', disabled =
         catch (failure) { setError(failure.message); }
         finally { setPending(''); }
     };
-    const settings = row => <Button size="icon" variant="ghost" disabled={disabled} title={`Adjust ${row.label}`} aria-label={`Adjust ${row.label}`} onClick={() => onOpen(row.id)}><Settings2 size={14} /></Button>;
+    const settings = row => <Button size="icon" variant="ghost" disabled={disabled || row.configurable === false} title={row.configurable === false ? row.reason : `Adjust ${row.label}`} aria-label={`Adjust ${row.label}`} onClick={() => onOpen(row.id)}><Settings2 size={14} /></Button>;
     const checkbox = row => pending === row.id ? <Spinner size="xs" />
         : <input type="checkbox" className="h-4 w-4 cursor-pointer accent-[var(--brand-accent)] disabled:cursor-not-allowed" checked={row.checked} aria-label={`${row.checked ? 'Disable' : 'Enable'} ${row.label}`}
-            title={row.toggleable ? undefined : 'Controlled by source settings; use the settings button.'}
+            title={row.configurable === false ? row.reason : row.toggleable ? undefined : 'Controlled by source settings; use the settings button.'}
             disabled={disabled || !onToggle || !row.toggleable || Boolean(pending)} onChange={event => toggle(row, event.target.checked)} />;
     const enabledCount = rows.filter(row => row.state === 'Enabled').length;
     const dot = row => <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ background: row.state === 'Enabled' ? '#10b981' : NOT_APPLIED[row.state] ? '#f59e0b' : 'var(--text-muted)' }} />;
@@ -33,7 +33,7 @@ export function OptimizationTable({ plan, candidate, mode = 'manual', disabled =
         <ul className="min-h-0 flex-1 overflow-y-auto py-1">{rows.map(row => <li key={row.id} className="flex items-center gap-2 px-3 py-px hover:bg-theme-bg/60">
             {dot(row)}
             <span className={`min-w-0 flex-1 truncate text-[13px] ${row.state === 'Enabled' ? '' : 'text-theme-muted'}`} title={NOT_APPLIED[row.state] ? `${row.label}: ${row.reason}` : row.detail || row.label}>{row.label}</span>
-            <Button size="icon" variant="ghost" className="h-6 w-6" disabled={disabled} title={`Adjust ${row.label}`} aria-label={`Adjust ${row.label}`} onClick={() => onOpen(row.id)}><Settings2 size={13} /></Button>
+            <Button size="icon" variant="ghost" className="h-6 w-6" disabled={disabled || row.configurable === false} title={row.configurable === false ? row.reason : `Adjust ${row.label}`} aria-label={`Adjust ${row.label}`} onClick={() => onOpen(row.id)}><Settings2 size={13} /></Button>
         </li>)}</ul>
         {error && <p role="alert" className="px-3 py-1.5 text-xs">{error}</p>}
     </section>;

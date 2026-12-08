@@ -74,4 +74,18 @@ test('Pod ranking shows mean, peak and deviation from the Pod average', () => {
 test('device allocation failures remain visible alongside engine samples', () => {
   const html = renderToStaticMarkup(<ResourceExplorer run={{ observability: { window, series: [{ timestamp: window.start, cpu_memory_usage_bytes: 1024 }], device_telemetry: { profiles: [{ id: 'example', status: 'unavailable', reason: 'No exclusive device identity' }] } } }} />);
   assert.match(html, /example: No exclusive device identity/);
+  assert.match(html, /Partial coverage/);
+});
+
+test('stage window replay controls and coverage badge render when stages exist', () => {
+  const run = { observability: { window, series: [{ timestamp: window.start, gpu_utilization_percent: 42 }] } };
+  const stageWindows = [
+    { id: 's1', label: '16 conc.', startElapsed: 0, endElapsed: 30 },
+    { id: 's2', label: '64 conc.', startElapsed: 30, endElapsed: 60 },
+  ];
+  const html = renderToStaticMarkup(<ResourceExplorer run={run} stageWindows={stageWindows} />);
+  assert.match(html, /aria-label="Stage monitoring replay"/);
+  assert.match(html, /Complete coverage/);
+  assert.match(html, /16 conc\./);
+  assert.match(html, /64 conc\./);
 });

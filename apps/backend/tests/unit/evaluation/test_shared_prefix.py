@@ -29,14 +29,14 @@ def test_rate_stage_and_shared_prefix_spec_validate_bounds():
             output_len=256,
             stages=[RateStage(rate=1.0, duration=60)],
         )
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="at most 50"):
         SharedPrefixWorkloadSpec(
             num_groups=60,
             num_prompts_per_group=5,
             system_prompt_len=3000,
             question_len=256,
             output_len=256,
-            stages=[],
+            stages=[RateStage(rate=1.0, duration=60)] * 51,
         )
     stage = RateStage(rate=2.0, duration=60)
     assert stage.rate == 2.0 and stage.duration == 60

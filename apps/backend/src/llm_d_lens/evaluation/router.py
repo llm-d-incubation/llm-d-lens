@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
@@ -68,7 +68,9 @@ from llm_d_lens.evaluation.api_models import (
     BenchmarkDefaultsResponse,
     BenchmarkRunListResponse,
     BenchmarkRunResponse,
+    BenchmarkScenarioCatalogResponse,
     BenchmarkTimingResponse,
+    EvaluationAIDiagnosisResponse,
     EvaluationCancelResponse,
     EvaluationDetailsResponse,
     EvaluationWorkflowListResponse,
@@ -92,13 +94,18 @@ from llm_d_lens.evaluation.comparison import (
 from llm_d_lens.evaluation.execution import case_benchmark_request, execute_case_benchmark
 from llm_d_lens.evaluation.harness_watch import watch_harness
 from llm_d_lens.evaluation.models import (
+    SCENARIO_PRESET_CATALOG,
+    AutoTuneSpec,
     BenchmarkSpec,
     ConcurrencyStage,
+    DatasetSourceSpec,
     EvaluateRunRequest,
     EvaluateWorkflowRequest,
+    EvaluationAIDiagnosisRequest,
     EvaluationCreateRequest,
     EvaluationPlanConfirmation,
     EvaluationRetryRequest,
+    RateStage,
     SharedPrefixWorkloadSpec,
     WorkloadMatrixPoint,
     validate_inline_workload,
@@ -251,6 +258,67 @@ async def benchmark_defaults() -> dict[str, object]:
         "repository": _BENCHMARK_REPOSITORY,
         "revision": _BENCHMARK_REVISION,
         "localRuntimeConfigured": bool(configured_executable or configured_root or shutil.which("llmdbenchmark")),
+    }
+
+
+@router.get(
+    "/scenarios",
+    summary="List built-in Evaluation benchmark scenario presets, datasets, and supported harnesses.",
+    description=(
+        "List authoritative Evaluation scenario presets (chat, coding, coding-agent, rag, reasoning), "
+        "public/registered trace datasets, and benchmark harness capabilities."
+    ),
+    operation_id="list_benchmark_scenarios",
+    responses=evaluation_problem_responses(401, 403, 422),
+    response_model=BenchmarkScenarioCatalogResponse,
+    response_model_exclude_unset=True,
+)
+async def list_benchmark_scenarios() -> dict[str, object]:
+    from llm_d_lens.simulation.traces import trace_registry
+
+    datasets: list[dict[str, object]] = [
+        {
+            "name": "sharegpt",
+            "scenario": "chat",
+            "trace_format": "sharegpt",
+            "description": "Public ShareGPT multi-domain real user conversations.",
+            "downloaded": True,
+            "source_type": "public_dataset",
+            "supported_harnesses": ["inference-perf", "aiperf"],
+        }
+    ]
+    for entry in trace_registry.list():
+        datasets.append(
+            {
+                "name": entry["name"],
+                "scenario": entry.get("scenario"),
+                "trace_format": entry.get("trace_format"),
+                "description": entry.get("description"),
+                "downloaded": bool(entry.get("downloaded")),
+                "source_type": entry.get("source_type") or "registered_trace",
+                "supported_harnesses": ["aiperf"],
+            }
+        )
+    harnesses = [
+        {
+            "name": "inference-perf",
+            "display_name": "inference-perf",
+            "supports_auto_tune": True,
+            "supports_distributions": True,
+            "supports_datasets": ["sharegpt"],
+        },
+        {
+            "name": "aiperf",
+            "display_name": "AIPerf",
+            "supports_auto_tune": True,
+            "supports_distributions": True,
+            "supports_datasets": ["sharegpt", "registered_trace"],
+        },
+    ]
+    return {
+        "scenarios": [deepcopy(item) for item in SCENARIO_PRESET_CATALOG],
+        "datasets": datasets,
+        "harnesses": harnesses,
     }
 
 
@@ -797,22 +865,57 @@ def _comparison_parity(guide: dict, baseline: dict) -> dict:
     }
 
 
+_EXPLICIT_SLO_GRID: tuple[tuple[str, str, str, str], ...] = (
+    ("slo_avg_ttft", "slo_avg_ttft_ms", "ttft", "mean"),
+    ("slo_p95_ttft", "slo_p95_ttft_ms", "ttft", "p95"),
+    ("slo_p99_ttft", "slo_p99_ttft_ms", "ttft", "p99"),
+    ("slo_avg_tpot", "slo_avg_tpot_ms", "tpot", "mean"),
+    ("slo_p95_tpot", "slo_p95_tpot_ms", "tpot", "p95"),
+    ("slo_p99_tpot", "slo_p99_tpot_ms", "tpot", "p99"),
+    ("slo_avg_e2e", "slo_avg_e2e_ms", "request_latency", "mean"),
+    ("slo_p95_e2e", "slo_p95_e2e_ms", "request_latency", "p95"),
+    ("slo_p99_e2e", "slo_p99_e2e_ms", "request_latency", "p99"),
+)
+
+
+def _has_explicit_slo(targets: Mapping[str, Any]) -> bool:
+    if any(targets.get(key) is not None for key in ("ttft_ms", "tpot_ms", "e2e_ms", "throughput_min_tps")):
+        return True
+    return any(targets.get(target_key) is not None for _, target_key, _, _ in _EXPLICIT_SLO_GRID)
+
+
 def _sla_evaluation(metrics: dict, targets: dict) -> dict:
     """Evaluate optional scenario targets without changing benchmark execution status."""
     checks: dict[str, dict] = {}
     distributions = metrics.get("latency_distributions") or {}
-    for metric, distribution in (("ttft", "ttft"), ("tpot", "tpot")):
+    for metric, distribution in (("ttft", "ttft"), ("tpot", "tpot"), ("e2e", "request_latency")):
         threshold = targets.get(f"{metric}_ms")
         if threshold is None:
             continue
         percentile = targets.get(f"{metric}_percentile", "p99")
         actual = (distributions.get(distribution) or {}).get(f"{percentile}_ms")
+        if actual is None and distribution == "tpot":
+            actual = (distributions.get("itl") or {}).get(f"{percentile}_ms")
         checks[metric] = {
             "actual": actual,
             "target": threshold,
             "unit": "ms",
             "percentile": percentile,
-            "met": actual <= threshold if isinstance(actual, (int, float)) else None,
+            "met": actual <= threshold if isinstance(actual, (int, float)) and actual > 0 else None,
+        }
+    for check_name, target_key, distribution, percentile in _EXPLICIT_SLO_GRID:
+        threshold = targets.get(target_key)
+        if threshold is None:
+            continue
+        actual = (distributions.get(distribution) or {}).get(f"{percentile}_ms")
+        if actual is None and distribution == "tpot":
+            actual = (distributions.get("itl") or {}).get(f"{percentile}_ms")
+        checks[check_name] = {
+            "actual": actual,
+            "target": threshold,
+            "unit": "ms",
+            "percentile": percentile,
+            "met": actual <= threshold if isinstance(actual, (int, float)) and actual > 0 else None,
         }
     for name, metric_key, target_key, higher_is_better, unit in (
         ("throughput", "throughput_tps", "throughput_min_tps", True, "tok/s"),
@@ -833,74 +936,336 @@ def _sla_evaluation(metrics: dict, targets: dict) -> dict:
     return {"met": met, "checks": checks}
 
 
+def _breach_reasons(
+    sla: dict, *, load_met: bool | None = None, offered: float | None = None, achieved: float | None = None
+) -> list[str]:
+    reasons: list[str] = []
+    label_map = {
+        "ttft": "TTFT",
+        "tpot": "TPOT",
+        "e2e": "E2E",
+        "throughput": "Output throughput",
+        "success_rate": "Success rate",
+    }
+    for key, check in (sla.get("checks") or {}).items():
+        if check.get("met") is True:
+            continue
+        base = key.replace("slo_avg_", "").replace("slo_p95_", "").replace("slo_p99_", "")
+        stat = check.get("percentile")
+        stat_label = "Avg" if stat == "mean" else str(stat).upper() if stat else ""
+        metric_label = f"{label_map.get(base, key.upper())}{f' {stat_label}' if stat_label else ''}"
+        actual = check.get("actual")
+        target = check.get("target")
+        unit = check.get("unit", "")
+        if actual is None:
+            reasons.append(f"{metric_label} not measured (target {target:g} {unit})".strip())
+        elif key in ("throughput", "success_rate"):
+            reasons.append(f"{metric_label} {actual:g} < {target:g} {unit}".strip())
+        else:
+            reasons.append(f"{metric_label} {actual:g} > {target:g} {unit}".strip())
+    if load_met is False and isinstance(offered, (int, float)) and isinstance(achieved, (int, float)):
+        reasons.append(f"Achieved {achieved:g} req/s < 95% of offered {offered:g} req/s")
+    return reasons
+
+
+def _derive_operating_points_and_validity(
+    stages: list[dict],
+    targets: dict,
+    *,
+    load_key: str,
+    ramp_facts: dict | None = None,
+    auto_tune: dict | None = None,
+) -> tuple[dict, dict]:
+    """Derive GPUStack-style primary/peak operating points, SLO boundary status, and coverage validity."""
+    ordered = sorted(
+        [stage for stage in stages if isinstance(stage.get(load_key), (int, float))],
+        key=lambda item: (float(item[load_key]), int(item.get("sequence") or 0)),
+    )
+    target_success = targets.get("success_rate_min_percent")
+    if target_success is None:
+        target_success = 99.0
+    effective_targets = {**targets, "success_rate_min_percent": target_success}
+    slo_configured = _has_explicit_slo(targets)
+
+    evaluated: list[dict] = []
+    worst_success: float | None = None
+    overloaded_any = False
+
+    for index, stage in enumerate(ordered):
+        load_val = float(stage[load_key])
+        m = stage.get("metrics") or {}
+        sla = _sla_evaluation(m, effective_targets)
+        achieved_rps = m.get("throughput_rps")
+        success = m.get("success_rate")
+        if isinstance(success, (int, float)):
+            worst_success = success if worst_success is None else min(worst_success, float(success))
+            if success < 95.0:
+                overloaded_any = True
+        load_met = (
+            achieved_rps >= load_val * 0.95 if load_key == "rate" and isinstance(achieved_rps, (int, float)) else True
+        )
+        passing = sla["met"] is True and load_met is True
+        if load_key == "rate" and achieved_rps is None and success is None:
+            passing = False
+        out_tps = m.get("throughput_tps")
+        in_tps = m.get("input_throughput_tps")
+        tot_tps = m.get("total_throughput_tps")
+        if not isinstance(tot_tps, (int, float)):
+            if isinstance(out_tps, (int, float)) and isinstance(in_tps, (int, float)):
+                tot_tps = out_tps + in_tps
+            elif isinstance(out_tps, (int, float)):
+                tot_tps = out_tps
+        evaluated.append(
+            {
+                "load": int(load_val) if load_key == "concurrency" and load_val.is_integer() else load_val,
+                "sequence": stage.get("sequence") or (index + 1),
+                "search_phase": stage.get("search_phase"),
+                "passing": passing,
+                "load_met": load_met,
+                "sla": sla,
+                "total_tps": tot_tps if isinstance(tot_tps, (int, float)) else None,
+                "output_tps": out_tps if isinstance(out_tps, (int, float)) else None,
+                "achieved_rps": achieved_rps if isinstance(achieved_rps, (int, float)) else None,
+                "reasons": []
+                if passing
+                else _breach_reasons(
+                    sla,
+                    load_met=load_met if load_key == "rate" else None,
+                    offered=load_val if load_key == "rate" else None,
+                    achieved=achieved_rps if isinstance(achieved_rps, (int, float)) else None,
+                ),
+            }
+        )
+
+    measured_tps = [row for row in evaluated if row["total_tps"] is not None]
+    peak_row = max(measured_tps, key=lambda row: (row["total_tps"], -float(row["load"])), default=None)
+    passing_rows = [row for row in evaluated if row["passing"]]
+    slo_pass_row = max(passing_rows, key=lambda row: (float(row["load"]), row["total_tps"] or 0.0), default=None)
+    primary_row = slo_pass_row if slo_configured else (peak_row or slo_pass_row)
+
+    first_breach_row = None
+    if slo_pass_row is not None:
+        first_breach_row = next(
+            (row for row in evaluated if float(row["load"]) > float(slo_pass_row["load"]) and not row["passing"]),
+            None,
+        )
+    elif evaluated:
+        first_breach_row = next((row for row in evaluated if not row["passing"]), None)
+
+    slo_boundary_located = False
+    if slo_configured and slo_pass_row is not None:
+        bracket = (ramp_facts or {}).get("slo_bracket")
+        if isinstance(bracket, (list, tuple)) and len(bracket) == 2 and bracket[1] is not None:
+            slo_boundary_located = True
+        else:
+            slo_boundary_located = first_breach_row is not None
+
+    slo_utilization: float | None = None
+    if slo_configured and primary_row is not None:
+        ratios = [
+            float(check["actual"]) / float(check["target"])
+            for key, check in (primary_row["sla"].get("checks") or {}).items()
+            if key not in ("throughput", "success_rate")
+            and isinstance(check.get("actual"), (int, float))
+            and isinstance(check.get("target"), (int, float))
+            and check["target"] > 0
+        ]
+        if ratios:
+            slo_utilization = round(max(ratios), 3)
+
+    warnings: list[dict[str, Any]] = []
+    if overloaded_any and worst_success is not None:
+        warnings.append({"code": "point_high_error", "params": {"rate": round(worst_success)}})
+    if slo_configured and slo_pass_row is None and evaluated:
+        warnings.append({"code": "slo_never_met", "params": {}})
+
+    is_search = bool((auto_tune or {}).get("enabled")) or ramp_facts is not None
+    stop_reason = (ramp_facts or {}).get("stop_reason")
+    if evaluated:
+        lowest = evaluated[0]
+        highest = evaluated[-1]
+        if (
+            load_key == "rate"
+            and isinstance(lowest["achieved_rps"], (int, float))
+            and lowest["achieved_rps"] < float(lowest["load"]) * 0.8
+        ):
+            warnings.append(
+                {
+                    "code": "saturated_at_lower_bound",
+                    "params": {"ceiling": round(lowest["achieved_rps"], 2), "lower_bound": lowest["load"]},
+                }
+            )
+        elif is_search:
+            if stop_reason in ("budget_points", "budget_seconds") and not slo_boundary_located:
+                warnings.append({"code": "budget_exhausted", "params": {"stop_reason": stop_reason}})
+            elif slo_configured and slo_pass_row is not None and not slo_boundary_located:
+                if stop_reason == "capacity_plateau":
+                    warnings.append({"code": "slo_not_binding", "params": {"floor": slo_pass_row["load"]}})
+                elif stop_reason == "throughput_decline":
+                    warnings.append({"code": "throughput_decline", "params": {"floor": slo_pass_row["load"]}})
+                elif float(slo_pass_row["load"]) >= float(highest["load"]):
+                    warnings.append({"code": "not_saturated", "params": {"upper_bound": highest["load"]}})
+            elif not slo_configured and peak_row is not None and len(evaluated) >= 2:
+                prev = evaluated[-2]
+                if peak_row["load"] == highest["load"] and prev["total_tps"] and highest["total_tps"]:
+                    gain = (highest["total_tps"] - prev["total_tps"]) / prev["total_tps"]
+                    if gain >= 0.05:
+                        warnings.append({"code": "not_saturated", "params": {"upper_bound": highest["load"]}})
+                elif peak_row["load"] == lowest["load"] and len(evaluated) >= 2:
+                    warnings.append({"code": "peak_at_floor", "params": {"lower_bound": lowest["load"]}})
+        if not slo_configured and 0 < len(evaluated) < 3 and not warnings:
+            warnings.append({"code": "few_points", "params": {"count": len(evaluated)}})
+
+    operating_points = {
+        "load_axis": load_key,
+        "unit": "req/s" if load_key == "rate" else "concurrency",
+        "slo_configured": slo_configured,
+        "recommended_load": primary_row["load"] if primary_row else None,
+        "slo_met_load": slo_pass_row["load"] if slo_pass_row else None,
+        "slo_boundary_located": slo_boundary_located if slo_configured else None,
+        "slo_utilization": slo_utilization,
+        "first_breach_load": first_breach_row["load"] if first_breach_row else None,
+        "first_breach_reasons": first_breach_row["reasons"] if first_breach_row else [],
+        "peak_load": peak_row["load"] if peak_row else None,
+        "peak_total_tps": round(peak_row["total_tps"], 2) if peak_row and peak_row["total_tps"] is not None else None,
+        "peak_output_tps": round(peak_row["output_tps"], 2)
+        if peak_row and peak_row["output_tps"] is not None
+        else None,
+    }
+    validity = {
+        "coverage_applicable": is_search,
+        "sufficient": len(warnings) == 0 if is_search else None,
+        "stop_reason": stop_reason,
+        "slo_boundary_located": slo_boundary_located if slo_configured else None,
+        "warnings": warnings,
+        "primary_point": {"load": primary_row["load"], "sequence": primary_row["sequence"]} if primary_row else None,
+        "peak_point": {"load": peak_row["load"], "sequence": peak_row["sequence"]} if peak_row else None,
+    }
+    return operating_points, validity
+
+
 def _apply_capacity_metrics(record: dict) -> bool:
-    """Derive stable capacity and the first SLO/saturation boundary from a rate sweep."""
-    stages = record.get("rate_stage_results") or []
+    """Derive stable capacity, operating points, and validity from rate or concurrency sweeps."""
     metrics = record.get("metrics")
-    if not stages or not isinstance(metrics, dict):
+    if not isinstance(metrics, dict):
         return False
-    if not any(
+    targets = record.get("sla_targets") or {}
+    auto_tune = record.get("auto_tune") or (record.get("benchmark") or {}).get("auto_tune")
+    ramp_facts = record.get("ramp_facts")
+    stages = record.get("rate_stage_results") or []
+    changed = False
+
+    if stages and any(
         isinstance((stage.get("metrics") or {}).get(key), (int, float))
         for stage in stages
         for key in ("throughput_rps", "success_rate")
     ):
-        return False
-    targets = record.get("sla_targets") or {}
-    rows = []
-    for stage in sorted(stages, key=lambda item: item.get("rate") or 0):
-        rate = stage.get("rate")
-        stage_metrics = stage.get("metrics") or {}
-        achieved = stage_metrics.get("throughput_rps")
-        success = stage_metrics.get("success_rate")
-        target_success = targets.get("success_rate_min_percent")
-        if target_success is None:
-            target_success = 99.0
-        sla = _sla_evaluation(stage_metrics, {**targets, "success_rate_min_percent": target_success})
-        load_met = (
-            achieved >= rate * 0.95 if isinstance(rate, (int, float)) and isinstance(achieved, (int, float)) else None
+        rows = []
+        for stage in sorted(stages, key=lambda item: item.get("rate") or 0):
+            rate = stage.get("rate")
+            stage_metrics = stage.get("metrics") or {}
+            achieved = stage_metrics.get("throughput_rps")
+            success = stage_metrics.get("success_rate")
+            target_success = targets.get("success_rate_min_percent")
+            if target_success is None:
+                target_success = 99.0
+            sla = _sla_evaluation(stage_metrics, {**targets, "success_rate_min_percent": target_success})
+            load_met = (
+                achieved >= rate * 0.95
+                if isinstance(rate, (int, float)) and isinstance(achieved, (int, float))
+                else None
+            )
+            stable = sla["met"] is True and load_met is True
+            # A stage without either achieved request rate or success rate cannot prove stability.
+            if achieved is None and success is None:
+                stable = False
+            rows.append(
+                {
+                    "offered_rate_rps": rate,
+                    "achieved_rate_rps": achieved,
+                    "success_rate": success,
+                    "stable": stable,
+                    "load_met": load_met,
+                    "sla": sla,
+                }
+            )
+        stable_rows = [row for row in rows if row["stable"] and isinstance(row["offered_rate_rps"], (int, float))]
+        violation = next((row["offered_rate_rps"] for row in rows if not row["stable"]), None)
+        saturation = next((row["offered_rate_rps"] for row in rows if row["load_met"] is False), None)
+        maximum_stable = max((row["offered_rate_rps"] for row in stable_rows), default=None)
+        goodput = max(
+            (row["achieved_rate_rps"] for row in stable_rows if isinstance(row["achieved_rate_rps"], (int, float))),
+            default=None,
         )
-        stable = sla["met"] is True and load_met is True
-        # A stage without either achieved request rate or success rate cannot prove stability.
-        if achieved is None and success is None:
-            stable = False
-        rows.append(
-            {
-                "offered_rate_rps": rate,
-                "achieved_rate_rps": achieved,
-                "success_rate": success,
-                "stable": stable,
-                "load_met": load_met,
-                "sla": sla,
-            }
+        operating_points, validity = _derive_operating_points_and_validity(
+            stages,
+            targets,
+            load_key="rate",
+            ramp_facts=ramp_facts,
+            auto_tune=auto_tune if isinstance(auto_tune, dict) else None,
         )
-    stable_rows = [row for row in rows if row["stable"] and isinstance(row["offered_rate_rps"], (int, float))]
-    violation = next((row["offered_rate_rps"] for row in rows if not row["stable"]), None)
-    saturation = next((row["offered_rate_rps"] for row in rows if row["load_met"] is False), None)
-    maximum_stable = max((row["offered_rate_rps"] for row in stable_rows), default=None)
-    goodput = max(
-        (row["achieved_rate_rps"] for row in stable_rows if isinstance(row["achieved_rate_rps"], (int, float))),
-        default=None,
-    )
-    analysis = {
-        "method": (
-            "highest offered rate meeting configured SLOs, >=99% success by default, and >=95% offered-rate attainment"
-        ),
-        "maximum_stable_qps": maximum_stable,
-        "slo_goodput_rps": goodput,
-        "slo_violation_point": violation,
-        "saturation_point": saturation,
-        "rows": rows,
-    }
-    changed = metrics.get("capacity_analysis") != analysis
-    metrics["capacity_analysis"] = analysis
-    for key, value in {
-        "maximum_stable_qps": maximum_stable,
-        "slo_goodput_rps": goodput,
-        "slo_violation_point": violation,
-        "saturation_point": saturation,
-    }.items():
-        if value is not None:
-            metrics[key] = value
+        analysis = {
+            "method": (
+                "highest offered rate meeting configured SLOs, >=99% success by default, "
+                "and >=95% offered-rate attainment"
+            ),
+            "maximum_stable_qps": maximum_stable,
+            "slo_goodput_rps": goodput,
+            "slo_violation_point": violation,
+            "saturation_point": saturation,
+            "rows": rows,
+            "operating_points": operating_points,
+            "validity": validity,
+        }
+        if metrics.get("capacity_analysis") != analysis:
+            metrics["capacity_analysis"] = analysis
+            changed = True
+        for key, value in {
+            "maximum_stable_qps": maximum_stable,
+            "slo_goodput_rps": goodput,
+            "slo_violation_point": violation,
+            "saturation_point": saturation,
+            "operating_points": operating_points,
+            "validity": validity,
+        }.items():
+            if value is not None and metrics.get(key) != value:
+                metrics[key] = value
+                changed = True
+        return changed
+
+    matrix_results = record.get("matrix_results") or []
+    for index, point in enumerate(matrix_results):
+        stage_metrics = point.get("stage_metrics") or []
+        if not stage_metrics or not any(
+            isinstance((stage.get("metrics") or {}).get(key), (int, float))
+            for stage in stage_metrics
+            for key in ("throughput_tps", "throughput_rps", "success_rate")
+        ):
+            continue
+        point_ops, point_validity = _derive_operating_points_and_validity(
+            stage_metrics,
+            targets,
+            load_key="concurrency",
+            ramp_facts=point.get("ramp_facts") or (ramp_facts if len(matrix_results) == 1 else None),
+            auto_tune=auto_tune if isinstance(auto_tune, dict) else None,
+        )
+        point_summary = point.setdefault("metrics", {})
+        if isinstance(point_summary, dict):
+            if point_summary.get("operating_points") != point_ops:
+                point_summary["operating_points"] = point_ops
+                changed = True
+            if point_summary.get("validity") != point_validity:
+                point_summary["validity"] = point_validity
+                changed = True
+        if index == 0:
+            for key, value in {
+                "maximum_stable_concurrency": point_ops.get("slo_met_load"),
+                "operating_points": point_ops,
+                "validity": point_validity,
+            }.items():
+                if value is not None and metrics.get(key) != value:
+                    metrics[key] = value
+                    changed = True
     return changed
 
 
@@ -957,6 +1322,10 @@ def _attach_rate_stage_observability(record: dict, observability: dict) -> None:
             ("running_requests", "running_requests"),
             ("prefix_cache_hit_percent", "prefix_cache_hit_rate"),
             ("epp_inflight_requests", "epp_inflight_requests"),
+            ("vllm_queue_time_mean_ms", "vllm_queue_time_mean_ms"),
+            ("vllm_prefill_time_mean_ms", "vllm_prefill_time_mean_ms"),
+            ("vllm_decode_time_mean_ms", "vllm_decode_time_mean_ms"),
+            ("nixl_transfer_latency_p95_ms", "nixl_transfer_latency_p95_ms"),
         ):
             if isinstance((summary.get(source) or {}).get("mean"), (int, float)):
                 stage_metrics[target] = summary[source]["mean"]
@@ -1307,11 +1676,627 @@ def _apply_diagnosis(record: dict) -> bool:
                 "The lower tier may not retain the workload's reuse set or restore latency may prevent reuse.",
                 "Inspect offload/restore traffic and rerun with repeated prefixes after warmup.",
             )
-    if not diagnoses and "diagnoses" not in metrics:
-        return False
-    changed = metrics.get("diagnoses") != diagnoses
-    metrics["diagnoses"] = diagnoses
+    forensics = _analyze_evaluation_forensics(record, guide=guide)
+    has_forensics_evidence = bool(
+        forensics.get("findings")
+        or metrics.get("latency_distributions")
+        or metrics.get("observability")
+        or metrics.get("operating_points")
+    )
+    changed = False
+    if (has_forensics_evidence or "forensics" in metrics) and metrics.get("forensics") != forensics:
+        metrics["forensics"] = forensics
+        changed = True
+    if (diagnoses or "diagnoses" in metrics) and metrics.get("diagnoses") != diagnoses:
+        metrics["diagnoses"] = diagnoses
+        changed = True
     return changed
+
+
+_FORENSICS_SCHEMA_VERSION = 1
+
+_FORENSICS_VERDICT_META: dict[str, tuple[str, str, str]] = {
+    "error_saturation": ("Error / Saturation Failure", "critical", "Client / Serving Errors"),
+    "kv_transfer_bound": ("KV Transfer (NIXL) Bound", "warning", "P/D KV Interconnect"),
+    "kv_cache_eviction": ("KV Cache & Eviction Bound", "critical", "KV Cache Hierarchy"),
+    "decode_bound": ("Decode Bound", "warning", "Decode Generation"),
+    "ttft_tail_bound": ("TTFT Tail Bound", "warning", "Prefill / Queue Tail"),
+    "queue_bound": ("Queue / Admission Bound", "warning", "Engine Queue"),
+    "prefill_bound": ("Prefill Compute Bound", "warning", "Prefill Execution"),
+    "routing_cache_miss": ("Routing / Cache-Miss Bound", "warning", "EPP / Load Balancing"),
+    "gateway_epp_overhead": ("Gateway & EPP Overhead Bound", "warning", "Ingress & Router"),
+    "healthy": ("Healthy / Within SLO", "healthy", "Balanced"),
+}
+
+
+def _finite_pos(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
+    return float(value) if float(value) >= 0 else None
+
+
+def _compute_stage_latency_breakdown(
+    metrics: Mapping[str, Any],
+    observability: Mapping[str, Any] | None = None,
+    *,
+    is_pd: bool = False,
+) -> dict[str, Any] | None:
+    """Decompose E2E and TTFT latency across Gateway, EPP, Queue, Prefill, NIXL KV Transfer, and Decode."""
+    distributions = metrics.get("latency_distributions") or {}
+    ttft_dist = distributions.get("ttft") or {}
+    e2e_dist = distributions.get("request_latency") or {}
+    stat_used = "mean" if _finite_pos(ttft_dist.get("mean_ms")) is not None else "p50"
+    client_ttft = _finite_pos(ttft_dist.get(f"{stat_used}_ms"))
+    if client_ttft is None:
+        stat_used = "p95"
+        client_ttft = _finite_pos(ttft_dist.get("p95_ms"))
+    client_e2e = _finite_pos(e2e_dist.get(f"{stat_used}_ms")) or _finite_pos(e2e_dist.get("p95_ms"))
+    if client_ttft is None and client_e2e is None:
+        return None
+
+    obs = observability if isinstance(observability, Mapping) else {}
+    summary = obs.get("summary") if isinstance(obs.get("summary"), Mapping) else {}
+    router_obs = obs.get("router") if isinstance(obs.get("router"), Mapping) else {}
+    derived = obs.get("derived") if isinstance(obs.get("derived"), Mapping) else {}
+    role_summary = derived.get("role_summary") if isinstance(derived.get("role_summary"), Mapping) else {}
+    prefill_role = role_summary.get("prefill") if isinstance(role_summary.get("prefill"), Mapping) else {}
+    decode_role = role_summary.get("decode") if isinstance(role_summary.get("decode"), Mapping) else {}
+
+    def _obs_mean(bucket: Mapping[str, Any], key: str) -> float | None:
+        raw = bucket.get(key)
+        if isinstance(raw, Mapping):
+            return _finite_pos(raw.get("mean"))
+        return _finite_pos(raw)
+
+    epp_sched = _obs_mean(router_obs, "scheduler_latency_p95_ms") or _obs_mean(
+        summary, "router_scheduler_latency_p95_ms"
+    )
+    epp_proc = _obs_mean(router_obs, "plugin_latency_p95_ms") or _obs_mean(summary, "router_plugin_latency_p95_ms")
+    epp_ttft = _obs_mean(router_obs, "request_ttft_p95_ms") or _obs_mean(summary, "router_request_ttft_p95_ms")
+
+    queue_ms = (
+        _finite_pos(prefill_role.get("vllm_queue_time_mean_ms"))
+        if is_pd and _finite_pos(prefill_role.get("vllm_queue_time_mean_ms")) is not None
+        else (_finite_pos(metrics.get("vllm_queue_time_mean_ms")) or _obs_mean(summary, "vllm_queue_time_mean_ms"))
+    )
+    prefill_ms = (
+        _finite_pos(prefill_role.get("vllm_prefill_time_mean_ms"))
+        if is_pd and _finite_pos(prefill_role.get("vllm_prefill_time_mean_ms")) is not None
+        else (_finite_pos(metrics.get("vllm_prefill_time_mean_ms")) or _obs_mean(summary, "vllm_prefill_time_mean_ms"))
+    )
+    kv_xfer_ms = _finite_pos(metrics.get("nixl_transfer_latency_p95_ms")) or _obs_mean(
+        summary, "nixl_transfer_latency_p95_ms"
+    )
+    if kv_xfer_ms is None:
+        kv_xfer_ms = _obs_mean(summary, "nixl_transfer_latency_p50_ms")
+
+    decode_ms = (
+        max(0.0, client_e2e - client_ttft)
+        if client_e2e is not None and client_ttft is not None
+        else (
+            _finite_pos(decode_role.get("vllm_decode_time_mean_ms"))
+            or _finite_pos(metrics.get("vllm_decode_time_mean_ms"))
+            or _obs_mean(summary, "vllm_decode_time_mean_ms")
+        )
+    )
+
+    server_ttft_parts: list[tuple[str, str, float]] = []
+    if epp_proc is not None and epp_proc > 0:
+        server_ttft_parts.append(("epp_processing", "EPP Plugin Processing", epp_proc))
+    if epp_sched is not None and epp_sched > 0:
+        server_ttft_parts.append(("epp_scheduling", "EPP Scheduling", epp_sched))
+    if queue_ms is not None:
+        server_ttft_parts.append(("queue_time", "Prefill Queue" if is_pd else "Queue Wait", queue_ms))
+    if prefill_ms is not None:
+        server_ttft_parts.append(("prefill_time", "Prefill Execution", prefill_ms))
+    if kv_xfer_ms is not None and (is_pd or kv_xfer_ms > 0):
+        server_ttft_parts.append(("kv_transfer", "KV Transfer (NIXL)", kv_xfer_ms))
+
+    caveat: str | None = None
+    stages: list[dict[str, Any]] = []
+    if client_ttft is not None and server_ttft_parts:
+        sub_sum = sum(val for _, _, val in server_ttft_parts)
+        if epp_ttft is not None and 0 < epp_ttft <= client_ttft:
+            gateway_ms = max(0.0, client_ttft - epp_ttft)
+            in_cluster_ms = max(0.0, epp_ttft - sub_sum)
+            attribution_mode = "epp_bounded"
+            if gateway_ms > 0:
+                stages.append(
+                    {"key": "gateway_overhead", "label": "External Gateway, AuthZ & Network", "ms": gateway_ms}
+                )
+            for k, lbl, v in server_ttft_parts:
+                stages.append({"key": k, "label": lbl, "ms": v})
+            if in_cluster_ms > 0.5:
+                stages.append(
+                    {
+                        "key": "in_cluster_routing",
+                        "label": "In-Cluster P/D Routing & Sidecar" if is_pd else "Engine API & Routing Hop",
+                        "ms": in_cluster_ms,
+                    }
+                )
+        else:
+            attribution_mode = "unbounded_residual"
+            residual = max(0.0, client_ttft - sub_sum)
+            scale = (client_ttft / sub_sum) if (sub_sum > client_ttft > 0) else 1.0
+            if residual > 0.5:
+                stages.append({"key": "gateway_overhead", "label": "Ingress, AuthZ & Proxy Residual", "ms": residual})
+            for k, lbl, v in server_ttft_parts:
+                stages.append({"key": k, "label": lbl, "ms": v * scale})
+            caveat = (
+                "EPP request TTFT was not exported separately; Ingress, AuthZ & Proxy Residual bundles "
+                "external gateway, authentication, and in-cluster routing overhead."
+            )
+    else:
+        attribution_mode = "client_only"
+        if client_ttft is not None:
+            stages.append({"key": "ttft_unattributed", "label": "TTFT (Queue + Prefill)", "ms": client_ttft})
+
+    if decode_ms is not None:
+        stages.append({"key": "decode_time", "label": "Decode Generation", "ms": decode_ms})
+
+    total_e2e = client_e2e if client_e2e is not None and client_e2e > 0 else sum(item["ms"] for item in stages)
+    total_ttft = (
+        client_ttft
+        if client_ttft is not None and client_ttft > 0
+        else sum(item["ms"] for item in stages if item["key"] != "decode_time")
+    )
+    normalized_stages = []
+    for item in stages:
+        ms_val = round(float(item["ms"]), 3)
+        is_ttft_part = item["key"] != "decode_time"
+        normalized_stages.append(
+            {
+                "key": item["key"],
+                "label": item["label"],
+                "ms": ms_val,
+                "share_e2e_pct": round(min(100.0, ms_val / total_e2e * 100.0), 1)
+                if total_e2e and total_e2e > 0
+                else None,
+                "share_ttft_pct": (
+                    round(min(100.0, ms_val / total_ttft * 100.0), 1)
+                    if is_ttft_part and total_ttft and total_ttft > 0
+                    else None
+                ),
+            }
+        )
+    dominant = max(normalized_stages, key=lambda item: item["ms"], default=None)
+    by_key = {item["key"]: item["ms"] for item in normalized_stages}
+    edge_ms = round(
+        sum(by_key.get(k, 0.0) for k in ("gateway_overhead", "epp_processing", "epp_scheduling", "in_cluster_routing")),
+        3,
+    )
+    e2e_components_ms: dict[str, float] | None = None
+    if attribution_mode != "client_only" and normalized_stages:
+        e2e_components_ms = {
+            "edge_overhead_ms": edge_ms,
+            "vllm_queue_ms": by_key.get("queue_time", 0.0),
+            "vllm_prefill_ms": by_key.get("prefill_time", 0.0),
+            "kv_transfer_ms": by_key.get("kv_transfer", 0.0),
+            "vllm_decode_ms": by_key.get("decode_time", 0.0),
+        }
+    clock_alignment = observability.get("clock_alignment") if isinstance(observability, Mapping) else None
+    return {
+        "stat": stat_used,
+        "attribution_mode": attribution_mode,
+        "is_role_separated_pd": is_pd,
+        "total_e2e_ms": round(total_e2e, 3) if total_e2e is not None else None,
+        "total_ttft_ms": round(total_ttft, 3) if total_ttft is not None else None,
+        "dominant_stage": dominant["key"] if dominant else None,
+        "dominant_stage_label": dominant["label"] if dominant else None,
+        "stages": normalized_stages,
+        **({"e2e_components_ms": e2e_components_ms} if e2e_components_ms else {}),
+        **({"clock_alignment": dict(clock_alignment)} if isinstance(clock_alignment, Mapping) else {}),
+        **({"caveat": caveat} if caveat else {}),
+    }
+
+
+def _compute_role_pod_skew(observability: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Compute role-isolated request/load skew across Prefill and Decode replica pools."""
+    if not isinstance(observability, Mapping):
+        return None
+    per_pod = [p for p in (observability.get("per_pod") or []) if isinstance(p, Mapping)]
+    if len(per_pod) < 2:
+        return None
+    pools: dict[str, list[tuple[str, float]]] = {}
+    for pod in per_pod:
+        role = str(pod.get("role") or "serving")
+        rate = _finite_pos((pod.get("request_rate_rps") or {}).get("mean"))
+        if rate is None:
+            rate = _finite_pos((pod.get("running_requests") or {}).get("mean"))
+        if rate is not None and pod.get("pod"):
+            pools.setdefault(role, []).append((str(pod["pod"]), rate))
+    pool_summaries: dict[str, Any] = {}
+    worst_ratio = 1.0
+    worst_role: str | None = None
+    for role, members in pools.items():
+        if len(members) < 2:
+            continue
+        vals = [v for _, v in members]
+        avg = sum(vals) / len(vals)
+        if avg <= 0:
+            continue
+        ratio = round(max(vals) / avg, 2)
+        hottest = max(members, key=lambda item: item[1])[0]
+        pool_summaries[role] = {
+            "pod_count": len(members),
+            "skew_ratio": ratio,
+            "hottest_pod": hottest,
+            "mean_load": round(avg, 3),
+            "max_load": round(max(vals), 3),
+        }
+        if ratio > worst_ratio:
+            worst_ratio = ratio
+            worst_role = role
+    if not pool_summaries:
+        return None
+    return {
+        "triggered": worst_ratio >= 1.5,
+        "max_skew_ratio": worst_ratio,
+        "dominant_role": worst_role,
+        "pools": pool_summaries,
+    }
+
+
+def _analyze_evaluation_forensics(record: Mapping[str, Any], *, guide: str | None = None) -> dict[str, Any]:
+    """Deterministic post-run bottleneck attribution & ranked forensics over the critical operating point."""
+    case_metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
+    case_obs = case_metrics.get("observability") if isinstance(case_metrics.get("observability"), Mapping) else {}
+    mechanism = (
+        case_metrics.get("mechanism_metrics") if isinstance(case_metrics.get("mechanism_metrics"), Mapping) else {}
+    )
+    ops = case_metrics.get("operating_points") if isinstance(case_metrics.get("operating_points"), Mapping) else {}
+    targets = record.get("sla_targets") if isinstance(record.get("sla_targets"), Mapping) else {}
+    is_pd = guide == "pd-disaggregation" or bool(mechanism.get("prefill_pool"))
+
+    # Attach per-stage breakdowns and locate the critical stage (first breach > peak > summary).
+    target_metrics: dict[str, Any] = case_metrics
+    target_obs: Mapping[str, Any] = case_obs
+    evaluated_at: dict[str, Any] = {"kind": "summary", "load": None, "unit": ops.get("unit")}
+
+    all_stages: list[tuple[float, str, dict[str, Any]]] = []
+    for st in record.get("rate_stage_results") or []:
+        if isinstance(st, dict) and isinstance(st.get("rate"), (int, float)) and isinstance(st.get("metrics"), dict):
+            st_obs = st.get("observability") if isinstance(st.get("observability"), Mapping) else case_obs
+            bd = _compute_stage_latency_breakdown(st["metrics"], st_obs, is_pd=is_pd)
+            if bd is not None:
+                st["metrics"]["stage_latency_breakdown"] = bd
+            all_stages.append((float(st["rate"]), "req/s", st))
+    for pt in record.get("matrix_results") or []:
+        if not isinstance(pt, dict):
+            continue
+        for st in pt.get("stage_metrics") or []:
+            if (
+                isinstance(st, dict)
+                and isinstance(st.get("concurrency"), (int, float))
+                and isinstance(st.get("metrics"), dict)
+            ):
+                bd = _compute_stage_latency_breakdown(st["metrics"], case_obs, is_pd=is_pd)
+                if bd is not None:
+                    st["metrics"]["stage_latency_breakdown"] = bd
+                all_stages.append((float(st["concurrency"]), "concurrency", st))
+
+    focus_load = ops.get("first_breach_load")
+    focus_kind = "first_breach"
+    if focus_load is None:
+        focus_load = ops.get("peak_load") or ops.get("recommended_load")
+        focus_kind = "peak" if ops.get("peak_load") is not None else "recommended"
+    if focus_load is not None and all_stages:
+        matched = next((item for item in all_stages if math.isclose(item[0], float(focus_load), rel_tol=1e-4)), None)
+        if matched is not None:
+            load_val, unit, st_dict = matched
+            target_metrics = st_dict.get("metrics") or case_metrics
+            if isinstance(st_dict.get("observability"), Mapping):
+                target_obs = st_dict["observability"]
+            evaluated_at = {
+                "kind": focus_kind,
+                "load": int(load_val) if unit == "concurrency" and load_val.is_integer() else load_val,
+                "unit": unit,
+            }
+
+    breakdown = _compute_stage_latency_breakdown(target_metrics, target_obs, is_pd=is_pd)
+    if breakdown is not None:
+        case_metrics["stage_latency_breakdown"] = breakdown
+    pod_skew = _compute_role_pod_skew(case_obs)
+
+    stage_by_key = {item["key"]: item for item in (breakdown.get("stages") or [])} if breakdown else {}
+    sla_eval = _sla_evaluation(dict(target_metrics), dict(targets))
+    checks = sla_eval.get("checks") or {}
+    ttft_breached = any(
+        k in checks and checks[k].get("met") is False for k in ("ttft", "slo_avg_ttft", "slo_p95_ttft", "slo_p99_ttft")
+    )
+    tpot_breached = any(
+        k in checks and checks[k].get("met") is False for k in ("tpot", "slo_avg_tpot", "slo_p95_tpot", "slo_p99_tpot")
+    )
+    e2e_breached = any(
+        k in checks and checks[k].get("met") is False for k in ("e2e", "slo_avg_e2e", "slo_p95_e2e", "slo_p99_e2e")
+    )
+
+    findings: list[dict[str, Any]] = []
+
+    def add_finding(
+        code: str,
+        title: str,
+        severity: str,
+        subsystem: str,
+        impact_score: float,
+        evidence: dict[str, Any],
+        root_cause: str,
+        recommendation: str,
+    ) -> None:
+        findings.append(
+            {
+                "id": f"finding-{len(findings) + 1}-{code}",
+                "code": code,
+                "title": title,
+                "severity": severity,
+                "subsystem": subsystem,
+                "impact_score": round(impact_score, 2),
+                "evidence": {k: v for k, v in evidence.items() if v is not None},
+                "root_cause": root_cause,
+                "recommendation": recommendation,
+            }
+        )
+
+    err_rate = _finite_pos(target_metrics.get("error_rate")) or _finite_pos(case_metrics.get("error_rate"))
+    fail_cnt = target_metrics.get("failure_count") or case_metrics.get("failure_count")
+    if (err_rate is not None and err_rate > 0) or (isinstance(fail_cnt, int) and fail_cnt > 0):
+        sev = "critical" if (err_rate or 0) >= 5.0 else "warning"
+        add_finding(
+            "error_saturation",
+            "Request failures or timeouts under load",
+            sev,
+            "Client / Serving Errors",
+            95.0 if sev == "critical" else 65.0,
+            {"error_rate_percent": err_rate, "failure_count": fail_cnt, "load": evaluated_at.get("load")},
+            "Backend overload, Gateway/EPP request timeouts, or rejected connections occurred before completion.",
+            "Lower max concurrency/rate below the saturation point or inspect engine and Gateway timeout logs.",
+        )
+
+    decode_share = (stage_by_key.get("decode_time") or {}).get("share_e2e_pct")
+    chunk_itl = (target_metrics.get("latency_distributions") or {}).get("itl_per_chunk") or {}
+    tpot_dist = (target_metrics.get("latency_distributions") or {}).get("tpot") or {}
+    chunk_p99 = _finite_pos(chunk_itl.get("p99_ms"))
+    tpot_mean = _finite_pos(tpot_dist.get("mean_ms")) or _finite_pos(tpot_dist.get("p50_ms"))
+    decode_penalty = _finite_pos(mechanism.get("decode_interference_penalty"))
+    if (
+        (decode_share is not None and decode_share >= 80.0 and (e2e_breached or tpot_breached))
+        or tpot_breached
+        or (chunk_p99 is not None and tpot_mean is not None and tpot_mean > 0 and chunk_p99 >= tpot_mean * 2.2)
+        or (decode_penalty is not None and decode_penalty > 20.0)
+    ):
+        add_finding(
+            "decode_bound",
+            "Decode generation & token-step latency bottleneck",
+            "warning",
+            "Decode Generation",
+            88.0 if (decode_share or 0) >= 80.0 and (e2e_breached or tpot_breached) else 72.0,
+            {
+                "decode_share_e2e_pct": decode_share,
+                "tpot_p95_ms": _finite_pos(tpot_dist.get("p95_ms")),
+                "itl_per_chunk_p99_ms": chunk_p99,
+                "decode_interference_penalty_pct": decode_penalty,
+            },
+            (
+                "Decode HBM memory-bandwidth saturation, oversized active batch (--max-num-seqs), "
+                "or prefill interference stalled token steps."
+            ),
+            "Scale Decode replicas/TP, cap max-num-seqs, or enable P/D disaggregation to isolate decode iterations.",
+        )
+
+    if ttft_breached and not e2e_breached and not tpot_breached and (decode_share or 0) >= 75.0:
+        add_finding(
+            "ttft_tail_bound",
+            "TTFT tail breach on decode-dominated workload",
+            "warning",
+            "Prefill / Queue Tail",
+            82.0,
+            {
+                "ttft_p95_ms": _finite_pos(
+                    ((target_metrics.get("latency_distributions") or {}).get("ttft") or {}).get("p95_ms")
+                ),
+                "decode_share_e2e_pct": decode_share,
+            },
+            "Long decode batches occupy engine slots, forcing newly arriving prompts to wait for prefill scheduling.",
+            "Enable chunked-prefill tuning, lower max-num-batched-tokens, or separate Prefill and Decode pools.",
+        )
+
+    obs_summary = (case_obs.get("summary") or {}) if isinstance(case_obs, Mapping) else {}
+    queue_p99 = _finite_pos((obs_summary.get("queue_depth") or {}).get("p99")) or _finite_pos(
+        target_metrics.get("queue_depth")
+    )
+    queue_share = (stage_by_key.get("queue_time") or {}).get("share_ttft_pct")
+    if (queue_share is not None and queue_share >= 35.0) or (queue_p99 is not None and queue_p99 >= 2.0):
+        add_finding(
+            "queue_bound",
+            "Engine admission queue buildup",
+            "warning",
+            "Engine Queue",
+            80.0 if ttft_breached else 60.0,
+            {"queue_depth_p99": queue_p99, "queue_share_ttft_pct": queue_share},
+            "Arrival rate or concurrency exceeded active scheduler slots or KV block availability.",
+            (
+                "Increase serving replicas, raise gpu-memory-utilization for additional KV blocks, "
+                "or tune EPP load-aware scoring."
+            ),
+        )
+
+    prefill_share = (stage_by_key.get("prefill_time") or {}).get("share_ttft_pct")
+    if prefill_share is not None and prefill_share >= 50.0 and ttft_breached:
+        add_finding(
+            "prefill_bound",
+            "Prefill compute saturation",
+            "warning",
+            "Prefill Execution",
+            76.0,
+            {"prefill_share_ttft_pct": prefill_share, "prefill_ms": (stage_by_key.get("prefill_time") or {}).get("ms")},
+            "Long prompt token compute dominates time-to-first-token without substantial queue wait.",
+            "Increase Prefill tensor-parallel degree / Prefill replica ratio or enable prefix-cache affinity routing.",
+        )
+
+    kv_xfer_share = (stage_by_key.get("kv_transfer") or {}).get("share_ttft_pct")
+    kv_xfer_ok = _finite_pos(mechanism.get("kv_transfer_success_rate"))
+    if (kv_xfer_ok is not None and kv_xfer_ok < 99.0) or (kv_xfer_share is not None and kv_xfer_share >= 25.0):
+        sev = "critical" if (kv_xfer_ok is not None and kv_xfer_ok < 95.0) else "warning"
+        add_finding(
+            "kv_transfer_bound",
+            "NIXL P/D KV cache transfer bottleneck",
+            sev,
+            "P/D KV Interconnect",
+            90.0 if sev == "critical" else 75.0,
+            {
+                "kv_transfer_share_ttft_pct": kv_xfer_share,
+                "kv_transfer_ms": (stage_by_key.get("kv_transfer") or {}).get("ms"),
+                "kv_transfer_success_rate_pct": kv_xfer_ok,
+            },
+            "Prefill-to-Decode KV handoff is constrained by NIC/PCIe bandwidth, TCP fallback, or NIXL backpressure.",
+            (
+                "Verify RDMA/RoCEv2/InfiniBand variant binding, co-locate P/D pods within the same fabric switch, "
+                "and check NIXL buffer limits."
+            ),
+        )
+
+    hbm_peak = _finite_pos(
+        (obs_summary.get("gpu_cache_usage_percent") or obs_summary.get("kv_cache_usage_percent") or {}).get("p95")
+    )
+    evictions = _finite_pos(((case_obs.get("router") or {}).get("index_evictions_per_second") or {}).get("mean"))
+    if (hbm_peak is not None and hbm_peak >= 90.0) or (evictions is not None and evictions >= 5.0):
+        sev = "critical" if (hbm_peak or 0) >= 97.0 else "warning"
+        add_finding(
+            "kv_cache_eviction",
+            "HBM KV cache pressure & prefix eviction",
+            sev,
+            "KV Cache Hierarchy",
+            85.0 if sev == "critical" else 68.0,
+            {"hbm_kv_usage_p95_pct": hbm_peak, "index_evictions_per_sec": evictions},
+            (
+                "Active KV working set approaches or exceeds HBM capacity, "
+                "causing block evictions, recomputation, or preemption."
+            ),
+            (
+                "Enable Tiered Prefix Cache (CPU/NVMe offload), raise gpu-memory-utilization, "
+                "or add replicas to expand aggregate HBM."
+            ),
+        )
+
+    cache_hit = _finite_pos(case_metrics.get("prefix_cache_hit_rate"))
+    load_cv = _finite_pos(case_metrics.get("token_load_cv"))
+    skew_triggered = bool(pod_skew and pod_skew.get("triggered"))
+    if (
+        skew_triggered
+        or (load_cv is not None and load_cv > 0.25)
+        or (cache_hit is not None and cache_hit < 20.0 and record.get("shared_prefix"))
+    ):
+        add_finding(
+            "routing_cache_miss",
+            "Pod load skew or low prefix-cache locality",
+            "warning",
+            "EPP / Load Balancing",
+            66.0,
+            {
+                "max_pod_skew_ratio": pod_skew.get("max_skew_ratio") if pod_skew else None,
+                "skewed_role": pod_skew.get("dominant_role") if pod_skew else None,
+                "token_load_cv": load_cv,
+                "prefix_cache_hit_rate_pct": cache_hit,
+            },
+            "Traffic distribution across serving pods is uneven or requests missed warm prefix-cache replicas.",
+            "Balance EPP prefix-affinity vs load-aware scorer weights, or upgrade to Precise Prefix-Cache Routing.",
+        )
+
+    gw_ms = sum(
+        (stage_by_key.get(k) or {}).get("ms") or 0.0 for k in ("gateway_overhead", "epp_scheduling", "epp_processing")
+    )
+    total_ttft = breakdown.get("total_ttft_ms") if breakdown else None
+    if (
+        total_ttft
+        and total_ttft > 50.0
+        and gw_ms / total_ttft >= 0.35
+        and breakdown
+        and breakdown.get("attribution_mode") == "epp_bounded"
+    ):
+        add_finding(
+            "gateway_epp_overhead",
+            "Gateway / AuthZ / EPP routing overhead dominates TTFT",
+            "warning",
+            "Ingress & Router",
+            62.0,
+            {"gateway_and_epp_ms": round(gw_ms, 2), "share_ttft_pct": round(gw_ms / total_ttft * 100.0, 1)},
+            "External Gateway TLS/ext_authz or EPP plugin execution adds substantial pre-engine latency.",
+            "Check Gateway connection pools, ext_authz cache hit rate, and EPP plugin latency histograms.",
+        )
+
+    severity_rank = {"critical": 0, "warning": 1, "healthy": 2, "info": 3}
+    findings.sort(key=lambda item: (severity_rank.get(item["severity"], 3), -item["impact_score"]))
+    for rank_idx, item in enumerate(findings, start=1):
+        item["rank"] = rank_idx
+
+    if findings:
+        top = findings[0]
+        v_code = top["code"] if top["code"] in _FORENSICS_VERDICT_META else "queue_bound"
+        v_label, v_sev, v_sub = _FORENSICS_VERDICT_META[v_code]
+        headline = f"{v_label}: {top['title']}"
+    else:
+        v_code = "healthy"
+        v_label, v_sev, v_sub = _FORENSICS_VERDICT_META["healthy"]
+        headline = "All measured latency, throughput, and error indicators remained within healthy bounds."
+
+    return {
+        "schema_version": _FORENSICS_SCHEMA_VERSION,
+        "evaluated_at": evaluated_at,
+        "verdict": {
+            "code": v_code,
+            "label": v_label,
+            "severity": v_sev,
+            "subsystem": v_sub,
+            "headline": headline,
+        },
+        "stage_latency_breakdown": breakdown,
+        "pod_skew": pod_skew,
+        "findings": findings,
+    }
+
+
+def _build_differential_forensics(
+    guide_case: Mapping[str, Any], baseline_case: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """Summarize bottleneck shift and SLO capacity gain between a Baseline and a Candidate Guide."""
+    if not baseline_case:
+        return None
+    g_metrics = guide_case.get("metrics") if isinstance(guide_case.get("metrics"), Mapping) else {}
+    b_metrics = baseline_case.get("metrics") if isinstance(baseline_case.get("metrics"), Mapping) else {}
+    g_for = g_metrics.get("forensics") if isinstance(g_metrics.get("forensics"), Mapping) else None
+    b_for = b_metrics.get("forensics") if isinstance(b_metrics.get("forensics"), Mapping) else None
+    if not g_for and not b_for:
+        return None
+    g_verdict = (g_for or {}).get("verdict") or {}
+    b_verdict = (b_for or {}).get("verdict") or {}
+    g_ops = g_metrics.get("operating_points") if isinstance(g_metrics.get("operating_points"), Mapping) else {}
+    b_ops = b_metrics.get("operating_points") if isinstance(b_metrics.get("operating_points"), Mapping) else {}
+    g_cap = _finite_pos(g_ops.get("recommended_load"))
+    b_cap = _finite_pos(b_ops.get("recommended_load"))
+    unit = g_ops.get("unit") or b_ops.get("unit") or "load"
+    cap_delta_pct = round((g_cap - b_cap) / b_cap * 100.0, 1) if (g_cap is not None and b_cap and b_cap > 0) else None
+    shifted = bool(g_verdict.get("code") and b_verdict.get("code") and g_verdict.get("code") != b_verdict.get("code"))
+
+    clauses: list[str] = []
+    if b_verdict.get("label"):
+        b_pt = (b_for or {}).get("evaluated_at") or {}
+        b_at = f" at {b_pt['load']} {b_pt.get('unit') or unit}" if b_pt.get("load") is not None else ""
+        clauses.append(f"Baseline was {b_verdict['label']}{b_at}")
+    if g_verdict.get("label"):
+        g_pt = (g_for or {}).get("evaluated_at") or {}
+        g_at = f" at {g_pt['load']} {g_pt.get('unit') or unit}" if g_pt.get("load") is not None else ""
+        clauses.append(f"Candidate is {g_verdict['label']}{g_at}")
+    if cap_delta_pct is not None:
+        sign = "+" if cap_delta_pct > 0 else ""
+        clauses.append(f"recommended operating load changed by {sign}{cap_delta_pct}% ({b_cap:g} -> {g_cap:g} {unit})")
+
+    return {
+        "baseline_verdict": b_verdict or None,
+        "candidate_verdict": g_verdict or None,
+        "bottleneck_shifted": shifted,
+        "capacity_delta_pct": cap_delta_pct,
+        "summary": "; ".join(clauses) + "." if clauses else None,
+    }
 
 
 def _has_phase1_cleanup(execution: Any) -> bool:
@@ -1759,6 +2744,7 @@ def _comparison_report(workflow: dict) -> dict:
                     "rate_stage_statistics": _rate_stage_comparison(guide_rate_stages, baseline_rate_stages)
                     if guide_rate_stages and baseline_rate_stages
                     else None,
+                    "differential_forensics": _build_differential_forensics(case, baseline),
                 }
             )
     topology_comparisons = []
@@ -2928,6 +3914,10 @@ def _metric_summary(result_root: Path, pattern: str = "summary_lifecycle_metrics
             if payload:
                 break
         if not payload:
+            if pattern == "summary_lifecycle_metrics.json":
+                from llm_d_lens.simulation.backends.aiperf import summarize_aiperf_evaluation_dir
+
+                return summarize_aiperf_evaluation_dir(result_root)
             return {}
     return summarize_lifecycle(payload, summary_file)
 
@@ -2988,12 +3978,26 @@ def _with_local_storage(workload: dict) -> dict:
     return workload
 
 
-def _inference_server_config(model: str, endpoint_url: str, api_key: str | None) -> dict:
+def _inference_server_config(model: str, endpoint_url: str, api_key: str | None, *, ignore_eos: bool = True) -> dict:
     """inference-perf ``server`` block; carries ``api_key`` when routed by a Gateway."""
-    server = {"type": "vllm", "model_name": model, "base_url": endpoint_url, "ignore_eos": True}
+    server = {"type": "vllm", "model_name": model, "base_url": endpoint_url, "ignore_eos": bool(ignore_eos)}
     if api_key:
         server["api_key"] = api_key
     return server
+
+
+def _token_distribution_config(
+    mean_tokens: int,
+    stdev: int | None = None,
+    min_tokens: int | None = None,
+    max_tokens: int | None = None,
+) -> dict[str, int]:
+    spread = int(stdev or 0)
+    if spread == 0 and min_tokens is None and max_tokens is None:
+        return {"min": mean_tokens, "max": mean_tokens, "mean": mean_tokens, "std_dev": 0}
+    lo = int(min_tokens) if min_tokens is not None else max(1, mean_tokens - 2 * spread)
+    hi = int(max_tokens) if max_tokens is not None else max(mean_tokens, mean_tokens + 2 * spread)
+    return {"min": lo, "max": hi, "mean": mean_tokens, "std_dev": spread}
 
 
 def _matrix_workload_yaml(
@@ -3004,14 +4008,19 @@ def _matrix_workload_yaml(
     targets: dict | None = None,
     api_key: str | None = None,
     tokenizer_model: str | None = None,
+    *,
+    api_type: str = "completion",
+    ignore_eos: bool = True,
+    dataset_seed: int | None = None,
 ) -> str:
-    """Build an exact-length, closed-loop inference-perf workload for one ISL/OSL matrix point.
-
-    Mirrors the methodology used by hand-built P/D disaggregation benchmarks: fixed (not
-    sampled) input/output token lengths, `ignore_eos` so the server always emits the full
-    output length, and a `type: concurrent` load with one stage per requested concurrency
-    level so a single invocation covers the whole concurrency sweep for this ISL/OSL point.
-    """
+    """Build a closed-loop inference-perf workload for one ISL/OSL matrix point."""
+    data_block: dict[str, Any] = {
+        "type": "random",
+        "input_distribution": _token_distribution_config(point.isl, point.isl_stdev, point.isl_min, point.isl_max),
+        "output_distribution": _token_distribution_config(point.osl, point.osl_stdev, point.osl_min, point.osl_max),
+    }
+    if dataset_seed is not None:
+        data_block["seed"] = int(dataset_seed)
     workload = {
         "load": {
             "type": "concurrent",
@@ -3019,14 +4028,10 @@ def _matrix_workload_yaml(
                 {"concurrency_level": stage.concurrency, "num_requests": stage.num_requests} for stage in stages
             ],
         },
-        "api": {"type": "completion", "streaming": True},
-        "server": _inference_server_config(model, endpoint_url, api_key),
+        "api": {"type": "chat" if api_type == "chat" else "completion", "streaming": True},
+        "server": _inference_server_config(model, endpoint_url, api_key, ignore_eos=ignore_eos),
         "tokenizer": {"pretrained_model_name_or_path": tokenizer_model or model},
-        "data": {
-            "type": "random",
-            "input_distribution": {"min": point.isl, "max": point.isl, "mean": point.isl, "std_dev": 0},
-            "output_distribution": {"min": point.osl, "max": point.osl, "mean": point.osl, "std_dev": 0},
-        },
+        "data": data_block,
         "report": {
             "request_lifecycle": {"summary": True, "per_stage": True, "per_request": False},
         },
@@ -3041,16 +4046,28 @@ def _shared_prefix_workload_yaml(
     targets: dict | None = None,
     api_key: str | None = None,
     tokenizer_model: str | None = None,
+    *,
+    api_type: str = "completion",
+    ignore_eos: bool = True,
+    dataset_seed: int | None = None,
 ) -> str:
-    """Build an open-loop, shared-system-prompt inference-perf workload.
-
-    Guide-agnostic counterpart to `_matrix_workload_yaml`: instead of a closed-loop sweep of
-    exact-length random requests, this drives a poisson-arrival rate ramp (`load.stages`)
-    against a small set of reused system-prompt groups (`data.type: shared_prefix`), stressing
-    prefix-cache reuse/offloading on whichever deployment endpoint is under test. All rate
-    stages run within a single llmdbenchmark invocation; each stage's results are read back
-    individually via `_stage_metric_summary`, same as the matrix sweep's concurrency stages.
-    """
+    """Build an open-loop, shared-system-prompt inference-perf workload."""
+    shared_cfg: dict[str, Any] = {
+        "num_groups": spec.num_groups,
+        "num_prompts_per_group": spec.num_prompts_per_group,
+        "system_prompt_len": spec.system_prompt_len,
+        "question_len": spec.question_len,
+        "output_len": spec.output_len,
+        "enable_multi_turn_chat": spec.enable_multi_turn_chat,
+    }
+    if spec.prefix_buckets:
+        shared_cfg["prefix_buckets"] = [bucket.model_dump() for bucket in spec.prefix_buckets]
+    data_block: dict[str, Any] = {
+        "type": "shared_prefix",
+        "shared_prefix": shared_cfg,
+    }
+    if dataset_seed is not None:
+        data_block["seed"] = int(dataset_seed)
     workload = {
         "load": {
             "type": "poisson",
@@ -3063,20 +4080,59 @@ def _shared_prefix_workload_yaml(
             "worker_max_tcp_connections": 32,
             "request_timeout": 120,
         },
-        "api": {"type": "completion", "streaming": True},
-        "server": _inference_server_config(model, endpoint_url, api_key),
+        "api": {"type": "chat" if api_type == "chat" else "completion", "streaming": True},
+        "server": _inference_server_config(model, endpoint_url, api_key, ignore_eos=ignore_eos),
         "tokenizer": {"pretrained_model_name_or_path": tokenizer_model or model},
-        "data": {
-            "type": "shared_prefix",
-            "shared_prefix": {
-                "num_groups": spec.num_groups,
-                "num_prompts_per_group": spec.num_prompts_per_group,
-                "system_prompt_len": spec.system_prompt_len,
-                "question_len": spec.question_len,
-                "output_len": spec.output_len,
-                "enable_multi_turn_chat": spec.enable_multi_turn_chat,
-            },
+        "data": data_block,
+        "report": {
+            "request_lifecycle": {"summary": True, "per_stage": True, "per_request": False},
         },
+    }
+    return yaml.safe_dump(_with_local_storage(enable_request_reports(workload, targets or {})), sort_keys=False)
+
+
+def _sharegpt_workload_yaml(
+    dataset: DatasetSourceSpec,
+    model: str,
+    endpoint_url: str,
+    targets: dict | None = None,
+    api_key: str | None = None,
+    tokenizer_model: str | None = None,
+    *,
+    concurrency: int | None = None,
+    num_requests: int | None = None,
+    rate: float | None = None,
+    duration: int | None = None,
+    ignore_eos: bool = False,
+) -> str:
+    """Build an inference-perf ShareGPT real-conversation workload."""
+    eff_conc = concurrency or dataset.concurrency
+    eff_reqs = num_requests or dataset.num_requests
+    if eff_conc is not None:
+        load_block: dict[str, Any] = {
+            "type": "concurrent",
+            "stages": [{"concurrency_level": int(eff_conc), "num_requests": int(eff_reqs or max(20, eff_conc * 8))}],
+        }
+    else:
+        load_block = {
+            "type": "poisson",
+            "interval": 0,
+            "stages": [{"rate": float(rate or 2.0), "duration": int(duration or dataset.duration_seconds)}],
+        }
+    data_block: dict[str, Any] = {"type": "shareGPT"}
+    if dataset.min_input_tokens is not None or dataset.max_input_tokens is not None:
+        data_block["input_distribution"] = {
+            **({"min": dataset.min_input_tokens} if dataset.min_input_tokens is not None else {}),
+            **({"max": dataset.max_input_tokens} if dataset.max_input_tokens is not None else {}),
+        }
+    if dataset.max_output_tokens is not None:
+        data_block["output_distribution"] = {"max": dataset.max_output_tokens}
+    workload = {
+        "load": load_block,
+        "api": {"type": "chat", "streaming": True},
+        "server": _inference_server_config(model, endpoint_url, api_key, ignore_eos=ignore_eos),
+        "tokenizer": {"pretrained_model_name_or_path": tokenizer_model or model},
+        "data": data_block,
         "report": {
             "request_lifecycle": {"summary": True, "per_stage": True, "per_request": False},
         },
@@ -3789,19 +4845,45 @@ def _harness_kubernetes_no_proxy_command() -> str:
     return f"python -c {shlex.quote(script)} || exit $?;"
 
 
+def _harness_sharegpt_chat_command() -> str:
+    loop = "            for conversation in data[self.data_key]:\n"
+    role = '                role = SHAREGPT_HF_CHAT_ROLE_MAP.get(conversation[self.role_key], "user")'
+    original = loop + role
+    normalized = (
+        loop
+        + "                if isinstance(conversation, str):\n"
+        + "                    import json\n"
+        + "                    conversation = json.loads(conversation)\n"
+        + role
+    )
+    script = (
+        "from importlib.util import find_spec; from pathlib import Path; "
+        "path = Path(find_spec('inference_perf').origin).parent / 'datagen/dataset/hf_sharegpt_datagen.py'; "
+        "text = path.read_text(encoding='utf-8') if path.is_file() else ''; "
+        f"before = {original!r}; after = {normalized!r}; "
+        "path.write_text(text.replace(before, after, 1), encoding='utf-8') if text.count(before) == 1 else None"
+    )
+    quoted = shlex.quote(script)
+    return f'if [ "${{LLMDBENCH_HARNESS_NAME:-}}" = inference-perf ]; then python -c {quoted} || exit $?; fi;'
+
+
 def _patch_harness_kubernetes_no_proxy(root: Path) -> None:
     """Carry the SDK compatibility fix into newly rendered harness Pods."""
     template = root / "config/templates/jinja/20_harness_pod.yaml.j2"
     anchor = "{{ harness_command }}"
     marker = "{# Lens: preserve Kubernetes client NO_PROXY in the harness image. #}\n"
+    sharegpt_marker = "{# Lens: normalize serialized ShareGPT chat turns in inference-perf. #}\n"
     with template.open("r+", encoding="utf-8") as stream:
         current_host().try_lock(stream)
         text = stream.read()
-        if marker in text:
+        if marker in text and sharegpt_marker in text:
             return
         if text.count(anchor) != 1:
             raise ValueError("Benchmark harness template has no unique harness_command; cannot install proxy fix")
-        patched = marker + text.replace(anchor, f"{_harness_kubernetes_no_proxy_command()} {anchor}", 1)
+        patched = text
+        if marker not in patched:
+            patched = marker + patched.replace(anchor, f"{_harness_kubernetes_no_proxy_command()} {anchor}", 1)
+        patched = sharegpt_marker + patched.replace(anchor, f"{_harness_sharegpt_chat_command()} {anchor}", 1)
         stream.seek(0)
         stream.write(patched)
         stream.truncate()
@@ -5907,6 +6989,493 @@ async def _cluster_gateway_endpoint(cluster_id: str | None) -> str | None:
     return base.removesuffix("/v1") if base else None
 
 
+async def _run_auto_tune_sweep(
+    spec: AutoTuneSpec,
+    targets: dict,
+    measure_point: Callable[[float, int, str], Any],
+) -> tuple[list[dict], dict]:
+    """Adaptive geometric-bracket + bisection search over concurrency or request rate."""
+    loop = asyncio.get_running_loop()
+    start_mono = loop.time()
+    slo_configured = _has_explicit_slo(targets)
+    target_success = targets.get("success_rate_min_percent")
+    if target_success is None:
+        target_success = 99.0
+    effective_targets = {**targets, "success_rate_min_percent": target_success}
+
+    def _passes(knob: float, m: dict) -> bool:
+        sla = _sla_evaluation(m, effective_targets)
+        achieved = m.get("throughput_rps")
+        load_ok = achieved >= knob * 0.95 if (spec.axis == "rate" and isinstance(achieved, (int, float))) else True
+        if spec.axis == "rate" and achieved is None and m.get("success_rate") is None:
+            return False
+        return sla["met"] is True and load_ok
+
+    def _tot_tps(m: dict) -> float:
+        tot = m.get("total_throughput_tps")
+        if isinstance(tot, (int, float)):
+            return float(tot)
+        return float(m.get("throughput_tps") or 0.0) + float(m.get("input_throughput_tps") or 0.0)
+
+    knob = float(int(spec.lower_bound)) if spec.axis == "concurrency" else float(spec.lower_bound)
+    sequence = 0
+    measured: dict[float, dict] = {}
+    last_pass: float | None = None
+    first_fail: float | None = None
+    best_tps = -1.0
+    decline_streak = 0
+    stop_reason = "converged"
+
+    while True:
+        if sequence >= spec.max_points:
+            stop_reason = "budget_points"
+            break
+        if sequence > 0 and (loop.time() - start_mono) >= spec.max_total_seconds:
+            stop_reason = "budget_seconds"
+            break
+        norm_knob: int | float = int(round(knob)) if spec.axis == "concurrency" else round(knob, 3)
+        if float(norm_knob) in measured:
+            break
+        sequence += 1
+        entry = await measure_point(norm_knob, sequence, "expand")
+        entry.update(sequence=sequence, search_phase="expand")
+        measured[float(norm_knob)] = entry
+        m = entry.get("metrics") or {}
+        passed = _passes(float(norm_knob), m)
+        tps = _tot_tps(m)
+
+        if slo_configured:
+            if passed:
+                last_pass = float(norm_knob)
+                if spec.stop_on_saturation and best_tps > 0:
+                    if tps < best_tps * 0.85:
+                        decline_streak += 1
+                        if decline_streak >= 2:
+                            stop_reason = "throughput_decline"
+                            break
+                    elif (tps - best_tps) / best_tps < 0.03 and sequence >= 3:
+                        stop_reason = "capacity_plateau"
+                        break
+                    else:
+                        decline_streak = 0
+                best_tps = max(best_tps, tps)
+            else:
+                first_fail = float(norm_knob)
+                break
+        else:
+            if best_tps > 0:
+                if tps < best_tps * 0.90:
+                    stop_reason = "throughput_decline"
+                    break
+                if spec.stop_on_saturation and (tps - best_tps) / best_tps < 0.05 and sequence >= 3:
+                    stop_reason = "throughput_plateau"
+                    break
+            best_tps = max(best_tps, tps)
+
+        if float(norm_knob) >= float(spec.upper_bound):
+            stop_reason = "upper_bound"
+            break
+        if spec.axis == "concurrency":
+            next_knob = float(min(int(spec.upper_bound), max(int(norm_knob) + 1, int(norm_knob) * 2)))
+        else:
+            next_knob = round(min(float(spec.upper_bound), float(norm_knob) * 2.0), 3)
+        knob = next_knob
+
+    if slo_configured and last_pass is not None and first_fail is not None:
+        lo, hi = last_pass, first_fail
+        while True:
+            if spec.axis == "concurrency":
+                if int(hi) - int(lo) <= 1:
+                    stop_reason = "converged"
+                    break
+                mid: int | float = (int(lo) + int(hi)) // 2
+            else:
+                if (hi - lo) / max(1.0, lo) <= 0.05:
+                    stop_reason = "converged"
+                    break
+                mid = round((lo + hi) / 2.0, 2)
+            if float(mid) in measured:
+                stop_reason = "converged"
+                break
+            if sequence >= spec.max_points:
+                stop_reason = "budget_points"
+                break
+            if (loop.time() - start_mono) >= spec.max_total_seconds:
+                stop_reason = "budget_seconds"
+                break
+            sequence += 1
+            entry = await measure_point(mid, sequence, "refine")
+            entry.update(sequence=sequence, search_phase="refine")
+            measured[float(mid)] = entry
+            if _passes(float(mid), entry.get("metrics") or {}):
+                lo = float(mid)
+                last_pass = float(mid)
+            else:
+                hi = float(mid)
+                first_fail = float(mid)
+
+    load_field = "concurrency" if spec.axis == "concurrency" else "rate"
+    ordered_stages = sorted(measured.values(), key=lambda item: float(item.get(load_field) or 0))
+    ramp_facts = {
+        "axis": spec.axis,
+        "stop_reason": stop_reason,
+        "slo_bracket": [last_pass, first_fail] if slo_configured else None,
+        "points_measured": len(measured),
+    }
+    return ordered_stages, ramp_facts
+
+
+async def _execute_aiperf_invocation(
+    *,
+    run: dict,
+    workspace: Path,
+    args: list[str],
+    namespace: str,
+    cluster_id: str | None,
+    environment: Mapping[str, str],
+) -> tuple[int, str, str]:
+    """Execute one AIPerf measurement inside the deployment namespace Pod (or locally in host-only mode)."""
+    from llm_d_lens.simulation.backends.aiperf import AIPerfBackend
+    from llm_d_lens.simulation.incluster import execute_command_in_pod
+    from llm_d_lens.simulation.process import RunContext, execute_command
+
+    workspace.mkdir(parents=True, exist_ok=True)
+    artifact_dir = workspace / "artifacts" / "aiperf"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    log_lines: list[str] = []
+
+    def _log(line: str) -> None:
+        log_lines.append(line)
+        run["harness_logs"] = "\n".join(log_lines[-120:])[-8000:]
+
+    context = RunContext(cancel_event=asyncio.Event(), log=_log, progress=lambda _percent, message: _log(message))
+    timeout = int(run.get("wait_timeout_seconds") or 1800)
+    if _has_k8s_cluster_target(dict(environment)) and namespace:
+        result = await execute_command_in_pod(
+            namespace=namespace,
+            cluster_id=cluster_id,
+            task_dir=workspace,
+            executable="aiperf",
+            args=args,
+            artifact_dir=artifact_dir,
+            timeout_seconds=timeout,
+            context=context,
+        )
+    else:
+        executable = await AIPerfBackend().prepare_executable(context)
+        result = await execute_command(
+            executable=executable,
+            args=args,
+            artifact_dir=artifact_dir,
+            timeout_seconds=timeout,
+            context=context,
+        )
+    stdout = result.stdout_path.read_text(encoding="utf-8", errors="replace") if result.stdout_path.is_file() else ""
+    stderr = result.stderr_path.read_text(encoding="utf-8", errors="replace") if result.stderr_path.is_file() else ""
+    return result.return_code, stdout[-4000:], stderr[-4000:]
+
+
+async def _execute_aiperf_run(
+    run: dict,
+    *,
+    output: Path,
+    model_name: str,
+    tokenizer_model: str,
+    endpoint_url: str,
+    api_key: str | None,
+    namespace: str,
+    cluster_id: str | None,
+    environment: Mapping[str, str],
+) -> None:
+    """Run an Evaluation workload natively through AIPerf."""
+    from llm_d_lens.simulation.backends.aiperf import (
+        build_evaluation_aiperf_args,
+        summarize_aiperf_evaluation_dir,
+    )
+
+    api_type = run.get("api_type", "chat")
+    base_seed = run.get("dataset_seed")
+    seed_inc = run.get("dataset_seed_increment", True) is not False
+    warmup = int(run.get("warmup_requests", 2) or 0)
+    auto_tune_raw = run.get("auto_tune")
+    auto_tune = (
+        AutoTuneSpec(**auto_tune_raw) if isinstance(auto_tune_raw, dict) and auto_tune_raw.get("enabled") else None
+    )
+
+    def _seed_for(step: int) -> int | None:
+        if base_seed is None:
+            return None
+        return int(base_seed) + (step if seed_inc else 0)
+
+    if run.get("dataset_source"):
+        ds = DatasetSourceSpec(**run["dataset_source"]).model_dump()
+        if auto_tune and auto_tune.axis == "concurrency":
+
+            async def _measure_ds_conc(knob: float, seq: int, phase: str) -> dict:
+                conc = int(knob)
+                reqs = max(auto_tune.min_requests, conc * auto_tune.requests_per_unit)
+                pt_dir = output / f"autotune-{seq}-c{conc}"
+                args = build_evaluation_aiperf_args(
+                    model_name=model_name,
+                    endpoint_url=endpoint_url,
+                    artifact_dir=pt_dir / "artifacts" / "aiperf",
+                    api_type="chat",
+                    api_key=api_key,
+                    tokenizer=tokenizer_model,
+                    random_seed=_seed_for(seq - 1),
+                    warmup_requests=warmup if seq == 1 else 0,
+                    concurrency=conc,
+                    num_requests=reqs,
+                    dataset_source=ds,
+                )
+                run.update(phase="matrix-0", phase_started_at=_now())
+                _save(run)
+                rc, out_txt, err_txt = await _execute_aiperf_invocation(
+                    run=run,
+                    workspace=pt_dir,
+                    args=args,
+                    namespace=namespace,
+                    cluster_id=cluster_id,
+                    environment=environment,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"AIPerf auto-tune point c={conc} failed: {err_txt or out_txt}")
+                return {"concurrency": conc, "num_requests": reqs, "metrics": summarize_aiperf_evaluation_dir(pt_dir)}
+
+            stages, ramp_facts = await _run_auto_tune_sweep(auto_tune, run.get("sla_targets") or {}, _measure_ds_conc)
+            run["ramp_facts"] = ramp_facts
+            run["matrix_results"] = [
+                {
+                    "isl": ds.get("max_input_tokens") or 512,
+                    "osl": ds.get("max_output_tokens") or 256,
+                    "status": "succeeded",
+                    "ramp_facts": ramp_facts,
+                    "metrics": stages[-1]["metrics"] if stages else {},
+                    "stage_metrics": stages,
+                }
+            ]
+            run["metrics"] = stages[-1]["metrics"] if stages else {}
+        else:
+            args = build_evaluation_aiperf_args(
+                model_name=model_name,
+                endpoint_url=endpoint_url,
+                artifact_dir=output / "artifacts" / "aiperf",
+                api_type=api_type,
+                api_key=api_key,
+                tokenizer=tokenizer_model,
+                random_seed=_seed_for(0),
+                warmup_requests=warmup,
+                dataset_source=ds,
+            )
+            run.update(phase="benchmark", phase_started_at=_now())
+            _save(run)
+            rc, out_txt, err_txt = await _execute_aiperf_invocation(
+                run=run,
+                workspace=output,
+                args=args,
+                namespace=namespace,
+                cluster_id=cluster_id,
+                environment=environment,
+            )
+            run["stdout"], run["stderr"] = out_txt, err_txt
+            if rc != 0:
+                raise RuntimeError(err_txt or out_txt or "aiperf dataset run failed")
+            run["metrics"] = summarize_aiperf_evaluation_dir(output)
+        run["command"] = ["aiperf", "profile", "--model", model_name, "--url", "<deployment-endpoint>"]
+        run["output"] = str(output)
+        run.update(status="succeeded", finished_at=_now())
+        return
+
+    if run.get("shared_prefix"):
+        spec = SharedPrefixWorkloadSpec(**run["shared_prefix"])
+        prefix_dict = spec.model_dump()
+        if auto_tune and auto_tune.axis == "rate":
+
+            async def _measure_rate(knob: float, seq: int, phase: str) -> dict:
+                rate = float(knob)
+                dur = auto_tune.stage_duration_seconds
+                st_dir = output / f"autotune-{seq}-r{rate:g}"
+                args = build_evaluation_aiperf_args(
+                    model_name=model_name,
+                    endpoint_url=endpoint_url,
+                    artifact_dir=st_dir / "artifacts" / "aiperf",
+                    api_type=api_type,
+                    api_key=api_key,
+                    tokenizer=tokenizer_model,
+                    random_seed=_seed_for(seq - 1),
+                    warmup_requests=warmup if seq == 1 else 0,
+                    request_rate=rate,
+                    duration_seconds=dur,
+                    shared_prefix=prefix_dict,
+                )
+                run.update(phase="benchmark", phase_started_at=_now())
+                _save(run)
+                rc, out_txt, err_txt = await _execute_aiperf_invocation(
+                    run=run,
+                    workspace=st_dir,
+                    args=args,
+                    namespace=namespace,
+                    cluster_id=cluster_id,
+                    environment=environment,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"AIPerf rate={rate} failed: {err_txt or out_txt}")
+                return {"rate": rate, "duration": dur, "metrics": summarize_aiperf_evaluation_dir(st_dir)}
+
+            rate_stages, ramp_facts = await _run_auto_tune_sweep(auto_tune, run.get("sla_targets") or {}, _measure_rate)
+            run["ramp_facts"] = ramp_facts
+            run["rate_stage_results"] = rate_stages
+        else:
+            rate_stages = []
+            for idx, stage in enumerate(spec.stages):
+                st_dir = output / f"stage-{idx}"
+                args = build_evaluation_aiperf_args(
+                    model_name=model_name,
+                    endpoint_url=endpoint_url,
+                    artifact_dir=st_dir / "artifacts" / "aiperf",
+                    api_type=api_type,
+                    api_key=api_key,
+                    tokenizer=tokenizer_model,
+                    random_seed=_seed_for(idx),
+                    warmup_requests=warmup if idx == 0 else 0,
+                    request_rate=stage.rate,
+                    duration_seconds=stage.duration,
+                    shared_prefix=prefix_dict,
+                )
+                run.update(phase="benchmark", phase_started_at=_now())
+                _save(run)
+                rc, out_txt, err_txt = await _execute_aiperf_invocation(
+                    run=run,
+                    workspace=st_dir,
+                    args=args,
+                    namespace=namespace,
+                    cluster_id=cluster_id,
+                    environment=environment,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"AIPerf stage {idx} failed: {err_txt or out_txt}")
+                rate_stages.append(
+                    {
+                        "rate": stage.rate,
+                        "duration": stage.duration,
+                        "sequence": idx + 1,
+                        "metrics": summarize_aiperf_evaluation_dir(st_dir),
+                    }
+                )
+            run["rate_stage_results"] = rate_stages
+        run["metrics"] = rate_stages[-1]["metrics"] if rate_stages else {}
+        run["command"] = ["aiperf", "profile", "--model", model_name, "--url", "<deployment-endpoint>"]
+        run["output"] = str(output)
+        run.update(status="succeeded", finished_at=_now())
+        return
+
+    raw_points = run.get("matrix") or [{"isl": 512, "osl": 128}]
+    stages_cfg = [ConcurrencyStage(**s) for s in (run.get("concurrency_stages") or [])] or list(
+        _DEFAULT_CONCURRENCY_STAGES
+    )
+    matrix_results: list[dict] = []
+    for pt_idx, raw_pt in enumerate(raw_points):
+        pt = WorkloadMatrixPoint(**raw_pt)
+        pt_dict = pt.model_dump()
+        pt_root = output / f"matrix-{pt_idx}"
+        if auto_tune and auto_tune.axis == "concurrency":
+
+            async def _measure_conc(
+                knob: float, seq: int, phase: str, _pt=pt_dict, _root=pt_root, _pidx=pt_idx
+            ) -> dict:
+                conc = int(knob)
+                reqs = max(auto_tune.min_requests, conc * auto_tune.requests_per_unit)
+                st_dir = _root / f"autotune-{seq}-c{conc}"
+                args = build_evaluation_aiperf_args(
+                    model_name=model_name,
+                    endpoint_url=endpoint_url,
+                    artifact_dir=st_dir / "artifacts" / "aiperf",
+                    api_type=api_type,
+                    api_key=api_key,
+                    tokenizer=tokenizer_model,
+                    random_seed=_seed_for(_pidx * 100 + seq - 1),
+                    warmup_requests=warmup if (_pidx == 0 and seq == 1) else 0,
+                    concurrency=conc,
+                    num_requests=reqs,
+                    synthetic_point=_pt,
+                )
+                run.update(phase=f"matrix-{_pidx}", phase_started_at=_now())
+                _save(run)
+                rc, out_txt, err_txt = await _execute_aiperf_invocation(
+                    run=run,
+                    workspace=st_dir,
+                    args=args,
+                    namespace=namespace,
+                    cluster_id=cluster_id,
+                    environment=environment,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"AIPerf matrix point isl={_pt['isl']} c={conc} failed: {err_txt or out_txt}")
+                return {"concurrency": conc, "num_requests": reqs, "metrics": summarize_aiperf_evaluation_dir(st_dir)}
+
+            stage_entries, ramp_facts = await _run_auto_tune_sweep(
+                auto_tune, run.get("sla_targets") or {}, _measure_conc
+            )
+            if pt_idx == 0:
+                run["ramp_facts"] = ramp_facts
+        else:
+            stage_entries = []
+            ramp_facts = None
+            for st_idx, st in enumerate(stages_cfg):
+                st_dir = pt_root / f"stage-{st_idx}"
+                args = build_evaluation_aiperf_args(
+                    model_name=model_name,
+                    endpoint_url=endpoint_url,
+                    artifact_dir=st_dir / "artifacts" / "aiperf",
+                    api_type=api_type,
+                    api_key=api_key,
+                    tokenizer=tokenizer_model,
+                    random_seed=_seed_for(pt_idx * 100 + st_idx),
+                    warmup_requests=warmup if (pt_idx == 0 and st_idx == 0) else 0,
+                    concurrency=st.concurrency,
+                    num_requests=st.num_requests,
+                    synthetic_point=pt_dict,
+                )
+                run.update(phase=f"matrix-{pt_idx}", phase_started_at=_now())
+                _save(run)
+                rc, out_txt, err_txt = await _execute_aiperf_invocation(
+                    run=run,
+                    workspace=st_dir,
+                    args=args,
+                    namespace=namespace,
+                    cluster_id=cluster_id,
+                    environment=environment,
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"AIPerf matrix point isl={pt.isl} c={st.concurrency} failed: {err_txt or out_txt}"
+                    )
+                stage_entries.append(
+                    {
+                        "concurrency": st.concurrency,
+                        "num_requests": st.num_requests,
+                        "sequence": st_idx + 1,
+                        "metrics": summarize_aiperf_evaluation_dir(st_dir),
+                    }
+                )
+        pt_result: dict[str, Any] = {
+            "isl": pt.isl,
+            "osl": pt.osl,
+            "status": "succeeded",
+            "metrics": stage_entries[-1]["metrics"] if stage_entries else {},
+            "stage_metrics": stage_entries,
+        }
+        if ramp_facts is not None:
+            pt_result["ramp_facts"] = ramp_facts
+        matrix_results.append(pt_result)
+        run["matrix_results"] = matrix_results
+        _save(run)
+    run["metrics"] = matrix_results[-1]["metrics"] if matrix_results else {}
+    run["command"] = ["aiperf", "profile", "--model", model_name, "--url", "<deployment-endpoint>"]
+    run["output"] = str(output)
+    run.update(status="succeeded", finished_at=_now())
+
+
 @owned_execution("benchmark")
 async def _execute(run_id: str) -> None:
     run = _get("benchmark", run_id)
@@ -5976,6 +7545,27 @@ async def _execute_owned(run_id: str) -> None:
         run.update(endpoint_used=endpoint_url, namespace=execution.namespace, model=model_name)
         run.update(phase="preparing-runtime", phase_started_at=_now())
         _save(run)
+        if run.get("harness") == "aiperf":
+            benchmark_namespace = execution.namespace or "default"
+            accelerator_profile = _execution_accelerator_profile(execution, run.get("accelerator_profile"))
+            selected_hardware = resolve_by_accelerator_key(accelerator_profile) if accelerator_profile else None
+            if selected_hardware:
+                run["hardware_profile"] = selected_hardware.to_dict()
+            await capture_benchmark_context(run)
+            _save(run)
+            observability_started_at = _now()
+            await _execute_aiperf_run(
+                run,
+                output=output,
+                model_name=model_name,
+                tokenizer_model=tokenizer_model,
+                endpoint_url=endpoint_url,
+                api_key=api_key,
+                namespace=benchmark_namespace,
+                cluster_id=_resolve_run_cluster_id(run, run["deployment_execution_id"]),
+                environment=environment,
+            )
+            return
         cli, benchmark_root = await _prepare_benchmark_runtime(run.get("benchmark_runtime"))
         try:
             revision = await asyncio.to_thread(
@@ -6237,6 +7827,9 @@ async def _execute_owned(run_id: str) -> None:
                         endpoint_url,
                         api_key=api_key,
                         tokenizer_model=tokenizer_model,
+                        api_type=run.get("api_type", "completion"),
+                        ignore_eos=run.get("ignore_eos", True),
+                        dataset_seed=run.get("dataset_seed"),
                     ),
                     encoding="utf-8",
                 )
@@ -6257,12 +7850,78 @@ async def _execute_owned(run_id: str) -> None:
                         f"warm-up run failed: {warmup_stderr or warmup_stdout or 'llmdbenchmark failed'}"
                     )
 
+            auto_tune_cfg = (
+                AutoTuneSpec(**run["auto_tune"])
+                if isinstance(run.get("auto_tune"), dict)
+                and run["auto_tune"].get("enabled")
+                and run["auto_tune"].get("axis", "concurrency") == "concurrency"
+                else None
+            )
+            base_seed = run.get("dataset_seed")
+            seed_inc = run.get("dataset_seed_increment", True) is not False
             matrix_results: list[dict] = run.setdefault("matrix_results", [])
             for index, raw_point in enumerate(matrix_points):
                 point = WorkloadMatrixPoint(**raw_point)
                 point_workspace = output / f"matrix-{index}"
                 point_workspace.mkdir(parents=True, exist_ok=True)
+                if auto_tune_cfg is not None:
+
+                    async def _measure_matrix_conc(
+                        knob: float, seq: int, phase: str, _pt=point, _ws=point_workspace, _idx=index
+                    ) -> dict:
+                        conc = int(knob)
+                        reqs = max(auto_tune_cfg.min_requests, conc * auto_tune_cfg.requests_per_unit)
+                        step_ws = _ws / f"autotune-{seq}-c{conc}"
+                        step_ws.mkdir(parents=True, exist_ok=True)
+                        wl_path = step_ws / "workload.yaml"
+                        pt_seed = (
+                            (int(base_seed) + (_idx * 100 + seq if seed_inc else 0)) if base_seed is not None else None
+                        )
+                        wl_path.write_text(
+                            _matrix_workload_yaml(
+                                _pt,
+                                [ConcurrencyStage(concurrency=conc, num_requests=reqs)],
+                                model_name,
+                                endpoint_url,
+                                run.get("sla_targets"),
+                                api_key=api_key,
+                                tokenizer_model=tokenizer_model,
+                                api_type=run.get("api_type", "completion"),
+                                ignore_eos=run.get("ignore_eos", True),
+                                dataset_seed=pt_seed,
+                            ),
+                            encoding="utf-8",
+                        )
+                        rc, out_s, err_s = await _run_workload(step_ws, wl_path)
+                        if rc:
+                            msg = err_s or out_s or "llmdbenchmark failed"
+                            raise RuntimeError(f"auto-tune point isl={_pt.isl} c={conc} failed: {msg}")
+                        return {
+                            "concurrency": conc,
+                            "num_requests": reqs,
+                            "metrics": _stage_metric_summary(step_ws, 0) or _metric_summary(step_ws),
+                        }
+
+                    stage_entries, ramp_facts = await _run_auto_tune_sweep(
+                        auto_tune_cfg, run.get("sla_targets") or {}, _measure_matrix_conc
+                    )
+                    if index == 0:
+                        run["ramp_facts"] = ramp_facts
+                    point_result = {
+                        "isl": point.isl,
+                        "osl": point.osl,
+                        "status": "succeeded",
+                        "ramp_facts": ramp_facts,
+                        "metrics": stage_entries[-1]["metrics"] if stage_entries else {},
+                        "stage_metrics": stage_entries,
+                    }
+                    matrix_results.append(point_result)
+                    run["matrix_results"] = matrix_results
+                    _save(run)
+                    continue
+
                 workload_path = point_workspace / "workload.yaml"
+                pt_seed = (int(base_seed) + (index if seed_inc else 0)) if base_seed is not None else None
                 workload_path.write_text(
                     _matrix_workload_yaml(
                         point,
@@ -6272,6 +7931,9 @@ async def _execute_owned(run_id: str) -> None:
                         run.get("sla_targets"),
                         api_key=api_key,
                         tokenizer_model=tokenizer_model,
+                        api_type=run.get("api_type", "completion"),
+                        ignore_eos=run.get("ignore_eos", True),
+                        dataset_seed=pt_seed,
                     ),
                     encoding="utf-8",
                 )
@@ -6297,6 +7959,7 @@ async def _execute_owned(run_id: str) -> None:
                         {
                             "concurrency": stage.concurrency,
                             "num_requests": stage.num_requests,
+                            "sequence": stage_index + 1,
                             "metrics": _stage_metric_summary(point_workspace, stage_index),
                         }
                         for stage_index, stage in enumerate(stages)
@@ -6309,21 +7972,137 @@ async def _execute_owned(run_id: str) -> None:
             run["output"] = str(output)
             run.update(status="succeeded", finished_at=_now())
         elif run.get("shared_prefix"):
-            # Open-loop, shared-system-prompt rate ramp: a single llmdbenchmark invocation
-            # covers every rate stage (inference-perf's own `type: poisson` ramp internally),
-            # with each stage's results read back individually afterwards (see
-            # _stage_metric_summary). Guide-agnostic: drives whatever endpoint this run's
-            # deployment execution resolved to, regardless of which Guide/provider produced it.
             spec = SharedPrefixWorkloadSpec(**run["shared_prefix"])
+            rate_auto_tune = (
+                AutoTuneSpec(**run["auto_tune"])
+                if isinstance(run.get("auto_tune"), dict)
+                and run["auto_tune"].get("enabled")
+                and run["auto_tune"].get("axis") == "rate"
+                else None
+            )
+            if rate_auto_tune is not None:
+                base_seed = run.get("dataset_seed")
+                seed_inc = run.get("dataset_seed_increment", True) is not False
+
+                async def _measure_prefix_rate(knob: float, seq: int, phase: str) -> dict:
+                    rate = float(knob)
+                    dur = rate_auto_tune.stage_duration_seconds
+                    step_ws = output / f"autotune-{seq}-r{rate:g}"
+                    step_ws.mkdir(parents=True, exist_ok=True)
+                    step_spec = spec.model_copy(update={"stages": [RateStage(rate=rate, duration=dur)]})
+                    wl_path = step_ws / "workload.yaml"
+                    st_seed = (int(base_seed) + (seq - 1 if seed_inc else 0)) if base_seed is not None else None
+                    wl_path.write_text(
+                        _shared_prefix_workload_yaml(
+                            step_spec,
+                            model_name,
+                            endpoint_url,
+                            run.get("sla_targets"),
+                            api_key=api_key,
+                            tokenizer_model=tokenizer_model,
+                            api_type=run.get("api_type", "completion"),
+                            ignore_eos=run.get("ignore_eos", True),
+                            dataset_seed=st_seed,
+                        ),
+                        encoding="utf-8",
+                    )
+                    cmd = _base_command(step_ws) + ["--workload-file-path", str(wl_path)]
+                    st_proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=str(benchmark_root),
+                        env=environment,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        **current_host().group_spawn_kwargs(),
+                    )
+                    nonlocal process
+                    process = st_proc
+                    st_out, st_err = await _stream_benchmark_process(
+                        st_proc, run, namespace=benchmark_namespace, environment=environment
+                    )
+                    if st_proc.returncode:
+                        raise RuntimeError(
+                            st_err.decode(errors="replace")[-4000:]
+                            or st_out.decode(errors="replace")[-4000:]
+                            or "llmdbenchmark failed"
+                        )
+                    return {
+                        "rate": rate,
+                        "duration": dur,
+                        "metrics": _stage_metric_summary(step_ws, 0) or _metric_summary(step_ws),
+                    }
+
+                rate_stages, ramp_facts = await _run_auto_tune_sweep(
+                    rate_auto_tune, run.get("sla_targets") or {}, _measure_prefix_rate
+                )
+                run["ramp_facts"] = ramp_facts
+                run["rate_stage_results"] = rate_stages
+                run["command"] = _display_command("--workload-file-path", "<generated-autotune-shared-prefix>")
+                run["output"] = str(output)
+                run.update(
+                    status="succeeded",
+                    metrics=rate_stages[-1]["metrics"] if rate_stages else {},
+                    finished_at=_now(),
+                )
+            else:
+                workload_path = output / "workload.yaml"
+                workload_path.write_text(
+                    _shared_prefix_workload_yaml(
+                        spec,
+                        model_name,
+                        endpoint_url,
+                        run.get("sla_targets"),
+                        api_key=api_key,
+                        tokenizer_model=tokenizer_model,
+                        api_type=run.get("api_type", "completion"),
+                        ignore_eos=run.get("ignore_eos", True),
+                        dataset_seed=run.get("dataset_seed"),
+                    ),
+                    encoding="utf-8",
+                )
+                command = _base_command(output) + ["--workload-file-path", str(workload_path)]
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    cwd=str(benchmark_root),
+                    env=environment,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **current_host().group_spawn_kwargs(),
+                )
+                stdout, stderr = await _stream_benchmark_process(
+                    process, run, namespace=benchmark_namespace, environment=environment
+                )
+                run["command"] = _display_command("--workload-file-path", "<generated-shared-prefix-workload>")
+                run["output"] = str(output)
+                for name, value in (("stdout", stdout), ("stderr", stderr)):
+                    run[f"{name}_truncated"] = (
+                        bool(run.get(f"{name}_truncated")) or len(value.decode(errors="replace")) > 12000
+                    )
+                run["stdout"] = stdout.decode(errors="replace")[-12000:]
+                run["stderr"] = stderr.decode(errors="replace")[-12000:]
+                if process.returncode:
+                    raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
+                run["rate_stage_results"] = [
+                    {
+                        "rate": stage.rate,
+                        "duration": stage.duration,
+                        "metrics": _stage_metric_summary(output, stage_index),
+                    }
+                    for stage_index, stage in enumerate(spec.stages)
+                ]
+                run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+        elif run.get("dataset_source"):
+            dataset_spec = DatasetSourceSpec(**run["dataset_source"])
             workload_path = output / "workload.yaml"
             workload_path.write_text(
-                _shared_prefix_workload_yaml(
-                    spec,
+                _sharegpt_workload_yaml(
+                    dataset_spec,
                     model_name,
                     endpoint_url,
                     run.get("sla_targets"),
                     api_key=api_key,
                     tokenizer_model=tokenizer_model,
+                    ignore_eos=run.get("ignore_eos", False),
                 ),
                 encoding="utf-8",
             )
@@ -6339,7 +8118,7 @@ async def _execute_owned(run_id: str) -> None:
             stdout, stderr = await _stream_benchmark_process(
                 process, run, namespace=benchmark_namespace, environment=environment
             )
-            run["command"] = _display_command("--workload-file-path", "<generated-shared-prefix-workload>")
+            run["command"] = _display_command("--workload-file-path", "<generated-sharegpt-workload>")
             run["output"] = str(output)
             for name, value in (("stdout", stdout), ("stderr", stderr)):
                 run[f"{name}_truncated"] = (
@@ -6349,14 +8128,6 @@ async def _execute_owned(run_id: str) -> None:
             run["stderr"] = stderr.decode(errors="replace")[-12000:]
             if process.returncode:
                 raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
-            run["rate_stage_results"] = [
-                {
-                    "rate": stage.rate,
-                    "duration": stage.duration,
-                    "metrics": _stage_metric_summary(output, stage_index),
-                }
-                for stage_index, stage in enumerate(spec.stages)
-            ]
             run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
         elif run.get("workload_yaml"):
             workload_path = output / "workload.yaml"
@@ -8105,3 +9876,467 @@ async def cancel_run(run_id: str) -> dict:
         run.update(status="cancelled", finished_at=_now())
         _save(run)
         return {"id": run_id, "status": "cancelled"}
+
+
+_MAX_EVALUATION_AI_EVIDENCE_CHARS = 28_000
+_EVALUATION_AI_MIN_TIMEOUT_SECONDS = 180.0
+_EVALUATION_AI_SYSTEM_PROMPT = (
+    "You are an expert LLM inference performance and Kubernetes cluster systems engineer for llm-d Lens. "
+    "Analyze the provided JSON Telemetry & Hardware Evidence Pack strictly using recorded measurements and "
+    "hardware topology facts. Never invent unmeasured metrics, never recommend RDMA flags if the recorded "
+    "interconnect path is TCP-only, and never recommend exceeding available cluster accelerators unless explicitly "
+    "discussing capacity expansion. Give a prioritized action plan grounded in the evidence. "
+    "Where appropriate, recommend concrete vLLM flags (`--max-num-seqs`, `--gpu-memory-utilization`, "
+    "`--max-num-batched-tokens`), EPP routing scorer weights, P/D replica ratios, or Guide selection changes."
+)
+
+
+def _redact_evidence_text(text: str) -> str:
+    scrubbed = re.sub(r"lens-mk-[A-Za-z0-9._-]+", "[REDACTED_TOKEN]", text)
+    return re.sub(
+        r"(?i)(api[_ -]?key|authorization|bearer|token)\s*[:=]\s*(?:bearer\s+)?"
+        r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,}]+)""",
+        r"\1=[REDACTED]",
+        scrubbed,
+    )
+
+
+def _extract_case_hardware_context(case_or_run: Mapping[str, Any]) -> dict[str, Any]:
+    metrics = case_or_run.get("metrics") if isinstance(case_or_run.get("metrics"), Mapping) else {}
+    obs = metrics.get("observability") if isinstance(metrics.get("observability"), Mapping) else {}
+    cache_cfg = obs.get("cache_config") if isinstance(obs.get("cache_config"), Mapping) else {}
+    mechanism = metrics.get("mechanism_metrics") if isinstance(metrics.get("mechanism_metrics"), Mapping) else {}
+    bench_ctx = (
+        case_or_run.get("benchmark_context") if isinstance(case_or_run.get("benchmark_context"), Mapping) else {}
+    )
+    snap = case_or_run.get("resource_snapshot") if isinstance(case_or_run.get("resource_snapshot"), Mapping) else {}
+    hw_profile = case_or_run.get("hardware_profile") if isinstance(case_or_run.get("hardware_profile"), Mapping) else {}
+    devices = (
+        ((snap.get("gpu_telemetry") or {}).get("devices") or [])
+        if isinstance(snap.get("gpu_telemetry"), Mapping)
+        else []
+    )
+    mem_bytes = next(
+        (
+            d.get("memory_total_bytes")
+            for d in devices
+            if isinstance(d, Mapping) and (d.get("memory_total_bytes") or 0) > 0
+        ),
+        None,
+    )
+    nodes = sorted({str(p.get("node")) for p in (snap.get("pods") or []) if isinstance(p, Mapping) and p.get("node")})
+    out: dict[str, Any] = {}
+    if bench_ctx.get("hardware"):
+        out["serving_snapshot_hardware"] = bench_ctx["hardware"]
+    if hw_profile.get("id"):
+        out["hardware_profile_id"] = hw_profile["id"]
+    if mem_bytes:
+        out["per_device_vram_gib"] = round(float(mem_bytes) / (1024**3), 2)
+    if nodes:
+        out["serving_nodes"] = nodes[:8]
+    if mechanism.get("rdma_tcp_ucx_path"):
+        out["kv_interconnect_path"] = mechanism["rdma_tcp_ucx_path"]
+    if mechanism.get("cache_topology"):
+        out["cache_topology"] = mechanism["cache_topology"]
+    kv_hierarchy = {
+        k: cache_cfg.get(k)
+        for k in ("hbm_capacity_tokens", "cpu_capacity_tokens", "effective_capacity_tokens")
+        if cache_cfg.get(k) is not None
+    }
+    if mechanism.get("cpu_cache_capacity"):
+        kv_hierarchy["configured_cpu_cache"] = mechanism["cpu_cache_capacity"]
+    if kv_hierarchy:
+        out["kv_memory_hierarchy"] = kv_hierarchy
+    return out
+
+
+def _summarize_case_for_ai(case_record: Mapping[str, Any], *, focused: bool) -> dict[str, Any]:
+    facts = _configuration_facts(dict(case_record))
+    metrics = case_record.get("metrics") if isinstance(case_record.get("metrics"), Mapping) else {}
+    forensics = metrics.get("forensics") if isinstance(metrics.get("forensics"), Mapping) else {}
+    ops = metrics.get("operating_points") if isinstance(metrics.get("operating_points"), Mapping) else {}
+    validity = metrics.get("validity") if isinstance(metrics.get("validity"), Mapping) else {}
+    lat = metrics.get("latency_distributions") if isinstance(metrics.get("latency_distributions"), Mapping) else {}
+    compact_lat = {
+        fam: {k: v for k, v in dist.items() if k in ("mean_ms", "p50_ms", "p95_ms", "p99_ms", "max_ms")}
+        for fam, dist in lat.items()
+        if isinstance(dist, Mapping) and dist
+    }
+    return {
+        "case_id": case_record.get("id"),
+        "kind": case_record.get("kind") or "benchmark",
+        "baseline_type": case_record.get("baseline_type"),
+        "status": case_record.get("status"),
+        "configuration": {
+            k: facts.get(k)
+            for k in (
+                "model",
+                "guide",
+                "guide_variant",
+                "accelerator",
+                "replicas",
+                "tensor_parallel_size",
+                "prefill_replicas",
+                "prefill_tensor_parallel_size",
+                "decode_replicas",
+                "decode_tensor_parallel_size",
+            )
+            if facts.get(k) is not None
+        },
+        "sla_targets": case_record.get("sla_targets") or None,
+        "operating_points": ops or None,
+        "validity": validity or None,
+        "summary_kpis": {
+            k: metrics.get(k)
+            for k in (
+                "throughput_tps",
+                "input_throughput_tps",
+                "total_throughput_tps",
+                "throughput_rps",
+                "success_rate",
+                "error_rate",
+                "prefix_cache_hit_rate",
+                "token_load_cv",
+            )
+            if metrics.get(k) is not None
+        },
+        "latency_distributions": compact_lat or None,
+        "forensics": dict(forensics) if forensics else None,
+        "mechanism_metrics": dict(metrics.get("mechanism_metrics") or {}) if focused else None,
+        "hardware_context": _extract_case_hardware_context(case_record) or None,
+    }
+
+
+def _serialize_evaluation_evidence_pack(
+    pack: dict[str, Any], max_chars: int = _MAX_EVALUATION_AI_EVIDENCE_CHARS
+) -> str:
+    """7-step progressive compressor that preserves valid JSON and top verdicts/hardware facts."""
+
+    def _redact(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                _redact_evidence_text(str(key)): (
+                    "[REDACTED]"
+                    if re.fullmatch(r"api[_ -]?key|authorization|bearer|token", str(key), re.I)
+                    else _redact(item)
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [_redact(item) for item in value]
+        if value is None or isinstance(value, (bool, float, int)):
+            return value
+        return _redact_evidence_text(str(value))
+
+    def _dump(obj: dict[str, Any]) -> str:
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
+
+    if max_chars < 2:
+        raise ValueError("An evidence object requires at least two characters")
+    working = _redact(pack)
+    rendered = _dump(working)
+    if len(rendered) <= max_chars:
+        return rendered
+
+    def step_1() -> None:
+        for c in working.get("cases") or []:
+            fr = c.get("forensics")
+            if isinstance(fr, dict) and isinstance(fr.get("findings"), list) and len(fr["findings"]) > 5:
+                fr["findings"] = fr["findings"][:5]
+
+    def step_2() -> None:
+        for c in working.get("cases") or []:
+            c.pop("mechanism_metrics", None)
+            fr = c.get("forensics")
+            if isinstance(fr, dict):
+                fr.pop("pod_skew", None)
+
+    def step_3() -> None:
+        comp = working.get("comparative_report")
+        if isinstance(comp, list) and len(comp) > 6:
+            working["comparative_report"] = comp[:6]
+
+    def step_4() -> None:
+        focused_id = working.get("focused_case_id")
+        for c in working.get("cases") or []:
+            if focused_id and c.get("case_id") != focused_id:
+                c.pop("latency_distributions", None)
+                fr = c.get("forensics")
+                if isinstance(fr, dict):
+                    fr.pop("stage_latency_breakdown", None)
+
+    def step_5() -> None:
+        cases = working.get("cases")
+        if isinstance(cases, list) and len(cases) > 6:
+            focused_id = working.get("focused_case_id")
+            kept = [c for c in cases if c.get("case_id") == focused_id]
+            others = [c for c in cases if c.get("case_id") != focused_id]
+            working["cases"] = [*kept, *others[: max(1, 6 - len(kept))]]
+            working["cases_truncated"] = True
+
+    def step_6() -> None:
+        working.pop("comparative_report", None)
+        for c in working.get("cases") or []:
+            fr = c.get("forensics")
+            if isinstance(fr, dict) and isinstance(fr.get("findings"), list):
+                fr["findings"] = fr["findings"][:2]
+
+    def step_7() -> None:
+        focused_id = working.get("focused_case_id")
+        for c in working.get("cases") or []:
+            c.pop("latency_distributions", None)
+            c.pop("validity", None)
+            fr = c.get("forensics")
+            if isinstance(fr, dict) and focused_id and c.get("case_id") != focused_id:
+                fr.pop("findings", None)
+                fr.pop("stage_latency_breakdown", None)
+
+    for step in (step_1, step_2, step_3, step_4, step_5, step_6, step_7):
+        step()
+        rendered = _dump(working)
+        if len(rendered) <= max_chars:
+            return rendered
+
+    fallback = _dump({"truncated": True})
+    return fallback if len(fallback) <= max_chars else "{}"
+
+
+async def _execute_evaluation_ai_diagnosis(
+    record: dict,
+    *,
+    record_kind: Literal["workflow", "benchmark"],
+    body: EvaluationAIDiagnosisRequest,
+    http_request: Request | None,
+) -> dict[str, Any]:
+    from llm_d_lens.ai_providers.client import AIProviderClientError, build_client
+    from llm_d_lens.ai_providers.service import default_service as ai_provider_service
+
+    principal = current_principal(http_request)
+    if not authorize(principal, "ai-provider:provider:chat"):
+        raise ForbiddenError("Missing permission: ai-provider:provider:chat")
+
+    provider = ai_provider_service().get(body.provider_id)
+    if provider is None:
+        raise HTTPException(status_code=404, detail=f"AI provider not found: {body.provider_id}")
+
+    if record_kind == "workflow" and "cases" in record:
+        changed = False
+        for c in record["cases"]:
+            changed = _enrich_benchmark_result(c) or changed
+        if changed or _comparison_report_needs_refresh(record.get("report")):
+            record["report"] = _comparison_report(record)
+            _save(record)
+        all_cases = list(record["cases"])
+    else:
+        _hydrate_benchmark_context(record)
+        _enrich_benchmark_result(record)
+        all_cases = [record]
+
+    selected_case = None
+    if body.case_id:
+        selected_case = next((c for c in all_cases if str(c.get("id")) == body.case_id), None)
+        if selected_case is None:
+            raise HTTPException(status_code=404, detail=f"evaluation case not found: {body.case_id}")
+    elif len(all_cases) == 1:
+        selected_case = all_cases[0]
+
+    focused_finding = None
+    if body.finding_id:
+        search_pool = [selected_case] if selected_case is not None else all_cases
+        for c in search_pool:
+            findings = ((c.get("metrics") or {}).get("forensics") or {}).get("findings") or []
+            match = next(
+                (f for f in findings if f.get("id") == body.finding_id or f.get("code") == body.finding_id), None
+            )
+            if match is not None:
+                focused_finding = match
+                selected_case = c
+                break
+        if focused_finding is None:
+            raise HTTPException(status_code=404, detail=f"forensics finding not found: {body.finding_id}")
+
+    scope: Literal["finding", "case", "comparison"] = (
+        "finding" if focused_finding is not None else ("case" if selected_case is not None else "comparison")
+    )
+    is_cacheable = not body.messages and not (body.question or "").strip()
+    cache_key = f"{provider.id}:{selected_case.get('id') if selected_case else 'all'}:{body.finding_id or scope}"
+    saved_cache = record.get("ai_diagnoses") if isinstance(record.get("ai_diagnoses"), dict) else {}
+    if is_cacheable and not body.force_refresh and cache_key in saved_cache:
+        cached_entry = saved_cache[cache_key]
+        if isinstance(cached_entry, dict) and cached_entry.get("answer"):
+            return {
+                "scope": scope,
+                "provider_id": provider.id,
+                "provider_name": provider.name,
+                "model": cached_entry.get("model") or provider.model,
+                "cached": True,
+                "generated_at": cached_entry.get("generated_at") or _now(),
+                "cache_key": cache_key,
+                "telemetry_scope": cached_entry.get("telemetry_scope") or "recorded",
+                "answer": cached_entry["answer"],
+            }
+
+    has_prom = any(
+        (((c.get("metrics") or {}).get("observability") or {}).get("status") == "available") for c in all_cases
+    )
+    telemetry_scope = "client_and_prometheus" if has_prom else "client_only"
+
+    comparative_rows = []
+    for comp in ((record.get("report") or {}).get("comparisons") or []) if record_kind == "workflow" else []:
+        comparative_rows.append(
+            {
+                "guide_case_id": comp.get("guide_case_id"),
+                "baseline_case_id": comp.get("baseline_case_id"),
+                "guide": comp.get("guide"),
+                "baseline_type": comp.get("baseline_type"),
+                "parity": comp.get("parity"),
+                "delta_percent": comp.get("delta_percent"),
+                "differential_forensics": comp.get("differential_forensics"),
+            }
+        )
+
+    pack: dict[str, Any] = {
+        "evaluation_id": record.get("id"),
+        "evaluation_name": record.get("name"),
+        "scope": scope,
+        "telemetry_scope": telemetry_scope,
+        "focused_case_id": selected_case.get("id") if selected_case else None,
+        "focused_finding": focused_finding,
+        "cases": [
+            _summarize_case_for_ai(c, focused=(selected_case is None or c.get("id") == selected_case.get("id")))
+            for c in all_cases
+        ],
+        **({"comparative_report": comparative_rows} if comparative_rows else {}),
+    }
+    evidence_json = _serialize_evaluation_evidence_pack(pack)
+
+    user_parts = [f"Telemetry & Hardware Evidence Pack (JSON, secret-redacted):\n```json\n{evidence_json}\n```"]
+    if body.messages:
+        turns = [f"[{m.role.upper()}]: {_redact_evidence_text(m.content.strip())}" for m in body.messages]
+        user_parts.append("Conversation History:\n" + "\n\n".join(turns))
+    if (body.question or "").strip():
+        user_parts.append(f"Current Question:\n{_redact_evidence_text(body.question.strip())}")
+    elif focused_finding is not None:
+        user_parts.append(
+            f"Explain the root cause and exact remediation steps for finding '{focused_finding['title']}' "
+            f"(code={focused_finding['code']}) on case '{selected_case.get('id')}'."
+        )
+    elif scope == "comparison":
+        user_parts.append(
+            "Compare all evaluated candidate configurations and baselines in this Evaluation. "
+            "Recommend which configuration to deploy to production and what next tuning step to run."
+        )
+    else:
+        user_parts.append("Provide a hardware-grounded bottleneck diagnosis and prioritized tuning plan for this run.")
+
+    effective_provider = provider.model_copy(
+        update={"timeout_seconds": max(float(provider.timeout_seconds or 30), _EVALUATION_AI_MIN_TIMEOUT_SECONDS)}
+    )
+    client = build_client(effective_provider)
+    try:
+        raw_answer = await client.complete(
+            system_prompt=_EVALUATION_AI_SYSTEM_PROMPT,
+            user_content="\n\n".join(user_parts),
+            max_tokens=2048,
+            temperature=0.1,
+        )
+    except AIProviderClientError as error:
+        safe_msg = _redact_evidence_text(str(error))
+        if provider.api_key:
+            safe_msg = safe_msg.replace(provider.api_key, "[REDACTED]")
+        raise HTTPException(status_code=502, detail=f"AI provider diagnosis failed: {safe_msg}") from error
+
+    answer = _redact_evidence_text(raw_answer.strip())
+    generated_at = _now()
+    if is_cacheable:
+        record.setdefault("ai_diagnoses", {})[cache_key] = {
+            "scope": scope,
+            "provider_id": provider.id,
+            "provider_name": provider.name,
+            "model": provider.model,
+            "generated_at": generated_at,
+            "telemetry_scope": telemetry_scope,
+            "answer": answer,
+        }
+        _save(record)
+
+    return {
+        "scope": scope,
+        "provider_id": provider.id,
+        "provider_name": provider.name,
+        "model": provider.model,
+        "cached": False,
+        "generated_at": generated_at,
+        "cache_key": cache_key,
+        "telemetry_scope": telemetry_scope,
+        "answer": answer,
+    }
+
+
+@router.post(
+    "/workflow-runs/{workflow_id}/ai-diagnosis",
+    summary="Generate or retrieve a hardware-grounded AI bottleneck diagnosis or multi-configuration recommendation.",
+    description=(
+        "Analyze an Evaluation workflow's persisted client metrics, multi-stage latency decomposition, role-aware pod "
+        "skew, hardware/KV hierarchy context, and comparative parity report using a saved External AI Provider. "
+        "Requires evaluate:run:read on the workflow and ai-provider:provider:chat. Initial per-finding, per-case, "
+        "and cross-configuration diagnoses are cached on the workflow unless force_refresh=true or follow-up "
+        "messages/question are supplied."
+    ),
+    operation_id="diagnose_evaluation_workflow_with_ai",
+    responses=evaluation_problem_responses(401, 403, 404, 422),
+    response_model=EvaluationAIDiagnosisResponse,
+    response_model_exclude_unset=True,
+)
+async def diagnose_workflow_with_ai(
+    workflow_id: str,
+    body: EvaluationAIDiagnosisRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    try:
+        workflow = _get("workflow", workflow_id)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if workflow is None:
+        raise HTTPException(status_code=404, detail="evaluate workflow run not found")
+    _require_evaluate_record(
+        current_principal(request),
+        workflow,
+        permission="evaluate:run:read",
+        resource_type="evaluate_workflow",
+        detail="evaluate workflow run is not accessible",
+    )
+    return await _execute_evaluation_ai_diagnosis(
+        workflow,
+        record_kind="workflow",
+        body=body,
+        http_request=request,
+    )
+
+
+@router.post(
+    "/runs/{run_id}/ai-diagnosis",
+    summary="Generate or retrieve a hardware-grounded AI bottleneck diagnosis for a benchmark run.",
+    description=(
+        "Analyze a standalone Evaluation benchmark run's persisted client metrics, multi-stage latency decomposition, "
+        "role-aware pod skew, and hardware/KV hierarchy context using a saved External AI Provider. "
+        "Requires evaluate:run:read on the run and ai-provider:provider:chat. Initial diagnoses are cached on the "
+        "run record unless force_refresh=true or follow-up messages/question are supplied."
+    ),
+    operation_id="diagnose_evaluate_run_with_ai",
+    responses=evaluation_problem_responses(401, 403, 404, 422),
+    response_model=EvaluationAIDiagnosisResponse,
+    response_model_exclude_unset=True,
+)
+async def diagnose_run_with_ai(
+    run_id: str,
+    body: EvaluationAIDiagnosisRequest,
+    request: Request = None,
+) -> dict[str, Any]:
+    run = _readable_benchmark_run(run_id, request)
+    return await _execute_evaluation_ai_diagnosis(
+        run,
+        record_kind="benchmark",
+        body=body,
+        http_request=request,
+    )

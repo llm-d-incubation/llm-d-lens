@@ -24,11 +24,11 @@ export default function ResultExports({ details, run }) {
         { key: 'results', label: 'Benchmark results CSV', icon: Table2, disabled: !state.results.some(result => Object.keys(result.metrics).length), title: 'All saved cases and load points in this benchmark.' },
     ];
     return <details ref={menu} className="relative" onKeyDown={event => { if (event.key === 'Escape') { menu.current.open = false; menu.current.querySelector('summary')?.focus(); } }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) menu.current.open = false; }}>
-        <summary aria-label="Download benchmark files" title="Download benchmark files" className="flex cursor-pointer list-none items-center rounded-lg border border-slate-700 p-2 text-cyan-300 hover:border-cyan-400 [&::-webkit-details-marker]:hidden"><Download size={18}/></summary>
-        <div className="absolute right-0 z-40 mt-2 w-64 rounded-xl border border-slate-700 bg-[#101a2b] p-2 shadow-2xl">
-            <p className="px-3 py-2 text-[10px] text-slate-500">Selected configuration · CSV includes all results</p>
-            {items.map(({ key, label, icon: Icon, disabled, title }) => <button key={key} type="button" disabled={disabled || Boolean(current?.busy)} title={title} onClick={() => exportFile(key)} className="flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-xs text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40">{current?.busy === key ? <Loader2 size={15} className="animate-spin"/> : React.createElement(Icon, { size: 15 })}<span>{label}</span></button>)}
-            {current?.error && <p role="alert" className="px-3 py-2 text-xs text-rose-300">{current.error}</p>}
+        <summary aria-label="Download benchmark files" title="Download benchmark files" className="flex cursor-pointer list-none items-center rounded-lg border border-theme-border bg-theme-bg p-2 text-sky-600 hover:border-sky-500 dark:text-cyan-300 dark:hover:border-cyan-400 [&::-webkit-details-marker]:hidden"><Download size={18}/></summary>
+        <div className="absolute right-0 z-40 mt-2 w-64 rounded-xl border border-theme-border bg-theme-card p-2 shadow-2xl">
+            <p className="px-3 py-2 text-[10px] text-theme-muted">Selected configuration · CSV includes all results</p>
+            {items.map(({ key, label, icon: Icon, disabled, title }) => <button key={key} type="button" disabled={disabled || Boolean(current?.busy)} title={title} onClick={() => exportFile(key)} className="flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-xs text-theme-text hover:bg-theme-bg disabled:cursor-not-allowed disabled:opacity-40">{current?.busy === key ? <Loader2 size={15} className="animate-spin"/> : React.createElement(Icon, { size: 15 })}<span>{label}</span></button>)}
+            {current?.error && <p role="alert" className="px-3 py-2 text-xs text-rose-600 dark:text-rose-300">{current.error}</p>}
         </div>
     </details>;
 }

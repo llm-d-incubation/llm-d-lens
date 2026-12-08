@@ -67,6 +67,8 @@ select it again in Evaluation.
 
 ## Compare deployment configurations
 
+For one combined deployment with the official source and vLLM, open **Guide** and select compatible guides in the same dropdown. For example, select P/D disaggregation, precise prefix-cache routing, and tiered prefix cache, then enter the CPU cache capacity per replica. P/D replaces the single-pool topology. Keep **Full Guide** selected to benchmark the combination; use **Add a separate comparison configuration** for an independent run.
+
 1. Open **Evaluation → New Task** and choose **Deploy configurations**.
 2. On **Select**, choose the saved configurations to compare. Use configurations for the same cluster and model.
 3. Need a configuration? Click **Create configuration**, select a [Guide](/evaluation/guides), configure resources, and generate the YAML.
@@ -174,10 +176,12 @@ Some entry points open **New Benchmark Task** rather than the compact task dialo
 1. In **Evaluation Setup**, enter **Task name** and choose **Use existing endpoint** or **Design configurations**.
 2. For an existing service, select it and enter the token. For new deployments, choose the cluster, model and model-cache storage.
 3. In **Configurations**, add or create the configurations to test, then click **Continue to Benchmark**.
-4. In **Benchmark**, set the workload and performance targets using the [parameter guide](/evaluation/parameters).
+4. In **Benchmark**, choose a **Scenario archetype** (`Conversational chat`, `Code generation`, `Agentic coding`, `RAG & document QA`, `Deep reasoning`) or configure custom distributions, **Real dataset** (`ShareGPT` or registered traces via `AIPerf`), **Auto-tune search**, and **Add to suite** when evaluating multiple scenarios on one deployment.
 5. Continue to **Execution plan**, check the target list and execution order, and click **Start Evaluation**.
 
 Existing-service runs skip configuration design and do not create a deployment.
+
+**Auto-tune search** uses geometric doubling followed by binary search across concurrency or request rate to locate the highest SLO-compliant load (`Boundary located` vs `Lower bound only`) or peak throughput within your configured floor, ceiling, point budget, and duration cap. Under **Advanced execution settings**, select `inference-perf` or `AIPerf`, toggle `/v1/chat/completions` vs `/v1/completions`, configure `Ignore EOS`, and set an explicit random seed with per-stage seed increment to prevent unintended prefix-cache replay across stages.
 
 The **Configurations** editor keeps its Guide selection, replica / TP sweeps,
 YAML preview and **Optimization comparisons** tree. Select the serving scenarios
@@ -207,11 +211,12 @@ multiply the request count.
 
 ## Read the results
 
-1. Open **Evaluation**, find the task by name or status, and click **Results**.
-2. In **Benchmark results**, check success rate, latency and throughput.
-3. In **Compare**, choose results with the same input/output lengths and concurrency or request rate.
-4. Check whether the configured performance targets passed, not only whether the task succeeded.
-5. Use **Live monitoring** during execution or **Recorded monitoring** afterward to investigate resource use.
+1. Open **Evaluation**, sort by **Newest**, **Highest TPS**, **Best SLO load**, or **Lowest TTFT P95**, and click **Results**.
+2. In **Benchmark results**, inspect **Primary outcomes** for the highest measured load meeting SLO, first failing load and breach reason, peak throughput, and coverage status (`Boundary located` vs `Lower bound only`).
+3. Use **Stages & exploration** to switch between **Load comparison** (sorted ascending by load) and **Exploration process** (execution sequence), jump directly to the SLO boundary or peak, or click **Compare adjacent load**.
+4. Expand **Detailed diagnostic curves** to examine **Latency composition** (switching between 5-stage server/router decomposition—Gateway/EPP, vLLM Queue, Prefill, KV Transfer, Decode—and client `TTFT` vs `Generation`), **Tail latency percentiles** (including pooled `Per-chunk ITL` for decode stalls), **Throughput split**, **Load: configured vs achieved**, and **Batching efficiency**, using **View data** on any chart to inspect the numeric table.
+5. Open **Bottlenecks & AI** (or scroll to **Bottleneck forensics & AI advisor** on **Benchmark results**) to review the primary bottleneck verdict, role-isolated Prefill/Decode pod skew, comparative A/B differential forensics, ranked tuning findings, and **Ask AI** for hardware-grounded root-cause analysis or multi-configuration selection advice with follow-up Q&A.
+6. In **Compare**, choose results with the same input/output lengths and concurrency or request rate, or use **Clone**, **HTML Report**, and **Download Report** in the header to reproduce or share the experiment (reports include forensics and cached AI diagnoses).
 
 | Result | How to use it |
 | --- | --- |

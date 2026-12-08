@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyBenchmarkPreset, benchmarkIssues, benchmarkSummary, benchmarkScenario, sliceSweepIssues } from './benchmarkSettings.js';
+import { applyBenchmarkPreset, applyScenarioArchetype, benchmarkIssues, benchmarkSummary, benchmarkScenario, sliceSweepIssues } from './benchmarkSettings.js';
 
 test('Slice sweeps require request-rate stages and a latency SLO', () => {
  const sweep = [{ deployable_configuration: { provenance: { slice_sweep: { group: 'g', slices: 2 } } } }];
@@ -73,4 +73,24 @@ test('load generator memory survives preset changes and is validated', () => {
  for (const value of [0, 513, 1.5, '']) {
   assert.ok(benchmarkIssues({...changed, harness_memory_gib:value}).some(issue => issue.includes('Load generator memory')));
  }
+});
+
+test('scenario archetypes prefill distributions and SLOs while validating auto-tune and real datasets', () => {
+ const coding = applyScenarioArchetype('coding', { harness_memory_gib: 16 }, {});
+ assert.equal(coding.workloadMode, 'matrix');
+ assert.equal(coding.benchmark.api_type, 'chat');
+ assert.equal(coding.benchmark.ignore_eos, false);
+ assert.equal(coding.benchmark.matrix[0].isl, 4096);
+ assert.equal(coding.benchmark.matrix[0].isl_stdev, 1024);
+ assert.equal(coding.slaTargets.ttft_ms, 1000);
+ assert.deepEqual(benchmarkIssues(coding.benchmark, coding.slaTargets, 16384), []);
+
+ const autoTuned = { ...coding.benchmark, concurrency_stages: [], auto_tune: { enabled: true, axis: 'concurrency', lower_bound: 4, upper_bound: 256, max_points: 12, max_total_seconds: 1800 } };
+ assert.deepEqual(benchmarkIssues(autoTuned, coding.slaTargets, 16384), []);
+ assert.equal(benchmarkSummary(autoTuned, 2).autoTune, true);
+ assert.equal(benchmarkSummary(autoTuned, 2).measurements, 24);
+
+ const traceBench = { ...coding.benchmark, matrix: [], dataset_source: { kind: 'registered_trace', dataset_name: 'bailian-coder', duration_seconds: 60 } };
+ assert.ok(benchmarkIssues({ ...traceBench, harness: 'inference-perf' }, {}).some(i => i.includes('AIPerf')));
+ assert.deepEqual(benchmarkIssues({ ...traceBench, harness: 'aiperf' }, {}), []);
 });

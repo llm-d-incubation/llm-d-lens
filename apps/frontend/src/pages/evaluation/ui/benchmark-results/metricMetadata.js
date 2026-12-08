@@ -2,9 +2,11 @@
  * Client request statistics and endpoint telemetry windows have distinct keys,
  * labels and units. Moving the definitions here does not equate their samples.
  */
-export const latencyFamilies = { ntpot: ['ntpot', 'Normalized TPOT'], ttft: ['ttft', 'TTFT'], itl: ['itl', 'ITL'], tpot: ['tpot', 'TPOT'], e2e: ['request_latency', 'End-to-end latency'] };
+export const latencyFamilies = { ntpot: ['ntpot', 'Normalized TPOT'], ttft: ['ttft', 'TTFT'], itl: ['itl', 'ITL'], itlChunk: ['itl_per_chunk', 'Per-chunk ITL'], tpot: ['tpot', 'TPOT'], e2e: ['request_latency', 'End-to-end latency'] };
 export const clientMetrics = {
     inputThroughput: ['input_throughput_tps', 'Input throughput', 'tok/s'],
+    totalThroughput: ['total_throughput_tps', 'Total throughput', 'tok/s'],
+    achievedConcurrency: ['achieved_concurrency', 'Achieved concurrency', 'concurrent'],
     requestCount: ['request_count', 'Recorded requests', 'requests'],
     successCount: ['success_count', 'Successful requests', 'requests'],
     failureCount: ['failure_count', 'Failed requests', 'requests'],

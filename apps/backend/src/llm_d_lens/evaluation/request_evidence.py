@@ -194,6 +194,54 @@ def kv_working_set(payload, stage_index=None) -> dict:
         return unavailable("KV access trace has invalid timestamps, coverage or conflicting block identities.")
 
 
+def per_chunk_itl_distribution(rows, stage_index=None) -> dict | None:
+    """Pool consecutive streamed output-token intervals across requests to detect decode stalls."""
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return None
+    if stage_index is not None:
+        if any(type(row.get("stage_id")) is not int for row in rows):
+            return None
+        scoped = [row for row in rows if row["stage_id"] == stage_index]
+    else:
+        scoped = [row for row in rows if row.get("stage_id") != -1]
+    gaps_ms: list[float] = []
+    for row in scoped:
+        if row.get("error") is not None:
+            continue
+        start, end = number(row.get("start_time")), number(row.get("end_time"))
+        if start is None or end is None or end < start:
+            continue
+        info = row.get("info") or {}
+        response = info.get("response_metrics") if isinstance(info, dict) else None
+        times = response.get("output_token_times") if isinstance(response, dict) else None
+        if not isinstance(times, list) or len(times) < 2:
+            continue
+        if not all(number(t) is not None and start <= t <= end for t in times):
+            continue
+        if not all(a <= b for a, b in zip(times, times[1:], strict=False)):
+            continue
+        gaps_ms.extend((b - a) * 1000.0 for a, b in zip(times, times[1:], strict=False))
+    if not gaps_ms:
+        return None
+    gaps_ms.sort()
+
+    def pick(q: float) -> float:
+        idx = min(len(gaps_ms) - 1, max(0, math.ceil(len(gaps_ms) * q) - 1))
+        return round(gaps_ms[idx], 3)
+
+    return {
+        "mean_ms": round(sum(gaps_ms) / len(gaps_ms), 3),
+        "min_ms": round(gaps_ms[0], 3),
+        "max_ms": round(gaps_ms[-1], 3),
+        "p50_ms": pick(0.50),
+        "p75_ms": pick(0.75),
+        "p90_ms": pick(0.90),
+        "p95_ms": pick(0.95),
+        "p99_ms": pick(0.99),
+        "sample_count": len(gaps_ms),
+    }
+
+
 def apply_request_evidence(record: dict) -> bool:
     """Backfill exact per-scope artifacts; never search other runs or warmup output."""
     changed = False
@@ -249,7 +297,14 @@ def apply_request_evidence(record: dict) -> bool:
             and "distinct_kv_working_set" in metrics
         ):
             return
-        rows = read(raw_path) if limits else None
+        raw_rows = read(raw_path) if raw_path.is_file() else None
+        rows = raw_rows if limits else None
+        chunk_itl = per_chunk_itl_distribution(raw_rows, stage_index)
+        if chunk_itl is not None:
+            distributions = metrics.setdefault("latency_distributions", {})
+            if isinstance(distributions, dict) and distributions.get("itl_per_chunk") != chunk_itl:
+                distributions["itl_per_chunk"] = chunk_itl
+                changed = True
         evidence = request_goodput(rows, metrics, record.get("sla_targets") or {}, stage_index)
         # Older harnesses omit stage_id in raw reports. Their native per-stage
         # good-request counter is usable with the saved effective config.

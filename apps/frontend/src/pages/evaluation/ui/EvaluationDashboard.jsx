@@ -1,5 +1,5 @@
 import { PaginationControls } from '../../../shared/ui/PaginationControls';
-import { evaluationApi as api, resolveEvaluationTarget, retryEvaluationWorkflow } from '../model/client';
+import { evaluationApi as api, getBenchmarkRun, getEvaluationDetails, resolveEvaluationTarget, retryEvaluationWorkflow } from '../model/client';
 import { editedEvaluationConfiguration } from '../model/configuration';
 import { TERMINAL_EVALUATION_STATUSES, ACTIVE_EVALUATION_STATUSES } from '../model/domain';
 import { DeploymentPermissionHandoff } from '../../deployment/ui/DeploymentPlanReview';
@@ -27,18 +27,23 @@ import {
     ChevronRight,
     CircleDashed,
     Code2,
+    Download,
     FileCode2,
     Gauge,
+    GitCompareArrows,
     Info,
+    LayoutGrid,
     Play,
     Plus,
     RefreshCw,
     Search,
     Server,
+    Table2,
     Trash2,
     Upload,
     Workflow,
 } from "lucide-react";
+import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { deleteConfigurationArtifact, loadConfigurationArtifacts, renderConfiguration, saveConfiguration } from "../../optimization";
 import { loadGuideCatalog, planGuideDeployment } from "../../optimization";
 import { listDeploymentExecutions } from "../../optimization";
@@ -48,14 +53,26 @@ import { Modal } from "../../../shared/ui/Modal";
 import { ModuleHeader } from "../../../shared/ui/ModuleHeader";
 import { ModulePage } from "../../../shared/ui/ModulePage";
 import { Button, RefreshButton } from "../../../shared/ui/Button";
-import { Input } from "../../../shared/ui/FormControls";
+import { Badge } from "../../../shared/ui/Badge";
+import { Spinner } from "../../../shared/ui/Spinner";
+import { ToggleGroup } from "../../../shared/ui/ToggleGroup";
+import { SideDrawer } from "../../../shared/ui/SideDrawer";
+import { Input, Select } from "../../../shared/ui/FormControls";
 import { StatCard, StatCardRow } from "../../../shared/ui/StatCard";
+import { ChartContainer } from "../../../shared/ui/charts/ChartContainer";
+import { ChartTooltip, ChartTooltipRow } from "../../../shared/ui/charts/ChartTooltip";
+import { CHART_SERIES } from "../../../shared/ui/charts/palette";
+import { downloadBlob } from "../../../shared/lib/download";
+import { cn } from "../../../shared/lib/cn";
 import { useAuth } from "../../auth";
 import { usePolling } from "../../../shared/lib/usePolling";
 import { returnedEvaluationArtifactIds } from "../../../shared/lib/evaluationArtifactSelection";
 import TaskCard from "./evaluation/EvaluationTaskCard";
 import { evaluationTasks } from "./evaluation/evaluationTasks";
 import { createDashboardResource } from "./evaluation/dashboardResource";
+import { benchmarkDetails } from "./benchmark-results/benchmarkDetails";
+import { buildExplorerRuns, readResultMetric } from "./benchmark-results/resultExplorer";
+import { experimentPoints, metricNumber } from "./benchmark-results/linkedExperiment";
 
 const taskResource = createDashboardResource(async () => {
     const [workflows, benchmarks] = await Promise.all([
@@ -148,6 +165,16 @@ report:
             description: "One exact token shape across increasing closed-loop concurrency.",
             scenarios: [
                 { id: "throughput_sweep", name: "Concurrency sweep", isl: 128, osl: 64, concurrencyStages: [{ concurrency: 1, num_requests: 32 }, { concurrency: 16, num_requests: 96 }, { concurrency: 64, num_requests: 192 }, { concurrency: 128, num_requests: 256 }], throughput_min_tps: 0 },
+            ],
+        },
+        {
+            id: "coding_and_rag",
+            name: "Coding & RAG",
+            description: "Repository code generation, 8K RAG QA, and long-CoT reasoning.",
+            scenarios: [
+                { id: "coding_completion", name: "Code generation", isl: 4096, osl: 384, concurrency: 8, requests: 48, ttft_ms: 1000, tpot_ms: 25 },
+                { id: "rag_synthesis", name: "RAG synthesis", isl: 8192, osl: 384, concurrency: 4, requests: 24, ttft_ms: 2500, tpot_ms: 40 },
+                { id: "reasoning_cot", name: "Deep reasoning", isl: 512, osl: 2048, concurrency: 8, requests: 24, ttft_ms: 1000, tpot_ms: 45 },
             ],
         },
     ];
@@ -300,6 +327,14 @@ export default function EvaluationDashboard({ onNavigate }) {
     const [searchInput, setSearchInput] = useState("");
     const [modeFilters, setModeFilters] = useState(new Set());
     const [workloadFilters, setWorkloadFilters] = useState(new Set());
+    const [modelFilters, setModelFilters] = useState(new Set());
+    const [guideFilters, setGuideFilters] = useState(new Set());
+    const [viewMode, setViewMode] = useState("cards");
+    const [selectedTaskKeys, setSelectedTaskKeys] = useState(new Set());
+    const [compareOpen, setCompareOpen] = useState(false);
+    const [compareLoading, setCompareLoading] = useState(false);
+    const [compareEntries, setCompareEntries] = useState([]);
+    const [compareMetric, setCompareMetric] = useState("throughput");
     const [taskPage, setTaskPage] = useState(1);
     const [taskPageSize, setTaskPageSize] = useState(10);
     const [handoffModal, setHandoffModal] = useState(null);
@@ -433,25 +468,67 @@ export default function EvaluationDashboard({ onNavigate }) {
         cancelled: tasks.filter((task) => task.status === "cancelled").length,
     }), [tasks]);
     const taskWorkload = (task) => task.workload || task.cases?.[0]?.benchmark?.workload || "Unknown";
+    const taskModel = (task) => {
+        const fromCase = task.cases?.find((c) => c.kind !== "baseline")?.configuration?.model;
+        const m = typeof fromCase === "string" ? fromCase : fromCase?.name;
+        return m || task.model || task.model_name || "Unknown model";
+    };
+    const taskGuide = (task) => {
+        const fromCase = task.cases?.find((c) => c.kind !== "baseline")?.configuration?.guide;
+        return fromCase || task.guide || (task.kind === "workflow" ? "Guide" : "Existing endpoint");
+    };
     const filterOptions = useMemo(() => ({
         modes: ["Deploy + benchmark", "Existing endpoint"],
         workloads: [...new Set(tasks.map(taskWorkload))].sort(),
+        models: [...new Set(tasks.map(taskModel))].sort(),
+        guides: [...new Set(tasks.map(taskGuide))].sort(),
     }), [tasks]);
+    const [sortBy, setSortBy] = useState("newest");
+    const taskPeakMetric = (task, selector, preferLower = false) => {
+        const items = task.kind === "workflow" && Array.isArray(task.cases) ? task.cases : [task];
+        const vals = items.flatMap((item) => {
+            const stages = item.rate_stage_results?.length
+                ? item.rate_stage_results
+                : item.matrix_results?.length
+                    ? item.matrix_results.flatMap((p) => p.stage_metrics?.length ? p.stage_metrics : [p])
+                    : [item];
+            return stages.map((s) => selector(s.metrics || item.metrics || {})).filter((v) => typeof v === "number" && Number.isFinite(v));
+        });
+        if (!vals.length) return null;
+        return preferLower ? Math.min(...vals) : Math.max(...vals);
+    };
     const filteredTasks = useMemo(() => {
         const query = searchInput.trim().toLowerCase();
-        return tasks.filter((task) => {
+        const base = tasks.filter((task) => {
             const normalizedStatus = ACTIVE_EVALUATION_STATUSES.has(task.status) ? "running" : task.status;
             const taskMode = task.kind === "workflow" ? "Deploy + benchmark" : "Existing endpoint";
             if (statusFilter && normalizedStatus !== statusFilter) return false;
             if (modeFilters.size && !modeFilters.has(taskMode)) return false;
             if (workloadFilters.size && !workloadFilters.has(taskWorkload(task))) return false;
-            if (query && ![task.name, task.model, task.id, taskMode, taskWorkload(task), task.harness].some((value) => String(value || "").toLowerCase().includes(query))) return false;
+            if (modelFilters.size && !modelFilters.has(taskModel(task))) return false;
+            if (guideFilters.size && !guideFilters.has(taskGuide(task))) return false;
+            if (query && ![task.name, taskModel(task), taskGuide(task), task.id, taskMode, taskWorkload(task), task.harness].some((value) => String(value || "").toLowerCase().includes(query))) return false;
             return true;
         });
-    }, [tasks, statusFilter, modeFilters, workloadFilters, searchInput]);
+        if (sortBy === "newest") return base;
+        return [...base].sort((a, b) => {
+            if (sortBy === "throughput") {
+                return (taskPeakMetric(b, m => m.throughput_tps) ?? -1) - (taskPeakMetric(a, m => m.throughput_tps) ?? -1);
+            }
+            if (sortBy === "capacity") {
+                const cap = (t) => taskPeakMetric(t, m => m.operating_points?.recommended_load ?? m.maximum_stable_qps ?? m.maximum_stable_concurrency);
+                return (cap(b) ?? -1) - (cap(a) ?? -1);
+            }
+            if (sortBy === "ttft") {
+                return (taskPeakMetric(a, m => m.latency_distributions?.ttft?.p95_ms, true) ?? Infinity)
+                    - (taskPeakMetric(b, m => m.latency_distributions?.ttft?.p95_ms, true) ?? Infinity);
+            }
+            return 0;
+        });
+    }, [tasks, statusFilter, modeFilters, workloadFilters, modelFilters, guideFilters, searchInput, sortBy]);
     const taskPageCount = Math.max(1, Math.ceil(filteredTasks.length / taskPageSize));
     const pagedTasks = useMemo(() => filteredTasks.slice((taskPage - 1) * taskPageSize, taskPage * taskPageSize), [filteredTasks, taskPage, taskPageSize]);
-    useEffect(() => { setTaskPage(1); }, [statusFilter, modeFilters, workloadFilters, searchInput, taskPageSize]);
+    useEffect(() => { setTaskPage(1); }, [statusFilter, modeFilters, workloadFilters, modelFilters, guideFilters, searchInput, taskPageSize]);
     useEffect(() => { if (taskPage > taskPageCount) setTaskPage(taskPageCount); }, [taskPage, taskPageCount]);
     const toggleFilter = (setter, value) => setter((current) => {
         if (!value) return new Set();
@@ -459,7 +536,65 @@ export default function EvaluationDashboard({ onNavigate }) {
         if (next.has(value)) next.delete(value); else next.add(value);
         return next;
     });
-    const clearFilters = () => { setStatusFilter(""); setSearchInput(""); setModeFilters(new Set()); setWorkloadFilters(new Set()); };
+    const clearFilters = () => {
+        setStatusFilter("");
+        setSearchInput("");
+        setModeFilters(new Set());
+        setWorkloadFilters(new Set());
+        setModelFilters(new Set());
+        setGuideFilters(new Set());
+    };
+    const taskKey = (task) => `${task.kind}:${task.id}`;
+    const selectedTasks = useMemo(() => tasks.filter((t) => selectedTaskKeys.has(taskKey(t))), [tasks, selectedTaskKeys]);
+    const toggleSelectTask = (task) => setSelectedTaskKeys((current) => {
+        const next = new Set(current);
+        const key = taskKey(task);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+    });
+    const exportSelectedCsv = () => {
+        if (!selectedTasks.length) return;
+        const headers = ["id", "name", "kind", "status", "model", "guide", "workload", "peak_output_tps", "min_ttft_p95_ms", "min_tpot_p95_ms", "success_rate_pct", "created_at"];
+        const escapeCell = (v) => `"${String(v ?? "").replaceAll('"', '""')}"`;
+        const rows = selectedTasks.map((task) => [
+            task.id,
+            task.name || taskModel(task),
+            task.kind,
+            task.status,
+            taskModel(task),
+            taskGuide(task),
+            taskWorkload(task),
+            taskPeakMetric(task, (m) => m.throughput_tps),
+            taskPeakMetric(task, (m) => m.latency_distributions?.ttft?.p95_ms, true),
+            taskPeakMetric(task, (m) => m.latency_distributions?.tpot?.p95_ms, true),
+            taskPeakMetric(task, (m) => m.success_rate),
+            task.created_at || "",
+        ].map(escapeCell).join(","));
+        const csv = [headers.join(","), ...rows].join("\n");
+        downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), `evaluation-tasks-${selectedTasks.length}.csv`);
+    };
+    const openCrossRunCompare = async () => {
+        const targets = selectedTasks.slice(0, 3);
+        if (targets.length < 2) return;
+        setCompareOpen(true);
+        setCompareLoading(true);
+        try {
+            const loaded = await Promise.all(targets.map(async (task) => {
+                const detail = task.kind === "benchmark"
+                    ? benchmarkDetails(await getBenchmarkRun(task.id))
+                    : await getEvaluationDetails(task.id);
+                const explorerRuns = buildExplorerRuns(detail);
+                const pts = experimentPoints(explorerRuns);
+                return { task, detail, runs: explorerRuns, points: pts };
+            }));
+            setCompareEntries(loaded);
+        } catch (err) {
+            setError(err.message || "Failed to load selected evaluations for comparison.");
+        } finally {
+            setCompareLoading(false);
+        }
+    };
 
     const toggleArtifact = (artifactId) => setSelectedArtifacts((current) => current.includes(artifactId) ? current.filter((id) => id !== artifactId) : [...current, artifactId]);
     const deleteArtifact = async (artifactId) => {
@@ -1031,42 +1166,353 @@ export default function EvaluationDashboard({ onNavigate }) {
                 </StatCardRow>
             </section>
 
-            <section className="relative z-10 flex flex-col gap-3.5 rounded-3xl border border-slate-900/90 bg-[#070b13]/65 p-5 shadow-2xl backdrop-blur-md">
+            <section className="relative z-10 flex flex-col gap-3.5 rounded-3xl border border-theme-border bg-theme-card p-5 shadow-sm">
                 <div className="flex min-h-[52px] flex-wrap items-center justify-between gap-3 border-b border-theme-border py-2.5">
                     <div className="flex flex-wrap items-center gap-2">
-                        <BarChart3 className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
+                        <BarChart3 className="h-4 w-4 text-sky-600 dark:text-cyan-400" />
                         <h2 className="text-sm font-bold text-theme-text">Evaluation evidence</h2>
                         <span className="rounded-md bg-theme-bg px-2 py-0.5 text-[9px] text-theme-muted">{filteredTasks.length} shown</span>
                     </div>
-                    <div className="ml-auto flex items-center gap-2">
+                    <div className="ml-auto flex flex-wrap items-center gap-2">
+                        <ToggleGroup
+                            aria-label="Evaluation list view mode"
+                            options={[
+                                { value: "cards", label: <span className="inline-flex items-center gap-1"><LayoutGrid size={12} />Cards</span> },
+                                { value: "table", label: <span className="inline-flex items-center gap-1"><Table2 size={12} />Table</span> },
+                            ]}
+                            value={viewMode}
+                            onChange={setViewMode}
+                        />
                         <RefreshButton onClick={() => loadAll()} disabled={loading} refreshing={loading} label="Refresh evaluations" />
                         {canCreateEvaluation && <Button variant="sky" size="sm" onClick={openNewTask}><Plus size={14} />New Task</Button>}
                     </div>
                 </div>
-                <div className="relative z-20 flex flex-wrap items-center gap-3" role="group" aria-label="Evaluation filters">
-                    <div className="min-w-0 flex-[1_1_15rem]">
+                <div className="relative z-20 flex flex-wrap items-center gap-2.5" role="group" aria-label="Evaluation filters">
+                    <div className="min-w-0 flex-[1_1_14rem]">
                         <Input
                             icon={Search}
                             type="search"
-                            placeholder="Search evaluation, workload, or harness..."
+                            placeholder="Search evaluation, model, guide, or workload..."
                             aria-label="Search evaluations"
                             value={searchInput}
                             onChange={(event) => setSearchInput(event.target.value)}
                             className="h-9 text-xs"
                         />
                     </div>
-                    <div className="w-full shrink-0 sm:w-48">
+                    <div className="w-full shrink-0 sm:w-44">
+                        <MultiSelectDropdown label="Model" options={filterOptions.models} selected={modelFilters} onChange={(value) => toggleFilter(setModelFilters, value)} />
+                    </div>
+                    <div className="w-full shrink-0 sm:w-44">
+                        <MultiSelectDropdown label="Guide" options={filterOptions.guides} selected={guideFilters} onChange={(value) => toggleFilter(setGuideFilters, value)} />
+                    </div>
+                    <div className="w-full shrink-0 sm:w-44">
                         <MultiSelectDropdown label="Mode" options={filterOptions.modes} selected={modeFilters} onChange={(value) => toggleFilter(setModeFilters, value)} />
                     </div>
-                    <div className="w-full shrink-0 sm:w-52">
+                    <div className="w-full shrink-0 sm:w-44">
                         <MultiSelectDropdown label="Workload" options={filterOptions.workloads} selected={workloadFilters} onChange={(value) => toggleFilter(setWorkloadFilters, value)} />
                     </div>
-                    {Boolean(statusFilter || searchInput || modeFilters.size || workloadFilters.size) && (
-                        <Button variant="secondary" size="sm" onClick={clearFilters}>Clear Filters</Button>
+                    <div className="w-full shrink-0 sm:w-44">
+                        <Select aria-label="Sort evaluations" value={sortBy} onChange={(event) => setSortBy(event.target.value)} className="h-9 text-xs">
+                            <option value="newest">Sort: Newest</option>
+                            <option value="throughput">Sort: Highest TPS</option>
+                            <option value="capacity">Sort: Best SLO load</option>
+                            <option value="ttft">Sort: Lowest TTFT P95</option>
+                        </Select>
+                    </div>
+                    {Boolean(statusFilter || searchInput || modeFilters.size || workloadFilters.size || modelFilters.size || guideFilters.size || sortBy !== "newest") && (
+                        <Button variant="secondary" size="sm" onClick={() => { clearFilters(); setSortBy("newest"); }}>Clear Filters</Button>
                     )}
                 </div>
-                {loading && !tasks.length ? <div className="space-y-2">{[0, 1, 2].map((item) => <div key={item} className="h-32 animate-pulse rounded-lg border border-slate-800 bg-slate-900/50" />)}</div> : filteredTasks.length ? <><div className="flex flex-col gap-2">{pagedTasks.map((task) => <TaskCard key={`${task.kind}-${task.id}`} task={task} onOpen={() => onNavigate("optimization-evaluation-details", { evaluationId: task.id, runKind: task.kind })} onAction={action} />)}</div><div className="flex flex-col gap-3 border-t border-slate-800/60 px-2 pt-4 sm:flex-row sm:items-center sm:justify-between"><div className="flex items-center gap-2 text-[10px] text-slate-500"><span>Showing {(taskPage - 1) * taskPageSize + 1}–{Math.min(taskPage * taskPageSize, filteredTasks.length)} of {filteredTasks.length}</span><select aria-label="Tasks per page" value={taskPageSize} onChange={(event) => setTaskPageSize(Number(event.target.value))} className="h-8 rounded-lg border border-slate-800 bg-slate-950 px-2 text-[10px] text-slate-300 outline-none focus:border-cyan-500/40"><option value={5}>5 / page</option><option value={10}>10 / page</option><option value={20}>20 / page</option></select></div><div className="flex items-center gap-1"><PaginationControls page={taskPage - 1} totalPages={taskPageCount} onPageChange={(page) => setTaskPage(page + 1)} /></div></div></> : <div className="rounded-2xl border border-slate-800 bg-slate-900/80 px-6 py-12 text-center"><CircleDashed className="mx-auto h-7 w-7 text-slate-600" /><h3 className="mt-3 text-sm font-semibold">No matching evaluation tasks</h3><p className="mt-2 text-xs text-slate-500">Adjust filters or create a new task.</p></div>}
+
+                {selectedTasks.length > 0 && (
+                    <div aria-label="Selected evaluation actions" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs">
+                        <span className="font-medium text-theme-text">
+                            {selectedTasks.length} evaluation{selectedTasks.length === 1 ? "" : "s"} selected
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                                type="button"
+                                variant="primary"
+                                size="xs"
+                                disabled={selectedTasks.length < 2}
+                                title={selectedTasks.length < 2 ? "Select 2–3 runs to compare side by side" : "Compare up to 3 selected runs"}
+                                onClick={openCrossRunCompare}
+                            >
+                                <GitCompareArrows className="h-3.5 w-3.5" />
+                                <span>Compare{selectedTasks.length > 3 ? " (first 3)" : ""}</span>
+                            </Button>
+                            <Button type="button" variant="secondary" size="xs" onClick={exportSelectedCsv}>
+                                <Download className="h-3.5 w-3.5" />
+                                <span>Export CSV</span>
+                            </Button>
+                            <Button type="button" variant="ghost" size="xs" onClick={() => setSelectedTaskKeys(new Set())}>Clear</Button>
+                        </div>
+                    </div>
+                )}
+
+                {loading && !tasks.length ? (
+                    <div className="space-y-2">{[0, 1, 2].map((item) => <div key={item} className="h-32 animate-pulse rounded-lg border border-theme-border bg-theme-bg" />)}</div>
+                ) : filteredTasks.length ? (
+                    <>
+                        {viewMode === "table" ? (
+                            <div className="overflow-x-auto rounded-xl border border-theme-border">
+                                <table aria-label="Evaluation tasks table" className="w-full min-w-[920px] text-left text-xs">
+                                    <thead className="border-b border-theme-border bg-theme-bg text-[10px] uppercase tracking-wider text-theme-muted">
+                                        <tr>
+                                            <th className="w-9 px-3 py-3">
+                                                <input
+                                                    type="checkbox"
+                                                    aria-label="Select all visible evaluations"
+                                                    checked={pagedTasks.length > 0 && pagedTasks.every((t) => selectedTaskKeys.has(taskKey(t)))}
+                                                    onChange={(e) => {
+                                                        setSelectedTaskKeys((cur) => {
+                                                            const next = new Set(cur);
+                                                            pagedTasks.forEach((t) => {
+                                                                if (e.target.checked) next.add(taskKey(t));
+                                                                else next.delete(taskKey(t));
+                                                            });
+                                                            return next;
+                                                        });
+                                                    }}
+                                                    className="accent-sky-500"
+                                                />
+                                            </th>
+                                            <th className="px-3 py-3 font-medium">Name</th>
+                                            <th className="px-3 py-3 font-medium">Model / Guide</th>
+                                            <th className="px-3 py-3 font-medium">Workload</th>
+                                            <th className="px-3 py-3 font-medium">Status</th>
+                                            <th className="px-3 py-3 text-right font-medium">Peak tok/s</th>
+                                            <th className="px-3 py-3 text-right font-medium">TTFT P95</th>
+                                            <th className="px-3 py-3 text-right font-medium">TPOT P95</th>
+                                            <th className="px-3 py-3 text-right font-medium">Success</th>
+                                            <th className="px-3 py-3 text-right font-medium">Actions</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-theme-border">
+                                        {pagedTasks.map((task) => {
+                                            const key = taskKey(task);
+                                            const checked = selectedTaskKeys.has(key);
+                                            const peakTps = taskPeakMetric(task, (m) => m.throughput_tps);
+                                            const bestTtft = taskPeakMetric(task, (m) => m.latency_distributions?.ttft?.p95_ms, true);
+                                            const bestTpot = taskPeakMetric(task, (m) => m.latency_distributions?.tpot?.p95_ms, true);
+                                            const bestSuccess = taskPeakMetric(task, (m) => m.success_rate);
+                                            const tone = task.status === "succeeded" ? "success" : ["failed", "cancelled"].includes(task.status) ? "danger" : ACTIVE_EVALUATION_STATUSES.has(task.status) ? "info" : "neutral";
+                                            return (
+                                                <tr key={key} className={cn("transition-colors", checked ? "bg-sky-500/10" : "hover:bg-theme-bg/60")}>
+                                                    <td className="px-3 py-3">
+                                                        <input
+                                                            type="checkbox"
+                                                            aria-label={`Select ${task.name || task.id}`}
+                                                            checked={checked}
+                                                            onChange={() => toggleSelectTask(task)}
+                                                            className="accent-sky-500"
+                                                        />
+                                                    </td>
+                                                    <td className="max-w-52 px-3 py-3">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => onNavigate("optimization-evaluation-details", { evaluationId: task.id, runKind: task.kind })}
+                                                            className="block max-w-full truncate text-left font-semibold text-theme-text hover:text-sky-600 dark:hover:text-cyan-300"
+                                                            title={task.name || task.id}
+                                                        >
+                                                            {task.name || taskModel(task)}
+                                                        </button>
+                                                        <span className="block truncate font-mono text-[10px] text-theme-muted">{task.id}</span>
+                                                    </td>
+                                                    <td className="max-w-52 px-3 py-3">
+                                                        <span className="block truncate text-theme-text" title={taskModel(task)}>{taskModel(task)}</span>
+                                                        <span className="block truncate text-[10px] text-theme-muted">{taskGuide(task)}</span>
+                                                    </td>
+                                                    <td className="max-w-40 truncate px-3 py-3 text-theme-muted" title={taskWorkload(task)}>{taskWorkload(task)}</td>
+                                                    <td className="px-3 py-3"><Badge tone={tone} size="xs">{task.status || "unknown"}</Badge></td>
+                                                    <td className="px-3 py-3 text-right font-mono tabular-nums text-theme-text">{metricNumber(peakTps)}</td>
+                                                    <td className="px-3 py-3 text-right font-mono tabular-nums text-theme-text">{bestTtft != null ? `${metricNumber(bestTtft)} ms` : "—"}</td>
+                                                    <td className="px-3 py-3 text-right font-mono tabular-nums text-theme-text">{bestTpot != null ? `${metricNumber(bestTpot)} ms` : "—"}</td>
+                                                    <td className="px-3 py-3 text-right font-mono tabular-nums text-theme-text">{bestSuccess != null ? `${metricNumber(bestSuccess)}%` : "—"}</td>
+                                                    <td className="px-3 py-3 text-right">
+                                                        <div className="inline-flex items-center gap-1">
+                                                            <Button type="button" variant="ghost" size="xs" onClick={() => onNavigate("optimization-evaluation-details", { evaluationId: task.id, runKind: task.kind })}>View</Button>
+                                                            {TERMINAL_EVALUATION_STATUSES.has(task.status) && (
+                                                                <Button type="button" variant="ghost" size="xs" onClick={() => action(task, "delete")} title="Delete evaluation">
+                                                                    <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        ) : (
+                            <div className="flex flex-col gap-2">
+                                {pagedTasks.map((task) => {
+                                    const key = taskKey(task);
+                                    const checked = selectedTaskKeys.has(key);
+                                    return (
+                                        <div key={key} className="flex items-start gap-2.5">
+                                            <label className="mt-5 flex shrink-0 cursor-pointer items-center" title="Select for batch export or cross-run comparison">
+                                                <input
+                                                    type="checkbox"
+                                                    aria-label={`Select ${task.name || task.id}`}
+                                                    checked={checked}
+                                                    onChange={() => toggleSelectTask(task)}
+                                                    className="h-4 w-4 accent-sky-500"
+                                                />
+                                            </label>
+                                            <div className="min-w-0 flex-1">
+                                                <TaskCard task={task} onOpen={() => onNavigate("optimization-evaluation-details", { evaluationId: task.id, runKind: task.kind })} onAction={action} />
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                        <div className="flex flex-col gap-3 border-t border-theme-border px-2 pt-4 sm:flex-row sm:items-center sm:justify-between">
+                            <div className="flex items-center gap-2 text-[10px] text-theme-muted">
+                                <span>Showing {(taskPage - 1) * taskPageSize + 1}–{Math.min(taskPage * taskPageSize, filteredTasks.length)} of {filteredTasks.length}</span>
+                                <select aria-label="Tasks per page" value={taskPageSize} onChange={(event) => setTaskPageSize(Number(event.target.value))} className="h-8 rounded-lg border border-theme-border bg-theme-bg px-2 text-[10px] text-theme-text outline-none focus:border-sky-500">
+                                    <option value={5}>5 / page</option>
+                                    <option value={10}>10 / page</option>
+                                    <option value={20}>20 / page</option>
+                                </select>
+                            </div>
+                            <div className="flex items-center gap-1">
+                                <PaginationControls page={taskPage - 1} totalPages={taskPageCount} onPageChange={(page) => setTaskPage(page + 1)} />
+                            </div>
+                        </div>
+                    </>
+                ) : (
+                    <div className="rounded-2xl border border-theme-border bg-theme-bg px-6 py-12 text-center">
+                        <CircleDashed className="mx-auto h-7 w-7 text-theme-muted" />
+                        <h3 className="mt-3 text-sm font-semibold text-theme-text">No matching evaluation tasks</h3>
+                        <p className="mt-2 text-xs text-theme-muted">Adjust filters or create a new task.</p>
+                    </div>
+                )}
             </section>
+
+            {compareOpen && (
+                <SideDrawer
+                    title="Cross-run evaluation comparison"
+                    subtitle={`Comparing ${compareEntries.length || Math.min(3, selectedTasks.length)} historical runs`}
+                    onClose={() => setCompareOpen(false)}
+                >
+                    {compareLoading ? (
+                        <div className="flex items-center gap-2 py-8 text-xs text-theme-muted">
+                            <Spinner size="sm" />
+                            <span>Loading evaluation details for comparison…</span>
+                        </div>
+                    ) : compareEntries.length >= 2 ? (
+                        <div className="space-y-5 text-xs">
+                            <div className="overflow-x-auto rounded-xl border border-theme-border">
+                                <table aria-label="Cross-run summary comparison" className="w-full text-left text-xs">
+                                    <thead className="border-b border-theme-border bg-theme-bg text-[10px] uppercase text-theme-muted">
+                                        <tr>
+                                            <th className="px-3 py-2">Metric</th>
+                                            {compareEntries.map((entry, idx) => (
+                                                <th key={entry.task.id} className="px-3 py-2">
+                                                    <span className="inline-flex items-center gap-1.5 text-theme-text">
+                                                        <span className="h-2 w-2 rounded-full" style={{ background: CHART_SERIES[idx % CHART_SERIES.length] }} />
+                                                        <span className="max-w-32 truncate">{entry.task.name || taskModel(entry.task)}</span>
+                                                    </span>
+                                                </th>
+                                            ))}
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-theme-border">
+                                        {[
+                                            ["Model", (e) => taskModel(e.task), null],
+                                            ["Guide", (e) => taskGuide(e.task), null],
+                                            ["Peak Output tok/s", (e) => taskPeakMetric(e.task, (m) => m.throughput_tps), false],
+                                            ["Best TTFT P95 (ms)", (e) => taskPeakMetric(e.task, (m) => m.latency_distributions?.ttft?.p95_ms, true), true],
+                                            ["Best TPOT P95 (ms)", (e) => taskPeakMetric(e.task, (m) => m.latency_distributions?.tpot?.p95_ms, true), true],
+                                            ["Success rate (%)", (e) => taskPeakMetric(e.task, (m) => m.success_rate), false],
+                                        ].map(([label, getter, lowerBetter]) => {
+                                            const baseVal = getter(compareEntries[0]);
+                                            return (
+                                                <tr key={label}>
+                                                    <td className="px-3 py-2 text-theme-muted">{label}</td>
+                                                    {compareEntries.map((entry, idx) => {
+                                                        const val = getter(entry);
+                                                        const isNum = typeof val === "number" && Number.isFinite(val);
+                                                        const delta = idx > 0 && lowerBetter !== null && isNum && typeof baseVal === "number" && baseVal > 0
+                                                            ? ((val - baseVal) / baseVal) * 100
+                                                            : null;
+                                                        const favorable = delta != null && (lowerBetter ? delta < 0 : delta > 0);
+                                                        return (
+                                                            <td key={entry.task.id} className="px-3 py-2 font-mono tabular-nums text-theme-text">
+                                                                <div>{isNum ? metricNumber(val) : (val || "—")}</div>
+                                                                {delta != null && (
+                                                                    <div className={cn("text-[10px]", delta === 0 ? "text-theme-muted" : favorable ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-300")}>
+                                                                        {delta > 0 ? "+" : ""}{metricNumber(delta)}%
+                                                                    </div>
+                                                                )}
+                                                            </td>
+                                                        );
+                                                    })}
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            <ChartContainer
+                                title="Overlaid load curves"
+                                subtitle="Compare throughput or tail latency across load points"
+                                actions={
+                                    <Select aria-label="Cross-run comparison metric" value={compareMetric} onChange={(e) => setCompareMetric(e.target.value)} className="h-8 w-40 text-xs">
+                                        <option value="throughput">Output tok/s</option>
+                                        <option value="ttft">TTFT P95 (ms)</option>
+                                        <option value="tpot">TPOT P95 (ms)</option>
+                                        <option value="e2e">E2E P95 (ms)</option>
+                                    </Select>
+                                }
+                            >
+                                <div className="h-60">
+                                    <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 520, height: 240 }}>
+                                        <LineChart margin={{ top: 10, right: 16, left: 6, bottom: 14 }}>
+                                            <CartesianGrid stroke="var(--border-color)" vertical={false} />
+                                            <XAxis dataKey="x" type="number" domain={["dataMin", "dataMax"]} allowDuplicatedCategory={false} tick={{ fill: "var(--text-muted)", fontSize: 10 }} label={{ value: "Load", position: "insideBottom", offset: -8, fontSize: 10, fill: "var(--text-muted)" }} />
+                                            <YAxis tick={{ fill: "var(--text-muted)", fontSize: 10 }} width={56} />
+                                            <Tooltip content={({ active, payload, label }) => active && payload?.length ? (
+                                                <ChartTooltip title={`Load ${label}`}>
+                                                    {payload.map((item) => <ChartTooltipRow key={item.name} color={item.color} label={item.name} value={metricNumber(item.value)} />)}
+                                                </ChartTooltip>
+                                            ) : null} />
+                                            {compareEntries.map((entry, idx) => {
+                                                const pts = entry.points
+                                                    .filter((p) => p.load != null)
+                                                    .map((p) => ({
+                                                        x: Number(p.load),
+                                                        y: readResultMetric(p, compareMetric, "p95").value,
+                                                    }))
+                                                    .filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+                                                    .sort((a, b) => a.x - b.x);
+                                                return (
+                                                    <Line
+                                                        key={entry.task.id}
+                                                        data={pts}
+                                                        dataKey="y"
+                                                        name={entry.task.name || taskModel(entry.task)}
+                                                        stroke={CHART_SERIES[idx % CHART_SERIES.length]}
+                                                        strokeWidth={2}
+                                                        dot={{ r: 3 }}
+                                                        isAnimationActive={false}
+                                                    />
+                                                );
+                                            })}
+                                        </LineChart>
+                                    </ResponsiveContainer>
+                                </div>
+                            </ChartContainer>
+                        </div>
+                    ) : (
+                        <p className="py-8 text-center text-xs text-theme-muted">Select at least two evaluation runs to compare.</p>
+                    )}
+                </SideDrawer>
+            )}
 
             <Modal isOpen={isNewTaskOpen} onClose={() => setIsNewTaskOpen(false)} size="xl" className="!max-w-4xl !border-cyan-500/20 !bg-[#070b13] shadow-[0_24px_80px_rgba(2,6,23,.72)]" title={<div><p className="text-[8px] font-bold uppercase tracking-[0.22em] text-cyan-400">Evaluation workflow</p><h2 className="mt-0.5 text-lg font-bold text-slate-100">Create a new task</h2></div>} subtitle="Choose a target, configure traffic, then launch a reproducible benchmark.">
                 <div ref={wizardTopRef} className="relative mx-auto min-w-0 max-w-4xl scroll-mt-4 space-y-4 overflow-x-hidden"><div className="pointer-events-none absolute -right-20 -top-20 h-52 w-52 rounded-full bg-cyan-500/[0.05] blur-3xl" />

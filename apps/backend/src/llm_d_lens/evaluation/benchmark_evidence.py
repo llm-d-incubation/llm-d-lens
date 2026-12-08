@@ -251,6 +251,8 @@ def _native_summary(metrics: dict, stage_index: int | None) -> tuple[dict, dict 
     path = metrics.get("summary_path")
     if not path:
         return metrics, None
+    if str(path).endswith("profile_export_aiperf.json"):
+        return metrics, None
     name = (
         f"stage_{stage_index}_lifecycle_metrics.json" if stage_index is not None else "summary_lifecycle_metrics.json"
     )
@@ -268,8 +270,10 @@ def _native_summary(metrics: dict, stage_index: int | None) -> tuple[dict, dict 
 
 
 async def capture_benchmark_context(run: dict) -> None:
-    if run.get("harness") != "inference-perf" or run.get("parallelism") != 1:
-        run["benchmark_context_error"] = "Automatic evidence attribution requires single-worker inference-perf"
+    if run.get("harness") not in ("inference-perf", "aiperf") or run.get("parallelism") != 1:
+        run["benchmark_context_error"] = (
+            "Automatic evidence attribution requires single-worker inference-perf or aiperf"
+        )
         logger.warning("Evaluate %s: %s", run["id"], run["benchmark_context_error"])
         return
     await capture_serving_context(run)
@@ -320,6 +324,8 @@ def _concurrency(metrics: dict, stage_index: int | None, native: dict | None = N
                 lifetime += count * mean
         return _positive(lifetime / duration, "measured mean concurrency")
     path = metrics.get("summary_path")
+    if path and str(path).endswith("profile_export_aiperf.json") and metrics.get("achieved_concurrency") is not None:
+        return _positive(metrics.get("achieved_concurrency"), "measured mean concurrency")
     if not path:
         raise ValueError("Measured concurrency requires per-request lifecycle artifacts")
     payload = read_lifecycle_artifact(path, "per_request_lifecycle_metrics.json")
@@ -378,6 +384,10 @@ def _workload(
         shared_prefix = _positive(spec.get("system_prompt_len"), "system_prompt_len") / (
             spec["system_prompt_len"] + _positive(spec.get("question_len"), "question_len")
         )
+    elif run.get("dataset_source"):
+        shared_prefix = None
+        if concurrency is None and isinstance(run["dataset_source"], dict):
+            concurrency = run["dataset_source"].get("concurrency")
     else:
         workload = yaml.safe_load(run["workload_yaml"]) if run.get("workload_yaml") else None
         if not workload and metrics.get("summary_path"):
@@ -411,8 +421,14 @@ def normalize_evaluate_run(run: dict) -> tuple[list[BenchmarkRecord], list[dict]
     try:
         if run.get("kind") != "benchmark" or run.get("status") not in ("succeeded", "failed"):
             raise ValueError("Only succeeded or failed Evaluate benchmark runs are eligible")
-        if run.get("harness") != "inference-perf" or type(run.get("parallelism")) is not int or run["parallelism"] != 1:
-            raise ValueError("Evidence requires inference-perf with one worker and attributable lifecycle reports")
+        if (
+            run.get("harness") not in ("inference-perf", "aiperf")
+            or type(run.get("parallelism")) is not int
+            or run["parallelism"] != 1
+        ):
+            raise ValueError(
+                "Evidence requires inference-perf or aiperf with one worker and attributable lifecycle reports"
+            )
         run_id = str(UUID(run["id"]))
         timestamp, model, hardware, runtime, candidate = validate_benchmark_context(run, allow_saved_configuration=True)
         if run.get("benchmark_hardware_metadata") is not None:

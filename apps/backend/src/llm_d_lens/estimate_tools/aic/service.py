@@ -38,6 +38,14 @@ class AICError(RuntimeError):
         self.public_message = message if public else None
 
 
+class AICPerformanceDataMissingError(AICError):
+    """The native runner has no measured data for the requested geometry."""
+
+
+BATCH_SIZE_FIELDS = ("batch_size", "prefill_batch_size", "decode_batch_size")
+BATCH_SIZE_UNSUPPORTED = "AISimulate engine replay does not support explicit batch sizes"
+
+
 class _SearchBudgetExceededError(Exception):
     pass
 
@@ -380,6 +388,8 @@ async def experiments(request: AICExperimentRequest) -> AICExperimentResponse:
 
 def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
     """Replay one fixed deployment without analytical prediction or topology search."""
+    if any(getattr(payload, name) is not None for name in BATCH_SIZE_FIELDS):
+        raise AICError(BATCH_SIZE_UNSUPPORTED, public=True)
     is_agg = payload.scenario == "inference_scheduling"
     if payload.pp != 1:
         raise AICError("Engine replay does not support pipeline parallelism")
@@ -393,6 +403,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
     try:
         from aisimulate.runner import EngineReplayRunner
         from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplaySpec, RunnerCapabilities
+        from aisimulate_core.sdk.errors import PerfDataNotAvailableError
 
         backend = payload.aic_backend_name.lower()
         mode = "agg" if is_agg else "disagg"
@@ -440,6 +451,8 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
         )
         try:
             report = runner.run(spec)
+        except PerfDataNotAvailableError as error:
+            raise AICPerformanceDataMissingError(str(error)) from error
         finally:
             runner.close()
         metrics = report.metrics
@@ -472,6 +485,8 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                 decode_replicas=payload.decode_replicas,
             )
         return prediction
+    except AICError:
+        raise
     except Exception as error:
         raise AICError(str(error)) from error
 
