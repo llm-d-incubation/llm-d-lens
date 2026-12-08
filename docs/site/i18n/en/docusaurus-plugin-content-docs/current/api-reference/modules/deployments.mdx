@@ -1048,10 +1048,21 @@ Switching to an accelerator without matching cluster capacity preserves the
 displayed count as an editable custom declaration rather than leaving it blank.
 Capacity matching recognizes canonical system aliases through the selected hardware
 profile in every tool mode; PCIe and SXM remain distinct, and request model names are preserved.
+The form lets AISimulate infer its hardware system from the selected accelerator and device model.
+
+Under **Runtime declarations**, select `precision` and `quantization` from the
+dropdowns. **Default (no override)** leaves the field unspecified. BLIS uses
+the selected catalog model; AISimulate uses its native dtype settings unless
+you supply explicit engine settings. The estimate does not convert model weights.
+Select the shared **Engine** next to **Accelerator**. When no engine is
+declared, it defaults to vLLM. SGLang support depends on the selected runtime.
+The form does not ask for an engine version: BLIS uses the managed runtime
+profile's version, and AISimulate uses its default for the selected hardware
+and engine. The two estimates may model different engine versions.
 
 The **Runtime declarations** panel keeps per-role TP, PP, DP and replicas in
-vLLM replay requests and provides separate engine settings and version fields
-for AISimulate and BLIS. Both receive the declared shared prefix and input
+vLLM replay requests. AISimulate and BLIS retain separate advanced engine
+settings. Both receive the declared shared prefix and input
 length convention. Running an estimate does not change the saved deployment.
 Selecting both tools submits separate requests with the same shared workload
 and retains each result independently. Direct and saved-configuration APIs remain strict;
@@ -1074,9 +1085,9 @@ strictly between 0 and 1. The simulator samples input and output lengths from
 the rounded-down ratio times the declared length through the declared length,
 inclusive. The input length after sampling must leave room for the shared
 prefix and at least one suffix token. Request rate and concurrency are mutually
-exclusive. The seed defaults to 42 in the UI and is sent to both tools.
-The simulated duration (300 seconds) is sent only to BLIS. These are editable UI defaults, not
-API defaults or measured traffic. Results sit side by side on wide screens;
+exclusive. **Simulation duration (s)** is shared by both tools and defaults to
+300 seconds in the form. Both requests use seed 42 without a seed input.
+These are form defaults, not API defaults or measured traffic. Results sit side by side on wide screens;
 expand **Submitted scenario** to inspect what each tool received. Similar metric
 names do not imply identical measurement windows or populations. BLIS managed
 router settings apply only to BLIS.
