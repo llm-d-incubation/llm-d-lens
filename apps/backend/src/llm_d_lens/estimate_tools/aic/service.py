@@ -238,6 +238,7 @@ def search_sync(
     search_space: dict[str, Any] | None = None,
     load_domain: tuple[str, list] | None = None,
     e2e_target_ms: float | None = None,
+    workload_options: dict[str, Any] | None = None,
 ) -> AICSearchResponse:
     """Recommend only configurations evaluated by the native engine replay sweeper."""
     deadline = monotonic() + 60.0
@@ -266,6 +267,8 @@ def search_sync(
         if load_domain is not None:
             field, choices = load_domain
             request_count = max(request.num_requests, 2 * max(choices) if field == "concurrency" else 0)
+        workload_options = workload_options or {}
+        request_count = workload_options.get("request_count", request_count)
         if request_count > 100000:
             raise AICError("Engine replay request count exceeds 100000")
         workload = {
@@ -278,6 +281,7 @@ def search_sync(
                 if request.target_request_rate is not None
                 else {"concurrency": int(concurrency or 1)}
             ),
+            **workload_options,
         }
         if load_domain is not None:
             workload.pop("concurrency", None)
@@ -428,6 +432,7 @@ def search_sync(
                             "enable_prefix_caching",
                             "num_gpu_blocks",
                             "kv_bytes_per_token",
+                            "native_host_offload",
                         }
                         for role in ("agg", "prefill", "decode")
                     )

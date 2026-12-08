@@ -1211,7 +1211,8 @@ is retained only in backend logs, not exposed in API results.
     manifest model, topology and runtime arguments; declared hardware and version
     remain assumptions, not cluster measurements.
 
-    `RecommendationRequest` uses both tools and constant token lengths.
+    `RecommendationRequest` uses both tools. AISimulate accepts `constant` or
+    `native_random` token lengths; BLIS returns `unsupported` for `native_random`.
     Supply an `objective` for BLIS and a `budget` with at least two
     `max_evaluations`, two `parallelism` slots and `wall_duration_s`. The service
     caps attempts at 256 and splits them between the tools, giving BLIS any odd
@@ -1241,10 +1242,18 @@ is retained only in backend logs, not exposed in API results.
     `kv_cache_dtype` are fixed inputs, not search axes. Scheduler settings such
     as `max_num_seqs`, `max_num_batched_tokens`, and `gpu_memory_utilization`
     can be set globally and overridden under `engine_settings.prefill` or
-    `engine_settings.decode`. BLIS recommendation still requires the original
+    `engine_settings.decode`. vLLM `host_offload` is a fixed setting and requires
+    `kv_cache_bytes_per_token` for the same role. `cp_size` and `dcp_size` remain
+    fixed-estimate-only. BLIS recommendation still requires the original
     aggregated TP/replica grid without PP, DP, or EP; other searches return a
-    separate BLIS `unsupported` result. Generic metric constraints and replay
-    run controls, apart from the overall wall timeout, remain BLIS-specific.
+    separate BLIS `unsupported` result.
+
+    AISimulate honors shared `prefix_tokens` and `input_includes_prefix`,
+    `random_range_ratio` for `native_random`, and explicit `run.num_requests`,
+    `run.seed` and `run.horizon_s`. The seed sets both token and arrival randomness.
+    The horizon limits simulated time, not the wall-clock search budget. A replay
+    that does not complete all requested work cannot establish SLA feasibility.
+    Generic metric constraints and `run.request_deadline_s` remain BLIS-specific.
 
     Each candidate lists `generated_by` and separate tool `evaluations`. Only
     matching effective configurations merge; the same TP and replicas with a

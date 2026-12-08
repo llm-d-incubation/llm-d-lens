@@ -1,6 +1,7 @@
 """Selection must be validated before any native tool is called."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -119,6 +120,23 @@ async def test_aisimulate_recommendation_keeps_native_identity_and_integer_count
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["cp_size", "dcp_size", "unknown_setting"])
+async def test_aisimulate_recommendation_rejects_unmappable_engine_settings(monkeypatch, name):
+    data = recommendation_payload()
+    data["configuration"] = {"engine_settings": {"max_num_seqs": 16, name: 2}}
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+    monkeypatch.setattr(adapter.service, "search_sync", lambda *args, **kwargs: pytest.fail("Unexpected native search"))
+
+    result = await adapter.recommend(request)
+
+    assert result.status == "unsupported"
+    assert result.reason.code == "settings_not_representable"
+    assert name in result.reason.message
+    assert not result.candidates
+
+
+@pytest.mark.asyncio
 async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(monkeypatch):
     data = recommendation_payload()
     data.update(
@@ -127,7 +145,15 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
             "mode": "disagg",
             "engine_version": "0.24.0",
             "roles": [{"role": "prefill", "tp": 2}, {"role": "decode", "tp": 2}],
-            "engine_settings": {"max_num_seqs": 16, "moe_dtype": "fp8", "decode": {"max_num_seqs": 32}},
+            "engine_settings": {
+                "max_num_seqs": 16,
+                "moe_dtype": "fp8",
+                "decode": {
+                    "max_num_seqs": 32,
+                    "host_offload": {"num_host_blocks": 1024},
+                    "kv_cache_bytes_per_token": 4096,
+                },
+            },
         },
         space={
             "mode": "find_configuration",
@@ -137,13 +163,17 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
     request = RecommendationRequest.model_validate(data)
     monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
 
-    def search(native, *, search_space, load_domain, e2e_target_ms):
+    def search(native, *, search_space, load_domain, e2e_target_ms, workload_options):
         assert native.tpot_target_ms == 30
         assert load_domain is e2e_target_ms is None
+        assert workload_options == {"cached_prefix_tokens": 0, "random_range_ratio": 1.0}
         assert search_space["backend_version"] == "0.24.0"
         assert search_space["gemm_quant_mode"] == search_space["moe_quant_mode"] == "fp8"
         assert search_space["prefill_max_num_seqs"] == [16]
         assert search_space["decode_max_num_seqs"] == [32]
+        assert search_space["decode_kv_bytes_per_token"] == 4096
+        offload = search_space["decode_native_host_offload"]
+        assert offload["num_host_blocks"] == 1024
         domains = search_space["parallel_custom_configs_by_mode"]["disagg"]
         assert [shape["pp"] for shape in domains["prefill"]] == [1, 2]
         assert domains["prefill"][1]["moe_ep"] == 2
@@ -163,6 +193,8 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
                         "backend_version": "0.24.0",
                         "prefill_max_num_seqs": 16,
                         "decode_max_num_seqs": 32,
+                        "decode_kv_bytes_per_token": 4096,
+                        "decode_native_host_offload": offload,
                     },
                     "ttft_ms": 10.0,
                     "tpot_ms": 2.0,
@@ -181,9 +213,52 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
         "gemm_dtype": "fp8",
         "moe_dtype": "fp8",
         "prefill": {"max_num_seqs": 16},
-        "decode": {"max_num_seqs": 32},
+        "decode": {
+            "max_num_seqs": 32,
+            "kv_cache_bytes_per_token": 4096,
+            "host_offload": {"num_host_blocks": 1024, "d2h_bandwidth_gbps": 32.0, "h2d_bandwidth_gbps": 32.0},
+        },
     }
     assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+
+
+@pytest.mark.asyncio
+async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypatch):
+    from aisimulate.sweeper import Sweeper
+
+    data = recommendation_payload()
+    data.update(
+        workload={
+            "distribution": "native_random",
+            "input_tokens": 200,
+            "output_tokens": 80,
+            "prefix_tokens": 40,
+            "input_includes_prefix": False,
+            "random_range_ratio": 0.5,
+        },
+        space={"mode": "find_capacity", "concurrencies": [4, 8]},
+        run={"num_requests": 10, "seed": 0, "horizon_s": 2.5},
+    )
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+
+    def sweep(_sweeper, config, **_options):
+        workload = config.workload
+        assert workload.isl == 240
+        assert workload.osl == 80
+        assert workload.cached_prefix_tokens == 40
+        assert workload.random_range_ratio == 0.5
+        assert workload.load_choices == [4, 8]
+        assert workload.request_count == 10
+        assert workload.random_seed == workload.arrival_seed == 0
+        assert workload.max_sim_time_ms == 2500
+        return SimpleNamespace(candidates=[])
+
+    monkeypatch.setattr(Sweeper, "run", sweep)
+    assert (await adapter.recommend(request)).status == "succeeded"
+    blis = await service.EstimateService()._recommend_blis(request, 0)
+    assert blis.status == "unsupported"
+    assert blis.reason.code == "workload_not_representable"
 
 
 def test_capacity_request_does_not_require_a_separate_workload_target():
