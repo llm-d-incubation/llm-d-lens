@@ -90,6 +90,35 @@ async def test_exact_adapter_calls_replay_once_with_explicit_definitions(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_virtual_time_cutoff_preserves_partial_replay_accounting(monkeypatch):
+    call = AsyncMock(
+        return_value={
+            "execution_mode": "engine_replay",
+            "replay_metrics": {"num_requests": 1, "completed_requests": 0, "duration_ms": 0},
+        }
+    )
+    monkeypatch.setattr(service, "estimate", call)
+    result = await adapter.estimate(
+        request(
+            hardware={
+                "profile_id": "nvidia",
+                "model": "H100",
+                "nodes": 1,
+                "devices_per_node": 8,
+                "aisimulate_system": "h100_pcie",
+            },
+            run={"num_requests": 4, "horizon_s": 0.001},
+        )
+    )
+    payload = call.call_args.args[0]
+    assert payload.aic_system_name == "h100_pcie"
+    assert payload.max_virtual_time_s == 0.001
+    assert result.status == "succeeded"
+    assert result.request_accounting == {"planned": 4, "submitted": 1, "completed": 0, "incomplete": 4}
+    assert not result.metrics
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode,settings",
     [
@@ -152,7 +181,7 @@ async def test_native_search_and_experiments_delegate_unchanged(monkeypatch):
         ({"configuration": {"offload": {"tiers": [{"bytes": 1073741824}]}}}, "offload_not_representable"),
         ({"configuration": {"pod_placement": "same-node"}}, "placement_not_representable"),
         ({"run": {"num_requests": 0}}, "run_controls_not_representable"),
-        ({"run": {"horizon_s": 60}}, "run_controls_not_representable"),
+        ({"run": {"request_deadline_s": 60}}, "run_controls_not_representable"),
         ({"runtime_profiles": {"aisimulate": "unknown"}}, "unknown_runtime_profile"),
     ],
 )
