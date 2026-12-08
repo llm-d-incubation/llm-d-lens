@@ -204,13 +204,25 @@ async def support(request: Request) -> ToolSupport:
         return result.model_copy(update={"status": "unsupported", "matching": "unsupported", "reason": problem})
     if not result.available:
         return result
+    probe = legacy_request(request)
     try:
-        response = await service.check_support(legacy_request(request))
-    except service.AICError:
+        response = await service.check_support(probe)
+    except service.AICError as error:
+        logging.getLogger(__name__).exception(
+            "AISimulate support probe failed for model=%r system=%r backend=%r",
+            probe.model_name,
+            probe.aic_system_name,
+            probe.aic_backend_name,
+        )
         return result.model_copy(
             update={
                 "status": "unknown",
-                "reason": Problem(code="support_probe_failed", message="AISimulate support probe failed"),
+                "reason": Problem(
+                    code="support_probe_failed",
+                    message=(
+                        error.public_message or "AISimulate support probe failed. Check the backend logs for details."
+                    ),
+                ),
             }
         )
     matched = response.agg_supported if request.configuration.mode == "agg" else response.disagg_supported

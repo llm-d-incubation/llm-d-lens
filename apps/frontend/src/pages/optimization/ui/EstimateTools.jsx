@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Check, Download, Play, Square } from 'lucide-react';
+import { Check, Download, Play, Plus, Square, X } from 'lucide-react';
 import { Badge } from '../../../shared/ui/Badge';
 import { Button } from '../../../shared/ui/Button';
 import { Checkbox, Input, Label, Select, Textarea } from '../../../shared/ui/FormControls';
@@ -8,6 +8,7 @@ import { profileForKey } from '@repo/shared/hardware/profiles';
 import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
 
 const TOOLS = [{ id: 'aisimulate', label: 'AISimulate' }, { id: 'blis', label: 'BLIS' }];
+const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark:text-slate-400';
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
 const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
 const VLLM_REPLAY_SETTINGS = [
@@ -25,6 +26,87 @@ const hasBatchSizes = text => {
     try { return BATCH_SIZE_FIELDS.some(key => JSON.parse(text)?.[key] != null); } catch { return false; }
 };
 const numberOrNull = value => value === '' ? null : Number(value);
+const BLIS_LENGTH_OPTIONS = {
+    constant: { label: 'Fixed', fields: [] },
+    gaussian: { label: 'Gaussian', fields: ['mean', 'std_dev', 'min', 'max'] },
+    exponential: { label: 'Exponential', fields: ['mean', 'min', 'max'], optionalBounds: true },
+    lognormal: { label: 'Log-normal', fields: ['mu', 'sigma', 'min', 'max'], optionalBounds: true },
+    pareto_lognormal: { label: 'Pareto / log-normal', fields: ['alpha', 'xm', 'mu', 'sigma', 'mix_weight'] },
+    empirical: { label: 'Empirical', fields: [] },
+};
+const BLIS_PARAM_LABELS = {
+    mean: 'Mean tokens', std_dev: 'Standard deviation', min: 'Minimum tokens', max: 'Maximum tokens',
+    mu: 'Mu', sigma: 'Sigma', alpha: 'Alpha', xm: 'Pareto scale', mix_weight: 'Mix weight',
+};
+const isTokenBound = key => key === 'min' || key === 'max';
+const blisLengthType = (draft, side) => draft[`${side}LengthType`] ?? 'constant';
+const usesBlisNativeLengths = (selection, draft) => selection.tools.length === 1 && selection.tools[0] === 'blis'
+    && ['input', 'output'].some(side => blisLengthType(draft, side) !== 'constant');
+
+function blisLengthDistribution(draft, side) {
+    const type = blisLengthType(draft, side);
+    if (type === 'constant') return { type, params: { value: Number(draft[`${side}Tokens`]) } };
+    if (type === 'empirical') {
+        const entries = draft[`${side}LengthParams`].bins.map(({ tokens, weight }) => [Number(tokens), Number(weight)]);
+        if (entries.some(([tokens, weight]) => !Number.isSafeInteger(tokens) || tokens < 1 || !Number.isFinite(weight) || weight <= 0)
+            || new Set(entries.map(([tokens]) => tokens)).size !== entries.length
+            || !Number.isFinite(entries.reduce((total, [, weight]) => total + weight, 0))) {
+            throw new Error('Empirical lengths require distinct positive whole token counts and positive finite weights.');
+        }
+        return { type, params: Object.fromEntries(entries) };
+    }
+    const { fields, optionalBounds } = BLIS_LENGTH_OPTIONS[type];
+    const values = draft[`${side}LengthParams`];
+    const params = Object.fromEntries(fields.flatMap(key => {
+        if (values[key] === '' && optionalBounds && isTokenBound(key)) return [];
+        const value = Number(values[key]);
+        const valid = isTokenBound(key) ? Number.isSafeInteger(value) && value >= 1
+            : key === 'mu' ? true
+                : key === 'mix_weight' ? value >= 0 && value <= 1
+                    : ['std_dev', 'sigma'].includes(key) ? value >= 0 : value > 0;
+        if (values[key] === '' || !Number.isFinite(value) || !valid) throw new Error(`Invalid ${side} distribution parameter: ${BLIS_PARAM_LABELS[key]}.`);
+        return [[key, value]];
+    }));
+    if (params.min > params.max) throw new Error(`Minimum ${side} tokens cannot exceed maximum.`);
+    return { type, params };
+}
+
+function BlisLengthFields({ side, draft, setDraft, disabled, fixedField }) {
+    const label = side === 'input' ? 'Input' : 'Output';
+    const typeKey = `${side}LengthType`;
+    const paramsKey = `${side}LengthParams`;
+    const type = blisLengthType(draft, side);
+    const params = draft[paramsKey];
+    const { fields, optionalBounds } = BLIS_LENGTH_OPTIONS[type];
+    const setParam = (key, value) => setDraft(current => ({ ...current, [paramsKey]: { ...current[paramsKey], [key]: value } }));
+    const numberField = (name, value, onChange, props) => <Label>{name}<Input aria-label={`${label} ${name.toLowerCase()}`} type="number" value={value} onChange={event => onChange(event.target.value)} disabled={disabled} {...props} /></Label>;
+    return <fieldset className="min-w-0 space-y-2"><legend className="text-xs font-semibold text-theme-text">{label}</legend>
+        <Label>Length distribution<Select aria-label={`${label} length distribution`} value={type} disabled={disabled} onChange={event => setDraft(current => ({ ...current, [typeKey]: event.target.value }))}>
+            {Object.entries(BLIS_LENGTH_OPTIONS).map(([key, option]) => <option key={key} value={key}>{option.label}</option>)}
+        </Select></Label>
+        {type === 'constant' && fixedField}
+        {fields.length > 0 && <div className="grid grid-cols-2 gap-2">{fields.map(key => <div key={key} className="min-w-0">
+            {numberField(BLIS_PARAM_LABELS[key], params[key], value => setParam(key, value), {
+                step: isTokenBound(key) ? 1 : 'any', min: isTokenBound(key) ? 1 : key === 'mu' ? undefined : 0,
+                max: key === 'mix_weight' ? 1 : undefined, required: !optionalBounds || !isTokenBound(key),
+            })}
+        </div>)}</div>}
+        {type === 'empirical' && <div className="space-y-2">
+            {params.bins.map(({ tokens, weight }, index) => <div key={index} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
+                {numberField(`Tokens ${index + 1}`, tokens, value => setParam('bins', params.bins.map((bin, row) => row === index ? { ...bin, tokens: value } : bin)), { step: 1, min: 1, required: true })}
+                {numberField(`Weight ${index + 1}`, weight, value => setParam('bins', params.bins.map((bin, row) => row === index ? { ...bin, weight: value } : bin)), { step: 'any', min: 0, required: true })}
+                <Button type="button" aria-label={`Remove ${side} bin ${index + 1}`} title="Remove bin" disabled={disabled || params.bins.length === 1} onClick={() => setParam('bins', params.bins.filter((_, row) => row !== index))}><X size={14} /></Button>
+            </div>)}
+            <Button type="button" disabled={disabled} onClick={() => setParam('bins', [...params.bins, { tokens: '', weight: 1 }])}><Plus size={14} /> Add bin</Button>
+        </div>}
+    </fieldset>;
+}
+
+const initialBlisLengthParams = tokens => ({
+    mean: tokens, std_dev: tokens / 8, min: Math.floor(tokens * 0.75), max: Math.ceil(tokens * 1.25),
+    mu: Math.log(tokens), sigma: 0.25, alpha: 2, xm: tokens, mix_weight: 0.5,
+    bins: [{ tokens, weight: 1 }],
+});
 const emptyHardware = { profile_id: '', model: '', nodes: '', devices_per_node: '', fabric: '' };
 const defaultBlisRouterSettings = JSON.stringify({
         epp_flags: [
@@ -54,6 +136,7 @@ function initialEstimateDraft(engineSettings = {}, routerSettings = {}) {
         engineSettings: JSON.stringify(engineSettings, null, 2),
         blisRouterSettings: managedRouter ? JSON.stringify(routerSettings, null, 2) : defaultBlisRouterSettings,
         distribution: 'constant', inputTokens: 4000, outputTokens: 1000,
+        inputLengthParams: initialBlisLengthParams(4000), outputLengthParams: initialBlisLengthParams(1000),
         prefixTokens: 0, includesPrefix: true, randomRangeRatio: 0.75,
         loadMode: 'rate', load: 1,
         numRequests: 100, horizon: 300,
@@ -129,7 +212,7 @@ export function estimateHardwareOptions(profiles, clusterHardware, current) {
             }
         }
         if (current?.profile_id === profile.id && current.model) models.add(current.model);
-        return [...models, ''].map(model => ({ profile_id: profile.id, model, label: model ? `${profile.display_name} / ${model}` : `${profile.display_name} / Unspecified model` }));
+        return [...models].map(model => ({ profile_id: profile.id, model, label: `${profile.display_name} / ${model}` }));
     });
 }
 
@@ -236,7 +319,7 @@ const estimateEngine = engine => !engine || engine === 'unknown' ? 'vllm' : engi
 
 export function buildEstimateRequest(effective, selection, draft, mode = 'deployment_exact') {
     if (!selection.tools.length) throw new Error('Select at least one estimate tool.');
-    if (!effective.hardware.profile_id.trim() || !effective.hardware.model.trim()) throw new Error('Select an accelerator and device model.');
+    if (!effective.hardware.profile_id.trim() || !effective.hardware.model.trim()) throw new Error('Select an accelerator with a device model.');
     if (['nodes', 'devices_per_node'].some(key => !Number.isInteger(effective.hardware[key]) || effective.hardware[key] < 1)) throw new Error('Declare a positive whole number of nodes and devices per node.');
     const declaredSettings = JSON.parse(draft.engineSettings);
     if (!declaredSettings || typeof declaredSettings !== 'object' || Array.isArray(declaredSettings)) throw new Error('Engine settings must be a JSON object.');
@@ -260,7 +343,11 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     const request = {
         operation: 'estimate', ...selection, model: effective.model, hardware, configuration,
         workload: {
-            distribution: draft.distribution, input_tokens: Number(draft.inputTokens), output_tokens: Number(draft.outputTokens),
+            distribution: draft.distribution,
+            ...(draft.distribution === 'blis_native' ? {
+                blis_input_distribution: blisLengthDistribution(draft, 'input'),
+                blis_output_distribution: blisLengthDistribution(draft, 'output'),
+            } : { input_tokens: Number(draft.inputTokens), output_tokens: Number(draft.outputTokens) }),
             prefix_tokens: Number(draft.prefixTokens), input_includes_prefix: draft.includesPrefix,
             ...(draft.distribution === 'native_random' ? { random_range_ratio: Number(draft.randomRangeRatio) } : {}),
             request_rate: draft.loadMode === 'rate' ? numberOrNull(draft.load) : null,
@@ -280,7 +367,7 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
         request.hardware.fabric = null;
         request.configuration = {
             ...configuration,
-            router_settings: draft.nativeRouterPolicy ? { policy: draft.nativeRouterPolicy } : {},
+            router_settings: {},
         };
         delete request.configuration.pod_placement;
         request.run = { ...request.run, request_deadline_s: null, wall_timeout_s: null };
@@ -291,7 +378,14 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
 
 export function buildEstimateRequests(effective, selection, draft, nativeDraft, discovery = []) {
     if (!selection.tools.length) throw new Error('Select at least one estimate tool.');
-    for (const [label, value] of [['Input tokens', draft.inputTokens], ['Output tokens', draft.outputTokens], ['Requests', draft.numRequests]]) {
+    const blisNativeLengths = usesBlisNativeLengths(selection, draft);
+    const randomLengths = draft.distribution === 'native_random' && selection.tools.length === 1 && selection.tools[0] === 'aisimulate';
+    const distribution = blisNativeLengths ? 'blis_native' : draft.distribution === 'native_random' && !randomLengths ? 'constant' : draft.distribution;
+    const workloadDraft = { ...draft, distribution, prefixTokens: blisNativeLengths ? 0 : draft.prefixTokens };
+    const tokenCounts = [['Input tokens', 'input'], ['Output tokens', 'output']]
+        .filter(([, side]) => !blisNativeLengths || blisLengthType(draft, side) === 'constant')
+        .map(([label, side]) => [label, draft[`${side}Tokens`]]);
+    for (const [label, value] of [...tokenCounts, ['Requests', draft.numRequests]]) {
         if (!Number.isSafeInteger(Number(value)) || Number(value) < 1) throw new Error(`${label} must be a positive whole number.`);
     }
     const load = Number(draft.load);
@@ -299,18 +393,16 @@ export function buildEstimateRequests(effective, selection, draft, nativeDraft, 
         throw new Error('Enter a positive request rate or a positive whole number for concurrency.');
     }
     if (selection.tools.includes('aisimulate') && Number(draft.numRequests) > 100000) throw new Error('AISimulate supports at most 100,000 requests.');
-    if (draft.distribution === 'native_random' && selection.tools.includes('blis')) throw new Error('Select only AISimulate to run randomized lengths.');
-    if (draft.distribution === 'native_random' && !(Number(draft.randomRangeRatio) > 0 && Number(draft.randomRangeRatio) < 1)) throw new Error('Minimum length ratio must be between 0 and 1.');
+    if (randomLengths && !(Number(draft.randomRangeRatio) > 0 && Number(draft.randomRangeRatio) < 1)) throw new Error('Minimum length ratio must be between 0 and 1.');
     return Object.fromEntries(selection.tools.map(tool => [tool, buildEstimateRequest({ ...effective, configuration: {
         ...effective.configuration,
         engine_version: tool === 'blis' ? blisEstimateEngineVersion(estimateEngine(effective.configuration.engine), discovery, selection.runtime_profiles?.blis) : null,
     } }, {
         tools: [tool], runtime_profiles: selection.runtime_profiles?.[tool] ? { [tool]: selection.runtime_profiles[tool] } : {},
     }, tool === 'aisimulate' ? {
-        ...draft,
+        ...workloadDraft,
         engineSettings: nativeDraft?.engineSettings ?? (selection.tools.includes('blis') ? '{}' : draft.engineSettings),
-        nativeRouterPolicy: nativeDraft?.nativeRouterPolicy ?? draft.nativeRouterPolicy,
-    } : draft,
+    } : workloadDraft,
     tool === 'aisimulate' ? 'native_defaults' : 'deployment_exact')]));
 }
 
@@ -453,6 +545,7 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
     return <article className="min-w-0 border-t border-theme-border py-3" aria-label={`${tool} estimate result`}>
         {showStatus && <EstimateStatus tool={tool} state={state} result={result} support={support} request={request} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={onBlisInstalled} />}
         {result && <>
+            {tool === 'blis' && result.coefficient_provenance?.catalog_model && <p className="mt-2 break-words text-xs text-theme-text">BLIS model ID: <code>{result.coefficient_provenance.catalog_model}</code></p>}
             {showMetrics && result.metrics?.length > 0 && <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs">
                 <thead><tr>{['Metric', 'Value', 'Definition'].map(label => <th key={label} className="border-b border-theme-border p-2 font-medium text-theme-muted">{label}</th>)}</tr></thead>
                 <tbody>{result.metrics.map((metric, index) => <tr key={`${metric.name}-${index}`}>
@@ -518,7 +611,6 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         const router = initialConfiguration?.configuration?.router_settings ?? context.configuration.router_settings ?? {};
         return { native: {
             engineSettings: JSON.stringify(settings.native, null, 2),
-            nativeRouterPolicy: (initialConfiguration?.configuration ?? context.configuration).router_settings?.policy ?? '',
         }, blis: initialEstimateDraft(settings.blis, router) };
     });
     const draft = drafts.blis;
@@ -564,7 +656,6 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         setDrafts(current => ({
             native: {
                 engineSettings: JSON.stringify(settings.native, null, 2),
-                nativeRouterPolicy: context.configuration.router_settings?.policy ?? '',
             },
             blis: { ...current.blis, engineSettings: JSON.stringify(settings.blis, null, 2) },
         }));
@@ -689,14 +780,17 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         setEffective(current => ({ ...current, hardware }));
     };
     const hardwareField = (label, key, { help, ...props } = {}) => <div key={key} className="min-w-0"><Label htmlFor={`${fieldId}-${key}`} help={help}>{label}</Label><Input id={`${fieldId}-${key}`} aria-label={label} value={effective.hardware[key] ?? ''} disabled={disabled || busy} onChange={event => {
-        if (key === 'model') { changeAccelerator(effective.hardware.profile_id, event.target.value); return; }
         editedHardware.current.add(key);
         setEffective(current => ({ ...current, hardware: { ...current.hardware, [key]: props.type === 'number' ? Number(event.target.value) : event.target.value } }));
     }} {...props} /></div>;
     const dual = hasBlis && selection.tools.includes('aisimulate');
+    const blisOnly = hasBlis && selection.tools.length === 1;
+    const aisimulateOnly = selection.tools.length === 1 && selection.tools[0] === 'aisimulate';
+    const blisNativeLengths = usesBlisNativeLengths(selection, draft);
     const hardwareOptions = estimateHardwareOptions(hardwareProfiles, clusterHardware, effective.hardware);
-    if (effective.hardware.model && !hardwareOptions.some(item => item.profile_id === effective.hardware.profile_id && item.model === effective.hardware.model)) hardwareOptions.push({ ...effective.hardware, label: effective.hardware.model });
-    const hardwareValue = JSON.stringify([effective.hardware.profile_id, effective.hardware.model]);
+    const { profile_id: hardwareProfile, model: hardwareModel } = effective.hardware;
+    if (hardwareProfile && hardwareModel && !hardwareOptions.some(item => item.profile_id === hardwareProfile && item.model === hardwareModel)) hardwareOptions.push({ ...effective.hardware, label: hardwareModel });
+    const hardwareValue = JSON.stringify(hardwareProfile && hardwareModel ? [hardwareProfile, hardwareModel] : ['', '']);
     const onBlisInstalled = async () => { if (await refresh({ force: true })) setPendingSupportRecheck(true); };
     const outcomes = selection.tools.map(tool => ({
         tool, state: states[tool], support: support.find(item => item.tool === tool),
@@ -717,7 +811,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                 setEffective(current => ({ ...current, configuration: { ...current.configuration, engine: nextEngine } }));
                 setDrafts(current => ({
                     blis: { ...current.blis, engineSettings: '{}' },
-                    native: { ...current.native, nativeRouterPolicy: '', engineSettings: '{}' },
+                    native: { ...current.native, engineSettings: '{}' },
                 }));
             }}>
                 <option value="vllm">vLLM</option><option value="sglang">SGLang</option>
@@ -736,31 +830,35 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             </div>
             <div className="min-w-0"><Label htmlFor={`${fieldId}-cardCount`}>Card count</Label><Input id={`${fieldId}-cardCount`} aria-label="Card count" type="number" min="1" step="1" value={cardCount ?? ''} readOnly={cardMode !== 'custom'} disabled={disabled || busy} onChange={event => setCustomCards(event.target.value === '' ? '' : Number(event.target.value))} /></div>
             <div className="min-w-0"><Label htmlFor={`${fieldId}-loadMode`}>Load target</Label><Select id={`${fieldId}-loadMode`} aria-label="Load target" value={draft.loadMode} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, loadMode: event.target.value }))}><option value="rate">Requests / second</option><option value="concurrency">Concurrency</option></Select></div>
-            {hasBlis && hardwareField('Device model', 'model')}
         </div>
         {clusterHardware && <p className="my-2 text-xs text-theme-muted">Cluster hardware is a starting declaration, not a reservation or verified simulator match.</p>}
         {cardError && <p role="status" className="my-2 text-xs text-theme-muted">{cardError}</p>}
         <fieldset className="my-4 min-w-0 border-t border-theme-border pt-3"><legend className="text-xs font-semibold text-theme-text">Workload</legend>
+            {blisOnly && <div className="mb-3 grid items-start gap-3 sm:grid-cols-2">
+                {['input', 'output'].map(side => <BlisLengthFields key={side} side={side} draft={draft} setDraft={setDraft} disabled={disabled || busy}
+                    fixedField={field(side === 'input' ? 'Input tokens' : 'Output tokens', `${side}Tokens`, { type: 'number', min: 1, step: 1, required: true })} />)}
+            </div>}
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {field('Input tokens', 'inputTokens', { type: 'number', min: 1, step: 1, required: true })}
-                {field('Output tokens', 'outputTokens', { type: 'number', min: 1, step: 1, required: true })}
+                {!blisOnly && field('Input tokens', 'inputTokens', { type: 'number', min: 1, step: 1, required: true })}
+                {!blisOnly && field('Output tokens', 'outputTokens', { type: 'number', min: 1, step: 1, required: true })}
                 {field('Requests', 'numRequests', { type: 'number', min: 1, step: 1, required: true, help: 'Number of requests to generate. BLIS may stop earlier at its simulated time limit.' })}
                 {field(draft.loadMode === 'rate' ? 'Requests / second' : 'Concurrency', 'load', { type: 'number', min: draft.loadMode === 'rate' ? 0.000001 : 1, step: draft.loadMode === 'rate' ? 'any' : 1, required: true })}
-                {field('Prefix tokens', 'prefixTokens', { type: 'number', min: 0, step: 1 })}
+                {!blisNativeLengths && field('Prefix tokens', 'prefixTokens', { type: 'number', min: 0, step: 1 })}
                 {field('Simulation duration (s)', 'horizon', { type: 'number', min: 0.000001, step: 'any', required: true, help: 'Simulated time limit, not real elapsed time.' })}
             </div>
-            <div className="mt-3 flex flex-wrap gap-3">
-                <Checkbox label={<span className="text-xs font-semibold text-slate-600 dark:text-slate-400">Input tokens include prefix</span>} checked={draft.includesPrefix} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, includesPrefix: event.target.checked }))} />
-            </div>
+            {!blisNativeLengths && <div className="mt-3 flex flex-wrap gap-3">
+                <Checkbox label={<span className={WORKLOAD_CHECKBOX_LABEL_CLASS}>Input tokens include prefix</span>} checked={draft.includesPrefix} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, includesPrefix: event.target.checked }))} />
+            </div>}
+            {aisimulateOnly && <div className="mt-3 grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <Checkbox label={<span className={WORKLOAD_CHECKBOX_LABEL_CLASS}>Randomize token lengths</span>} checked={draft.distribution === 'native_random'} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, distribution: event.target.checked ? 'native_random' : 'constant' }))} />
+                {draft.distribution === 'native_random' && field('Minimum length ratio', 'randomRangeRatio', { type: 'number', min: 0, max: 1, step: 'any', required: true })}
+            </div>}
         </fieldset>
         <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer font-semibold">Runtime declarations</summary>
             <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                {Object.entries(selection.tools.includes('aisimulate') ? {
+                {Object.entries({
                     precision: ['bf16'],
                     quantization: ['int8_wo', 'int4_wo', 'fp8', 'fp8_static', 'sq', 'fp8_block', 'fp8_ootb', 'nvfp4', 'nvfp4_wo', 'w4a16_nvfp4'],
-                } : {
-                    precision: ['bf16', 'fp16', 'fp32', 'fp8', 'nvfp4'],
-                    quantization: ['none', 'fp8', 'nvfp4', 'awq', 'gptq', 'compressed-tensors', 'modelopt'],
                 }).map(([key, choices]) => {
                     const options = selection.tools.includes('aisimulate') && engine !== 'vllm' ? [] : choices;
                     const value = effective.model[key] || '';
@@ -792,19 +890,9 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                 {effective.configuration.mode === 'disagg' && <Label help="Declare endpoint_picker_config as a path relative to the selected BLIS runtime inputs, or supply epp_flags.">BLIS managed router settings (JSON)<Textarea aria-label="BLIS managed router settings (JSON)" rows={5} value={draft.blisRouterSettings} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, blisRouterSettings: event.target.value }))} /></Label>}
             </div>
         </details>}
-        {selection.tools.includes('aisimulate') && <details className="my-4 text-xs text-theme-text" open={draft.distribution === 'native_random'}><summary className="cursor-pointer font-semibold">AISimulate advanced workload controls</summary>
-            <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            </div>
+        {selection.tools.includes('aisimulate') && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer font-semibold">AISimulate advanced workload controls</summary>
             <div className="my-3 grid gap-3 sm:grid-cols-2">
                 <Label>AISimulate engine settings (JSON)<Textarea aria-label="AISimulate engine settings (JSON)" rows={5} value={drafts.native.engineSettings} disabled={disabled || busy} onChange={event => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: event.target.value } }))} /></Label>
-            </div>
-            {engine === 'vllm' && <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><Label>AISimulate routing policy<Select value={drafts.native.nativeRouterPolicy} disabled={disabled || busy} onChange={event => setDrafts(current => ({ ...current, native: { ...current.native, nativeRouterPolicy: event.target.value } }))}><option value="">Native default</option><option value="round_robin">Round robin</option></Select></Label></div>}
-            <div className="my-3 grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                <div>
-                    <Checkbox label="Randomize token lengths" checked={draft.distribution === 'native_random'} disabled={disabled || busy || (hasBlis && draft.distribution !== 'native_random')} aria-describedby={hasBlis ? `${fieldId}-random-length-note` : undefined} onChange={event => setDraft(current => ({ ...current, distribution: event.target.checked ? 'native_random' : 'constant' }))} />
-                    {hasBlis && <p id={`${fieldId}-random-length-note`} className="mt-1 text-xs text-theme-muted">Requires AISimulate-only selection.</p>}
-                </div>
-                {draft.distribution === 'native_random' && field('Minimum length ratio', 'randomRangeRatio', { type: 'number', min: 0.001, max: 0.999, step: 'any', disabled: disabled || busy || hasBlis })}
             </div>
         {hasBatchSizes(drafts.native.engineSettings) && <div className="my-3 flex flex-wrap items-center gap-2 text-xs text-theme-text">
             <span>AISimulate engine replay does not support explicit batch sizes.</span>

@@ -51,8 +51,10 @@ from ..models import (
 
 def _compile_workload(workload: Workload, run: RunControls) -> dict[str, JsonValue] | Problem:
     """Compile a v2 workload fragment; this neither provisions nor enables execution."""
-    if workload.distribution != "constant":
-        return Problem(code="distribution_not_supported", message="BLIS compilation requires constant token lengths")
+    if workload.distribution not in {"constant", "blis_native"}:
+        return Problem(
+            code="distribution_not_supported", message="BLIS compilation requires fixed or BLIS-native lengths"
+        )
     if workload.concurrency is not None and workload.prefix_tokens:
         return Problem(
             code="concurrency_prefix_not_supported",
@@ -98,6 +100,9 @@ def _compile_workload(workload: Workload, run: RunControls) -> dict[str, JsonVal
         },
         "timeout": times["timeout"],
     }
+    if workload.blis_input_distribution and workload.blis_output_distribution:
+        client["input_distribution"] = workload.blis_input_distribution.model_dump(mode="json")
+        client["output_distribution"] = workload.blis_output_distribution.model_dump(mode="json")
     if workload.concurrency is not None:
         client["concurrency"] = workload.concurrency
         client["think_time_us"] = 0
@@ -329,6 +334,50 @@ def configured_profile(
     )
 
 
+_MODEL_VARIANTS = {
+    "qwen3.5-397b-a17b": (
+        ("qwen3.5-397b-a17b", "bf16", "none", "bfloat16"),
+        ("qwen3.5-397b-a17b-fp8", "fp8", "fp8_block", "fp8_block"),
+        ("qwen3.5-397b-a17b-nvfp4", "bf16", "nvfp4", "nvfp4"),
+        ("qwen3.5-397b-a17b-nvfp4-v2", "bf16", "mixed_precision", None),
+    ),
+    "qwen3.8-27b": (
+        ("qwen3.8-27b", "bf16", "none", "bfloat16"),
+        ("qwen3.8-27b-int4", "int4", "compressed-tensors", None),
+    ),
+    "nemotron-3-ultra-550b-a55b": (
+        ("nemotron-3-ultra-550b-a55b-bf16", "bf16", "none", "bfloat16"),
+        ("nemotron-3-ultra-550b-a55b-fp8-block", "fp8", "fp8_block", "fp8_block"),
+        ("nemotron-3-ultra-550b-a55b-nvfp4", "bf16", "mixed_precision", None),
+    ),
+}
+
+
+def _model_variants(profile: RuntimeProfile) -> list[dict[str, JsonValue]]:
+    if not profile.catalog_execution:
+        return []
+    result: list[dict[str, JsonValue]] = []
+    for family, variants in _MODEL_VARIANTS.items():
+        for model_id, precision, quantization, gemm_dtype in variants:
+            directory = f"catalog/models/{model_id}"
+            if not (profile.inputs / directory / "graph.yaml").is_file():
+                continue
+            metadata = yaml.safe_load(_contained_input(profile.inputs, f"{directory}/model.yaml").read_text())
+            if not isinstance(metadata, dict) or metadata.get("name") != model_id:
+                raise ValueError("Invalid model variant catalog identity")
+            source = metadata.get("source", {})
+            repo = source.get("repo") if isinstance(source, dict) and source.get("provider") == "huggingface" else None
+            result.append({
+                "family": family,
+                "model_id": model_id,
+                "precision": precision,
+                "quantization": quantization,
+                "source": repo,
+                "aisimulate_gemm_dtype": gemm_dtype,
+            })
+    return result
+
+
 def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> RuntimeProfile | Problem:
     if not profile.catalog_execution:
         return profile
@@ -337,7 +386,31 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
     hardware = profile.catalog_hardware
     fabric = None
     try:
-        if request.model != expected.model:
+        family = request.model.name.casefold()
+        if family in _MODEL_VARIANTS and (
+            request.model.precision is not None
+            or request.model.quantization is not None
+            or not (profile.inputs / "catalog/models" / family / "graph.yaml").is_file()
+        ):
+            precision = (request.model.precision or "").casefold()
+            precision = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(precision, precision)
+            quantization = (request.model.quantization or "").casefold()
+            matches = [
+                variant for variant in _model_variants(profile)
+                if variant["family"] == family
+                and (not precision or variant["precision"] == precision)
+                and (not quantization or variant["quantization"] == quantization)
+            ]
+            if len(matches) != 1:
+                return Problem(
+                    code="model_variant_ambiguous" if matches else "model_variant_unsupported",
+                    message=(
+                        "Select a specific BLIS model variant by catalog ID"
+                        if matches else "No locked BLIS model variant matches the requested precision and quantization"
+                    ),
+                )
+            model = str(matches[0]["model_id"])
+        elif request.model != expected.model:
             candidates = []
             for entry in sorted((profile.inputs / "catalog/models").iterdir()):
                 metadata = yaml.safe_load(
@@ -362,7 +435,6 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
                 )
             model = candidates[0]
             graph = yaml.safe_load(_contained_input(profile.inputs, f"catalog/models/{model}/graph.yaml").read_text())
-            config = json.loads(_contained_input(profile.inputs, f"catalog/models/{model}/config.json").read_bytes())
             if not isinstance(graph, dict) or graph.get("kind") != "ModelGraph" or graph.get("name") != model:
                 raise ValueError("Invalid model graph identity")
             dtype_aliases = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}
@@ -372,16 +444,19 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
                 return Problem(
                     code="precision_mapping_missing", message="Requested precision differs from the locked model graph"
                 )
-            quant = config.get("quantization_config") or config.get("text_config", {}).get("quantization_config") or {}
-            declared_quant = str(quant.get("quant_algo") or quant.get("quant_method") or "none").casefold()
-            quantizations = {declared_quant}
-            if quant and dtype not in {"bf16", "fp16", "fp32", None}:
-                quantizations.add(dtype)
-            if request.model.quantization is not None and request.model.quantization.casefold() not in quantizations:
-                return Problem(
-                    code="precision_mapping_missing",
-                    message="Requested quantization differs from the locked model configuration",
-                )
+            if request.model.quantization is not None:
+                config_path = _contained_input(profile.inputs, f"catalog/models/{model}/config.json")
+                config = json.loads(config_path.read_bytes())
+                text_config = config.get("text_config", {})
+                quant = config.get("quantization_config") or text_config.get("quantization_config") or {}
+                quantizations = {str(quant.get("quant_algo") or quant.get("quant_method") or "none").casefold()}
+                if quant and dtype not in {"bf16", "fp16", "fp32", None}:
+                    quantizations.add(dtype)
+                if request.model.quantization.casefold() not in quantizations:
+                    return Problem(
+                        code="precision_mapping_missing",
+                        message="Requested quantization differs from the locked model configuration",
+                    )
         if request.hardware.profile_id != expected.hardware.profile_id:
             return Problem(
                 code="hardware_mapping_missing", message="Hardware profile is outside this runtime's catalog scope"
@@ -1460,8 +1535,10 @@ def _parse_result_v1(
         ):
             raise ValueError("Request counts do not conserve arrivals")
         metrics = _result_metrics_v1(result)
-        if request.workload.output_tokens < 2 and any(
-            metric.formula in {"tpot_excl_first", "interactivity", "user_tps"} for metric in metrics
+        if (
+            request.workload.distribution != "blis_native"
+            and request.workload.output_tokens < 2
+            and any(metric.formula in {"tpot_excl_first", "interactivity", "user_tps"} for metric in metrics)
         ):
             raise ValueError("TPOT and interactivity need requests with at least two output tokens")
         if "request_throughput" in result.metrics and not math.isclose(
@@ -1779,9 +1856,13 @@ def _parse_result(
         ):
             raise ValueError("Request counts do not conserve arrivals")
         metrics = _result_metrics(result)
-        if request.workload.output_tokens < 2 and any(
-            metric.formula in {"tpot", "itl", "interactivity", "interactivity_of_mean_tpot", "user_tps"}
-            for metric in metrics
+        if (
+            request.workload.distribution != "blis_native"
+            and request.workload.output_tokens < 2
+            and any(
+                metric.formula in {"tpot", "itl", "interactivity", "interactivity_of_mean_tpot", "user_tps"}
+                for metric in metrics
+            )
         ):
             raise ValueError("TPOT, ITL and interactivity need requests with at least two output tokens")
         if "request_throughput" in result.metrics and not math.isclose(
@@ -3044,11 +3125,12 @@ def availability(profile: RuntimeProfile | None = None) -> ToolSupport:
         ):
             result.reason = Problem(code="input_digest_mismatch", message="Managed BLIS inputs differ from their lock")
         else:
+            result.model_variants = _model_variants(profile)
             result.available = True
             result.status = "unknown"
             result.resolved_input_digest = profile.inputs_digest
             result.capabilities = capabilities(exact_enabled=profile.kernel_construction == "confirmed")
-    except (OSError, ValueError):
+    except (OSError, ValueError, yaml.YAMLError):
         result.reason = Problem(code="runtime_inputs_unreadable", message="Managed BLIS files are unreadable or unsafe")
     return result
 

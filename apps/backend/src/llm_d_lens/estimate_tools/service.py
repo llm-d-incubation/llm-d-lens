@@ -266,13 +266,26 @@ class EstimateService:
                 try:
                     async with asyncio.timeout(self.wall_timeout_s):
                         results.append(await self._aisimulate(request, "support"))
-                except Exception:
+                except TimeoutError:
                     results.append(
                         ToolSupport(
                             tool="aisimulate",
                             available=False,
                             status="unknown",
-                            reason=Problem(code="support_probe_failed", message="AISimulate support probe failed"),
+                            reason=Problem(code="support_probe_timeout", message="AISimulate support probe timed out"),
+                        )
+                    )
+                except Exception as error:
+                    logging.getLogger(__name__).warning("AISimulate support worker failed: %s", type(error).__name__)
+                    results.append(
+                        ToolSupport(
+                            tool="aisimulate",
+                            available=False,
+                            status="unknown",
+                            reason=Problem(
+                                code="support_probe_failed",
+                                message="AISimulate support worker failed. Check the backend logs for details.",
+                            ),
                         )
                     )
             return results

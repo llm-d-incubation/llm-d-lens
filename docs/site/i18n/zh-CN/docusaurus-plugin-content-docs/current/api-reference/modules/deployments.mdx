@@ -837,7 +837,7 @@ GPU 节省量更大的方案。未知的估算值不会被视为失败。
 配置页的 **Exact estimates** 使用以下工具中立接口，不替代现有的 AISimulate 推荐流程。
 
 集群报告的设备型号明确且节点容量一致时，会预填加速器和探测到的节点容量。
-如果硬件 profile 能唯一匹配具体设备型号，附带的架构标签不会阻止预填。
+Accelerator 下拉框同时设置硬件 profile 和设备型号。如果硬件 profile 能唯一匹配具体设备型号，附带的架构标签不会阻止预填。
 已保存的非空硬件声明和手动修改会保留；有歧义的字段仍留空。
 
 **Cards** 可选择当前加速器型号的全部集群卡、当前可用卡或自定义卡数。
@@ -863,11 +863,17 @@ GPU 节省量更大的方案。未知的估算值不会被视为失败。
 **Cancel** 始终可见，仅在支持检查和估算期间启用；取消会中止未完成请求，保留已完成结果。
 
 公共场景默认使用固定的 4000 个输入和 1000 个输出 token、100 个请求及每秒 1 个请求。
-即使只选一个工具，这些字段仍然可见。仅选择 AISimulate 时，可用
+仅选择 AISimulate 时，可用
 `workload.distribution: native_random` 和严格介于 0 与 1 之间的 `random_range_ratio`。
 输入和输出长度在按比例向下取整的下限与声明长度之间抽样，包含两端。
-抽样的输入长度必须能容纳共享前缀和至少一个后缀 token。请求速率和并发数二选一。
-界面的默认随机种子（42）会发送给两个工具，模拟时长（300 秒）仅发送给 BLIS。
+抽样的输入长度必须能容纳共享前缀和至少一个后缀 token。仅选择 BLIS 且使用受管目录运行时，
+可用 `workload.distribution: blis_native`，分别设置 `blis_input_distribution`
+和 `blis_output_distribution`。每项包含 `type` 和数值 `params`：`constant`（`value`）、
+`gaussian`（`mean`、`std_dev`、`min`、`max`）、`exponential`（`mean`，可选 `min`、`max`）、
+`lognormal`（`mu`、`sigma`，可选 `min`、`max`）、`pareto_lognormal`（`alpha`、`xm`、`mu`、
+`sigma`、`mix_weight`）或 `empirical`（token 数到正权重的映射）。此模式不支持共享前缀。
+双选对比仍使用固定长度。请求速率和并发数二选一。
+界面的默认随机种子（42）和模拟时长（300 秒）均发送给两个工具。
 这些是可编辑的界面默认值，不是 API 默认值
 或实测流量。宽屏并排显示结果；展开 **Submitted scenario** 可查看各工具实际收到的
 请求。同名指标的统计总体和测量窗口不一定相同。BLIS 受管路由设置只作用于 BLIS。
@@ -885,6 +891,7 @@ AISimulate 的聚合和 P/D 估算均使用 engine replay。可在 `configuratio
 如 `fp8` 或 `int4_wo`，不同时声明 MoE 或 KV cache 格式。各角色所用 GPU 数为
 TP × PP × DP × prefill 上下文并行尺寸 × 副本数。`configuration.engine_version` 会传给原生运行时；
 `router_settings: {"policy": "round_robin"}` 可显式声明 runner 固定的轮询策略。
+精确估算表单直接使用此原生默认值，不提供路由策略选择。
 其他路由策略仍不支持。这些设置只适用于固定估算，不适用于推荐搜索。
 
 P/D 部署可将通用设置放在 `engine_settings` 顶层，通过 `prefill` 和 `decode` 对象覆盖
@@ -1041,7 +1048,9 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
 参见[可选 BLIS 安装](/installation#可选的-blis-精确估算运行时)。
 受管运行时根据锁定目录与编译能力检查接受聚合精确请求，不再要求与安装基线逐字段相等。
 模型按目录 ID 或 `model.yaml` 中声明的完整来源仓库名解析，忽略大小写，但不会丢弃仓库所有者。
-显式精度、量化必须与目录图和配置一致；省略时使用目录原生形式，不执行转换。
+具体模型的显式精度和量化必须与其目录配置一致。对于已登记的模型家族，可以用这两个字段选择唯一的已安装变体；若有歧义，必须指定具体目录 ID。不会转换权重。
+运行时发现响应的 `model_variants` 列出已安装且已登记的组合。精确估算页面将当前模型和共用下拉框中的精度、量化选项原样提交给每个选中的工具。
+Check Support 分别显示各工具的支持状态及原因；BLIS 成功结果仍显示实际使用的目录模型 ID。
 硬件和互连按目录 ID 解析，忽略大小写并将下划线归一化为连字符，且须在运行时硬件 profile 范围内。
 缺失或歧义映射会被拒绝。例如，`h100` 描述 SXM 硬件；锁定目录中没有 `h100_pcie`，
 因此不会将 PCIe 静默映射为 SXM。多节点请求必须显式提供目录互连。既有批准基线映射仍然有效。

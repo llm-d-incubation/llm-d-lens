@@ -2697,6 +2697,25 @@ def test_compile_workload_no_prefix_or_deadline_has_no_hidden_defaults():
     assert spec["horizon"] == 1
 
 
+def test_compile_workload_preserves_independent_native_blis_distributions():
+    input_lengths = {"type": "gaussian", "params": {"mean": 128, "std_dev": 12, "min": 96, "max": 160}}
+    output_lengths = {"type": "empirical", "params": {"8": 1, "32": 3}}
+    workload = Workload.model_validate(
+        {
+            "distribution": "blis_native",
+            "request_rate": 2,
+            "blis_input_distribution": input_lengths,
+            "blis_output_distribution": output_lengths,
+        }
+    )
+    spec = _compile_workload(workload, RunControls(seed=42, num_requests=8, horizon_s=60))
+    assert not isinstance(spec, Problem)
+    assert spec["clients"][0]["input_distribution"] == input_lengths
+    assert spec["clients"][0]["output_distribution"] == output_lengths
+    with pytest.raises(ValidationError, match="no shared prefix"):
+        Workload.model_validate({**workload.model_dump(), "prefix_tokens": 1})
+
+
 def test_compile_native_concurrency_has_no_rate_conversion():
     spec = _compile_workload(
         Workload(distribution="constant", concurrency=3),
@@ -2811,6 +2830,35 @@ def test_support_accepts_compilable_configuration_and_workload_changes(bundle_pr
     result = support(request, (bundle_profile,))
     assert result.status == "supported", result.reason
     assert result.execution_confirmed is False
+
+
+def test_explicit_catalog_family_variants(bundle_profile):
+    bundle_profile.catalog_execution = True
+    (bundle_profile.inputs / "catalog/models/fixture-model/model.yaml").write_text("name: fixture-model\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    family = "qwen3.5-397b-a17b"
+    for model_id, dtype in ((family, "bf16"), (f"{family}-fp8", "fp8"), (f"{family}-nvfp4", "bf16")):
+        directory = bundle_profile.inputs / "catalog/models" / model_id
+        directory.mkdir()
+        (directory / "model.yaml").write_text(f"name: {model_id}\n")
+        (directory / "graph.yaml").write_text(
+            f"kind: ModelGraph\nname: {model_id}\nglobal: {{weight_dtype: {dtype}}}\n"
+        )
+
+    request.model.name = family
+    request.model.precision = "bf16"
+    request.model.quantization = None
+    assert _catalog_profile(request, bundle_profile).code == "model_variant_ambiguous"
+    request.model.quantization = "awq"
+    assert _catalog_profile(request, bundle_profile).code == "model_variant_unsupported"
+    request.model.precision = "fp8"
+    request.model.quantization = "fp8_block"
+    assert _catalog_profile(request, bundle_profile).catalog_model == f"{family}-fp8"
+    request.model.name = f"{family}-nvfp4"
+    request.model.precision = request.model.quantization = None
+    resolved = _catalog_profile(request, bundle_profile)
+    assert not isinstance(resolved, Problem), resolved
+    assert resolved.catalog_model == f"{family}-nvfp4"
 
 
 def test_catalog_mapping_compiles_source_alias_without_rewriting_request(bundle_profile, tmp_path):

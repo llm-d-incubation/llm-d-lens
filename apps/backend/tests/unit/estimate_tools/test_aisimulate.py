@@ -269,6 +269,22 @@ async def test_support_uses_selected_serving_mode_and_not_validation_claim(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("public", [False, True])
+async def test_support_probe_failure_preserves_safe_details(monkeypatch, caplog, public):
+    failure = service.AICError("Probe initialization detail", public=public)
+    monkeypatch.setattr(service, "check_support", AsyncMock(side_effect=failure))
+    estimate_request = request()
+
+    result = await adapter.support(estimate_request)
+
+    assert result.status == "unknown"
+    assert result.reason.code == "support_probe_failed"
+    assert (str(failure) in result.reason.message) is public
+    assert repr(adapter.system_name(estimate_request)) in caplog.text
+    assert str(failure) in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_nonfinite_native_metrics_are_not_success(monkeypatch):
     report = {"execution_mode": "engine_replay", "replay_metrics": {}, "ttft_ms": float("inf")}
     monkeypatch.setattr(service, "estimate", AsyncMock(return_value=report))

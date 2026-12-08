@@ -1033,7 +1033,8 @@ The Configuration page's **Exact estimates** panel uses the tool-neutral API
 below. It does not replace the legacy AISimulate recommendation flow.
 
 The accelerator and observed node capacity are prefilled when the cluster reports
-an unambiguous device model and homogeneous node capacity. Architecture labels do
+an unambiguous device model and homogeneous node capacity. The Accelerator selector
+sets both the hardware profile and the device model. Architecture labels do
 not prevent selecting a uniquely profile-matched device model. Saved nonempty
 hardware declarations and manual edits are preserved; ambiguous fields remain blank.
 
@@ -1067,15 +1068,22 @@ Result cards do not show strategy, runtime profile, or evidence maturity labels.
 aborts outstanding requests without discarding completed results.
 
 The shared scenario starts with fixed lengths of 4000 input and 1000 output
-tokens, 100 requests, and a load target of 1 request per second. These fields
-stay visible even when only one tool is selected. AISimulate-only estimates
+tokens, 100 requests, and a load target of 1 request per second. AISimulate-only estimates
 can use `workload.distribution: native_random` and a `random_range_ratio`
 strictly between 0 and 1. The simulator samples input and output lengths from
 the rounded-down ratio times the declared length through the declared length,
 inclusive. The input length after sampling must leave room for the shared
-prefix and at least one suffix token. Request rate and concurrency are mutually
+prefix and at least one suffix token. BLIS-only estimates with a managed catalog
+runtime can use `workload.distribution: blis_native` with independent
+`blis_input_distribution` and `blis_output_distribution` declarations. Each
+takes a `type` and numeric `params`: `constant` (`value`), `gaussian` (`mean`,
+`std_dev`, `min`, `max`), `exponential` (`mean`, optional `min`, `max`),
+`lognormal` (`mu`, `sigma`, optional `min`, `max`), `pareto_lognormal` (`alpha`,
+`xm`, `mu`, `sigma`, `mix_weight`), or `empirical` (token counts mapped to
+positive weights). Shared prefixes are not supported in this mode. Comparisons
+with both tools still use fixed lengths. Request rate and concurrency are mutually
 exclusive. The seed defaults to 42 in the UI and is sent to both tools.
-The simulated duration (300 seconds) is sent only to BLIS. These are editable UI defaults, not
+The simulated duration (300 seconds) is sent to both tools. These are editable UI defaults, not
 API defaults or measured traffic. Results sit side by side on wide screens;
 expand **Submitted scenario** to inspect what each tool received. Similar metric
 names do not imply identical measurement windows or populations. BLIS managed
@@ -1098,7 +1106,8 @@ overrides are `gemm_dtype`, `moe_dtype`, `fmha_dtype`, `kv_cache_dtype`, and
 `fp8` or `int4_wo`. It does not declare the MoE or KV cache format. GPU counts
 include TP × PP × DP × prefill context size × replicas for each role. `configuration.engine_version`
 is passed to the native runtime, and `router_settings: {"policy": "round_robin"}`
-declares the runner's fixed placement policy. Other router policies remain
+declares the runner's fixed placement policy. The Exact Estimates form uses this
+native default without a routing selector. Other router policies remain
 unsupported. These settings apply to fixed estimates, not recommendation searches.
 
 For P/D, put common settings at the top level of `engine_settings` and use
@@ -1290,8 +1299,15 @@ The managed runtime accepts aggregated exact requests through locked catalog and
 compiler checks, rather than requiring equality with the installation baseline.
 Models resolve by catalog ID or the exact source repository declared in
 `model.yaml` (case-insensitive, without dropping repository owners). Explicit
-precision/quantization must agree with the catalog graph/configuration; omitted
-values use that catalog form, not a conversion. Hardware and fabric resolve by
+precision/quantization for a concrete model must agree with its catalog form.
+For registered model families, they can instead select a unique installed variant;
+ambiguous combinations require a concrete catalog ID. No weights are converted.
+Discovery returns the registered installed combinations in `model_variants`.
+Exact Estimates sends the current model and shared precision and quantization
+selections unchanged to each selected tool. Check Support reports each tool's
+compatibility and reason independently. A successful BLIS result shows the
+resolved catalog model ID.
+Hardware and fabric resolve by
 catalog ID (case-insensitive; underscores normalize to hyphens), within the
 runtime's hardware profile. Missing or ambiguous mappings are refused. For
 example, `h100` describes SXM hardware; the locked catalog has no `h100_pcie`

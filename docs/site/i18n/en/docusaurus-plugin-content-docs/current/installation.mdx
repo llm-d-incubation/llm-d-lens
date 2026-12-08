@@ -312,11 +312,12 @@ and treating whitespace and underscores as hyphens. The pinned profiles map
 Arbitrary vendor product labels are not automatically equivalent to catalog IDs.
 
 In Configuration, **Exact estimates** lets you select AISimulate, BLIS or both.
-AISimulate-only shows native mean token lengths and readable accelerator choices,
-mapped internally through hardware profiles. BLIS adds explicit workload, load,
-prefix and run controls, plus runtime declarations. Selecting both separates
-common inputs from BLIS controls and reports semantics AISimulate cannot represent;
-it never drops settings or rewrites the workload to make the tools agree.
+In **Workload**, select only BLIS to choose input and output length distributions
+independently and enter their parameters. Fixed is the default for both. A
+non-fixed BLIS distribution cannot be combined with a shared prefix. Select only
+AISimulate to enable **Randomize token lengths** and set the minimum length ratio.
+When both tools are selected, the panel uses the shared fixed token counts and
+retains your single-tool length settings for when you switch back.
 Connected cluster information prefills unambiguous accelerator identity and known
 uniform node capacity. Unknown or heterogeneous capacity stays blank. Saved inputs
 and manual edits take precedence over later discovery. These remain declared
