@@ -408,7 +408,9 @@ class EstimateService:
             return ToolRecommendations(
                 tool="blis",
                 status="unsupported",
-                reason=Problem(code="workload_not_representable", message="BLIS recommendation requires constant tokens"),
+                reason=Problem(
+                    code="workload_not_representable", message="BLIS recommendation requires constant tokens"
+                ),
             )
         if (
             request.space.mode != "find_configuration"
