@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Iterable
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -50,6 +51,7 @@ class Hardware(Contract):
     nodes: PositiveInt
     devices_per_node: PositiveInt
     fabric: NonemptyString | None = None
+    aisimulate_system: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")] | None = None
 
     @property
     def device_count(self) -> int:
@@ -102,17 +104,20 @@ class Configuration(Contract):
 
 
 class Workload(Contract):
-    distribution: Literal["native_mean", "constant", "trace"] = "native_mean"
+    distribution: Literal["native_mean", "constant", "native_random", "trace"] = "native_mean"
     input_tokens: PositiveInt = 4000
     output_tokens: PositiveInt = 1000
     request_rate: PositiveFloat | None = None
     concurrency: PositiveInt | None = None
+    random_range_ratio: Annotated[float, Field(strict=True, gt=0, lt=1)] | None = None
     trace_artifact: NonemptyString | None = None
     prefix_tokens: Annotated[int, Field(strict=True, ge=0)] = 0
     input_includes_prefix: bool = True
 
     @model_validator(mode="after")
     def check_load(self) -> Self:
+        if (self.distribution == "native_random") != (self.random_range_ratio is not None):
+            raise ValueError("native_random requires random_range_ratio in (0, 1)")
         if self.request_rate is not None and self.concurrency is not None:
             raise ValueError("Choose one load target: request_rate or concurrency")
         if self.distribution == "trace":
@@ -242,6 +247,30 @@ class OptimizeRequest(Request):
     space: SearchSpace
 
 
+class RecommendationRequest(OptimizeRequest):
+    tools: list[ToolId] = Field(default_factory=lambda: ["aisimulate", "blis"], min_length=2, max_length=2)
+    aisimulate_ttft_target_ms: PositiveFloat = 2000
+    aisimulate_tpot_target_ms: PositiveFloat = 30
+
+    def evaluation_limit(self, tool: ToolId) -> int:
+        attempts = min(self.budget.max_evaluations, 256)
+        return (attempts + (tool == "blis")) // 2
+
+    @model_validator(mode="after")
+    def check_recommendation_scope(self) -> Self:
+        if self.space.mode != "find_configuration" or self.configuration.mode != "agg":
+            raise ValueError("Dual-tool recommendation supports only aggregated topology search")
+        if self.workload.distribution != "constant":
+            raise ValueError("Dual-tool recommendation requires constant tokens and an explicit load")
+        if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
+            raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
+        if self.budget.cross_evaluations:
+            raise ValueError("Candidate union does not automatically cross-evaluate candidates")
+        if len(self.space.tensor_parallel) * len(self.space.replicas) > 4096:
+            raise ValueError("Recommendation topology grid exceeds the server limit of 4096")
+        return self
+
+
 class EffectiveConfiguration(Contract):
     model: Model
     hardware: Hardware
@@ -322,6 +351,22 @@ class Candidate(Contract):
     generated_by: list[ToolId] = Field(min_length=1)
     evaluations: list[Evaluation] = Field(default_factory=list)
 
+    @classmethod
+    def union(cls, candidates: Iterable[Candidate]) -> list[Candidate]:
+        merged: dict[str, Candidate] = {}
+        for candidate in candidates:
+            fingerprint = candidate.effective_configuration.fingerprint
+            if fingerprint not in merged:
+                merged[fingerprint] = candidate.model_copy(
+                    update={"generated_by": list(dict.fromkeys(candidate.generated_by)), "evaluations": []}
+                )
+            entry = merged[fingerprint]
+            entry.generated_by = list(dict.fromkeys([*entry.generated_by, *candidate.generated_by]))
+            for evaluation in candidate.evaluations:
+                if evaluation not in entry.evaluations:
+                    entry.evaluations.append(evaluation)
+        return list(merged.values())
+
     @model_validator(mode="after")
     def check_identity(self) -> Self:
         if any(
@@ -345,6 +390,25 @@ class BatchResult(Contract):
         if self.outcome != expected:
             raise ValueError("Batch outcome must reflect every selected tool's execution")
         return self
+
+
+class SearchOutcome(Contract):
+    tool: ToolId
+    status: ExecutionStatus
+    search_complete: bool = False
+    reason: Problem | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ToolRecommendations(SearchOutcome):
+    candidates: list[Candidate] = Field(default_factory=list)
+
+
+class RecommendationResult(Contract):
+    outcome: Literal["succeeded", "partial", "failed"]
+    searches: list[SearchOutcome]
+    candidates: list[Candidate]
+    search_complete: bool
 
 
 class Task(Contract):

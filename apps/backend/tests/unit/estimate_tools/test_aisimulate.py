@@ -47,12 +47,36 @@ async def test_exact_adapter_calls_replay_once_with_explicit_definitions(monkeyp
         }
     )
     monkeypatch.setattr(service, "estimate", call)
-    result = await adapter.estimate(request(workload={"request_rate": 2}, run={"num_requests": 12}))
+    result = await adapter.estimate(
+        request(
+            model={"name": "example/model", "precision": "bf16", "quantization": "fp8"},
+            configuration={
+                "engine": "vllm",
+                "engine_version": "0.27.1",
+                "engine_settings": {"max_num_seqs": 8, "enable_prefix_caching": False},
+                "router_settings": {"policy": "round_robin"},
+                "roles": [{"role": "colocated", "pp": 2, "dp": 2}],
+            },
+            workload={
+                "request_rate": 2,
+                "prefix_tokens": 32,
+                "input_includes_prefix": False,
+                "distribution": "native_random",
+                "random_range_ratio": 0.5,
+            },
+            run={"num_requests": 12, "seed": 42},
+        )
+    )
     call.assert_awaited_once()
     payload = call.call_args.args[0]
     assert payload.aic_system_name == "h100_sxm"
-    assert payload.mean_input_tokens == 4000
-    assert payload.gpu_count == 1
+    assert payload.mean_input_tokens == 4032
+    assert payload.cached_prefix_tokens == 32
+    assert payload.random_range_ratio == 0.5
+    assert payload.seed == 42
+    assert (payload.pp, payload.dp, payload.gpu_count) == (2, 2, 4)
+    assert payload.engine_version == "0.27.1"
+    assert payload.engine_settings == {"max_num_seqs": 8, "enable_prefix_caching": False, "gemm_dtype": "fp8"}
     assert payload.target_request_rate == 2
     assert payload.num_requests == 12
     assert result.status == "succeeded"
@@ -63,6 +87,35 @@ async def test_exact_adapter_calls_replay_once_with_explicit_definitions(monkeyp
     assert [metric.statistic for metric in result.metrics] == ["mean", "mean", "rate"]
     assert all(metric.window == "replay_duration_ms=5000" for metric in result.metrics)
     assert result.request_accounting == {"submitted": 12, "completed": 12}
+
+
+@pytest.mark.asyncio
+async def test_virtual_time_cutoff_preserves_partial_replay_accounting(monkeypatch):
+    call = AsyncMock(
+        return_value={
+            "execution_mode": "engine_replay",
+            "replay_metrics": {"num_requests": 1, "completed_requests": 0, "duration_ms": 0},
+        }
+    )
+    monkeypatch.setattr(service, "estimate", call)
+    result = await adapter.estimate(
+        request(
+            hardware={
+                "profile_id": "nvidia",
+                "model": "H100",
+                "nodes": 1,
+                "devices_per_node": 8,
+                "aisimulate_system": "h100_pcie",
+            },
+            run={"num_requests": 4, "horizon_s": 0.001},
+        )
+    )
+    payload = call.call_args.args[0]
+    assert payload.aic_system_name == "h100_pcie"
+    assert payload.max_virtual_time_s == 0.001
+    assert result.status == "succeeded"
+    assert result.request_accounting == {"planned": 4, "submitted": 1, "completed": 0, "incomplete": 4}
+    assert not result.metrics
 
 
 @pytest.mark.asyncio
@@ -123,11 +176,12 @@ async def test_native_search_and_experiments_delegate_unchanged(monkeypatch):
             "hardware_mapping_missing",
         ),
         ({"model": {"name": "model", "precision": "fp8"}}, "precision_mapping_missing"),
-        ({"configuration": {"engine_settings": {"max_num_seqs": 64}}}, "settings_not_representable"),
+        ({"configuration": {"engine_settings": {"max_num_seqs": True}}}, "settings_not_representable"),
+        ({"configuration": {"router_settings": {"policy": "least_loaded"}}}, "settings_not_representable"),
         ({"configuration": {"offload": {"tiers": [{"bytes": 1073741824}]}}}, "offload_not_representable"),
         ({"configuration": {"pod_placement": "same-node"}}, "placement_not_representable"),
         ({"run": {"num_requests": 0}}, "run_controls_not_representable"),
-        ({"run": {"horizon_s": 60}}, "run_controls_not_representable"),
+        ({"run": {"request_deadline_s": 60}}, "run_controls_not_representable"),
         ({"runtime_profiles": {"aisimulate": "unknown"}}, "unknown_runtime_profile"),
     ],
 )

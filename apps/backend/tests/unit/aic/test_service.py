@@ -33,15 +33,45 @@ def test_fixed_estimate_uses_engine_replay(monkeypatch):
         estimate_request(
             model_name="example/model",
             scenario="inference_scheduling",
-            gpu_count=4,
+            gpu_count=16,
             tp=2,
+            pp=2,
+            dp=2,
             replicas=2,
             ttft_target_ms=2000,
+            engine_version="0.27.1",
+            cached_prefix_tokens=32,
+            random_range_ratio=0.5,
+            seed=42,
+            engine_settings={
+                "max_num_seqs": 8,
+                "gpu_memory_utilization": 0.85,
+                "gemm_dtype": "fp8",
+                "moe_tp_size": 1,
+                "moe_ep_size": 4,
+                "dcp_size": 2,
+                "kv_cache_bytes_per_token": 163840,
+                "host_offload": {"num_host_blocks": 1024},
+            },
         )
     )
     assert len(captured) == 1
+    assert captured[0].workload["cached_prefix_tokens"] == 32
+    assert captured[0].workload["random_range_ratio"] == 0.5
+    assert captured[0].workload["random_seed"] == captured[0].workload["arrival_seed"] == 42
     assert captured[0].backend_deployment.num_workers == 2
+    assert captured[0].backend_deployment.backend_version == "0.27.1"
     assert captured[0].backend_deployment.agg_engine_args["tensor_parallel_size"] == 2
+    assert captured[0].backend_deployment.agg_engine_args["aic_tp_size"] == 2
+    assert captured[0].backend_deployment.agg_engine_args["max_num_seqs"] == 8
+    assert captured[0].backend_deployment.agg_engine_args["gpu_memory_utilization"] == 0.85
+    assert captured[0].backend_deployment.agg_engine_args["aic_pp_size"] == 2
+    assert captured[0].backend_deployment.agg_engine_args["aic_attention_dp_size"] == 2
+    assert captured[0].backend_deployment.agg_engine_args["aic_gemm_dtype"] == "fp8"
+    assert captured[0].backend_deployment.agg_engine_args["aic_moe_ep_size"] == 4
+    assert captured[0].backend_deployment.agg_engine_args["aic_dcp_size"] == 2
+    assert captured[0].backend_deployment.agg_engine_args["native_host_offload"]["num_host_blocks"] == 1024
+    assert result["num_total_gpus"] == 16
     assert result["ttft_ms"] == 100.0
     assert result["throughput_tokens_per_sec"] == 200.0
     assert result["execution_mode"] == "engine_replay"
@@ -273,6 +303,21 @@ def test_recommend_rejects_unverifiable_candidates(monkeypatch, changes):
         service.search_sync(service.AICRequest(model_name="model", aic_system_name="system"))
 
 
+def test_dual_tool_search_pins_aggregated_grid(monkeypatch):
+    captured = sweep_stub(monkeypatch, topology={"deployment_mode": "agg", "tp": 4, "replicas": 1})
+    request = service.AICRequest(model_name="model", aic_system_name="system", gpu_count=4)
+    response = service.search_sync(request, topology_grid=([2, 1], [2, 1]))
+    assert response.configs == []
+    assert response.search_complete
+    assert captured[0].search_space.deployment_mode == ["agg"]
+    assert [(shape["tp"], shape["replicas"]) for shape in captured[0].search_space.parallel_configs] == [
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+    ]
+
+
 def test_recommend_preserves_pd_worker_allocation(monkeypatch):
     sweep_stub(
         monkeypatch,
@@ -361,13 +406,13 @@ def test_estimate_rejects_inconsistent_gpu_count(monkeypatch):
         )
 
 
-def test_estimate_rejects_unverifiable_pipeline_parallelism(monkeypatch):
-    monkeypatch.setattr(service, "experiments_sync", lambda request: pytest.fail("SDK must not be called"))
-    with pytest.raises(service.AICError, match="pipeline parallelism"):
+def test_estimate_rejects_pipeline_parallelism_for_non_vllm():
+    with pytest.raises(service.AICError, match="require vLLM replay"):
         service.estimate_sync(
             estimate_request(
                 scenario="inference_scheduling",
                 model_name="Qwen/Qwen3-8B",
+                aic_backend_name="sglang",
                 gpu_count=4,
                 tp=2,
                 pp=2,
@@ -453,19 +498,36 @@ def test_estimate_rejects_zero_latency_samples(monkeypatch):
         )
 
 
+def test_time_limited_replay_allows_missing_latency_samples(monkeypatch):
+    replay_stub(monkeypatch, completed_requests=0, num_ttft_samples=0, num_tpot_samples=0)
+    result = service.estimate_sync(
+        estimate_request(
+            scenario="inference_scheduling",
+            model_name="example/model",
+            gpu_count=1,
+            max_virtual_time_s=5,
+        )
+    )
+
+    assert result["ttft_ms"] is None
+    assert result["tpot_ms"] is None
+
+
 def test_estimate_without_targets_replays_disaggregation(monkeypatch):
     captured = replay_stub(monkeypatch)
     result = service.estimate_sync(
         estimate_request(
             scenario="pd_disaggregation",
             model_name="Qwen/Qwen3-0.6B",
-            gpu_count=5,
+            gpu_count=7,
             prefill_tp=1,
             prefill_replicas=2,
             decode_tp=1,
             decode_replicas=3,
             mean_input_tokens=1024,
             mean_output_tokens=256,
+            engine_settings={"max_num_seqs": 8, "enable_chunked_prefill": True, "cp_size": 2},
+            role_engine_settings={"decode": {"max_num_seqs": 16, "cp_size": 1}},
         )
     )
 
@@ -474,6 +536,10 @@ def test_estimate_without_targets_replays_disaggregation(monkeypatch):
     assert result["decode_replicas"] == 3
     assert captured[0].backend_deployment.num_prefill_workers == 2
     assert captured[0].backend_deployment.num_decode_workers == 3
+    assert captured[0].backend_deployment.prefill_engine_args["max_num_seqs"] == 8
+    assert captured[0].backend_deployment.prefill_engine_args["aic_cp_size"] == 2
+    assert captured[0].backend_deployment.decode_engine_args["max_num_seqs"] == 16
+    assert "enable_chunked_prefill" not in captured[0].backend_deployment.decode_engine_args
     assert captured[0].workload["isl"] == 1024 and captured[0].workload["osl"] == 256
 
 

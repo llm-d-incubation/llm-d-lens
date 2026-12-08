@@ -1048,13 +1048,22 @@ Switching to an accelerator without matching cluster capacity preserves the
 displayed count as an editable custom declaration rather than leaving it blank.
 Capacity matching recognizes canonical system aliases through the selected hardware
 profile in every tool mode; PCIe and SXM remain distinct, and request model names are preserved.
+The form lets AISimulate infer its hardware system from the selected accelerator and device model.
 
-AISimulate uses replay-compatible deployment settings in this panel. It clears
-precision, quantization, engine version and router settings, and uses PP 1 and
-DP 1 with expert parallel disabled. Engine settings are omitted except for
-explicit legacy batch fields, which are rejected. The request keeps the model,
-accelerator, device capacity, TP, replicas, and the shared workload without a
-BLIS-specific prefix. This does not verify or change the saved deployment.
+Under **Runtime declarations**, select `precision` and `quantization` from the
+dropdowns. **Default (no override)** leaves the field unspecified. BLIS uses
+the selected catalog model; AISimulate uses its native dtype settings unless
+you supply explicit engine settings. The estimate does not convert model weights.
+Select the shared **Engine** next to **Accelerator**. When no engine is
+declared, it defaults to vLLM. SGLang support depends on the selected runtime.
+The form does not ask for an engine version: BLIS uses the managed runtime
+profile's version, and AISimulate uses its default for the selected hardware
+and engine. The two estimates may model different engine versions.
+
+The **Runtime declarations** panel keeps per-role TP, PP, DP and replicas in
+vLLM replay requests. AISimulate and BLIS retain separate advanced engine
+settings. Both receive the declared shared prefix and input
+length convention. Running an estimate does not change the saved deployment.
 Selecting both tools submits separate requests with the same shared workload
 and retains each result independently. Direct and saved-configuration APIs remain strict;
 this panel does not change their validation or silently normalize API payloads.
@@ -1070,16 +1079,18 @@ aborts outstanding requests without discarding completed results.
 
 The shared scenario starts with fixed lengths of 4000 input and 1000 output
 tokens, 100 requests, and a load target of 1 request per second. These fields
-stay visible even when only one tool is selected. Each request uses the declared
-token lengths, not a sampled length distribution. Request rate and concurrency
-are mutually exclusive.
-BLIS advanced settings include the seed (42) and simulated duration (300
-seconds), which are not sent to AISimulate. These are editable UI defaults, not
-API defaults or measured traffic. Results sit side by side on wide screens;
+stay visible even when only one tool is selected. AISimulate-only estimates
+can use `workload.distribution: native_random` and a `random_range_ratio`
+strictly between 0 and 1. The simulator samples input and output lengths from
+the rounded-down ratio times the declared length through the declared length,
+inclusive. The input length after sampling must leave room for the shared
+prefix and at least one suffix token. Request rate and concurrency are mutually
+exclusive. **Simulation duration (s)** is shared by both tools and defaults to
+300 seconds in the form. Both requests use seed 42 without a seed input.
+These are form defaults, not API defaults or measured traffic. Results sit side by side on wide screens;
 expand **Submitted scenario** to inspect what each tool received. Similar metric
-names do not imply identical measurement windows or populations. **BLIS runtime
-declarations** apply only to BLIS. AISimulate uses its supported replay defaults
-for precision, quantization, engine settings, and parallelism beyond TP.
+names do not imply identical measurement windows or populations. BLIS managed
+router settings apply only to BLIS.
 Advanced optional controls leave request deadlines disabled, use the server's
 120-second wall-clock limit, and use zero shared-prefix tokens. Fabric and runtime
 declarations must still match the selected profile; defaults do not establish
@@ -1087,7 +1098,30 @@ support or successful workload completion. Switching tools preserves separate
 BLIS controls without adding them to AISimulate requests. Runtime declarations
 keep the engine-settings editor without a duplicate configuration JSON preview.
 
-AISimulate uses engine replay for aggregated and P/D estimates. Explicit
+AISimulate uses engine replay for aggregated and P/D estimates. Supply explicit
+vLLM settings in `configuration.engine_settings`:
+`block_size`, `max_num_seqs`, `max_num_batched_tokens`, `max_model_len`,
+`num_gpu_blocks`, `gpu_memory_utilization`, `enable_prefix_caching`, and
+`enable_chunked_prefill` (aggregated or prefill only). Native timing precision
+overrides are `gemm_dtype`, `moe_dtype`, `fmha_dtype`, `kv_cache_dtype`, and
+`comm_dtype`. `model.precision` accepts `bf16` or `bfloat16`; an explicit
+`model.quantization` must name an AISimulate GEMM quantization mode, such as
+`fp8` or `int4_wo`. It does not declare the MoE or KV cache format. GPU counts
+include TP × PP × DP × prefill context size × replicas for each role. `configuration.engine_version`
+is passed to the native runtime, and `router_settings: {"policy": "round_robin"}`
+declares the runner's fixed placement policy. Other router policies remain
+unsupported. These settings apply to fixed estimates, not recommendation searches.
+
+For P/D, put common settings at the top level of `engine_settings` and use
+`prefill` and `decode` objects for role overrides. For vLLM MoE models, set
+`moe_tp_size` and `moe_ep_size` explicitly, or set the role's `expert_parallel`
+flag to select pure EP. `cp_size` (prefill context parallelism) and `dcp_size`
+(decode context parallelism) are available for vLLM and SGLang where the native
+model and layout support them. DCP divides TP and does not add GPUs. For vLLM
+native G2 offload, set `host_offload: {"num_host_blocks": 1024}` and the matching
+`kv_cache_bytes_per_token` in the same effective role settings. The generic
+byte-based `configuration.offload` is not converted to a native block count.
+
 `batch_size`, `prefill_batch_size`, and `decode_batch_size` are unsupported;
 Lens does not fall back to analytical estimation or convert them to concurrency.
 Clear any legacy batch settings before running the estimate. The current BLIS
@@ -1154,9 +1188,8 @@ and automatically checks support again. For a self-built runtime, restart the
 backend after applying the generated environment, then check support again.
 
 Support checks establish input mappings and known constraints, not successful
-native execution. Exact AISimulate calls declare MoE TP equal to the role's TP
-and MoE EP as 1, preserving the no-EP contract. If the installed native database
-lacks measured data for the requested geometry, estimation returns
+native execution. If AISimulate reports missing measured performance data for the
+requested geometry, estimation returns
 `native_perf_data_missing` without substitute data or metrics. BLIS checks explicit
 `block_size` against the locked model and GPU architecture: DeepSeek-V4 requires
 multiples of 256; V4.1 requires multiples of 64 on SM90 and 128 elsewhere. Invalid
@@ -1173,6 +1206,7 @@ is retained only in backend logs, not exposed in API results.
     | `GET /api/v1/estimate-tools` | Discover managed runtime availability and execution capabilities. |
     | `POST /api/v1/estimate-tools/support` | Check each selected tool against explicit inputs. |
     | `POST /api/v1/estimate-tools/estimate` | Run an `EstimateRequest`, returning independent `evaluations`. |
+    | `POST /api/v1/estimate-tools/recommend` | Run both tools concurrently and return their attributed candidate union. |
     | `POST /api/v1/estimate-tools/configurations/{artifact_id}/estimate` | Evaluate a readable saved configuration, enforcing saved tool choice and manifest identity. |
     | `POST /api/agentic-deployments/estimate` | Wrap a saved exact evaluation as Agentic evidence; no candidate generation or deployment. |
 
@@ -1184,6 +1218,25 @@ is retained only in backend logs, not exposed in API results.
     default to AISimulate. `estimateConfiguration`, when saved, must agree with
     manifest model, topology and runtime arguments; declared hardware and version
     remain assumptions, not cluster measurements.
+
+    `RecommendationRequest` defaults to both tools and requires aggregated
+    topology, constant token lengths, one explicit QPS or concurrency target,
+    and a `space` with `mode: "find_configuration"`, `tensor_parallel` and
+    `replicas` grids. Supply a BLIS `objective` and a `budget` with at least two
+    `max_evaluations`, two `parallelism` slots and `wall_duration_s`. The service
+    caps attempts at 256 and splits them between the tools, giving BLIS any odd
+    attempt. AISimulate uses one slot; BLIS uses up to four of the remaining slots.
+    `configuration` (apart from the engine name), `run` (apart from the overall
+    wall timeout), and metric constraints are BLIS-specific. AISimulate searches
+    the requested grid without guaranteeing exhaustive coverage and uses `aisimulate_ttft_target_ms`
+    and `aisimulate_tpot_target_ms` mean limits (defaults: 2000 and 30 ms).
+
+    Each candidate lists `generated_by` and separate tool `evaluations`. Only
+    matching effective configurations merge; the same TP and replicas with a
+    different engine version or settings are separate candidates. Check `searches`
+    for each tool's status and completion. A failed search does not discard the
+    other tool's candidates. Empty results do not prove infeasibility. There is
+    no global ranking, metric averaging or automatic cross-evaluation.
 
     Explicit batch sizes in `configuration.engine_settings` return
     `batch_size_not_supported` for AISimulate. Unknown engine settings also
@@ -1208,6 +1261,9 @@ is retained only in backend logs, not exposed in API results.
     results use `ToolSupport` and `BatchResult`. `EstimateService` also accepts
     explicit server-owned `blis_profiles` for isolated integrations. Never accept
     executable paths or runtime installation directives from a request.
+
+    Call `await recommend(request)` with `RecommendationRequest` to get the
+    same `RecommendationResult` as the dual-tool REST endpoint.
 
     Pass batch inputs through `EstimateRequest.configuration.engine_settings`;
     omitted keys remain omitted from the native call. Direct

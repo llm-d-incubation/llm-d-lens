@@ -44,6 +44,60 @@ class AICPerformanceDataMissingError(AICError):
 
 BATCH_SIZE_FIELDS = ("batch_size", "prefill_batch_size", "decode_batch_size")
 BATCH_SIZE_UNSUPPORTED = "AISimulate engine replay does not support explicit batch sizes"
+VLLM_INTEGER_SETTINGS = {
+    "block_size",
+    "max_num_seqs",
+    "max_num_batched_tokens",
+    "max_model_len",
+    "num_gpu_blocks",
+    "moe_tp_size",
+    "moe_ep_size",
+    "cp_size",
+    "dcp_size",
+    "kv_cache_bytes_per_token",
+}
+VLLM_BOOLEAN_SETTINGS = {"enable_prefix_caching", "enable_chunked_prefill"}
+VLLM_DTYPE_SETTINGS = {
+    "gemm_dtype": "GEMMQuantMode",
+    "moe_dtype": "MoEQuantMode",
+    "fmha_dtype": "FMHAQuantMode",
+    "kv_cache_dtype": "KVCacheQuantMode",
+    "comm_dtype": "CommQuantMode",
+}
+VLLM_AIC_SETTINGS = {"moe_tp_size", "moe_ep_size", "cp_size", "dcp_size"} | VLLM_DTYPE_SETTINGS.keys()
+SGLANG_CONTEXT_SETTINGS = {"cp_size", "dcp_size"}
+VLLM_ENGINE_SETTINGS = (
+    VLLM_INTEGER_SETTINGS
+    | VLLM_BOOLEAN_SETTINGS
+    | VLLM_DTYPE_SETTINGS.keys()
+    | {"gpu_memory_utilization", "host_offload"}
+)
+
+
+def vllm_settings_problem(settings: dict[str, Any]) -> str | None:
+    for key, value in settings.items():
+        if key == "host_offload":
+            from aisimulate.config.engine import HostOffloadConfig
+            from pydantic import ValidationError
+
+            try:
+                HostOffloadConfig.model_validate(value)
+            except ValidationError:
+                return "Invalid AISimulate host_offload configuration"
+            continue
+        if key in VLLM_INTEGER_SETTINGS and type(value) is int and value > 0:
+            continue
+        if key in VLLM_BOOLEAN_SETTINGS and isinstance(value, bool):
+            continue
+        if key == "gpu_memory_utilization" and type(value) in (int, float) and 0 < value <= 1:
+            continue
+        if key in VLLM_DTYPE_SETTINGS and isinstance(value, str):
+            from aisimulate_core import quantization
+
+            if value in getattr(quantization, VLLM_DTYPE_SETTINGS[key]).__members__:
+                continue
+        return f"Unsupported AISimulate replay value for {key}"
+    return None
 
 
 class _SearchBudgetExceededError(Exception):
@@ -177,9 +231,20 @@ def _result_candidates(result: Any, limit: int) -> list[dict[str, Any]]:
     return candidates
 
 
-def search_sync(request: AICRequest) -> AICSearchResponse:
+def search_sync(request: AICRequest, *, topology_grid: tuple[list[int], list[int]] | None = None) -> AICSearchResponse:
     """Recommend only configurations evaluated by the native engine replay sweeper."""
     deadline = monotonic() + 60.0
+    parallel = {}
+    if topology_grid is not None:
+        grid = [
+            {"tp": tp, "replicas": replicas, "moe_tp": tp}
+            for tp in sorted(topology_grid[0])
+            for replicas in sorted(topology_grid[1])
+            if tp * replicas <= request.gpu_count
+        ]
+        if not grid:
+            return AICSearchResponse(search_complete=True)
+        parallel["parallel_configs"] = grid
     try:
         from aisimulate.runner import EngineReplayRunnerFactory
         from aisimulate.sweeper import SmartSearchConfig, Sweeper
@@ -208,9 +273,12 @@ def search_sync(request: AICRequest) -> AICSearchResponse:
                     "model_name": request.model_name,
                     "hardware_sku": request.aic_system_name,
                     "backend": [request.aic_backend_name.lower()],
-                    "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
+                    "deployment_mode": (
+                        ["agg", "disagg"] if topology_grid is None and request.gpu_count > 1 else ["agg"]
+                    ),
                     "database_mode": request.aic_database_mode.upper(),
                     "gpu_budget": request.gpu_count,
+                    **parallel,
                 },
                 "adapters": {},
                 "workload": workload,
@@ -278,6 +346,12 @@ def search_sync(request: AICRequest) -> AICSearchResponse:
                 continue
             topology = record.config
             mode = record.config["deployment_mode"]
+            if topology_grid is not None and (
+                mode != "agg"
+                or topology.get("tp") not in topology_grid[0]
+                or topology.get("replicas") not in topology_grid[1]
+            ):
+                continue
             prefixes = ("",) if mode == "agg" else ("prefill_", "decode_")
             if any(
                 topology.get(f"{prefix}{axis}", 1) != 1
@@ -328,7 +402,7 @@ def search_sync(request: AICRequest) -> AICSearchResponse:
                 item["ttft_ms"],
             )
         )
-        if not configs:
+        if not configs and topology_grid is None:
             raise AICError(
                 "AISimulate engine replay found no complete configuration meeting the TTFT/TPOT SLOs "
                 f"within the {request.gpu_count}-GPU budget and {request.max_evaluations}-evaluation search limit. "
@@ -336,8 +410,9 @@ def search_sync(request: AICRequest) -> AICSearchResponse:
                 + "This bounded search does not prove that no feasible configuration exists."
             )
         return AICSearchResponse(
-            configs=configs[: request.max_candidates],
-            chosen_mode=configs[0]["mode"],
+            configs=configs if topology_grid is not None else configs[: request.max_candidates],
+            chosen_mode=configs[0]["mode"] if configs else None,
+            search_complete=topology_grid is not None and not budget_exceeded,
             evaluated_candidates=len(records),
             warnings=[
                 "Bounded engine-replay search; optimality and real-world accuracy are not established. "
@@ -391,39 +466,102 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
     if any(getattr(payload, name) is not None for name in BATCH_SIZE_FIELDS):
         raise AICError(BATCH_SIZE_UNSUPPORTED, public=True)
     is_agg = payload.scenario == "inference_scheduling"
-    if payload.pp != 1:
-        raise AICError("Engine replay does not support pipeline parallelism")
+    backend = payload.aic_backend_name.lower()
+    has_parallelism = any(
+        size != 1
+        for size in (
+            payload.pp,
+            payload.dp,
+            payload.prefill_pp,
+            payload.prefill_dp,
+            payload.decode_pp,
+            payload.decode_dp,
+        )
+    )
+    setting_names = payload.engine_settings.keys() | {
+        key for settings in payload.role_engine_settings.values() for key in settings
+    }
+    allowed = SGLANG_CONTEXT_SETTINGS if backend == "sglang" else set()
+    if backend != "vllm" and (has_parallelism or setting_names - allowed or payload.engine_version):
+        raise AICError("Explicit PP, DP and engine settings require vLLM replay", public=True)
+    if problem := vllm_settings_problem(payload.engine_settings):
+        raise AICError(problem, public=True)
+    if is_agg and payload.role_engine_settings:
+        raise AICError("Role engine settings require P/D replay", public=True)
+    for role, settings in payload.role_engine_settings.items():
+        if role == "decode" and "enable_chunked_prefill" in settings:
+            raise AICError("enable_chunked_prefill cannot be set for decode", public=True)
+        if problem := vllm_settings_problem(settings):
+            raise AICError(problem, public=True)
+
+    def context_size(role: str) -> int:
+        return (payload.engine_settings | payload.role_engine_settings.get(role, {})).get("cp_size", 1)
+
     required_gpus = (
-        payload.tp * payload.pp * payload.replicas
+        payload.tp * payload.pp * payload.dp * payload.replicas * context_size("aggregated")
         if is_agg
-        else payload.prefill_tp * payload.prefill_replicas + payload.decode_tp * payload.decode_replicas
+        else payload.prefill_tp
+        * payload.prefill_pp
+        * payload.prefill_dp
+        * payload.prefill_replicas
+        * context_size("prefill")
+        + payload.decode_tp * payload.decode_pp * payload.decode_dp * payload.decode_replicas * context_size("decode")
     )
     if payload.gpu_count != required_gpus:
         raise AICError(f"Requested topology requires {required_gpus} GPUs, not {payload.gpu_count}")
     try:
-        from aisimulate.runner import EngineReplayRunner
-        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplaySpec, RunnerCapabilities
+        from aisimulate.runner import EngineReplayRunner, EngineReplayRunnerFactory
+        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplaySpec
         from aisimulate_core.sdk.errors import PerfDataNotAvailableError
 
-        backend = payload.aic_backend_name.lower()
         mode = "agg" if is_agg else "disagg"
 
-        def engine_args(tp: int) -> dict[str, Any]:
+        def engine_args(tp: int, pp: int, dp: int, role: str) -> dict[str, Any]:
+            settings = payload.engine_settings | payload.role_engine_settings.get(role, {})
+            if "host_offload" in settings:
+                from aisimulate.config.engine import HostOffloadConfig
+
+                if "kv_cache_bytes_per_token" not in settings:
+                    raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
+                settings["native_host_offload"] = HostOffloadConfig.model_validate(
+                    settings.pop("host_offload")
+                ).model_dump(mode="json")
+            moe_width = settings.get("moe_tp_size", 1) * settings.get("moe_ep_size", 1)
+            if {"moe_tp_size", "moe_ep_size"} & settings.keys() and moe_width != tp * dp * context_size(role):
+                raise AICError("MoE TP x EP must equal attention TP x DP x PCP", public=True)
+            if tp % settings.get("dcp_size", 1):
+                raise AICError("Decode context parallelism must divide tensor parallelism", public=True)
+            if role == "aggregated" and settings.get("cp_size", 1) > 1 and settings.get("dcp_size", 1) > 1:
+                raise AICError("Aggregated replay cannot combine prefill and decode context parallelism", public=True)
+            if role == "decode" and settings.get("cp_size", 1) > 1:
+                raise AICError("Prefill context parallelism cannot be set for decode", public=True)
             return {
+                **{
+                    (f"aic_{key}" if key in VLLM_AIC_SETTINGS else key): value
+                    for key, value in settings.items()
+                    if role != "decode" or key != "enable_chunked_prefill"
+                },
                 "aic_model_path": payload.model_name,
                 "aic_system": payload.aic_system_name,
                 "aic_backend": backend,
                 "aic_database_mode": payload.aic_database_mode.upper(),
                 "tensor_parallel_size": tp,
+                "aic_tp_size": tp,
+                **({"aic_pp_size": pp} if pp != 1 else {}),
+                **({"dp_size": dp, "aic_attention_dp_size": dp} if dp != 1 else {}),
             }
 
         deployment = BackendDeploymentSpec(
             deployment_mode=mode,
             backend=backend,
-            backend_version="",
-            agg_engine_args=engine_args(payload.tp) if is_agg else None,
-            prefill_engine_args=None if is_agg else engine_args(payload.prefill_tp),
-            decode_engine_args=None if is_agg else engine_args(payload.decode_tp),
+            backend_version=payload.engine_version or "",
+            agg_engine_args=engine_args(payload.tp, payload.pp, payload.dp, "aggregated") if is_agg else None,
+            prefill_engine_args=None
+            if is_agg
+            else engine_args(payload.prefill_tp, payload.prefill_pp, payload.prefill_dp, "prefill"),
+            decode_engine_args=None
+            if is_agg
+            else engine_args(payload.decode_tp, payload.decode_pp, payload.decode_dp, "decode"),
             num_workers=payload.replicas if is_agg else 0,
             num_prefill_workers=0 if is_agg else payload.prefill_replicas,
             num_decode_workers=0 if is_agg else payload.decode_replicas,
@@ -434,19 +572,22 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                 "isl": payload.mean_input_tokens,
                 "osl": payload.mean_output_tokens,
                 "request_count": payload.num_requests,
+                **({"max_sim_time_ms": payload.max_virtual_time_s * 1000} if payload.max_virtual_time_s else {}),
+                **({"cached_prefix_tokens": payload.cached_prefix_tokens} if payload.cached_prefix_tokens else {}),
+                **({"random_seed": payload.seed, "arrival_seed": payload.seed} if payload.seed is not None else {}),
                 **(
                     {"request_rate": payload.target_request_rate}
                     if payload.target_request_rate is not None
                     else {"concurrency": payload.target_concurrency or 1}
                 ),
-                "random_range_ratio": 1.0,
+                "random_range_ratio": payload.random_range_ratio,
             },
             goal={},
             concurrency=None if payload.target_request_rate is not None else payload.target_concurrency or 1,
         )
         runner = EngineReplayRunner(
             worker_id=0,
-            capabilities=RunnerCapabilities(supported_backend_topologies=((backend, mode),)),
+            capabilities=EngineReplayRunnerFactory().capabilities(),
             determinism="canonical_v1",
         )
         try:
@@ -458,11 +599,23 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
         metrics = report.metrics
         for name in ("num_requests", "completed_requests", "num_ttft_samples", "num_tpot_samples", "duration_ms"):
             value = metrics.get(name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise AICError(f"Engine replay returned invalid {name}")
-        if metrics["completed_requests"] != payload.num_requests or metrics["num_requests"] != payload.num_requests:
-            raise AICError("Engine replay did not complete every requested request")
-        for name in ("mean_ttft_ms", "mean_tpot_ms", "output_throughput_tok_s"):
+            if name != "duration_ms" and value != int(value):
+                raise AICError(f"Engine replay returned invalid {name}")
+        if not 0 <= metrics["completed_requests"] <= metrics["num_requests"] <= payload.num_requests:
+            raise AICError("Engine replay returned inconsistent request counts")
+        if payload.max_virtual_time_s is None:
+            if metrics["completed_requests"] != payload.num_requests:
+                raise AICError("Engine replay did not complete every requested request")
+            if metrics["duration_ms"] == 0:
+                raise AICError("Engine replay returned invalid duration_ms")
+        sample_counts = {"mean_ttft_ms": "num_ttft_samples", "mean_tpot_ms": "num_tpot_samples"}
+        for name in (*sample_counts, "output_throughput_tok_s"):
+            if name in sample_counts and not metrics[sample_counts[name]]:
+                if payload.max_virtual_time_s is None:
+                    raise AICError(f"Engine replay returned invalid {sample_counts[name]}")
+                continue
             value = metrics.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
                 raise AICError(f"Engine replay returned invalid {name}")
@@ -470,18 +623,22 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "mode": mode,
             "execution_mode": "engine_replay",
             "num_total_gpus": required_gpus,
-            "ttft_ms": metrics.get("mean_ttft_ms"),
-            "tpot_ms": metrics.get("mean_tpot_ms"),
+            "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
+            "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
             "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s"),
             "replay_metrics": dict(metrics),
         }
         if is_agg:
-            prediction.update(tp=payload.tp, replicas=payload.replicas)
+            prediction.update(tp=payload.tp, pp=payload.pp, dp=payload.dp, replicas=payload.replicas)
         else:
             prediction.update(
                 prefill_tp=payload.prefill_tp,
+                prefill_pp=payload.prefill_pp,
+                prefill_dp=payload.prefill_dp,
                 prefill_replicas=payload.prefill_replicas,
                 decode_tp=payload.decode_tp,
+                decode_pp=payload.decode_pp,
+                decode_dp=payload.decode_dp,
                 decode_replicas=payload.decode_replicas,
             )
         return prediction

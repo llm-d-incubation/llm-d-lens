@@ -236,6 +236,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/estimate-tools/blis/install", "candidate:candidate:search", session_only=True),
     RoutePermission("POST", "/api/v1/estimate-tools/support", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/estimate-tools/estimate", "candidate:candidate:search"),
+    RoutePermission("POST", "/api/v1/estimate-tools/recommend", "candidate:candidate:search"),
     RoutePermission(
         "POST", "/api/v1/estimate-tools/configurations/{artifact_id}/estimate", "candidate:candidate:search"
     ),
