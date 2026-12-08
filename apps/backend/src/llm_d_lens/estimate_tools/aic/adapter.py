@@ -291,7 +291,9 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
 
             if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
                 raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
-            settings["host_offload"] = HostOffloadConfig.model_validate(settings["host_offload"]).model_dump(mode="json")
+            settings["host_offload"] = HostOffloadConfig.model_validate(settings["host_offload"]).model_dump(
+                mode="json"
+            )
         prefix = "agg" if role.role == "colocated" else role.role
         for key, value in settings.items():
             native = {"kv_cache_bytes_per_token": "kv_bytes_per_token", "host_offload": "native_host_offload"}.get(
@@ -365,7 +367,9 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
         return ToolRecommendations(
             tool="aisimulate",
             status="unsupported",
-            reason=Problem(code="run_controls_not_representable", message="Invalid replay request count or random seed"),
+            reason=Problem(
+                code="run_controls_not_representable", message="Invalid replay request count or random seed"
+            ),
         )
     try:
         options, fixed = recommendation_settings(request)
