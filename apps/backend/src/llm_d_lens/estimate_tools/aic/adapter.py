@@ -245,12 +245,16 @@ RECOMMENDATION_SCHEDULER = {
     "enable_prefix_caching",
     "num_gpu_blocks",
     "kv_cache_bytes_per_token",
+    "host_offload",
 }
 
 
 def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]:
     declared = request.configuration.engine_settings
-    common = {key: value for key, value in declared.items() if key not in {"prefill", "decode"}}
+    fixed = {key: value for key, value in declared.items() if key not in {"prefill", "decode"}}
+    accepted = RECOMMENDATION_SCHEDULER | RECOMMENDATION_DTYPES.keys() | {"enable_chunked_prefill"}
+    if unsupported := fixed.keys() - accepted:
+        raise ValueError(f"AISimulate recommendation cannot pin engine settings: {', '.join(sorted(unsupported))}")
     if request.configuration.engine != "vllm" and (request.model.precision or request.model.quantization):
         raise ValueError("Explicit recommendation precision requires vLLM")
     for field in ("precision", "quantization"):
@@ -264,10 +268,8 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
             if dtype not in {"bfloat16", request.model.quantization.lower()}:
                 raise ValueError("Model precision conflicts with quantization")
             continue
-        if common.setdefault("gemm_dtype", dtype) != dtype:
+        if fixed.setdefault("gemm_dtype", dtype) != dtype:
             raise ValueError("Model precision or quantization conflicts with gemm_dtype")
-    accepted = RECOMMENDATION_SCHEDULER | RECOMMENDATION_DTYPES.keys() | {"enable_chunked_prefill"}
-    fixed = {key: value for key, value in common.items() if key in accepted}
     if problem := service.vllm_settings_problem(fixed):
         raise ValueError(problem)
     options = {native: fixed[key] for key, native in RECOMMENDATION_DTYPES.items() if key in fixed}
@@ -284,9 +286,17 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
         settings = {key: value for key, value in {**fixed, **overrides}.items() if key in RECOMMENDATION_SCHEDULER}
         if problem := service.vllm_settings_problem(settings):
             raise ValueError(problem)
+        if "host_offload" in settings:
+            from aisimulate.config.engine import HostOffloadConfig
+
+            if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
+                raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
+            settings["host_offload"] = HostOffloadConfig.model_validate(settings["host_offload"]).model_dump(mode="json")
         prefix = "agg" if role.role == "colocated" else role.role
         for key, value in settings.items():
-            native = "kv_bytes_per_token" if key == "kv_cache_bytes_per_token" else key
+            native = {"kv_cache_bytes_per_token": "kv_bytes_per_token", "host_offload": "native_host_offload"}.get(
+                key, key
+            )
             options[f"{prefix}_{native}"] = [value] if key in {"max_num_seqs", "max_num_batched_tokens"} else value
     return options, fixed
 
@@ -327,9 +337,9 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
         problem = Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
     elif system_name(request) is None:
         problem = Problem(code="hardware_mapping_missing", message="No AISimulate mapping for this hardware")
-    elif request.workload.prefix_tokens or request.configuration.offload or request.configuration.pod_placement:
+    elif request.configuration.offload or request.configuration.pod_placement:
         problem = Problem(
-            code="inputs_not_representable", message="AISimulate search cannot verify prefix, offload or placement"
+            code="inputs_not_representable", message="AISimulate search cannot verify generic offload or placement"
         )
     elif any(request.configuration.engine_settings.get(key) is not None for key in service.BATCH_SIZE_FIELDS):
         problem = Problem(code="batch_size_not_supported", message=service.BATCH_SIZE_UNSUPPORTED)
@@ -338,6 +348,25 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
     if problem:
         return ToolRecommendations(tool="aisimulate", status="unsupported", reason=problem)
 
+    workload, run = request.workload, request.run
+    input_tokens = workload.input_tokens + (0 if workload.input_includes_prefix else workload.prefix_tokens)
+    ratio = workload.random_range_ratio or 1.0
+    if min(int(input_tokens * ratio), int(workload.output_tokens * ratio)) < 1 or (
+        workload.prefix_tokens > int(input_tokens * ratio)
+    ):
+        return ToolRecommendations(
+            tool="aisimulate",
+            status="unsupported",
+            reason=Problem(code="workload_not_representable", message="Invalid shortest token length or shared prefix"),
+        )
+    if (run.num_requests is not None and not 1 <= run.num_requests <= 100000) or (
+        run.seed is not None and run.seed > 2**64 - 1
+    ):
+        return ToolRecommendations(
+            tool="aisimulate",
+            status="unsupported",
+            reason=Problem(code="run_controls_not_representable", message="Invalid replay request count or random seed"),
+        )
     try:
         options, fixed = recommendation_settings(request)
     except ValueError as error:
@@ -350,6 +379,7 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
     native = legacy_request(request).model_copy(
         update={
             "gpu_count": min(request.hardware.device_count, request.constraints.max_devices or 128, 128),
+            "mean_input_tokens": input_tokens,
             "ttft_target_ms": request.aisimulate_ttft_target_ms,
             "tpot_target_ms": request.aisimulate_tpot_target_ms,
             "max_evaluations": request.evaluation_limit("aisimulate"),
@@ -371,6 +401,13 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
         search_space={"deployment_mode": [mode], **topologies, **options},
         load_domain=load_domain,
         e2e_target_ms=request.aisimulate_e2e_target_ms,
+        workload_options={
+            "cached_prefix_tokens": workload.prefix_tokens,
+            "random_range_ratio": ratio,
+            **({"request_count": run.num_requests} if run.num_requests is not None else {}),
+            **({"random_seed": run.seed, "arrival_seed": run.seed} if run.seed is not None else {}),
+            **({"max_sim_time_ms": run.horizon_s * 1000} if run.horizon_s is not None else {}),
+        },
     )
     candidates = []
     for item in response.configs:
@@ -403,6 +440,8 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
                 value = role_settings.pop("kv_bytes_per_token")
                 if type(value) is int:
                     role_settings["kv_cache_bytes_per_token"] = value
+            if "native_host_offload" in role_settings:
+                role_settings["host_offload"] = role_settings.pop("native_host_offload")
             if role == "colocated":
                 engine_settings.update(role_settings)
             else:
@@ -485,7 +524,7 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
                 else []
             ),
             "AISimulate searches the requested topology or load grid without guaranteeing exhaustive coverage.",
-            "BLIS-specific engine settings, fabric, run controls and metric constraints do not apply to AISimulate.",
+            "Fabric, per-request deadlines and generic metric constraints do not apply to AISimulate.",
         ],
     )
 

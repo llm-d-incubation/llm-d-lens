@@ -316,8 +316,10 @@ class RecommendationRequest(OptimizeRequest):
             "aisimulate_tpot_target_ms",
         }:
             raise ValueError("AISimulate E2E SLA cannot be combined with explicit TTFT or TPOT SLAs")
-        if self.workload.distribution != "constant":
-            raise ValueError("Dual-tool recommendation requires constant tokens and an explicit load")
+        if self.workload.distribution not in {"constant", "native_random"} or (
+            self.workload.request_rate is None and self.workload.concurrency is None
+        ):
+            raise ValueError("Dual-tool recommendation requires synthetic tokens and an explicit load")
         if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
         if self.budget.cross_evaluations:

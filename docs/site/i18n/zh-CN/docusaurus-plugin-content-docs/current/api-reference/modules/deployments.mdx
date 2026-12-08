@@ -976,7 +976,8 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     保存的 `estimateConfiguration` 必须与清单中的模型、拓扑及运行参数一致；
     硬件和引擎版本仍属于声明假设，而非集群测量。
 
-    `RecommendationRequest` 使用两个工具，要求固定 token 长度。提供 BLIS 的 `objective`，
+    `RecommendationRequest` 使用两个工具。AISimulate 接受 `constant` 或
+    `native_random` token 长度；BLIS 对 `native_random` 返回 `unsupported`。提供 BLIS 的 `objective`，
     并在 `budget` 中设置至少两次 `max_evaluations`、两个 `parallelism` 槽位和
     `wall_duration_s`。服务最多尝试 256 次，在工具间平分，奇数时多一次分给 BLIS。
     AISimulate 占一个槽位，BLIS 使用剩余槽位中的最多四个。AISimulate 支持两种搜索模式：
@@ -1002,9 +1003,17 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     `model.quantization`，以及 `gemm_dtype`、`kv_cache_dtype` 等分项设置都是固定输入，
     不会被自动枚举。`max_num_seqs`、`max_num_batched_tokens` 和
     `gpu_memory_utilization` 等调度参数可全局设置，再通过
-    `engine_settings.prefill` 或 `engine_settings.decode` 按角色覆盖。BLIS 推荐仍要求
+    `engine_settings.prefill` 或 `engine_settings.decode` 按角色覆盖。vLLM 的
+    `host_offload` 是固定设置，需要为同一角色指定 `kv_cache_bytes_per_token`。
+    `cp_size` 和 `dcp_size` 仍仅支持固定估算。BLIS 推荐仍要求
     原有的聚合 TP/副本网格，且不接受 PP、DP 或 EP；其他搜索会单独返回 BLIS
-    `unsupported` 状态。通用指标约束与除整体墙钟超时外的回放控制仍仅适用于 BLIS。
+    `unsupported` 状态。
+
+    AISimulate 支持共享 `prefix_tokens`、`input_includes_prefix`、`native_random`
+    的 `random_range_ratio`，以及显式的 `run.num_requests`、`run.seed` 和
+    `run.horizon_s`。种子同时控制 token 长度和到达时间的随机性。时长限制的是仿真时间，
+    而不是搜索的墙钟预算。未完成全部请求的回放不能证明满足 SLA。
+    通用指标约束和 `run.request_deadline_s` 仍仅适用于 BLIS。
 
     每个候选包含 `generated_by` 来源和独立的工具 `evaluations`。只有实际配置相同
     才去重；TP 和副本相同但引擎版本或设置不同的候选仍分开。通过 `searches` 查看
