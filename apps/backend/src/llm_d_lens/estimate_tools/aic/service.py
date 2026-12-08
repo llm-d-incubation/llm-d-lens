@@ -613,6 +613,8 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
         sample_counts = {"mean_ttft_ms": "num_ttft_samples", "mean_tpot_ms": "num_tpot_samples"}
         for name in (*sample_counts, "output_throughput_tok_s"):
             if name in sample_counts and not metrics[sample_counts[name]]:
+                if payload.max_virtual_time_s is None:
+                    raise AICError(f"Engine replay returned invalid {sample_counts[name]}")
                 continue
             value = metrics.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:

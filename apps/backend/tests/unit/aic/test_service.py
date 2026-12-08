@@ -498,6 +498,21 @@ def test_estimate_rejects_zero_latency_samples(monkeypatch):
         )
 
 
+def test_time_limited_replay_allows_missing_latency_samples(monkeypatch):
+    replay_stub(monkeypatch, completed_requests=0, num_ttft_samples=0, num_tpot_samples=0)
+    result = service.estimate_sync(
+        estimate_request(
+            scenario="inference_scheduling",
+            model_name="example/model",
+            gpu_count=1,
+            max_virtual_time_s=5,
+        )
+    )
+
+    assert result["ttft_ms"] is None
+    assert result["tpot_ms"] is None
+
+
 def test_estimate_without_targets_replays_disaggregation(monkeypatch):
     captured = replay_stub(monkeypatch)
     result = service.estimate_sync(

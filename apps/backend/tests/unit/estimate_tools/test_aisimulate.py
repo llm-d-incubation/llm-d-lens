@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock
 
 import pytest
+
 from llm_d_lens.estimate_tools.aic import adapter, service
 from llm_d_lens.estimate_tools.aic.models import AICExperimentRequest, AICRequest, AICSupportResponse
 from llm_d_lens.estimate_tools.models import EstimateRequest
