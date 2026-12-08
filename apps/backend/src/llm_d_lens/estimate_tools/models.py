@@ -51,6 +51,7 @@ class Hardware(Contract):
     nodes: PositiveInt
     devices_per_node: PositiveInt
     fabric: NonemptyString | None = None
+    aisimulate_system: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")] | None = None
 
     @property
     def device_count(self) -> int:

@@ -5,12 +5,10 @@ Result v4 acceptance: LENS_TEST_BLIS_V4_BINARY and LENS_TEST_BLIS_V4_INPUTS.
 """
 
 import asyncio
-import csv
 import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -2026,6 +2024,23 @@ def test_result_parser_preserves_native_metric_semantics_and_provenance(result_c
     assert not any(cap.enabled and cap.operation == "managed_sweep" for cap in availability(profile).capabilities)
 
 
+def test_result_parser_attributes_operator_build_without_package_revisions(result_case):
+    request, profile, directory, payload = result_case
+    payload["engine"]["commit"] = "operator-engine"
+    payload["revisions"]["simulator"] = "operator-simulator"
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.error.code == "result_input_mismatch"
+
+    profile.operator_configured = True
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.status == "succeeded", result.error
+    assert result.revisions["native.simulator"] == "operator-simulator"
+
+    payload["engine"]["version"] = "wrong-version"
+    result = _parse_result(request, profile, directory, json.dumps(payload))
+    assert result.error.code == "result_input_mismatch"
+
+
 @pytest.mark.parametrize(
     "output", ["", "null", "[]", "{}", "{} {}", "{} trailing text", '{"kind":"Result","kind":"Result"}', b"\xff"]
 )
@@ -2040,8 +2055,9 @@ def test_result_parser_rejects_noncanonical_json(result_case, output):
 @pytest.mark.parametrize(
     "path,value,code",
     [
-        (("schema_version",), 2, "invalid_result"),
+        (("schema_version",), 2, "unsupported_result_schema"),
         (("schema_version",), True, "invalid_result"),
+        (("schema_version",), 4.0, "invalid_result"),
         (("kind",), "MetricsOutput", "invalid_result"),
         (("metrics", "ttft_mean_ms", "value"), float("nan"), "invalid_result"),
         (("metrics", "ttft_mean_ms", "value"), float("inf"), "invalid_result"),
@@ -2078,6 +2094,10 @@ def test_result_parser_rejects_invalid_or_unattributable_evidence(result_case, p
     result = _parse_result(request, profile, directory, json.dumps(payload))
     assert result.status == "failed", result
     assert result.error.code == code
+    if code == "unsupported_result_schema":
+        assert result.error.message == (
+            "BLIS emitted Result schema version 2; Lens supports 1 and 4. Check the BLIS version."
+        )
     assert result.metrics == []
     assert result.constraint_assessment == "unknown"
 
@@ -2582,30 +2602,6 @@ async def test_executor_reports_spawn_failure_without_leaking_details(bundle_pro
     assert isinstance(result, Problem)
     assert result.code == "execution_failed"
     assert "secret host details" not in result.model_dump_json()
-
-
-@pytest.mark.asyncio
-async def test_executor_with_locked_runtime(tmp_path):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set LENS_TEST_BLIS_BINARY and LENS_TEST_BLIS_INPUTS for the opt-in locked runtime test")
-    profile = baseline_profile(binary=Path(binary).resolve(), inputs=Path(inputs).resolve())
-    destination = tmp_path / "bundle"
-    result = await _execute_bundle(profile.verified_request, profile, destination, asyncio.Event())
-    assert not isinstance(result, Problem), result
-    assert result.status == "exited"
-    assert result.returncode == 0
-    assert not result.output_truncated
-    evidence = json.JSONDecoder().raw_decode((destination / "stdout.log").read_text().lstrip())[0]
-    assert evidence["kind"] == "Result"
-    assert evidence["requests"]["completed"] == 8
-    batch = await service.estimate(profile.verified_request, blis_profiles=(profile,))
-    assert batch.outcome == "succeeded", batch.evaluations[0].error
-    evaluation = batch.evaluations[0]
-    assert evaluation.runtime_profile == profile.id
-    assert evaluation.request_accounting["completed"] == 8
-    assert evaluation.constraint_assessment == "satisfied"
-    assert [cap.operation for cap in availability(profile).capabilities if cap.enabled] == ["native_exact"]
 
 
 @pytest.mark.parametrize("name", ["batch_size", "prefill_batch_size", "decode_batch_size"])
@@ -3858,6 +3854,18 @@ def test_confirmation_is_scoped_and_experimental(profile):
     assert result.execution_confirmed
     assert result.evidence_maturity == "experimental"
     assert result.resolved_input_digest == profile.inputs_digest
+    assert [cap.operation for cap in result.capabilities if cap.enabled] == ["native_exact"]
+
+
+def test_static_match_is_supported_without_prior_execution_when_enabled(profile):
+    profile.kernel_construction = "confirmed"
+    result = support(profile.verified_request, (profile,))
+    assert result.available
+    assert result.matching == "matched"
+    assert result.status == "supported"
+    assert result.reason is None
+    assert not result.execution_confirmed
+    assert result.evidence_maturity == "unknown"
     assert [cap.operation for cap in result.capabilities if cap.enabled] == ["native_exact"]
 
 

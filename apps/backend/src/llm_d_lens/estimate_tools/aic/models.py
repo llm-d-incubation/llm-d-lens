@@ -61,6 +61,7 @@ class AICEstimateRequest(BaseModel):
     target_request_rate: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     num_requests: int = Field(default=32, ge=1, le=100000)
     ttft_target_ms: float | None = Field(default=None, gt=0)
+    max_virtual_time_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     tpot_target_ms: float | None = Field(default=None, gt=0)
     aic_system_name: str = Field(min_length=1)
     aic_backend_name: str = Field(default="vllm", min_length=1)

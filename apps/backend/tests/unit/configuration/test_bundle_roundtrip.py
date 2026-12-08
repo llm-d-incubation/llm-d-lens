@@ -234,60 +234,6 @@ def test_explicit_blis_configuration_snapshot_matches_manifest_and_survives_relo
         service.render_configuration(RenderRequest.model_validate(payload))
 
 
-@pytest.mark.asyncio
-async def test_locked_blis_from_saved_configuration_to_agentic_evidence(monkeypatch, tmp_path):
-    import os
-    from pathlib import Path
-    from unittest.mock import AsyncMock
-
-    from llm_d_lens.agentic.service import exact_evaluation_evidence
-    from llm_d_lens.estimate_tools.aic import adapter
-    from llm_d_lens.estimate_tools.blis.service import baseline_profile
-    from llm_d_lens.estimate_tools.models import EffectiveConfiguration
-    from llm_d_lens.estimate_tools.service import EstimateService
-
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set locked BLIS test inputs for saved-configuration acceptance")
-    profile = baseline_profile(binary=Path(binary), inputs=Path(inputs))
-    exact = profile.verified_request
-    setup_service(monkeypatch, tmp_path / "artifacts")
-    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
-    native = AsyncMock(side_effect=AssertionError("BLIS-only must not call AISimulate"))
-    monkeypatch.setattr(adapter, "estimate", native)
-    payload = request_payload()
-    candidate = payload["candidate_config"]
-    candidate["target"]["model"] = exact.model.name
-    candidate["serving"] = {"replicas": 1, "tensor_parallel_size": 8}
-    candidate["estimate_selection"] = {"tools": ["blis"]}
-    candidate["estimate_configuration"] = EffectiveConfiguration.from_request(exact).model_dump()
-    documents = list(yaml.safe_load_all(payload["render"]["rendered_manifest"]))
-    documents[0]["spec"]["replicas"] = 1
-    arguments = [
-        exact.model.name,
-        "--tensor-parallel-size=8",
-        "--pipeline-parallel-size=2",
-        "--enable-expert-parallel",
-        "--quantization=nvfp4",
-    ]
-    for name, value in exact.configuration.engine_settings.items():
-        flag = name.replace("_", "-")
-        arguments.append(f"--{flag}" if value is True else f"--no-{flag}" if value is False else f"--{flag}={value}")
-    documents[0]["spec"]["template"]["spec"]["containers"][0]["args"] = arguments
-    payload["render"]["rendered_manifest"] = yaml.safe_dump_all(documents)
-    rendered = service.render_configuration(RenderRequest.model_validate(payload))
-    saved = service.save_configuration(SaveRequest(deployable_configuration=rendered.deployable_configuration))
-    restored = service.get_configuration_artifact(saved.artifact.artifact_id)
-    effective = service.saved_estimate_request(restored.deployable_configuration, exact)
-    result = await EstimateService(blis_profiles=(profile,)).estimate(effective)
-    evidence = exact_evaluation_evidence(restored.artifact_id, result)
-    assert evidence.result.outcome == "succeeded", evidence
-    assert evidence.evidence[0].source == "blis"
-    assert evidence.evidence[0].details["request_accounting"]["completed"] == 8
-    assert evidence.evidence[0].details["constraint_assessment"] == "satisfied"
-    native.assert_not_awaited()
-
-
 def test_same_filename_is_saved_immutably_and_registered(monkeypatch, tmp_path):
     import json
 

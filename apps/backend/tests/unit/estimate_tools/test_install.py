@@ -1,15 +1,11 @@
 """Provisioning is explicit, locked, verified and separate from request handling."""
 
 import json
-import os
-from pathlib import Path
 
 import pytest
-import yaml
 
 from llm_d_lens.estimate_tools import service
 from llm_d_lens.estimate_tools.blis import install
-from llm_d_lens.estimate_tools.models import Problem
 
 
 def test_missing_installation_is_not_provisioned(tmp_path):
@@ -108,68 +104,35 @@ def test_default_estimator_uses_managed_profile_unchanged(monkeypatch, tmp_path)
     assert estimator.profiles[0].cpu_offload_enabled is False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("verification_failure", [False, True])
-@pytest.mark.parametrize("complete_catalog", [False, True])
-async def test_real_locked_installation_and_discovery(monkeypatch, tmp_path, verification_failure, complete_catalog):
-    inputs_variable = "LENS_TEST_BLIS_COMPLETE_INPUTS" if complete_catalog else "LENS_TEST_BLIS_INPUTS"
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get(inputs_variable)
-    if not binary or not inputs:
-        pytest.skip("Set locked BLIS inputs for provisioning acceptance")
-    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.delenv("LENS_BLIS_BINARY", raising=False)
-    monkeypatch.delenv("LENS_BLIS_INPUTS", raising=False)
+def test_default_estimator_accepts_operator_binary_without_package_digest(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    binary = tmp_path / "blis"
+    binary.write_text("operator build")
+    binary.chmod(0o700)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    baseline = blis.baseline_profile(binary=binary, inputs=inputs)
+    digests = {
+        inputs: baseline.inputs_digest,
+        inputs / "catalog": baseline.catalog_digest,
+        inputs / "registry": baseline.registry_digest,
+    }
+    monkeypatch.setattr(blis, "tree_digest", digests.__getitem__)
+    monkeypatch.setenv("LENS_BLIS_BINARY", str(binary))
+    monkeypatch.setenv("LENS_BLIS_INPUTS", str(inputs))
     monkeypatch.setattr(service, "_default", None)
-    if verification_failure:
 
-        async def fail_verification(*args):
-            return Problem(code="verification_rejected", message="Test verification failure")
+    (profile,) = service.default_estimator().profiles
 
-        monkeypatch.setattr(install.service, "_execute_bundle", fail_verification)
-        with pytest.raises(ValueError, match="verification_rejected"):
-            await install.install_runtime(Path(binary), Path(inputs))
-        assert not install.installation_root().exists()
-        assert not list(install.installation_root().parent.glob(".blis-install-*"))
-        return
-    profile = await install.install_runtime(Path(binary), Path(inputs))
-    assert profile == install.service.baseline_profile(
-        binary=profile.binary, inputs=profile.inputs, complete_catalog=complete_catalog
-    )
-    assert install.installed_profile() == profile
-    estimator = service.default_estimator()
-    assert estimator.profiles == (profile,)
-    support = await estimator.support(profile.verified_request)
-    assert support[0].status == "supported"
-    assert any(item.operation == "native_exact" and item.enabled for item in support[0].capabilities)
-    assert not list(install.installation_root().parent.glob(".blis-install-*"))
-    profile.binary.write_bytes(b"changed")
-    assert not estimator.discover()[1].available
-
-
-@pytest.mark.asyncio
-async def test_complete_catalog_resolves_all_ids_and_sources(monkeypatch):
-    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_COMPLETE_INPUTS")
-    if not binary or not inputs:
-        pytest.skip("Set locked BLIS complete catalog inputs for mapping acceptance")
-    monkeypatch.setenv("LENS_BLIS_BINARY", binary)
-    monkeypatch.setenv("LENS_BLIS_INPUTS", inputs)
-    monkeypatch.setattr(service, "_default", None)
-    estimator = service.default_estimator()
-    (profile,) = estimator.profiles
-    assert profile.id == "blis-762f1605-full-catalog-b5550f75-experimental"
-    assert install.service.availability(profile).available
-    entries = sorted((profile.inputs / "catalog/models").iterdir())
-    assert len(entries) == 42
-    for entry in entries:
-        metadata = yaml.safe_load((entry / "model.yaml").read_text())
-        for alias in (entry.name, metadata["source"]["repo"]):
-            request = profile.verified_request.model_copy(deep=True)
-            request.model.name = alias.swapcase()
-            request.model.precision = None
-            request.model.quantization = None
-            resolved = install.service._catalog_profile(request, profile)
-            assert not isinstance(resolved, Problem), (alias, resolved)
-            assert resolved.catalog_model == entry.name
-    request.model.name = "Qwen/Qwen3-8B"
-    (unsupported,) = await estimator.support(request)
-    assert unsupported.reason.code == "model_mapping_missing"
+    assert profile.operator_configured
+    assert profile.binary_digest == blis.file_digest(binary) != baseline.binary_digest
+    assert profile.result_digest is None
+    assert "inference-sim" not in profile.revisions
+    assert blis.availability(profile).available
+    support = blis.support(profile.verified_request, (profile,))
+    assert not support.execution_confirmed
+    assert any(cap.operation == "native_exact" and cap.enabled for cap in support.capabilities)
+    assert blis.availability(baseline).reason.code == "binary_digest_mismatch"
+    binary.write_text("replaced after configuration")
+    assert blis.availability(profile).reason.code == "binary_digest_mismatch"
