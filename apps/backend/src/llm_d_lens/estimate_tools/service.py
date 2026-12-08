@@ -39,7 +39,7 @@ from .models import (
 async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, operation: str):
     if os.name != "posix":
         raise ValueError("Bounded exact evaluation requires POSIX process groups")
-    encoded = request.model_dump_json().encode()
+    encoded = request.model_dump_json(exclude_unset=operation == "recommend").encode()
     if len(encoded) > 1024 * 1024:
         raise ValueError("Estimate input exceeds the worker input limit")
     proxy = (
@@ -415,6 +415,19 @@ class EstimateService:
     async def _recommend_blis(self, request: RecommendationRequest, deadline: float) -> ToolRecommendations:
         from .blis import service as blis
 
+        if (
+            request.space.mode != "find_configuration"
+            or request.configuration.mode != "agg"
+            or request.space.role_grids
+            or any(role.pp != 1 or role.dp != 1 or role.expert_parallel for role in request.configuration.roles)
+        ):
+            return ToolRecommendations(
+                tool="blis",
+                status="unsupported",
+                reason=Problem(
+                    code="search_not_verified", message="BLIS recommendation requires an aggregated TP/replica grid"
+                ),
+            )
         profile = blis.resolve(request, self.profiles)
         if isinstance(profile, Problem):
             status = "unavailable" if profile.code == "runtime_not_configured" else "unsupported"
@@ -433,7 +446,9 @@ class EstimateService:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise TimeoutError
-        sweep = OptimizeRequest.model_validate(request.model_dump(include=set(OptimizeRequest.model_fields)))
+        sweep = OptimizeRequest.model_validate(
+            request.model_dump(include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids"}})
+        )
         sweep.run = RunControls.model_validate(
             {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}
         )

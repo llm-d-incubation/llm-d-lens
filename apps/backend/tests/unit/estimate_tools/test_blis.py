@@ -1669,6 +1669,7 @@ def result_case(bundle_profile, tmp_path):
             ("ttft_p99_ms", 15, 8),
             ("e2e_mean_ms", 20, 8),
             ("tpot_mean_ms", 2, 8),
+            ("itl_mean_ms", 1.5, 248),
             ("request_throughput", 2, 8),
         )
     }
@@ -1758,9 +1759,10 @@ def test_result_parser_preserves_native_metric_semantics_and_provenance(result_c
     assert result.request_accounting["completed"] == payload["requests"]["completed"]
     assert result.request_accounting["dropped"] == 0
     metrics = {metric.name: metric for metric in result.metrics}
-    assert metrics["tpot_mean_ms"].formula == "tpot_excl_first"
-    assert metrics["tpot_mean_ms"].statistic == "mean"
-    assert metrics["tpot_mean_ms"].population == "per_token_gap"
+    tpot = metrics["tpot_mean_ms"]
+    assert (tpot.formula, tpot.statistic, tpot.population, tpot.value) == ("tpot", "mean", "requests_min_2_output_tokens", 2)
+    itl = metrics["itl_mean_ms"]
+    assert (itl.formula, itl.statistic, itl.population, itl.value) == ("itl", "mean", "tokens", 1.5)
     assert metrics["request_throughput"].statistic == "rate"
     assert metrics["request_throughput"].unit == "requests_per_s"
     assert metrics["ttft_p99_ms"].window == "simulated:first_arrival_after_warmup:last_completion"

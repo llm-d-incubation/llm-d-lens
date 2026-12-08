@@ -50,8 +50,37 @@ class PrerequisiteError(ValueError):
     """Raised when host prerequisites for building BLIS from source are missing."""
 
 
+_MANAGED_RUNTIME = "managed-blis-f88ac149-tpot-p95"
+_MANAGED_REVISION = "v0.0.0-20261202084555-f88ac149d857+dirty+f88ac149d8571507276d580567e67b5e0378baca-dirty"
+
+
+def _managed_profile(binary: Path, inputs: Path) -> service.RuntimeProfile:
+    profile = service.baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
+    profile.verified_request.configuration.engine_version = "0.34.0+0fda86a35419"
+    return profile.model_copy(
+        update={
+            "id": _MANAGED_RUNTIME,
+            "native_result_version": 4,
+            "binary_digest": "ee892182b2e9713cf77e30380ce7a77c0f8ac7a1382c9338ffc20a6177853335",
+            "inputs_digest": "580dee30fea0c3aa9366341fe6ca5b5c2b7e25cf11c3e70cfbf61a6c186e5793",
+            "catalog_digest": "2252479bdb5bd482464a0088a8acfe12fa27c799252264bbb44ca95aa793fdb5",
+            "registry_digest": "85680c2855c5d86f8621bae9f4f205f2e66c0ef540b9a7d89ec5af303e6c05f3",
+            "result_digest": None,
+            "revisions": {
+                "simulator": _MANAGED_REVISION,
+                "substrate": _MANAGED_REVISION,
+                "engine_module": _MANAGED_REVISION,
+                "router": "v1.0.0-blis.6",
+                "llm_d": "b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92",
+                "vllm": "0fda86a35419c9c70dbfada224c838c10fbb62ad",
+            },
+            "limitations": profile.limitations[:-1],
+        }
+    )
+
+
 def installation_root() -> Path:
-    return storage_path("cache", "estimate-tools", "managed-blis-762f1605")
+    return storage_path("cache", "estimate-tools", _MANAGED_RUNTIME)
 
 
 def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None:
@@ -109,7 +138,7 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
             ).model_copy(update={"result_digest": result_digest, "kernel_construction": kernel_construction})
         else:
             unsigned = manifest
-            profile = service.provisioned_profile(binary=binary, inputs=inputs)
+            profile = _managed_profile(binary=binary, inputs=inputs)
         if unsigned != _installation_record(profile, revision=revision if build else None):
             raise ValueError("Managed BLIS installation record differs from its lock")
     except (OSError, TypeError, json.JSONDecodeError) as error:
@@ -118,7 +147,7 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
 
 
 async def install_runtime(binary: Path, inputs: Path, *, root: Path | None = None) -> service.RuntimeProfile:
-    source = service.provisioned_profile(binary=binary.expanduser().absolute(), inputs=inputs.expanduser().absolute())
+    source = _managed_profile(binary=binary.expanduser().absolute(), inputs=inputs.expanduser().absolute())
     return await _install_profile(source, root)
 
 

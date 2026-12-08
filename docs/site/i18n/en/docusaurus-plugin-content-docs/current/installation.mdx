@@ -225,18 +225,14 @@ Older managed BLIS source installations are not loaded or overwritten; select
 a new cache root for locked artifacts.
 
 For BLIS installation on a POSIX host, obtain the audited binary and complete input tree from
-your administrator. The documented prebuilt baseline is the experimental `762f1605`;
-its SHA-256 must be
-`c701b5577e06009157c268e19532c0d598576288c40d9f4a95ce515edc529d16`.
-The recommended input tree includes all 42 model entries from `blis-catalog`
-commit `b5550f750cb51571498577fbdc1c68f78cda67db`, with catalog digest
-`ce4886a01c27882c2481aea2f3cac13758d2fc3e3661b71b7ca25ee4dd985923` and whole-input
-digest `98cf41670c054d2c98a666381dd57826862ea64a7e8e2dd611e34af9fbce2fd1`.
-The original 24-model input tree remains accepted with whole-input digest
-`28cc378251abb2bd6be3035bee5ac2c29c1cf42ee2e45afd57a297cfee88ee3a`.
-Both profiles keep the same binary and registry locks. Installation recognizes
-only these known input locks; it does not trust a digest supplied by the caller.
-A different build, even from the same commit, is not accepted automatically.
+your administrator. The managed runtime uses an experimental build based on
+`f88ac149` with the cluster TPOT P95 output fix. It emits Result v4.
+The binary SHA-256 must be
+`ee892182b2e9713cf77e30380ce7a77c0f8ac7a1382c9338ffc20a6177853335` and the
+whole-input digest must be
+`580dee30fea0c3aa9366341fe6ca5b5c2b7e25cf11c3e70cfbf61a6c186e5793`.
+Older `762f1605` caches are left intact but are not used by this installer.
+It does not trust caller-supplied digests or accept different builds automatically.
 
 For a Lens-managed source install, use a POSIX backend with Git, Go 1.27.2 or
 newer, and network access to GitHub and the Go module proxy. A global administrator
@@ -263,7 +259,7 @@ from the installed Lens directory:
 
 Installation validates the locks, copies into private staging, executes the
 confirmed eight-request baseline, validates its result and publishes the runtime
-under `$LENS_CACHE_DIR/estimate-tools/managed-blis-762f1605` (the default cache root
+under `$LENS_CACHE_DIR/estimate-tools/managed-blis-f88ac149-tpot-p95` (the default cache root
 is `~/.cache/lens`). Failed verification removes staging; existing installations
 are never overwritten. The copied inputs and installation record belong to this
 optional cache, not the database. Restart the backend after a shell installation; source

@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import EstimateTools, { buildEstimateRequest, buildEstimateRequests, clusterEstimateHardware, editorEstimateContext, estimateCardCapacities, estimateCardSelection, estimateCardTopology, estimateHardwareOptions, estimateSemanticProblems, EstimateOutcome, prefillEstimateHardware, prefillEstimateSettings, selectedEstimateTools } from './EstimateTools.jsx';
 import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from './OptimizationWorkspace/configurationBackend.js';
 import { loadClusterOverview } from './OptimizationWorkspace/clusterBackend.js';
-import { canRunEstimate } from './EstimateTools.jsx';
+import { canRunEstimate, EstimateMetricComparison } from './EstimateTools.jsx';
 
 const context = { model: { name: 'test/model' }, hardware: { profile_id: 'test', model: 'device', nodes: 2, devices_per_node: 4 }, configuration: { mode: 'agg', engine: 'vllm', roles: [{ role: 'colocated', tp: 4, pp: 2, replicas: 1 }] } };
 const draft = { engineSettings: '{}', distribution: 'constant', inputTokens: '128', outputTokens: '32', prefixTokens: 0, includesPrefix: true, loadMode: 'rate', load: '2', seed: '42', numRequests: '8', horizon: '60', deadline: '30', timeout: '120' };
@@ -177,7 +177,7 @@ test('panel restores selection and has independent result slots and no synthetic
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /Check support/);
     assert.doesNotMatch(html, /Save declared simulation inputs/);
-    assert.doesNotMatch(html, /[0-9]+%|winner|ranking/i);
+    assert.doesNotMatch(html.replace(/<[^>]+>/g, ''), /[0-9]+%|winner|ranking/i);
 });
 
 test('BLIS defaults include required controls while deadlines and execution timeout remain optional', () => {
@@ -334,7 +334,7 @@ test('dual selection uses native AISimulate inputs and preserves BLIS declaratio
     assert.match(html, /<input[^>]*type="checkbox"[^>]*disabled=""[^>]*aria-describedby="[^"]*random-length-note"[^>]*\/><span>Randomize token lengths<\/span>/);
     assert.match(html, /Requires AISimulate-only selection\./);
     assert.doesNotMatch(html, /aria-label="Minimum length ratio"/);
-    assert.match(html, /lg:grid-cols-2[^>]*aria-live="polite"/);
+    assert.match(html, /aria-live="polite"[^>]*><div[^>]*lg:grid-cols-2/);
     for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests']) {
         assert.equal(html.split(`aria-label="${label}"`).length - 1, 1, label);
     }
@@ -491,6 +491,36 @@ test('results hide runtime labels and unknown constraints but keep metrics and p
         for (const value of ['succeeded', '12', 'ms', 'mean', 'first - arrival', 'completed', 'simulation', 'locked', 'fingerprint']) assert.ok(html.includes(value), value);
         for (const value of ['Constraints:', strategy, runtime_profile, evidence_maturity]) assert.ok(!html.includes(value), value);
     }
+});
+
+test('dual metric comparison aligns aliases and keeps TPOT distinct from token gaps', () => {
+    const metric = (name, value, formula, statistic = 'mean', unit = 'ms') => ({ name, value, statistic, unit, formula, population: 'sample', window: 'window' });
+    const html = renderToStaticMarkup(createElement(EstimateMetricComparison, {
+        tools: ['aisimulate', 'blis'],
+        results: [
+            { tool: 'aisimulate', metrics: [metric('ttft_ms', 12, 'mean_ttft_ms'), metric('itl_p95_ms', 8, 'p95_itl_ms', 'p95'), metric('tpot_p95_ms', 9, 'p95_tpot_ms', 'p95')] },
+            { tool: 'blis', metrics: [metric('ttft_mean_ms', 14, 'ttft'), metric('itl_p95_ms', 10, 'itl', 'p95')] },
+        ],
+    }));
+    const rows = html.split('</tr>');
+    assert.match(rows[0], /AISimulate.*BLIS/);
+    assert.match(rows.find(row => row.includes('>ttft_mean_ms<')), /12 ms.*14 ms/);
+    assert.match(rows.find(row => row.includes('>itl_p95_ms<')), /8 ms.*10 ms/);
+    assert.match(rows.find(row => row.includes('>tpot_p95_ms<')), /9 ms.*Not reported/);
+});
+
+test('dual comparison shows BLIS Result v1 per-request legacy ITL under TPOT', () => {
+    const metric = { name: 'itl_p90_ms', value: 10, unit: 'ms', statistic: 'p90', formula: 'tpot_excl_first', population: 'per_request', window: 'window' };
+    const html = renderToStaticMarkup(createElement(EstimateMetricComparison, {
+        tools: ['aisimulate', 'blis'],
+        results: [
+            { tool: 'aisimulate', metrics: [{ ...metric, name: 'tpot_p90_ms', value: 9 }] },
+            { tool: 'blis', metrics: [metric, { ...metric, value: 6, population: 'per_token_gap' }] },
+        ],
+    }));
+    const rows = html.split('</tr>');
+    assert.match(rows.find(row => row.includes('>tpot_p90_ms<')), /9 ms.*10 ms.*itl_p90_ms/);
+    assert.match(rows.find(row => row.includes('>itl_p90_ms<')), /Not reported.*6 ms/);
 });
 
 test('planning overview skips telemetry and preserves cancellation', async (testContext) => {

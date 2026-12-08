@@ -266,22 +266,22 @@ def test_invalid_optional_install_does_not_block_aisimulate(monkeypatch, tmp_pat
     assert "Ignoring invalid optional managed BLIS" in caplog.text
 
 
-def test_default_estimator_uses_managed_profile_unchanged(monkeypatch, tmp_path):
-    from llm_d_lens.estimate_tools.blis import service as blis
-
-    inputs = tmp_path / "inputs"
-    binary = tmp_path / "blis"
-    profile = blis.baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
+def test_default_estimator_uses_locked_managed_v4_profile(monkeypatch, tmp_path):
     monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("LENS_BLIS_BINARY", raising=False)
     monkeypatch.delenv("LENS_BLIS_INPUTS", raising=False)
-    monkeypatch.setattr(install, "installed_profile", lambda: profile)
     monkeypatch.setattr(service, "_default", None)
+    root = install.installation_root()
+    root.mkdir(parents=True)
+    profile = install._managed_profile(root / "blis", root / "inputs")
+    (root / "installation.json").write_text(json.dumps(install._installation_record(profile)))
 
     estimator = service.default_estimator()
 
     assert estimator.profiles == (profile,)
-    assert estimator.profiles[0].binary == binary
+    assert profile.native_result_version == 4
+    assert not profile.operator_configured
+    assert profile.binary == root / "blis"
     assert estimator.profiles[0].cpu_offload_enabled is False
 
 

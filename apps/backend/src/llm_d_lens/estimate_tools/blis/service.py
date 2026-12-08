@@ -146,6 +146,9 @@ class RuntimeProfile(Contract):
     limitations: list[str] = Field(default_factory=list)
 
 
+_RESULT_V1_DEPRECATION = "BLIS Result v1 is deprecated; configure a BLIS Result v4 runtime"
+
+
 def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = False) -> RuntimeProfile:
     """Opt in to the Step 1 lock; paths must be supplied by provisioning code."""
     return RuntimeProfile(
@@ -993,7 +996,8 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
     for family, formula, population, statistics in (
         ("ttft", "ttft", "per_request", ("mean", "p50", "p90", "p95", "p99")),
         ("e2e", "e2el", "per_request", ("mean", "p50", "p90", "p95", "p99")),
-        ("tpot", "tpot_excl_first", "per_token_gap", ("mean", "p50", "p90", "p99")),
+        ("tpot", "tpot", "requests_min_2_output_tokens", ("mean", "p50", "p90", "p95", "p99")),
+        ("itl", "itl", "tokens", ("mean", "p50", "p90", "p95", "p99")),
     ):
         for statistic in statistics:
             expected[f"{family}_{statistic}_ms"] = (formula, statistic, population, None, "ms")
@@ -1487,6 +1491,7 @@ def _parse_result_v1(
 
     record_revisions("native", result.revisions)
     warnings.extend(profile.limitations)
+    warnings.append(_RESULT_V1_DEPRECATION)
     warnings.append(
         f"Native simulated measurement window: {result.window.duration_s:g} seconds, "
         f"{result.window.requests} measured completions; percentiles use numpy_linear"
@@ -1775,10 +1780,10 @@ def _parse_result(
             raise ValueError("Request counts do not conserve arrivals")
         metrics = _result_metrics(result)
         if request.workload.output_tokens < 2 and any(
-            metric.formula in {"tpot_excl_first", "interactivity", "interactivity_of_mean_tpot", "user_tps"}
+            metric.formula in {"tpot", "itl", "interactivity", "interactivity_of_mean_tpot", "user_tps"}
             for metric in metrics
         ):
-            raise ValueError("TPOT and interactivity need requests with at least two output tokens")
+            raise ValueError("TPOT, ITL and interactivity need requests with at least two output tokens")
         if "request_throughput" in result.metrics and not math.isclose(
             result.metrics["request_throughput"].value,
             result.window.requests / result.window.duration_s,
@@ -2208,10 +2213,11 @@ async def _search_joint(
     if len(set(variants)) != len(variants):
         return Problem(code="duplicate_configuration", message="Engine variants produce duplicate effective settings")
     tpot_family = "itl" if profile.native_result_version == 1 else "tpot"
+    tpot_formula = "tpot_excl_first" if profile.native_result_version == 1 else "tpot"
     targets = (
         (
             ("ttft", "ttft", request.space.ttft_statistic, request.space.ttft_target_ms),
-            (tpot_family, "tpot_excl_first", request.space.tpot_statistic, request.space.tpot_target_ms),
+            (tpot_family, tpot_formula, request.space.tpot_statistic, request.space.tpot_target_ms),
             ("e2e", "e2el", request.space.latency_statistic, request.space.latency_target_ms),
         )
         if isinstance(request, _JointSweepRequest)
@@ -2227,7 +2233,7 @@ async def _search_joint(
                     unit="ms",
                     statistic=statistic,
                     formula=formula,
-                    population="per_token_gap" if family == "tpot" else "per_request",
+                    population="requests_min_2_output_tokens" if family == "tpot" else "per_request",
                     window="simulated:first_arrival_after_warmup:last_completion",
                 ),
                 comparison="le",
@@ -3022,6 +3028,8 @@ def availability(profile: RuntimeProfile | None = None) -> ToolSupport:
     result.approved_inputs = [EffectiveConfiguration.from_request(profile.verified_request)]
     result.revisions = dict(profile.revisions)
     result.warnings = list(profile.limitations)
+    if profile.native_result_version == 1:
+        result.warnings.append(_RESULT_V1_DEPRECATION)
     try:
         if not profile.binary.is_file() or not os.access(profile.binary, os.X_OK):
             result.reason = Problem(

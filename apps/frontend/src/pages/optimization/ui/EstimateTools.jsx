@@ -391,13 +391,52 @@ export function canRunEstimate(outcome) {
     );
 }
 
-export function EstimateOutcome({ tool, state, result, support, request, explicitSupportCheck = false, onBlisInstalled }) {
+function comparisonMetricName(metric, tool) {
+    if (tool === 'blis' && metric.name.startsWith('itl_') && metric.formula === 'tpot_excl_first' && metric.population === 'per_request') {
+        return metric.name.replace(/^itl_/, 'tpot_');
+    }
+    if (metric.name === 'ttft_ms') return 'ttft_mean_ms';
+    if (metric.name === 'tpot_ms') return 'tpot_mean_ms';
+    if (metric.name === 'throughput_tokens_per_sec') return 'output_tok_s';
+    return metric.name;
+}
+
+export function EstimateMetricComparison({ tools, results }) {
+    const rows = new Map();
+    for (const { tool, metrics } of results) {
+        if (!tools.includes(tool)) continue;
+        for (const metric of metrics ?? []) {
+            const name = comparisonMetricName(metric, tool);
+            const key = `${name}:${metric.statistic}`;
+            if (!rows.has(key)) rows.set(key, { name, statistic: metric.statistic, byTool: {} });
+            (rows.get(key).byTool[tool] ??= []).push(metric);
+        }
+    }
+    if (!rows.size) return null;
+    return <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs" aria-label="Estimate metric comparison">
+        <thead><tr>
+            <th scope="col" className="border-b border-theme-border p-2">Metric</th>
+            {tools.map(tool => <th key={tool} scope="col" className="w-1/3 border-b border-theme-border p-2">{TOOLS.find(item => item.id === tool)?.label || tool}</th>)}
+        </tr></thead>
+        <tbody>{[...rows.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, row]) => <tr key={key} className="border-b border-theme-border">
+            <th scope="row" className="break-words p-2 align-top font-medium text-theme-text">{row.name}<span className="block font-normal text-theme-muted">{row.statistic}</span></th>
+            {tools.map(tool => <td key={tool} className="p-2 align-top">
+                {row.byTool[tool]?.map((metric, index) => <details key={`${metric.name}-${index}`} className="text-theme-muted">
+                    <summary className="cursor-pointer whitespace-nowrap font-mono text-theme-text">{metric.value} {metric.unit}</summary>
+                    <div className="break-all">{metric.name} · {metric.formula}<br />Population: {metric.population}<br />Window: {metric.window}</div>
+                </details>) ?? <span className="text-theme-muted">Not reported</span>}
+            </td>)}
+        </tr>)}</tbody>
+    </table></div>;
+}
+
+function EstimateStatus({ tool, state, result, support, request, explicitSupportCheck = false, onBlisInstalled }) {
     const status = result?.status || state || support?.status || 'not_run';
     const reason = result ? result.error : support?.reason || (support && support.status !== 'supported' ? {
         code: support.status,
         message: 'The support check did not return a reason for this status.',
     } : null);
-    return <article className="min-w-0 border-t border-theme-border py-3" aria-label={`${tool} estimate result`}>
+    return <>
         <div className="flex flex-wrap items-center gap-2">
             <h4 className="text-sm font-semibold text-theme-text">{TOOLS.find(item => item.id === tool)?.label || tool}</h4>
             <Badge tone={['succeeded', 'supported'].includes(status) ? 'success' : ['failed', 'timed_out', 'unsupported'].includes(status) ? 'danger' : 'neutral'}>{status.replaceAll('_', ' ')}</Badge>
@@ -407,8 +446,14 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
         {tool === 'aisimulate' && reason?.code === 'model_backend_unsupported' && request && <p className="mt-2 break-words text-xs text-theme-muted">Model: {request.model.name} · Accelerator: {request.hardware.model} · Engine: {request.configuration.engine} · Serving mode: {request.configuration.mode}</p>}
         {tool === 'blis' && reason?.code === 'runtime_not_configured' && <p role="status" className="mt-2 break-words text-xs text-theme-text">Ask your administrator to install the managed runtime or configure a self-built runtime. Selecting vLLM does not install BLIS.</p>}
         {tool === 'blis' && explicitSupportCheck && support?.reason?.code === 'runtime_not_configured' && <BlisRuntimeSetup onInstalled={onBlisInstalled} />}
+    </>;
+}
+
+export function EstimateOutcome({ tool, state, result, support, request, explicitSupportCheck = false, onBlisInstalled, showMetrics = true, showStatus = true }) {
+    return <article className="min-w-0 border-t border-theme-border py-3" aria-label={`${tool} estimate result`}>
+        {showStatus && <EstimateStatus tool={tool} state={state} result={result} support={support} request={request} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={onBlisInstalled} />}
         {result && <>
-            {result.metrics?.length > 0 && <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs">
+            {showMetrics && result.metrics?.length > 0 && <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs">
                 <thead><tr>{['Metric', 'Value', 'Definition'].map(label => <th key={label} className="border-b border-theme-border p-2 font-medium text-theme-muted">{label}</th>)}</tr></thead>
                 <tbody>{result.metrics.map((metric, index) => <tr key={`${metric.name}-${index}`}>
                     <td className="p-2 align-top text-theme-text">{metric.name}<span className="block text-theme-muted">{metric.statistic}</span></td>
@@ -422,21 +467,21 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
                     <dt className="text-theme-muted">{label}</dt><dd className="font-medium tabular-nums">{result.request_accounting[key]}</dd>
                 </div>)}
             </dl>}
-            <details className="mt-3 text-xs text-theme-muted"><summary className="cursor-pointer">Provenance and request accounting</summary>
+        </>}
+        {[...(support?.warnings || []), ...(result?.warnings || [])].map((warning, index) => <p key={index} className="mt-2 break-words text-xs text-theme-muted">{warning}</p>)}
+        {result && <details className="mt-3 text-xs text-theme-muted"><summary className="cursor-pointer">Provenance and request accounting</summary>
                 <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify({
                     configuration_fingerprint: result.configuration_fingerprint, resolved_input_digest: result.resolved_input_digest,
                     request_accounting: result.request_accounting, revisions: result.revisions,
                     coefficient_provenance: result.coefficient_provenance, artifact_ids: result.artifact_ids,
                 }, null, 2)}</pre>
-            </details>
-        </>}
+            </details>}
         {request?.workload && <details className="mt-3 text-xs text-theme-muted"><summary className="cursor-pointer">Submitted scenario</summary>
             <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify({
                 model: request.model, hardware: request.hardware, configuration: request.configuration,
                 workload: request.workload, run: request.run,
             }, null, 2)}</pre>
         </details>}
-        {[...(support?.warnings || []), ...(result?.warnings || [])].map((warning, index) => <p key={index} className="mt-2 break-words text-xs text-theme-muted">{warning}</p>)}
     </article>;
 }
 
@@ -652,6 +697,12 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     const hardwareOptions = estimateHardwareOptions(hardwareProfiles, clusterHardware, effective.hardware);
     if (effective.hardware.model && !hardwareOptions.some(item => item.profile_id === effective.hardware.profile_id && item.model === effective.hardware.model)) hardwareOptions.push({ ...effective.hardware, label: effective.hardware.model });
     const hardwareValue = JSON.stringify([effective.hardware.profile_id, effective.hardware.model]);
+    const onBlisInstalled = async () => { if (await refresh({ force: true })) setPendingSupportRecheck(true); };
+    const outcomes = selection.tools.map(tool => ({
+        tool, state: states[tool], support: support.find(item => item.tool === tool),
+        result: results.find(item => item.tool === tool), request: lastRequest?.[tool],
+        explicitSupportCheck, onBlisInstalled,
+    }));
     return <section className={embedded ? 'min-w-0' : 'min-w-0 border-t border-theme-border py-4'} aria-label={embedded ? 'Estimate performance' : 'Exact estimates'}>
         <div className="flex flex-wrap items-center justify-between gap-3">{!embedded && <h3 className="text-sm font-semibold text-theme-text">Exact estimates</h3>}
             <div className="flex flex-wrap gap-4">{TOOLS.map(tool => <Checkbox key={tool.id} label={tool.label} checked={selection.tools.includes(tool.id)} disabled={disabled || busy} onChange={event => setSelection(current => selectedEstimateTools(current, tool.id, event.target.checked))} />)}</div>
@@ -659,8 +710,8 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         {discoveryError && <p role="alert" className="mt-3 break-words text-xs text-theme-muted">Tool discovery: {discoveryError}</p>}
         <div className="my-3 flex flex-wrap gap-3 text-xs text-theme-muted">{discovery.filter(item => selection.tools.includes(item.tool)).map(item => <span key={`${item.tool}-${item.runtime_profile}`}>{TOOLS.find(tool => tool.id === item.tool)?.label}: {item.available ? 'runtime available' : 'runtime unavailable'}{item.reason ? ` · ${item.reason.code}` : ''}</span>)}</div>
         {dual && <h4 className="my-3 text-xs font-semibold text-theme-text">Common inputs</h4>}
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            <div className="min-w-0"><Label>Engine<Select aria-label="Engine" value={engine} disabled={disabled || busy} onChange={event => {
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9.5rem),1fr))] gap-3">
+            <div className="min-w-0"><Label htmlFor={`${fieldId}-engine`}>Engine</Label><Select id={`${fieldId}-engine`} aria-label="Engine" value={engine} disabled={disabled || busy} onChange={event => {
                 const nextEngine = event.target.value;
                 editedEngineSettings.current = false;
                 setEffective(current => ({ ...current, configuration: { ...current.configuration, engine: nextEngine } }));
@@ -671,24 +722,22 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             }}>
                 <option value="vllm">vLLM</option><option value="sglang">SGLang</option>
                 {!['vllm', 'sglang'].includes(engine) && <option value={engine}>{engine} (current)</option>}
-            </Select></Label></div>
-            <div className="min-w-0"><Label>Accelerator<Select aria-label="Accelerator" value={hardwareValue} disabled={disabled || busy} onChange={event => {
+            </Select></div>
+            <div className="min-w-0"><Label htmlFor={`${fieldId}-accelerator`}>Accelerator</Label><Select id={`${fieldId}-accelerator`} aria-label="Accelerator" value={hardwareValue} disabled={disabled || busy} onChange={event => {
                 const [profile_id, model] = JSON.parse(event.target.value);
                 changeAccelerator(profile_id, model);
-            }}><option value={JSON.stringify(['', ''])}>Select accelerator</option>{hardwareOptions.map(item => <option key={JSON.stringify([item.profile_id, item.model])} value={JSON.stringify([item.profile_id, item.model])}>{item.label}</option>)}</Select></Label></div>
-            <div className="grid min-w-0 gap-3 sm:col-span-2 sm:grid-cols-2">
-                <div className="min-w-0"><Label htmlFor={`${fieldId}-cardMode`}>Cards</Label>
-                    <Select id={`${fieldId}-cardMode`} aria-label="Cards" value={cardMode} disabled={disabled || busy} onChange={event => setCardMode(event.target.value)}>
-                        <option value="all" disabled={!capacities.all}>All cluster cards{capacities.all ? ` (${totalCards(capacities.all)})` : ''}</option>
-                        <option value="available" disabled={!capacities.available}>Available cards{capacities.available ? ` (${totalCards(capacities.available)})` : ''}</option>
-                        <option value="custom">Custom card count</option>
-                    </Select>
-                </div>
-                <div className="min-w-0"><Label htmlFor={`${fieldId}-cardCount`}>Card count</Label><Input id={`${fieldId}-cardCount`} aria-label="Card count" type="number" min="1" step="1" value={cardCount ?? ''} readOnly={cardMode !== 'custom'} disabled={disabled || busy} onChange={event => setCustomCards(event.target.value === '' ? '' : Number(event.target.value))} /></div>
+            }}><option value={JSON.stringify(['', ''])}>Select accelerator</option>{hardwareOptions.map(item => <option key={JSON.stringify([item.profile_id, item.model])} value={JSON.stringify([item.profile_id, item.model])}>{item.label}</option>)}</Select></div>
+            <div className="min-w-0"><Label htmlFor={`${fieldId}-cardMode`}>Cards</Label>
+                <Select id={`${fieldId}-cardMode`} aria-label="Cards" value={cardMode} disabled={disabled || busy} onChange={event => setCardMode(event.target.value)}>
+                    <option value="all" disabled={!capacities.all}>All cluster cards{capacities.all ? ` (${totalCards(capacities.all)})` : ''}</option>
+                    <option value="available" disabled={!capacities.available}>Available cards{capacities.available ? ` (${totalCards(capacities.available)})` : ''}</option>
+                    <option value="custom">Custom card count</option>
+                </Select>
             </div>
+            <div className="min-w-0"><Label htmlFor={`${fieldId}-cardCount`}>Card count</Label><Input id={`${fieldId}-cardCount`} aria-label="Card count" type="number" min="1" step="1" value={cardCount ?? ''} readOnly={cardMode !== 'custom'} disabled={disabled || busy} onChange={event => setCustomCards(event.target.value === '' ? '' : Number(event.target.value))} /></div>
             <div className="min-w-0"><Label htmlFor={`${fieldId}-loadMode`}>Load target</Label><Select id={`${fieldId}-loadMode`} aria-label="Load target" value={draft.loadMode} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, loadMode: event.target.value }))}><option value="rate">Requests / second</option><option value="concurrency">Concurrency</option></Select></div>
+            {hasBlis && hardwareField('Device model', 'model')}
         </div>
-        {hasBlis && <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{hardwareField('Device model', 'model')}</div>}
         {clusterHardware && <p className="my-2 text-xs text-theme-muted">Cluster hardware is a starting declaration, not a reservation or verified simulator match.</p>}
         {cardError && <p role="status" className="my-2 text-xs text-theme-muted">{cardError}</p>}
         <fieldset className="my-4 min-w-0 border-t border-theme-border pt-3"><legend className="text-xs font-semibold text-theme-text">Workload</legend>
@@ -768,6 +817,10 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             <Button type="button" variant="secondary" disabled={!busy} onClick={cancel}><Square size={14} aria-hidden="true" />Cancel</Button>
         </div>
         {error && <p role="alert" className="mt-3 break-words text-xs text-theme-text">{error}</p>}
-        <div className={`mt-3 grid gap-3 ${dual ? 'lg:grid-cols-2' : ''}`} aria-live="polite" aria-busy={busy}>{selection.tools.map(tool => <EstimateOutcome key={tool} tool={tool} state={states[tool]} support={support.find(item => item.tool === tool)} result={results.find(item => item.tool === tool)} request={lastRequest?.[tool]} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={async () => { if (await refresh({ force: true })) setPendingSupportRecheck(true); }} />)}</div>
+        <div className="mt-3" aria-live="polite" aria-busy={busy}>
+            {dual && <div className="grid gap-3 lg:grid-cols-2">{outcomes.map(outcome => <div key={outcome.tool} className="min-w-0 border-t border-theme-border py-3"><EstimateStatus {...outcome} /></div>)}</div>}
+            {dual && <EstimateMetricComparison tools={selection.tools} results={results} />}
+            <div className={`grid gap-3 ${dual ? 'lg:grid-cols-2' : ''}`}>{outcomes.map(outcome => <EstimateOutcome key={outcome.tool} {...outcome} showMetrics={!dual} showStatus={!dual} />)}</div>
+        </div>
     </section>;
 }
