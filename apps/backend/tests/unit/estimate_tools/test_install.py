@@ -136,3 +136,30 @@ def test_default_estimator_accepts_operator_binary_without_package_digest(monkey
     assert blis.availability(baseline).reason.code == "binary_digest_mismatch"
     binary.write_text("replaced after configuration")
     assert blis.availability(profile).reason.code == "binary_digest_mismatch"
+
+
+@pytest.mark.parametrize(("override", "enabled"), [(None, True), ("0", False)])
+def test_default_estimator_configures_v4_capabilities(monkeypatch, tmp_path, override, enabled):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    binary = tmp_path / "blis"
+    binary.write_text("operator v4 build")
+    inputs = tmp_path / "inputs"
+    (inputs / "catalog").mkdir(parents=True)
+    (inputs / "registry").mkdir()
+    monkeypatch.setenv("LENS_BLIS_BINARY", str(binary))
+    monkeypatch.setenv("LENS_BLIS_INPUTS", str(inputs))
+    monkeypatch.setenv("LENS_BLIS_INPUTS_SHA256", blis.tree_digest(inputs))
+    monkeypatch.setenv("LENS_BLIS_V4_ENGINE_VERSION", "v4-test")
+    if override is None:
+        monkeypatch.delenv("LENS_BLIS_V4_VALIDATE_PD", raising=False)
+    else:
+        monkeypatch.setenv("LENS_BLIS_V4_VALIDATE_PD", override)
+    monkeypatch.setattr(service, "_default", None)
+
+    (profile,) = service.default_estimator().profiles
+
+    assert profile.native_result_version == 4
+    assert profile.catalog_execution is enabled
+    assert profile.disagg_enabled is enabled
+    assert profile.explicit_placement_enabled is enabled

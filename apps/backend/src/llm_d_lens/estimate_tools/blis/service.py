@@ -256,7 +256,7 @@ def configured_profile(
     inputs: Path,
     inputs_digest: str | None = None,
     engine_version: str | None = None,
-    enable_pd_validation: bool = False,
+    enable_pd_validation: bool = True,
 ) -> RuntimeProfile:
     """Snapshot an operator-selected binary without requiring the package digest."""
     profile = provisioned_profile(binary=binary, inputs=inputs)

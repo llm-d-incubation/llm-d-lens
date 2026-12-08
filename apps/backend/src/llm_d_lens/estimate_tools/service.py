@@ -405,7 +405,7 @@ def default_estimator() -> EstimateService:
                     inputs=Path(inputs).expanduser().absolute(),
                     inputs_digest=os.environ.get("LENS_BLIS_INPUTS_SHA256"),
                     engine_version=os.environ.get("LENS_BLIS_V4_ENGINE_VERSION"),
-                    enable_pd_validation=os.environ.get("LENS_BLIS_V4_VALIDATE_PD") == "1",
+                    enable_pd_validation=os.environ.get("LENS_BLIS_V4_VALIDATE_PD", "1") == "1",
                 ),
             )
         else:
