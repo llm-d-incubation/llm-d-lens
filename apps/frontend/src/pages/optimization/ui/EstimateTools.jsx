@@ -7,7 +7,7 @@ import { usePolling } from '../../../shared/lib/usePolling';
 import { profileForKey } from '@repo/shared/hardware/profiles';
 import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
 
-const TOOLS = [{ id: 'aisimulate', label: 'AISimulate' }, { id: 'blis', label: 'BLIS' }];
+const TOOLS = [{ id: 'blis', label: 'BLIS' }, { id: 'aisimulate', label: 'AISimulate' }];
 const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark:text-slate-400';
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
 const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
@@ -144,6 +144,18 @@ function initialEstimateDraft(engineSettings = {}, routerSettings = {}) {
     };
 }
 
+function canonicalEstimateModel(profile, model) {
+    const trimmed = String(model || '').trim();
+    if (!trimmed) return '';
+    const normalized = trimmed.replaceAll('_', ' ');
+    const matches = (profile?.planning?.aic_system_models || []).filter(mapping => {
+        if (!mapping.pattern || !mapping.system) return false;
+        try { return new RegExp(mapping.pattern, 'i').test(normalized); }
+        catch { return false; }
+    });
+    return matches.length === 1 ? matches[0].system.replaceAll('_', ' ') : trimmed;
+}
+
 export function clusterEstimateHardware(hardware, profiles) {
     const accelerators = hardware?.accelerators || [];
     if (accelerators.length !== 1) return {};
@@ -155,7 +167,8 @@ export function clusterEstimateHardware(hardware, profiles) {
         try { return new RegExp(mapping.pattern, 'i').test(model); }
         catch { return false; }
     }));
-    const model = models.length === 1 ? models[0] : matchedModels.length === 1 ? matchedModels[0] : null;
+    const rawModel = models.length === 1 ? models[0] : matchedModels.length === 1 ? matchedModels[0] : null;
+    const model = rawModel ? canonicalEstimateModel(profile, rawModel) : null;
     const nodes = (hardware.nodeSummaries || []).filter(node => node.gpuByProfile?.[profile.id] > 0);
     const counts = [...new Set(nodes.map(node => node.gpuByProfile[profile.id]))];
     const capacity = counts.length === 1 ? { nodes: nodes.length, devices_per_node: counts[0] }
@@ -201,18 +214,25 @@ export function prefillEstimateSettings(settings, configuration, discovery, runt
 
 export function estimateHardwareOptions(profiles, clusterHardware, current) {
     return profiles.flatMap(profile => {
-        const models = new Set((profile.planning?.aic_system_models || []).flatMap(mapping => {
-            const model = mapping.system.replaceAll('_', ' ');
-            try { return new RegExp(mapping.pattern, 'i').test(model) ? [model] : []; }
-            catch { return []; }
-        }));
+        const byKey = new Map();
+        const addModel = raw => {
+            const model = canonicalEstimateModel(profile, raw);
+            if (!model) return;
+            const key = model.toLowerCase();
+            if (!byKey.has(key)) byKey.set(key, model);
+        };
+        for (const mapping of profile.planning?.aic_system_models || []) {
+            const model = mapping.system?.replaceAll('_', ' ');
+            try { if (model && new RegExp(mapping.pattern, 'i').test(model)) addModel(model); }
+            catch { /* ignore invalid profile pattern */ }
+        }
         for (const accelerator of clusterHardware?.accelerators || []) {
             if (profileForKey([profile], accelerator?.id || accelerator)) {
-                for (const model of [accelerator.model, ...(accelerator.models || [])].filter(Boolean)) models.add(model);
+                for (const model of [accelerator.model, ...(accelerator.models || [])].filter(Boolean)) addModel(model);
             }
         }
-        if (current?.profile_id === profile.id && current.model) models.add(current.model);
-        return [...models].map(model => ({ profile_id: profile.id, model, label: `${profile.display_name} / ${model}` }));
+        if (current?.profile_id === profile.id && current.model) addModel(current.model);
+        return [...byKey.values()].map(model => ({ profile_id: profile.id, model, label: `${profile.display_name} / ${model}` }));
     });
 }
 
@@ -579,7 +599,7 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
 }
 
 export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false }) {
-    const [selection, setSelection] = useState(initialSelection || { tools: ['aisimulate'], runtime_profiles: {} });
+    const [selection, setSelection] = useState(initialSelection || { tools: ['blis'], runtime_profiles: {} });
     const hasBlis = selection.tools.includes('blis');
     const fieldId = useId();
     const editedEngineSettings = useRef(false);

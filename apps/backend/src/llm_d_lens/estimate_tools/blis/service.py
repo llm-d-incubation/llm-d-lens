@@ -21,6 +21,7 @@ from uuid import uuid4
 import yaml
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
+from llm_d_lens.hardware.registry import HardwareProfileNotFoundError, get_profile
 from llm_d_lens.infrastructure.process import spawn
 
 from ..models import (
@@ -178,7 +179,11 @@ def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = Fal
         ),
         catalog_model="muse-spark-open-816b-a42b-nvfp4",
         catalog_hardware="h100",
-        hardware_aliases={"h100-sxm": "h100", "nvidia-a100-80gb-sxm4": "a100-sxm"},
+        hardware_aliases={
+            "h100-sxm": "h100",
+            "nvidia-a100-80gb-sxm4": "a100-sxm",
+            "nvidia-a100-80gb-pcie": "a100-pcie",
+        },
         catalog_fabric="roce-200g",
         catalog_execution=True,
         native_result_version=1,
@@ -380,6 +385,23 @@ def _model_variants(profile: RuntimeProfile) -> list[dict[str, JsonValue]]:
     return result
 
 
+def _hardware_identities(profile: RuntimeProfile, profile_id: str, model: str) -> set[str]:
+    """Return normalized hardware IDs, profile aliases, and canonical system mappings."""
+    identity = "-".join(model.casefold().replace("_", "-").split())
+    identities = {identity}
+    if identity in profile.hardware_aliases:
+        identities.add(profile.hardware_aliases[identity].casefold())
+    with suppress(HardwareProfileNotFoundError):
+        hw_profile = get_profile(profile_id)
+        system = hw_profile.planning.aic_system_for_models([model.replace("_", " ")])
+        if system:
+            canonical = system.casefold().replace("_", "-")
+            identities.add(canonical)
+            if canonical in profile.hardware_aliases:
+                identities.add(profile.hardware_aliases[canonical].casefold())
+    return identities
+
+
 def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> RuntimeProfile | Problem:
     if not profile.catalog_execution:
         return profile
@@ -466,10 +488,7 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
                 code="hardware_mapping_missing", message="Hardware profile is outside this runtime's catalog scope"
             )
         if request.hardware.model != expected.hardware.model:
-            identity = "-".join(request.hardware.model.casefold().replace("_", "-").split())
-            identities = {identity}
-            if identity in profile.hardware_aliases:
-                identities.add(profile.hardware_aliases[identity].casefold())
+            identities = _hardware_identities(profile, request.hardware.profile_id, request.hardware.model)
             hardware_ids = sorted(entry.stem for entry in (profile.inputs / "catalog/hardware").glob("*.yaml"))
             candidates = [hardware_id for hardware_id in hardware_ids if hardware_id.casefold() in identities]
             if len(candidates) != 1:

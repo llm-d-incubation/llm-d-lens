@@ -2957,6 +2957,45 @@ def test_catalog_a100_sxm4_alias_does_not_match_pcie(bundle_profile, device):
         assert result.catalog_hardware == "a100-sxm"
 
 
+@pytest.mark.parametrize(
+    ("device", "expected_hardware"),
+    [
+        ("NVIDIA-A100-80GB-PCIe", "a100-pcie"),
+        ("a100 pcie", "a100-pcie"),
+        ("NVIDIA A100 SXM4", "a100-sxm"),
+        ("NVIDIA H100 SXM", "h100"),
+        ("NVIDIA H200 SXM", "h200"),
+        ("NVIDIA B200", "b200"),
+    ],
+)
+def test_catalog_hardware_uses_profile_canonical_system_mapping(bundle_profile, device, expected_hardware):
+    bundle_profile.catalog_execution = True
+    bundle_profile.verified_request.hardware.profile_id = "nvidia"
+    bundle_profile.hardware_aliases = baseline_profile(
+        binary=bundle_profile.binary, inputs=bundle_profile.inputs
+    ).hardware_aliases
+    for name in ("a100-pcie", "a100-sxm", "h100", "h200", "b200"):
+        (bundle_profile.inputs / f"catalog/hardware/{name}.yaml").write_text(f"name: {name}\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.profile_id = "nvidia"
+    request.hardware.model = device
+    result = _catalog_profile(request, bundle_profile)
+    assert not isinstance(result, Problem), result
+    assert result.catalog_hardware == expected_hardware
+
+
+def test_catalog_hardware_does_not_map_pcie_to_sxm_or_generic(bundle_profile):
+    bundle_profile.catalog_execution = True
+    bundle_profile.verified_request.hardware.profile_id = "nvidia"
+    (bundle_profile.inputs / "catalog/hardware/b200.yaml").write_text("name: b200\n")
+    request = bundle_profile.verified_request.model_copy(deep=True)
+    request.hardware.profile_id = "nvidia"
+    request.hardware.model = "NVIDIA B200 PCIe"
+    result = _catalog_profile(request, bundle_profile)
+    assert isinstance(result, Problem)
+    assert result.code == "hardware_mapping_missing"
+
+
 @pytest.mark.parametrize("device", ["fixture sxm", "FIXTURE_SXM", "fixture-sxm"])
 def test_catalog_hardware_alias_preserves_declared_identity(bundle_profile, tmp_path, device):
     bundle_profile.catalog_execution = True

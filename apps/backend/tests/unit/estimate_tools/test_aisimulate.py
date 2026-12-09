@@ -305,3 +305,50 @@ def test_direct_estimate_exposes_batch_rejection(name):
     with pytest.raises(service.AICError) as error:
         service.estimate_sync(payload)
     assert error.value.public_message == service.BATCH_SIZE_UNSUPPORTED
+
+
+@pytest.mark.asyncio
+async def test_estimate_sanitizes_and_surfaces_aic_replay_error(monkeypatch):
+    from llm_d_lens.estimate_tools.models import EstimateRequest
+
+    request = EstimateRequest.model_validate(
+        {
+            "tools": ["aisimulate"],
+            "model": {"name": "Qwen/Qwen3-32B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA H100", "nodes": 1, "devices_per_node": 1},
+            "configuration": {"roles": [{"role": "colocated", "tp": 1, "replicas": 1}]},
+        }
+    )
+
+    async def fake_estimate(_payload):
+        raise service.AICError(
+            "no KV budget: non-KV memory (62442176512 bytes) meets/exceeds the KV-cache memory limit (capacity=25769803776 bytes)"
+        )
+
+    monkeypatch.setattr(adapter.service, "estimate", fake_estimate)
+    evaluation = await adapter.estimate(request)
+    assert evaluation.status == "failed"
+    assert evaluation.error is not None
+    assert evaluation.error.code == "engine_replay_failed"
+    assert evaluation.error.message == (
+        "AISimulate engine replay failed: "
+        "no KV budget: non-KV memory (62442176512 bytes) meets/exceeds the KV-cache memory limit (capacity=25769803776 bytes)"
+    )
+
+    async def fake_private_error(_payload):
+        raise service.AICError("internal error at /home/user/secret/model.py")
+
+    monkeypatch.setattr(adapter.service, "estimate", fake_private_error)
+    private_eval = await adapter.estimate(request)
+    assert private_eval.status == "failed"
+    assert private_eval.error is not None
+    assert private_eval.error.message == "AISimulate engine replay failed"
+
+    async def fake_key_error(_payload):
+        raise KeyError("internal_key")
+
+    monkeypatch.setattr(adapter.service, "estimate", fake_key_error)
+    key_eval = await adapter.estimate(request)
+    assert key_eval.status == "failed"
+    assert key_eval.error is not None
+    assert key_eval.error.message == "AISimulate engine replay failed"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import math
+import re
 from importlib.metadata import PackageNotFoundError, version
 from itertools import product
 
@@ -50,6 +51,21 @@ def availability() -> ToolSupport:
         capabilities=capabilities(),
         reason=None if available else Problem(code="missing_dependency", message="AISimulate is not installed"),
     )
+
+
+_SAFE_REPLAY_ERROR_RE = re.compile(
+    r"^no KV budget:\s*non-KV memory \(\d+\s*bytes\) meets/exceeds the KV-cache memory limit \(capacity=\d+\s*bytes\)$"
+)
+
+
+def _sanitize_replay_error(error: Exception) -> str:
+    """Return a sanitized user-facing replay error message for allowlisted diagnostics."""
+    if not isinstance(error, service.AICError):
+        return "AISimulate engine replay failed"
+    detail = " ".join(str(error).split())
+    if _SAFE_REPLAY_ERROR_RE.match(detail):
+        return f"AISimulate engine replay failed: {detail}"
+    return "AISimulate engine replay failed"
 
 
 def system_name(request: Request) -> str | None:
@@ -653,12 +669,12 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                 ),
             ),
         )
-    except (service.AICError, KeyError, TypeError):
+    except (service.AICError, KeyError, TypeError) as error:
         logging.getLogger(__name__).exception("AISimulate engine replay failed")
         return Evaluation(
             **base,
             status="failed",
-            error=Problem(code="engine_replay_failed", message="AISimulate engine replay failed"),
+            error=Problem(code="engine_replay_failed", message=_sanitize_replay_error(error)),
         )
     try:
         revision = version("aisimulate")

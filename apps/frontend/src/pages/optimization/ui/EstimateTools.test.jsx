@@ -100,7 +100,7 @@ test('replay preserves shared prefixes and runtime settings while projecting BLI
     assert.equal(strict.configuration.engine_version, '1.0');
     assert.equal(strict.configuration.roles[0].pp, 2);
     assert.throws(() => buildEstimateRequest(deployment, { tools: ['aisimulate', 'blis'] }, draft, 'native_defaults'), /AISimulate-only/);
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialSelection: { tools: ['aisimulate'] } }));
     assert.doesNotMatch(html, /AISimulate options|AISimulate estimation mode|Native defaults: .* excluded/);
     assert.doesNotMatch(html, /Runtime capabilities and confirmed configurations|Native-default estimate, not verification|No additional deployment overrides/);
     assert.doesNotMatch(html, /AISimulate semantic incompatibility/);
@@ -160,7 +160,7 @@ test('replay sends legacy batch settings for explicit refusal without offering b
     assert.deepEqual(requests.blis.configuration.engine_settings, settings);
     assert.deepEqual(buildEstimateRequests(context, { tools: ['aisimulate'] }, { ...draft, engineSettings: JSON.stringify(nativeSettings) }).aisimulate.configuration.engine_settings, nativeSettings);
     assert.deepEqual(buildEstimateRequests(pd, { tools: ['aisimulate'] }, draft).aisimulate.configuration.engine_settings, {});
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context: { ...pd, configuration: { ...pd.configuration, engine_settings: nativeSettings } } }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context: { ...pd, configuration: { ...pd.configuration, engine_settings: nativeSettings } }, initialSelection: { tools: ['aisimulate'] } }));
     assert.match(html, /does not support explicit batch sizes/);
     assert.match(html, /Clear batch sizes/);
     assert.doesNotMatch(html, /aria-label="(Prefill|Decode) batch size"/);
@@ -211,7 +211,10 @@ test('panel restores selection and has independent result slots and no synthetic
 });
 
 test('BLIS defaults include required controls while deadlines and execution timeout remain optional', () => {
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['blis'] } }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(html, /BLIS[\s\S]*AISimulate/);
+    assert.match(html, /aria-label="blis estimate result"/);
+    assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /<select[^>]*aria-label="Accelerator"[^>]*>.*<option[^>]*selected="">device<\/option>/);
     assert.doesNotMatch(html, /aria-label="Device model"|Unspecified model/);
     assert.match(html, /<option value="rate" selected="">Requests \/ second<\/option>/);
@@ -232,7 +235,7 @@ test('BLIS defaults include required controls while deadlines and execution time
 });
 
 test('AISimulate-only exposes the shared workload without a duplicate topology or BLIS controls', () => {
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate'] } }));
     for (const label of ['Distribution', 'Wall timeout (s)', 'Random seed', 'Seed', 'Hardware profile ID']) {
         assert.ok(!html.includes(`aria-label="${label}"`), label);
     }
@@ -251,7 +254,7 @@ const profiles = [{ id: 'vendor', display_name: 'Readable accelerator', accelera
 const clusterHardware = { accelerators: [{ id: 'vendor', models: ['Chip PCIe'], gpuCount: 8 }], gpuNodes: 1 };
 
 test('cluster prefilling maps hardware identity and observed node capacity without guessing heterogeneity', () => {
-    assert.deepEqual(clusterEstimateHardware(clusterHardware, profiles), { profile_id: 'vendor', model: 'Chip PCIe', nodes: 1, devices_per_node: 8 });
+    assert.deepEqual(clusterEstimateHardware(clusterHardware, profiles), { profile_id: 'vendor', model: 'chip pcie', nodes: 1, devices_per_node: 8 });
     const multiNode = { ...clusterHardware, gpuNodes: 2, nodeSummaries: [{ gpuByProfile: { vendor: 4 } }, { gpuByProfile: { vendor: 4 } }] };
     assert.equal(clusterEstimateHardware(multiNode, profiles).devices_per_node, 4);
     assert.equal(clusterEstimateHardware(multiNode, profiles).nodes, 2);
@@ -291,12 +294,12 @@ test('only BLIS receives the version of its unique or selected managed profile',
 
 test('cluster prefilling distinguishes a device model from architecture labels', () => {
     const hardware = { ...clusterHardware, accelerators: [{ id: 'vendor', models: ['Chip PCIe', 'architecture'], gpuCount: 8 }] };
-    assert.equal(clusterEstimateHardware(hardware, profiles).model, 'Chip PCIe');
+    assert.equal(clusterEstimateHardware(hardware, profiles).model, 'chip pcie');
     const html = renderToStaticMarkup(createElement(EstimateTools, {
         context: { ...context, hardware: { profile_id: '', model: '', nodes: '', devices_per_node: '' } },
         clusterHardware: hardware, hardwareProfiles: profiles,
     }));
-    assert.match(html, /<option[^>]*selected=""[^>]*>Readable accelerator \/ Chip PCIe<\/option>/);
+    assert.match(html, /<option[^>]*selected=""[^>]*>Readable accelerator \/ chip pcie<\/option>/);
     assert.match(html, /aria-label="Card count"[^>]*value="8"/);
     assert.doesNotMatch(html, /aria-label="Nodes"|aria-label="Devices per node"/);
 });
@@ -330,10 +333,18 @@ test('BLIS prefills only required confirmed engine settings and preserves declar
     assert.deepEqual(requests.aisimulate.configuration.engine_settings, {});
 });
 
-test('hardware options are profile-driven and include observed and custom models', () => {
-    const options = estimateHardwareOptions(profiles, clusterHardware, { profile_id: 'vendor', model: 'Custom model' });
-    assert.ok(options.some(item => item.model === 'chip pcie' && item.label === 'Readable accelerator / chip pcie'));
-    assert.ok(options.some(item => item.model === 'Chip PCIe'));
+test('hardware options are profile-driven, canonicalized, and deduplicated across sources and casing', () => {
+    const options = estimateHardwareOptions(profiles, {
+        accelerators: [{ id: 'vendor', models: ['Chip PCIe', 'CHIP PCIE', 'ExtraChip', 'extrachip'] }],
+    }, { profile_id: 'vendor', model: 'Custom model' });
+    assert.deepEqual(
+        options.filter(item => item.model.toLowerCase() === 'chip pcie'),
+        [{ profile_id: 'vendor', model: 'chip pcie', label: 'Readable accelerator / chip pcie' }],
+    );
+    assert.deepEqual(
+        options.filter(item => item.model.toLowerCase() === 'extrachip'),
+        [{ profile_id: 'vendor', model: 'ExtraChip', label: 'Readable accelerator / ExtraChip' }],
+    );
     assert.ok(options.some(item => item.model === 'Custom model'));
     assert.deepEqual(estimateHardwareOptions([], clusterHardware), []);
 });
