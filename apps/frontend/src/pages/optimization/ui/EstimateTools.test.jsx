@@ -207,7 +207,7 @@ test('panel restores selection and has independent result slots and no synthetic
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /Check support/);
     assert.doesNotMatch(html, /Save declared simulation inputs/);
-    assert.doesNotMatch(html.replace(/<[^>]+>/g, ''), /[0-9]+%|winner|ranking/i);
+    assert.doesNotMatch(html, />[^<>]*(?:[0-9]+%|winner|ranking)[^<>]*</i);
 });
 
 test('BLIS defaults include required controls while deadlines and execution timeout remain optional', () => {

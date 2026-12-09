@@ -367,14 +367,16 @@ def _model_variants(profile: RuntimeProfile) -> list[dict[str, JsonValue]]:
                 raise ValueError("Invalid model variant catalog identity")
             source = metadata.get("source", {})
             repo = source.get("repo") if isinstance(source, dict) and source.get("provider") == "huggingface" else None
-            result.append({
-                "family": family,
-                "model_id": model_id,
-                "precision": precision,
-                "quantization": quantization,
-                "source": repo,
-                "aisimulate_gemm_dtype": gemm_dtype,
-            })
+            result.append(
+                {
+                    "family": family,
+                    "model_id": model_id,
+                    "precision": precision,
+                    "quantization": quantization,
+                    "source": repo,
+                    "aisimulate_gemm_dtype": gemm_dtype,
+                }
+            )
     return result
 
 
@@ -396,7 +398,8 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
             precision = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32"}.get(precision, precision)
             quantization = (request.model.quantization or "").casefold()
             matches = [
-                variant for variant in _model_variants(profile)
+                variant
+                for variant in _model_variants(profile)
                 if variant["family"] == family
                 and (not precision or variant["precision"] == precision)
                 and (not quantization or variant["quantization"] == quantization)
@@ -406,7 +409,8 @@ def _catalog_profile(request: EstimateRequest, profile: RuntimeProfile) -> Runti
                     code="model_variant_ambiguous" if matches else "model_variant_unsupported",
                     message=(
                         "Select a specific BLIS model variant by catalog ID"
-                        if matches else "No locked BLIS model variant matches the requested precision and quantization"
+                        if matches
+                        else "No locked BLIS model variant matches the requested precision and quantization"
                     ),
                 )
             model = str(matches[0]["model_id"])

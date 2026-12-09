@@ -1760,7 +1760,12 @@ def test_result_parser_preserves_native_metric_semantics_and_provenance(result_c
     assert result.request_accounting["dropped"] == 0
     metrics = {metric.name: metric for metric in result.metrics}
     tpot = metrics["tpot_mean_ms"]
-    assert (tpot.formula, tpot.statistic, tpot.population, tpot.value) == ("tpot", "mean", "requests_min_2_output_tokens", 2)
+    assert (tpot.formula, tpot.statistic, tpot.population, tpot.value) == (
+        "tpot",
+        "mean",
+        "requests_min_2_output_tokens",
+        2,
+    )
     itl = metrics["itl_mean_ms"]
     assert (itl.formula, itl.statistic, itl.population, itl.value) == ("itl", "mean", "tokens", 1.5)
     assert metrics["request_throughput"].statistic == "rate"
