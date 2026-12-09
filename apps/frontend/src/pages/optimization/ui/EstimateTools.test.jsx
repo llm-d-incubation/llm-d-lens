@@ -73,6 +73,7 @@ test('request retains explicit workload, topology, run and selected tools', () =
 test('replay preserves shared prefixes and runtime settings while projecting BLIS-only run controls', () => {
     const deployment = { ...context, model: { name: 'test/model', precision: 'fp16', quantization: 'nvfp4' }, configuration: {
         ...context.configuration, engine_version: '1.0', engine_settings: { max_model_len: 4096 }, router_settings: { policy: 'custom' }, pod_placement: 'spread',
+        offload: { tiers: [{ tier: 'cpu_dram', bytes: 1073741824 }], connector: 'OffloadingConnector', spec: 'CPUOffloadingSpec', eviction_policy: 'lru' },
         roles: [{ role: 'colocated', tp: 4, pp: 2, dp: 2, replicas: 1, expert_parallel: true }],
     } };
     const original = JSON.stringify(deployment);
@@ -85,6 +86,8 @@ test('replay preserves shared prefixes and runtime settings while projecting BLI
     assert.deepEqual(request.configuration.engine_settings, { max_model_len: 4096 });
     assert.deepEqual(request.configuration.router_settings, {});
     assert.equal(request.configuration.pod_placement, undefined);
+    assert.equal(request.configuration.offload, undefined);
+    assert.equal(blis.configuration.offload, undefined);
     assert.equal(deployment.configuration.pod_placement, 'spread');
     assert.deepEqual(request.configuration.roles, deployment.configuration.roles);
     assert.equal(request.workload.input_tokens, 128);

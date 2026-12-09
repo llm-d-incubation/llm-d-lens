@@ -128,9 +128,9 @@ def representation_problem(request: Request) -> Problem | None:
     vllm_replay = is_estimate and configuration.engine == "vllm"
     sglang_replay = is_estimate and configuration.engine == "sglang"
     if configuration.pod_placement is not None:
-        return Problem(code="placement_not_representable", message="The legacy AIC API cannot represent Pod placement")
+        return Problem(code="placement_not_representable", message="AISimulate cannot represent Pod placement")
     if configuration.offload is not None:
-        return Problem(code="offload_not_representable", message="The legacy AIC API cannot represent KV offloading")
+        return Problem(code="offload_not_representable", message="AISimulate cannot represent KV offloading")
     if request.runtime_profiles.get("aisimulate", PROFILE_ID) != PROFILE_ID:
         return Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
     if system_name(request) is None:
@@ -186,13 +186,9 @@ def representation_problem(request: Request) -> Problem | None:
             message=f"AISimulate {operation} does not support these run controls: {', '.join(sorted(controls))}",
         )
     if not vllm_replay and any(role.expert_parallel or role.dp != 1 for role in configuration.roles):
-        return Problem(
-            code="parallelism_not_representable", message="The legacy AIC API cannot verify DP or EP settings"
-        )
+        return Problem(code="parallelism_not_representable", message="AISimulate cannot verify DP or EP settings")
     if not vllm_replay and any(role.pp != 1 for role in configuration.roles):
-        return Problem(
-            code="parallelism_not_representable", message="The legacy AIC response cannot verify this PP topology"
-        )
+        return Problem(code="parallelism_not_representable", message="AISimulate cannot verify this PP topology")
     if is_estimate and request.run.num_requests is not None and not 1 <= request.run.num_requests <= 100000:
         return Problem(
             code="run_controls_not_representable", message="Engine replay requires between 1 and 100000 requests"
