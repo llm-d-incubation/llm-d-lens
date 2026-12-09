@@ -341,9 +341,17 @@ class EstimateService:
                     return await self._blis(request)
                 return await self._aisimulate(request, "estimate")
         except TimeoutError:
-            return _failure(request, tool, "timed_out", "execution_timed_out", "Estimate deadline exceeded")
+            result = _failure(request, tool, "timed_out", "execution_timed_out", "Estimate deadline exceeded")
         except Exception:
-            return _failure(request, tool, "failed", "tool_estimate_failed", f"{tool} estimation failed")
+            result = _failure(request, tool, "failed", "tool_estimate_failed", f"{tool} estimation failed")
+        if tool == "blis":
+            from .blis import service as blis
+
+            if blis.support(request, self.profiles).status == "supported":
+                profile = blis.resolve(request, self.profiles)
+                if isinstance(profile, RuntimeProfile):
+                    return blis.public_estimate_result(result, profile)
+        return result
 
     async def estimate(self, request: EstimateRequest | dict) -> BatchResult:
         request = EstimateRequest.model_validate(request)

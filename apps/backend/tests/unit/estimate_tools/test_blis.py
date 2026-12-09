@@ -3461,6 +3461,49 @@ async def test_public_estimate_exposes_only_safe_evidence_and_opaque_run_ids(res
         assert private_value not in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_public_estimate_audits_timeouts_and_exceptions(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, _bundle, _payload = result_case
+    monkeypatch.setattr(
+        blis,
+        "support",
+        lambda *_: blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        ),
+    )
+
+    async def raise_timeout(request, profile, directory, cancelled):
+        raise TimeoutError("timed out")
+
+    async def raise_unexpected(request, profile, directory, cancelled):
+        raise RuntimeError("/private/blis/unexpected")
+
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+    for impl, expected_status, expected_code in (
+        (raise_timeout, "timed_out", "execution_timed_out"),
+        (raise_unexpected, "failed", "tool_estimate_failed"),
+    ):
+        monkeypatch.setattr(blis, "_execute_bundle", impl)
+        result = (await service.estimate(request, blis_profiles=(profile,))).evaluations[0]
+        assert result.status == expected_status
+        assert result.error and result.error.code == expected_code
+        assert result.run_id and len(result.run_id) == 32
+        assert result.runtime_profile is None
+        assert "/private/blis/unexpected" not in result.model_dump_json()
+        assert any(
+            result.run_id in record.message
+            and profile.binary_digest in record.message
+            and f"error_code={expected_code}" in record.message
+            for record in caplog.records
+        )
+
+
 def test_multiple_profiles_require_explicit_selection(profile):
     second = profile.model_copy(update={"id": "second"})
     assert support(profile.verified_request, (profile, second)).reason.code == "runtime_profile_required"

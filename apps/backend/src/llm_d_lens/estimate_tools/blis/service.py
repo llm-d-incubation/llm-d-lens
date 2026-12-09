@@ -1458,9 +1458,8 @@ def _parse_result_v1(
     record_revisions("native", result.revisions)
     warnings.extend(profile.limitations)
     warnings.append(
-        f"Native simulated measurement window: {result.window.start} to {result.window.stop}, "
-        f"{result.window.duration_s:g} seconds, {result.window.requests} measured completions; "
-        "percentiles use numpy_linear"
+        f"Native simulated measurement window: {result.window.duration_s:g} seconds, "
+        f"{result.window.requests} measured completions; percentiles use numpy_linear"
     )
     if not result.kernel:
         warnings.append("Native coefficient provenance is missing; prediction evidence remains unknown")
@@ -3120,6 +3119,7 @@ async def estimate(request: EstimateRequest, profiles: tuple[RuntimeProfile, ...
         "strategy": "exact",
         "configuration_fingerprint": EffectiveConfiguration.from_request(request).fingerprint,
         "evidence_maturity": supported.evidence_maturity,
+        "warnings": supported.warnings,
     }
     if supported.matching != "matched" or not any(
         cap.operation == "native_exact" and cap.enabled for cap in supported.capabilities
