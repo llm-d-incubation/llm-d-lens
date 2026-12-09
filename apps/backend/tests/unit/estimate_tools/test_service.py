@@ -531,3 +531,35 @@ async def test_support_uses_same_admission_as_estimate(monkeypatch):
     estimator._active = 1
     result = await estimator.support(payload(tools=["blis", "aisimulate"]))
     assert [item.reason.code for item in result] == ["estimate_busy", "estimate_busy"]
+
+
+@pytest.mark.asyncio
+async def test_blis_defaults_missing_engine_version_from_unique_profile(tmp_path, monkeypatch):
+    from llm_d_lens.estimate_tools.blis import service as blis
+    from llm_d_lens.estimate_tools.models import ToolSupport
+
+    binary = tmp_path / "blis"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    profile = blis.baseline_profile(binary=binary, inputs=inputs)
+    profile.catalog_execution = False
+    monkeypatch.setattr(
+        blis,
+        "availability",
+        lambda _p: ToolSupport(tool="blis", available=True, status="supported", runtime_profile=profile.id),
+    )
+
+    request = profile.verified_request.model_dump(mode="json")
+    request["configuration"]["engine_version"] = None
+    estimator = service.EstimateService(blis_profiles=(profile,))
+
+    (supported,) = await estimator.support(request)
+    assert supported.status == "supported", supported.reason
+
+    mismatched = profile.verified_request.model_dump(mode="json")
+    mismatched["configuration"]["engine_version"] = "0.99.0"
+    (rejected,) = await estimator.support(mismatched)
+    assert rejected.status == "unsupported"
+    assert rejected.reason.code == "configuration_not_verified"

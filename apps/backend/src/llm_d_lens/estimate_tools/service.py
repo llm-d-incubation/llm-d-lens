@@ -196,7 +196,7 @@ async def support(
         else:
             from .blis import service as blis
 
-            results.append(_public_blis_support(blis.support(request, profiles)))
+            results.append(_public_blis_support(blis.support(_blis_request_with_default_engine_version(request, profiles), profiles)))
     return results
 
 
@@ -207,6 +207,25 @@ async def estimate(
 ) -> BatchResult:
     estimator = EstimateService(blis_profiles=blis_profiles) if blis_profiles else default_estimator()
     return await estimator.estimate(request)
+
+
+def _blis_request_with_default_engine_version(
+    request: EstimateRequest | OptimizeRequest,
+    profiles: tuple[RuntimeProfile, ...],
+):
+    from .blis import service as blis
+
+    if request.configuration.engine_version is not None:
+        return request
+    profile = blis.resolve(request, profiles)
+    if not isinstance(profile, RuntimeProfile):
+        return request
+    expected = profile.verified_request.configuration
+    if request.configuration.engine != expected.engine or not expected.engine_version:
+        return request
+    updated = request.model_copy(deep=True)
+    updated.configuration.engine_version = expected.engine_version
+    return updated
 
 
 def _failure(request: EstimateRequest, tool: ToolId, status: ExecutionStatus, code: str, message: str) -> Evaluation:
@@ -261,7 +280,15 @@ class EstimateService:
             results = []
             for tool in request.tools:
                 if tool == "blis":
-                    results.append(_public_blis_support(self._execution_support(blis.support(request, self.profiles))))
+                    results.append(
+                        _public_blis_support(
+                            self._execution_support(
+                                blis.support(
+                                    _blis_request_with_default_engine_version(request, self.profiles), self.profiles
+                                )
+                            )
+                        )
+                    )
                     continue
                 try:
                     async with asyncio.timeout(self.wall_timeout_s):
@@ -311,6 +338,7 @@ class EstimateService:
     async def _blis(self, request: EstimateRequest, profile: RuntimeProfile | Problem | None = None) -> Evaluation:
         from .blis import service as blis
 
+        request = _blis_request_with_default_engine_version(request, self.profiles)
         if profile is None:
             profile = blis.resolve(request, self.profiles)
         if isinstance(profile, Problem):
@@ -332,6 +360,7 @@ class EstimateService:
                 evidence_maturity=supported.evidence_maturity,
                 warnings=supported.warnings,
             )
+
         scratch = storage_path("scratch", "estimate-tools")
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="exact-", dir=scratch) as temporary:
@@ -441,6 +470,7 @@ class EstimateService:
                     code="search_not_verified", message="BLIS recommendation requires an aggregated TP/replica grid"
                 ),
             )
+        request = _blis_request_with_default_engine_version(request, self.profiles)
         profile = blis.resolve(request, self.profiles)
         if isinstance(profile, Problem):
             status = "unavailable" if profile.code == "runtime_not_configured" else "unsupported"
