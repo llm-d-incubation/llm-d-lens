@@ -516,7 +516,10 @@ _default: EstimateService | None = None
 
 
 def activate_managed_blis(profile: RuntimeProfile) -> None:
-    if _default is not None and not (os.environ.get("LENS_BLIS_BINARY") or os.environ.get("LENS_BLIS_INPUTS")):
+    global _default
+    if _default is None:
+        _default = EstimateService(blis_profiles=(profile,))
+    else:
         _default.profiles = (profile,)
 
 

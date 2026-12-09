@@ -11,7 +11,10 @@ from llm_d_lens.estimate_tools.blis import install
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["main", "branch", "commit", "foreign_commit", "old_go", "wrong_revision", "url"])
+@pytest.mark.parametrize(
+    "case",
+    ["main", "branch", "commit", "foreign_commit", "old_go", "wrong_revision", "url", "missing_substrate"],
+)
 async def test_managed_install_builds_only_the_pinned_source(monkeypatch, tmp_path, case):
     selected_revision = "a" * 40 if case in {"commit", "foreign_commit"} else install.service.MANAGED_SOURCE_REVISION
     source_ref = {
@@ -48,19 +51,20 @@ async def test_managed_install_builds_only_the_pinned_source(monkeypatch, tmp_pa
             case ["go", "build"]:
                 binary = cwd.parent / "blis"
                 binary.write_bytes(b"locally built binary")
-                for name in (
-                    "catalog/models",
-                    "catalog/hardware",
-                    "catalog/networks",
-                    "catalog/routers",
-                    "catalog/devices",
-                    "catalog/workloads",
-                    "registry/coefficients",
-                    "registry/inputs",
-                    "registry/acceptance",
-                    "registry/routing",
-                ):
-                    (cwd / "substrate" / name).mkdir(parents=True)
+                if case != "missing_substrate":
+                    for name in (
+                        "catalog/models",
+                        "catalog/hardware",
+                        "catalog/networks",
+                        "catalog/routers",
+                        "catalog/devices",
+                        "catalog/workloads",
+                        "registry/coefficients",
+                        "registry/inputs",
+                        "registry/acceptance",
+                        "registry/routing",
+                    ):
+                        (cwd / "substrate" / name).mkdir(parents=True)
             case [binary, "version"] if binary.endswith("/blis"):
                 return SimpleNamespace(
                     stdout=json.dumps(
@@ -94,9 +98,13 @@ async def test_managed_install_builds_only_the_pinned_source(monkeypatch, tmp_pa
             assert ["git", "fetch", "--no-tags", "--depth=1", install.SOURCE_REPOSITORY, target] in commands
         installer.assert_awaited_once()
     else:
-        with pytest.raises(ValueError, match="requires Go|pinned source|Enter a branch|official upstream branch"):
+        with pytest.raises(
+            ValueError,
+            match="requires Go|pinned source|Enter a branch|official upstream branch|expected substrate directory",
+        ):
             await install.install_from_source(source_ref)
-        assert not any(command[:2] == ["go", "build"] for command in commands)
+        if case != "missing_substrate":
+            assert not any(command[:2] == ["go", "build"] for command in commands)
         installer.assert_not_awaited()
 
 

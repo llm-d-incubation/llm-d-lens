@@ -485,6 +485,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     const [states, setStates] = useState({});
     const [support, setSupport] = useState([]);
     const [explicitSupportCheck, setExplicitSupportCheck] = useState(false);
+    const [pendingSupportRecheck, setPendingSupportRecheck] = useState(false);
     const [results, setResults] = useState([]);
     const [lastRequest, setLastRequest] = useState(null);
     const [error, setError] = useState('');
@@ -546,21 +547,42 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         onChange?.({ selection, configuration, error: configurationError });
         return () => { active.current?.abort(); active.current = null; };
     }, [requestKey, onChange]);
-    const refresh = async () => {
-        if (discoveryActive.current) return;
+    const refresh = async ({ force = false } = {}) => {
+        if (discoveryActive.current) {
+            if (!force) return false;
+            discoveryActive.current.abort();
+        }
         const controller = new AbortController();
         discoveryActive.current = controller;
         try {
             const items = await loadEstimateTools({ signal: controller.signal });
-            if (!controller.signal.aborted) { setDiscovery(items); setDiscoveryError(''); }
+            if (!controller.signal.aborted) {
+                setDiscovery(items);
+                setDiscoveryError('');
+                return true;
+            }
         } catch (failure) {
             if (!controller.signal.aborted) setDiscoveryError(failure.message);
         } finally {
             if (discoveryActive.current === controller) discoveryActive.current = null;
         }
+        return false;
     };
     usePolling(refresh, { immediate: true, intervalMs: 15000 });
     useEffect(() => () => { discoveryActive.current?.abort(); }, []);
+    useEffect(() => {
+        if (!pendingSupportRecheck) return;
+        if (hasBlis) {
+            try {
+                const settings = JSON.parse(drafts.blis.engineSettings);
+                if (prefillEstimateSettings(settings, { engine, engine_version: blisVersion }, discovery, selection.runtime_profiles?.blis, editedEngineSettings.current, drafts.blis) !== settings) {
+                    return;
+                }
+            } catch { /* ignore invalid JSON */ }
+        }
+        setPendingSupportRecheck(false);
+        void run(true);
+    }, [pendingSupportRecheck, requestKey]);
     const run = async (probeOnly = false) => {
         if (active.current) return;
         let requests;
@@ -746,6 +768,6 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             <Button type="button" variant="secondary" disabled={!busy} onClick={cancel}><Square size={14} aria-hidden="true" />Cancel</Button>
         </div>
         {error && <p role="alert" className="mt-3 break-words text-xs text-theme-text">{error}</p>}
-        <div className={`mt-3 grid gap-3 ${dual ? 'lg:grid-cols-2' : ''}`} aria-live="polite" aria-busy={busy}>{selection.tools.map(tool => <EstimateOutcome key={tool} tool={tool} state={states[tool]} support={support.find(item => item.tool === tool)} result={results.find(item => item.tool === tool)} request={lastRequest?.[tool]} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={() => { void refresh(); void run(true); }} />)}</div>
+        <div className={`mt-3 grid gap-3 ${dual ? 'lg:grid-cols-2' : ''}`} aria-live="polite" aria-busy={busy}>{selection.tools.map(tool => <EstimateOutcome key={tool} tool={tool} state={states[tool]} support={support.find(item => item.tool === tool)} result={results.find(item => item.tool === tool)} request={lastRequest?.[tool]} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={async () => { if (await refresh({ force: true })) setPendingSupportRecheck(true); }} />)}</div>
     </section>;
 }

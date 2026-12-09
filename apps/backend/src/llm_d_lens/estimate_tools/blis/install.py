@@ -160,7 +160,10 @@ def _build_source(work: Path, source_ref: str) -> tuple[service.RuntimeProfile, 
     ):
         for entry in entries:
             relative = Path(directory) / entry
-            shutil.copytree(source / "substrate" / relative, inputs / relative, symlinks=True)
+            source_dir = source / "substrate" / relative
+            if not source_dir.is_dir():
+                raise ValueError(f"BLIS source does not include expected substrate directory: {relative}")
+            shutil.copytree(source_dir, inputs / relative, symlinks=True)
     try:
         build_info = json.loads(run([go, "version", "-m", "-json", str(binary)]))
         settings = {setting["Key"]: setting.get("Value") for setting in build_info["Settings"]}
