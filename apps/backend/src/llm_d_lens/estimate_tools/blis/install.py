@@ -52,6 +52,9 @@ class PrerequisiteError(ValueError):
 
 _MANAGED_RUNTIME = "managed-blis-f88ac149-tpot-p95"
 _MANAGED_REVISION = "v0.0.0-20261202084555-f88ac149d857+dirty+f88ac149d8571507276d580567e67b5e0378baca-dirty"
+_BASELINE_VLLM_VERSION_LIMITATION = (
+    "Some kernel behavior models vLLM 0.31.0 despite the scenario 0.32.0 rules pack"
+)
 
 
 def _managed_profile(binary: Path, inputs: Path) -> service.RuntimeProfile:
@@ -74,7 +77,9 @@ def _managed_profile(binary: Path, inputs: Path) -> service.RuntimeProfile:
                 "llm_d": "b9393d1a9f1d5a72ecd86f8d2b643ab54c2a9b92",
                 "vllm": "0fda86a35419c9c70dbfada224c838c10fbb62ad",
             },
-            "limitations": profile.limitations[:-1],
+            "limitations": [
+                item for item in profile.limitations if item != _BASELINE_VLLM_VERSION_LIMITATION
+            ],
         }
     )
 
