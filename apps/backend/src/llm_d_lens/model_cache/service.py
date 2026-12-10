@@ -822,6 +822,11 @@ class ModelCacheService:
         same one-click action used for regular downloads. The model's exact
         revision cannot be recovered from the directory layout alone, so
         imported entries default to ``revision="main"``.
+
+        When the scan covers a node successfully, tracked Hugging Face entries
+        are reconciled against what was actually found (see
+        ``_reconcile_scanned_entries``): a ``ready`` entry whose files are gone
+        becomes ``failed`` instead of staying falsely ready.
         """
         if not _volume_and_cluster_are_live(volume):
             return []
@@ -870,7 +875,15 @@ class ModelCacheService:
         found: dict[str, list[str]],
         scanned_nodes: set[str],
     ) -> None:
-        """Mark stale READY entries whose files disappeared, and heal ones that reappeared."""
+        """Mark stale READY entries whose files disappeared and, for NFS, heal reappeared ones.
+
+        Self-heal (``failed`` -> ``ready``) applies to shared NFS volumes only:
+        a single scan covers the whole export, so a repo that reappears is
+        genuinely back. ``local-disk`` volumes are only marked ``failed`` when
+        every node that claimed ``ready`` was scanned successfully and none of
+        them still has the files; they are never healed here because a partial
+        or per-node scan cannot prove the files are back everywhere.
+        """
         for existing in self._store.list_for_volume(volume.id):
             if existing.source.kind != ModelSourceKind.HUGGINGFACE or existing.source.huggingface is None:
                 continue

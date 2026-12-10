@@ -377,6 +377,8 @@ Acknowledge newly added nodes for a `local-disk` storage volume after you have r
 
 Re-scan a ready Lens storage volume for model files that already exist on disk, then auto-register Model Cache entries for any discovered models. The import work runs in the background.
 
+The scan also reconciles already-tracked entries. On a shared NFS volume, a `ready` entry whose files are gone becomes `failed`, and a stale `failed` entry is restored to `ready` if its files reappear on a later scan. On a `local-disk` volume a stale entry is only marked `failed` when every node that claimed it was scanned successfully and none still has the files; local-disk entries are never auto-healed by a scan.
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`POST /api/v1/storage/volumes/{volume_id}/scan-models`**
