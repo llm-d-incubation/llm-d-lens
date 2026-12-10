@@ -181,6 +181,11 @@ def baseline_profile(*, binary: Path, inputs: Path, complete_catalog: bool = Fal
         catalog_hardware="h100",
         hardware_aliases={
             "h100-sxm": "h100",
+            "h200-sxm": "h200",
+            "b200-sxm": "b200",
+            "b300-sxm": "b300",
+            "gb200": "gb200-nvl72",
+            "rtx-pro-6000-server": "rtx6000pro-server",
             "nvidia-a100-80gb-sxm4": "a100-sxm",
             "nvidia-a100-80gb-pcie": "a100-pcie",
         },
