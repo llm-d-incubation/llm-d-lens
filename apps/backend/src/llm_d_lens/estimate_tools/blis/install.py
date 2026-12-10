@@ -66,7 +66,7 @@ def _managed_profile(binary: Path, inputs: Path) -> service.RuntimeProfile:
             "inputs_digest": "580dee30fea0c3aa9366341fe6ca5b5c2b7e25cf11c3e70cfbf61a6c186e5793",
             "catalog_digest": "2252479bdb5bd482464a0088a8acfe12fa27c799252264bbb44ca95aa793fdb5",
             "registry_digest": "85680c2855c5d86f8621bae9f4f205f2e66c0ef540b9a7d89ec5af303e6c05f3",
-            "result_digest": None,
+            "result_digest": "18382e4b100b8d99062e6c325cec893d233cb0983fe86969ab9b5f576e77b4a8",
             "revisions": {
                 "simulator": _MANAGED_REVISION,
                 "substrate": _MANAGED_REVISION,

@@ -87,7 +87,7 @@ test('replay preserves shared prefixes and runtime settings while projecting BLI
     assert.deepEqual(request.configuration.router_settings, {});
     assert.equal(request.configuration.pod_placement, undefined);
     assert.equal(request.configuration.offload, undefined);
-    assert.equal(blis.configuration.offload, undefined);
+    assert.deepEqual(blis.configuration.offload, deployment.configuration.offload);
     assert.equal(deployment.configuration.pod_placement, 'spread');
     assert.deepEqual(request.configuration.roles, deployment.configuration.roles);
     assert.equal(request.workload.input_tokens, 128);

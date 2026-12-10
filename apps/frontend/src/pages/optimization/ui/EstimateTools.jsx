@@ -349,7 +349,6 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
         if (value != null && (!Number.isSafeInteger(value) || value < 1)) throw new Error(`${key} must be a positive whole number.`);
     }
     const configuration = { ...effective.configuration, engine: estimateEngine(effective.configuration.engine), engine_settings: engineSettings };
-    delete configuration.offload;
     if (mode === 'deployment_exact' && selection.tools.includes('blis') && configuration.mode === 'disagg' && draft.blisRouterSettings?.trim()) {
         const routerSettings = JSON.parse(draft.blisRouterSettings);
         if (!routerSettings || typeof routerSettings !== 'object' || Array.isArray(routerSettings) || !Object.keys(routerSettings).length) {
@@ -391,6 +390,7 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
             router_settings: {},
         };
         delete request.configuration.pod_placement;
+        delete request.configuration.offload;
         request.run = { ...request.run, request_deadline_s: null, wall_timeout_s: null };
     }
     finite(request);
