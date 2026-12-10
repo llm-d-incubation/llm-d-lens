@@ -216,7 +216,19 @@ async def test_native_search_and_experiments_delegate_unchanged(monkeypatch):
         ({"model": {"name": "model", "precision": "fp8"}}, "precision_mapping_missing"),
         ({"configuration": {"engine_settings": {"max_num_seqs": True}}}, "settings_not_representable"),
         ({"configuration": {"router_settings": {"policy": "least_loaded"}}}, "settings_not_representable"),
-        ({"configuration": {"offload": {"tiers": [{"bytes": 1073741824}]}}}, "offload_not_representable"),
+        (
+            {"configuration": {"engine": "sglang", "offload": {"tiers": [{"bytes": 1073741824}]}}},
+            "offload_not_representable",
+        ),
+        (
+            {
+                "configuration": {
+                    "engine_settings": {"enable_prefix_caching": False},
+                    "offload": {"tiers": [{"bytes": 1073741824}]},
+                }
+            },
+            "offload_not_representable",
+        ),
         ({"configuration": {"pod_placement": "same-node"}}, "placement_not_representable"),
         ({"run": {"num_requests": 0}}, "run_controls_not_representable"),
         ({"run": {"request_deadline_s": 60}}, "run_controls_not_representable"),
@@ -352,3 +364,36 @@ async def test_estimate_sanitizes_and_surfaces_aic_replay_error(monkeypatch):
     assert key_eval.status == "failed"
     assert key_eval.error is not None
     assert key_eval.error.message == "AISimulate engine replay failed"
+
+
+@pytest.mark.asyncio
+async def test_estimate_passes_offload_bytes_and_parses_prefix_reuse(monkeypatch):
+    captured = []
+
+    async def fake_estimate(payload):
+        captured.append(payload)
+        return {
+            "execution_mode": "engine_replay",
+            "ttft_ms": 20.0,
+            "tpot_ms": 10.0,
+            "throughput_tokens_per_sec": 100.0,
+            "replay_metrics": {
+                "num_requests": 1,
+                "completed_requests": 1,
+                "num_ttft_samples": 1,
+                "num_tpot_samples": 1,
+                "num_e2e_latency_samples": 1,
+                "num_itl_samples": 1,
+                "duration_ms": 1000.0,
+                "request_throughput_rps": 1.0,
+                "prefix_cache_reused_ratio": 0.65,
+            },
+        }
+
+    monkeypatch.setattr(service, "estimate", fake_estimate)
+    result = await adapter.estimate(request(configuration={"offload": {"tiers": [{"bytes": 1073741824}]}}))
+    assert result.status == "succeeded"
+    assert captured[0].offload_bytes == 1073741824
+    by_name = {metric.name: metric for metric in result.metrics}
+    assert by_name["prefix_cache_reused_ratio"].value == pytest.approx(0.65)
+    assert by_name["prefix_cache_reused_ratio"].unit == "ratio"
