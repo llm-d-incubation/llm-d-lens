@@ -861,23 +861,17 @@ async def _await_scan_job(job_name: str, *, volume: StorageVolume, cluster_id: s
     return "timeout"
 
 
-async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> dict[str, list[str]]:
-    """Discover model directories already present on a volume's storage.
+async def scan_existing_models_report(
+    volume: StorageVolume, *, cluster_id: str
+) -> tuple[dict[str, list[str]], set[str]]:
+    """Discover model directories present on a volume and report which nodes were scanned successfully.
 
-    Returns ``{repo_id: [nodes that have it]}``. For ``local-disk`` volumes
-    the node list reflects which cluster nodes actually have the directory
-    (a partially-replicated hostPath, e.g. content only copied to some
-    hosts, is reported accurately so the existing node-drift/"Sync new
-    nodes" flow can complete it); for ``nfs``/``dynamic-pvc`` volumes the
-    node list is always ``["*"]`` since one shared copy is visible
-    everywhere. Best-effort: a node whose scan Job fails or times out is
-    treated as "nothing found there" rather than failing the whole scan,
-    since this is an auto-discovery convenience, not a correctness-critical
-    path -- the user can always fall back to requesting the download
-    manually if a model is missed.
+    Returns ``(found, scanned_nodes)`` where ``found`` maps ``repo_id -> [nodes that have it]``
+    and ``scanned_nodes`` contains each node key (``"*"`` for shared volumes, hostname for
+    ``local-disk``) whose scan Job completed and returned readable output.
     """
     if not volume.pvc_name:
-        return {}
+        return {}, set()
     if volume.kind != StorageVolumeKind.LOCAL_DISK:
         nodes = [_ALL_NODES_KEY]
         discovered = await _best_effort_discover_nodes(cluster_id)
@@ -901,6 +895,7 @@ async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> dic
             tolerations_by_node = {_ALL_NODES_KEY: _common_static_tolerations(discovered)}
     namespace = _pvc_namespace(volume)
     found: dict[str, list[str]] = {}
+    scanned_nodes: set[str] = set()
     for node in nodes:
         manifest = _scan_job_manifest(volume, node=node, tolerations=tolerations_by_node.get(node))
         job_name = manifest["metadata"]["name"]
@@ -923,10 +918,30 @@ async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> dic
         if not result.ok:
             continue
         node_key = "*" if node == _ALL_NODES_KEY else node
+        scanned_nodes.add(node_key)
         for line in result.stdout.splitlines():
             repo_id = _repo_id_from_scan_dirname(line.strip())
             if repo_id:
                 found.setdefault(repo_id, []).append(node_key)
+    return found, scanned_nodes
+
+
+async def scan_existing_models(volume: StorageVolume, *, cluster_id: str) -> dict[str, list[str]]:
+    """Discover model directories already present on a volume's storage.
+
+    Returns ``{repo_id: [nodes that have it]}``. For ``local-disk`` volumes
+    the node list reflects which cluster nodes actually have the directory
+    (a partially-replicated hostPath, e.g. content only copied to some
+    hosts, is reported accurately so the existing node-drift/"Sync new
+    nodes" flow can complete it); for ``nfs``/``dynamic-pvc`` volumes the
+    node list is always ``["*"]`` since one shared copy is visible
+    everywhere. Best-effort: a node whose scan Job fails or times out is
+    treated as "nothing found there" rather than failing the whole scan,
+    since this is an auto-discovery convenience, not a correctness-critical
+    path -- the user can always fall back to requesting the download
+    manually if a model is missed.
+    """
+    found, _ = await scan_existing_models_report(volume, cluster_id=cluster_id)
     return found
 
 
