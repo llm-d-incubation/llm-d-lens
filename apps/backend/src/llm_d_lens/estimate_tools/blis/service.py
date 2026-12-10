@@ -269,6 +269,7 @@ def managed_source_profile(
             "catalog_digest": tree_digest(inputs / "catalog"),
             "registry_digest": tree_digest(inputs / "registry"),
             "native_result_version": 4,
+            "cpu_offload_enabled": True,
             "disagg_enabled": True,
             "explicit_placement_enabled": True,
             "kernel_construction": "unknown",
@@ -277,7 +278,6 @@ def managed_source_profile(
             "limitations": [
                 "Experimental local build; integration evidence is not prediction accuracy validation.",
                 "Explicit P/D placement requires PP=DP=1 and TP contained within one physical node.",
-                "CPU KV offload is not verified for this build.",
             ],
         }
     )
@@ -313,6 +313,9 @@ def configured_profile(
         profile.id = "blis-v4-operator"
         profile.native_result_version = 4
         profile.catalog_execution = enable_pd_validation
+        profile.cpu_offload_enabled = (
+            inputs / "registry" / "coefficients" / "cost-model-offload-tiers.yaml"
+        ).is_file() and (inputs / "catalog" / "devices" / "storage.yaml").is_file()
         profile.disagg_enabled = enable_pd_validation
         profile.explicit_placement_enabled = enable_pd_validation
         profile.verified_request.configuration.engine_version = engine_version
@@ -634,6 +637,14 @@ def _deployment_documents(
             code="pd_offload_not_supported",
             message="This BLIS runtime does not model P/D KV transfer combined with CPU offload (MultiConnector)",
         )
+    if (
+        request.configuration.offload is not None
+        and request.configuration.engine_settings.get("enable_prefix_caching") is False
+    ):
+        return Problem(
+            code="offload_requires_prefix_caching",
+            message="BLIS KV offloading requires prefix caching to be enabled",
+        )
     if (request.configuration.engine, request.configuration.engine_version) != (
         expected.configuration.engine,
         expected.configuration.engine_version,
@@ -770,6 +781,13 @@ def _deployment_documents(
     }
     if catalog_fabric is not None:
         cluster["fabric"] = catalog_fabric
+    coefficients = list(profile.coefficient_ids)
+    if (
+        request.configuration.offload is not None
+        and "cost-model-offload-tiers" not in coefficients
+        and (profile.inputs / "registry" / "coefficients" / "cost-model-offload-tiers.yaml").is_file()
+    ):
+        coefficients.append("cost-model-offload-tiers")
     scenario: dict[str, JsonValue] = {
         "kind": "Scenario",
         "name": name,
@@ -779,7 +797,7 @@ def _deployment_documents(
             if profile.native_result_version == 1
             else {"engine": {"kind": request.configuration.engine}}
         ),
-        "coefficients": list(profile.coefficient_ids),
+        "coefficients": coefficients,
         "cluster": cluster,
     }
     deployment: dict[str, JsonValue] = {
@@ -1125,6 +1143,13 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
                 "per_request",
                 "profiling_window",
                 "requests_per_s",
+            ),
+            "cpu_tier_hit_rate": (
+                "cpu_tier_hit_rate",
+                "rate",
+                "queried_prompt_tokens",
+                None,
+                "ratio",
             ),
         }
     )

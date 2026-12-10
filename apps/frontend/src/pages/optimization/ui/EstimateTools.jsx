@@ -302,6 +302,7 @@ export function estimateSemanticProblems(effective, selection, draft) {
     const vllm = effective.configuration.engine === 'vllm';
     const replaySettings = vllm ? VLLM_REPLAY_SETTINGS : effective.configuration.engine === 'sglang' ? ['cp_size', 'dcp_size', 'prefill', 'decode'] : [];
     if (!vllm && (effective.model.precision || effective.model.quantization)) problems.push('Explicit precision and quantization require vLLM replay.');
+    if (effective.configuration.offload && !vllm) problems.push('AISimulate KV offloading is only supported for vLLM.');
     let settings;
     try { settings = JSON.parse(draft.engineSettings); } catch { settings = null; }
     if (BATCH_SIZE_FIELDS.some(key => settings?.[key] != null)) problems.push('AISimulate engine replay does not support explicit batch sizes.');
@@ -390,7 +391,6 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
             router_settings: {},
         };
         delete request.configuration.pod_placement;
-        delete request.configuration.offload;
         request.run = { ...request.run, request_deadline_s: null, wall_timeout_s: null };
     }
     finite(request);
@@ -893,6 +893,54 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                         </Select>
                     </div>;
                 })}
+            </div>
+            <div className="my-3 flex flex-wrap items-end gap-4">
+                <Checkbox
+                    label="Enable CPU KV offload"
+                    checked={Boolean(effective.configuration.offload)}
+                    disabled={disabled || busy}
+                    onChange={event => setEffective(current => ({
+                        ...current,
+                        configuration: {
+                            ...current.configuration,
+                            offload: event.target.checked
+                                ? {
+                                    tiers: [{ tier: 'cpu_dram', bytes: 10 * 1024 ** 3 }],
+                                    connector: 'OffloadingConnector',
+                                    spec: 'CPUOffloadingSpec',
+                                    eviction_policy: 'lru',
+                                }
+                                : null,
+                        },
+                    }))}
+                />
+                {effective.configuration.offload && <div className="w-44 min-w-0">
+                    <Label htmlFor={`${fieldId}-offloadGiB`}>CPU KV cache (GiB)</Label>
+                    <Input
+                        id={`${fieldId}-offloadGiB`}
+                        aria-label="CPU KV cache (GiB)"
+                        type="number"
+                        min="0.1"
+                        step="any"
+                        value={Math.round((effective.configuration.offload.tiers?.[0]?.bytes ?? 10 * 1024 ** 3) / 1024 ** 3 * 1000) / 1000}
+                        disabled={disabled || busy}
+                        onChange={event => {
+                            const gib = Number(event.target.value);
+                            setEffective(current => ({
+                                ...current,
+                                configuration: {
+                                    ...current.configuration,
+                                    offload: {
+                                        tiers: [{ tier: 'cpu_dram', bytes: Number.isFinite(gib) && gib > 0 ? Math.max(1, Math.round(gib * 1024 ** 3)) : 0 }],
+                                        connector: 'OffloadingConnector',
+                                        spec: 'CPUOffloadingSpec',
+                                        eviction_policy: 'lru',
+                                    },
+                                },
+                            }));
+                        }}
+                    />
+                </div>}
             </div>
             <div className="my-3 grid gap-3 sm:grid-cols-2">{effective.configuration.roles.map((role, index) => <fieldset key={role.role} className="min-w-0 border-l border-theme-border pl-3">
                 <legend className="text-xs text-theme-muted">{role.role} · TP {role.tp} · replicas {role.replicas}</legend>
