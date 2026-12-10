@@ -196,7 +196,11 @@ async def support(
         else:
             from .blis import service as blis
 
-            results.append(_public_blis_support(blis.support(_blis_request_with_default_engine_version(request, profiles), profiles)))
+            results.append(
+                _public_blis_support(
+                    blis.support(_blis_request_with_default_engine_version(request, profiles), profiles)
+                )
+            )
     return results
 
 

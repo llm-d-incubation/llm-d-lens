@@ -100,15 +100,22 @@ async def test_managed_install_activates_blis_in_existing_estimator(app, monkeyp
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         before = await client.post("/api/v1/estimate-tools/support", json=payload(tools=["blis"]))
         if env_configured:
-            assert before.json()[0]["runtime_profile"] == existing.id
+            assert before.json()[0]["status"] == "unsupported"
+            assert before.json()[0]["reason"]["code"] != "runtime_not_configured"
+            assert before.json()[0]["runtime_profile"] is None
+            assert estimator.profiles == (existing,)
         else:
             assert before.json()[0]["reason"]["code"] == "runtime_not_configured"
         installed = await client.post("/api/v1/estimate-tools/blis/install", json={})
         assert installed.status_code == 200
+        assert installed.json()["runtime_profile"] == profile.id
         after = await client.post("/api/v1/estimate-tools/support", json=payload(tools=["blis"]))
-        assert after.json()[0]["runtime_profile"] == profile.id
+        assert after.json()[0]["status"] == "unsupported"
+        assert after.json()[0]["reason"]["code"] != "runtime_not_configured"
+        assert after.json()[0]["runtime_profile"] is None
     download.assert_awaited_once_with("main")
     assert service.default_estimator() is estimator
+    assert estimator.profiles == (profile,)
 
 
 @pytest.mark.asyncio
