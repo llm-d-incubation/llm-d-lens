@@ -279,10 +279,20 @@ class EstimateService:
             ]
         return item
 
-    async def _blis(self, request: EstimateRequest) -> Evaluation:
+    async def _blis(self, request: EstimateRequest, profile: RuntimeProfile | Problem | None = None) -> Evaluation:
         from .blis import service as blis
 
-        supported = blis.support(request, self.profiles)
+        if profile is None:
+            profile = blis.resolve(request, self.profiles)
+        if isinstance(profile, Problem):
+            return Evaluation(
+                tool="blis",
+                strategy="exact",
+                configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
+                status="unavailable" if profile.code == "runtime_not_configured" else "unsupported",
+                error=profile,
+            )
+        supported = blis.support(request, (profile,))
         if supported.status != "supported":
             return Evaluation(
                 tool="blis",
@@ -293,8 +303,6 @@ class EstimateService:
                 evidence_maturity=supported.evidence_maturity,
                 warnings=supported.warnings,
             )
-        profile = blis.resolve(request, self.profiles)
-        assert isinstance(profile, RuntimeProfile)
         scratch = storage_path("scratch", "estimate-tools")
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="exact-", dir=scratch) as temporary:
@@ -335,22 +343,22 @@ class EstimateService:
             return blis.public_estimate_result(result, profile)
 
     async def _one(self, request: EstimateRequest, tool: ToolId, deadline: float) -> Evaluation:
+        profile: RuntimeProfile | Problem | None = None
+        if tool == "blis":
+            from .blis import service as blis
+
+            profile = blis.resolve(request, self.profiles)
         try:
             async with asyncio.timeout_at(deadline):
                 if tool == "blis":
-                    return await self._blis(request)
+                    return await self._blis(request, profile)
                 return await self._aisimulate(request, "estimate")
         except TimeoutError:
             result = _failure(request, tool, "timed_out", "execution_timed_out", "Estimate deadline exceeded")
         except Exception:
             result = _failure(request, tool, "failed", "tool_estimate_failed", f"{tool} estimation failed")
-        if tool == "blis":
-            from .blis import service as blis
-
-            if blis.support(request, self.profiles).status == "supported":
-                profile = blis.resolve(request, self.profiles)
-                if isinstance(profile, RuntimeProfile):
-                    return blis.public_estimate_result(result, profile)
+        if tool == "blis" and isinstance(profile, RuntimeProfile):
+            return blis.public_estimate_result(result, profile)
         return result
 
     async def estimate(self, request: EstimateRequest | dict) -> BatchResult:

@@ -3504,6 +3504,41 @@ async def test_public_estimate_audits_timeouts_and_exceptions(result_case, monke
         )
 
 
+@pytest.mark.asyncio
+async def test_timeout_reuses_initial_blis_profile_without_rechecking_support(result_case, monkeypatch, caplog):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    request, profile, _bundle, _payload = result_case
+    swapped = profile.model_copy(update={"binary_digest": "f" * 64})
+    estimator = service.EstimateService(blis_profiles=(profile,))
+    support_calls = 0
+
+    def fake_support(*_):
+        nonlocal support_calls
+        support_calls += 1
+        return blis.ToolSupport(
+            tool="blis",
+            available=True,
+            status="supported",
+            matching="matched",
+            capabilities=blis.capabilities(exact_enabled=True),
+        )
+
+    async def swap_and_timeout(req, prof, directory, cancelled):
+        estimator.profiles = (swapped,)
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(blis, "support", fake_support)
+    monkeypatch.setattr(blis, "_execute_bundle", swap_and_timeout)
+    caplog.set_level(logging.INFO, logger="uvicorn.error.blis_audit")
+
+    result = (await estimator.estimate(request)).evaluations[0]
+    assert result.status == "timed_out"
+    assert support_calls == 1
+    assert any(result.run_id in record.message and profile.binary_digest in record.message for record in caplog.records)
+    assert swapped.binary_digest not in caplog.text
+
+
 def test_multiple_profiles_require_explicit_selection(profile):
     second = profile.model_copy(update={"id": "second"})
     assert support(profile.verified_request, (profile, second)).reason.code == "runtime_profile_required"

@@ -117,7 +117,7 @@ async def test_deadline_preserves_completed_tool_result(monkeypatch):
         configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
     )
 
-    async def blocked(_request):
+    async def blocked(_request, _profile=None):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(estimator, "_blis", blocked)
