@@ -83,6 +83,8 @@ async def install_managed_blis_endpoint(request: Request, payload: ManagedBlisIn
     async with _managed_install_lock:
         try:
             profile = await install.install_from_source(payload.source_ref)
+        except install.PrerequisiteError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except OSError as error:

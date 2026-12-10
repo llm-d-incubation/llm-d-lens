@@ -56,13 +56,15 @@ async def test_managed_install_requires_global_admin(app, monkeypatch, admin):
 
     from llm_d_lens.core.exceptions import ForbiddenError
 
-    download = AsyncMock(side_effect=ValueError("BLIS source installation requires Go 1.27.2 or newer"))
+    download = AsyncMock(
+        side_effect=routes.install.PrerequisiteError("BLIS source installation requires Go 1.27.2 or newer")
+    )
     monkeypatch.setattr(routes.install, "install_from_source", download)
     monkeypatch.setattr(routes, "current_principal", lambda _request: SimpleNamespace(is_global_admin=lambda: admin))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         if admin:
             response = await client.post("/api/v1/estimate-tools/blis/install", json={"source_ref": "release/test"})
-            assert response.status_code == 409
+            assert response.status_code == 503
             assert "Go 1.27.2" in response.json()["detail"]
             download.assert_awaited_once_with("release/test")
         else:

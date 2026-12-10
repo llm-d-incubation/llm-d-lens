@@ -4,20 +4,50 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import re
+import selectors
 import shutil
+import signal
 import subprocess
+import time
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from llm_d_lens.auth.master_key import ensure_master_key, resolve_master_key
+from llm_d_lens.auth.settings import get_settings
 from llm_d_lens.infrastructure.storage.paths import storage_path
 
 from ..models import Problem
 from . import service
 
 SOURCE_REPOSITORY = "https://github.com/inference-sim/inference-sim.git"
+_BUILD_ENV_ALLOWLIST = (
+    "PATH",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+)
+_SIGNATURE_DOMAIN = b"blis-installation-record-v1\0"
+
+
+class PrerequisiteError(ValueError):
+    """Raised when host prerequisites for building BLIS from source are missing."""
 
 
 def installation_root() -> Path:
@@ -49,8 +79,11 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
             revision = manifest.get("source_revision")
             engine_version = manifest.get("engine_version")
             revisions = manifest.get("revisions")
+            kernel_construction = manifest.get("kernel_construction")
+            signature = manifest.get("signature")
             if not all(
-                isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in (digest, result_digest)
+                isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                for value in (digest, result_digest, signature)
             ):
                 raise ValueError("Managed BLIS installation record differs from its lock")
             if (
@@ -61,8 +94,11 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
                 or not isinstance(revisions, dict)
                 or set(revisions) != {"simulator", "substrate", "engine_module", "router", "llm_d", "vllm"}
                 or not all(isinstance(value, str) and value for value in revisions.values())
+                or kernel_construction not in ("unknown", "refused", "confirmed")
             ):
                 raise ValueError("Managed BLIS installation record has invalid source metadata")
+            unsigned = {key: value for key, value in manifest.items() if key != "signature"}
+            _verify_record_signature(unsigned, signature)
             profile = service.managed_source_profile(
                 binary=binary,
                 inputs=inputs,
@@ -70,10 +106,11 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
                 revision=revision,
                 engine_version=engine_version,
                 revisions=revisions,
-            ).model_copy(update={"result_digest": result_digest, "kernel_construction": "confirmed"})
+            ).model_copy(update={"result_digest": result_digest, "kernel_construction": kernel_construction})
         else:
+            unsigned = manifest
             profile = service.provisioned_profile(binary=binary, inputs=inputs)
-        if manifest != _installation_record(profile, revision=revision if build else None):
+        if unsigned != _installation_record(profile, revision=revision if build else None):
             raise ValueError("Managed BLIS installation record differs from its lock")
     except (OSError, TypeError, json.JSONDecodeError) as error:
         raise ValueError("Managed BLIS installation record is unreadable or invalid") from error
@@ -96,42 +133,124 @@ async def install_from_source(source_ref: str = "main") -> service.RuntimeProfil
         return await _install_profile(profile, root, revision=revision)
 
 
+def _build_env(work: Path) -> dict[str, str]:
+    """Return an allowlisted environment for git/go source builds without backend secrets."""
+    env = {key: os.environ[key] for key in _BUILD_ENV_ALLOWLIST if key in os.environ}
+    env.setdefault("PATH", "/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin")
+    for name, subdir in (
+        ("HOME", "go-home"),
+        ("GOPATH", "gopath"),
+        ("GOCACHE", "gocache"),
+        ("GOMODCACHE", "gomodcache"),
+    ):
+        path = work / subdir
+        path.mkdir(parents=True, exist_ok=True)
+        env[name] = str(path)
+    env.update(
+        {
+            "GOTOOLCHAIN": "local",
+            "GOENV": "off",
+            "GOWORK": "off",
+            "GOFLAGS": "",
+            "GIT_TERMINAL_PROMPT": "0",
+            "LANG": "C",
+            "LC_ALL": "C",
+        }
+    )
+    return env
+
+
+def _binary_env() -> dict[str, str]:
+    """Return the minimal allowlisted environment for inspecting a freshly built BLIS binary."""
+    return {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC", "GOMAXPROCS": "1"}
+
+
+def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+    grace = service._ExecutionLimits().termination_grace_s
+    with suppress(ProcessLookupError, OSError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError, OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        with suppress(subprocess.TimeoutExpired, OSError):
+            process.wait(timeout=grace)
+
+
+def _run_bounded(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int = 120,
+    max_output_bytes: int | None = None,
+) -> str:
+    """Run a subprocess in its own session with bounded stdout and group cleanup."""
+    limit = max_output_bytes or service._ExecutionLimits().output_bytes
+    label = f"{Path(command[0]).name} {command[1]}" if len(command) > 1 else Path(command[0]).name
+    process = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+    assert process.stdout is not None
+    selector.register(process.stdout, selectors.EVENT_READ)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(timeout=remaining):
+                _terminate_process_group(process)
+                raise ValueError(f"BLIS source installation: {label} timed out")
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                _terminate_process_group(process)
+                raise ValueError(f"BLIS source installation: {label} output exceeded limit")
+            chunks.append(chunk)
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            returncode = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            _terminate_process_group(process)
+            raise ValueError(f"BLIS source installation: {label} timed out") from error
+    finally:
+        selector.close()
+        with suppress(OSError):
+            process.stdout.close()
+        if process.poll() is None:
+            _terminate_process_group(process)
+    if returncode != 0:
+        raise ValueError(f"BLIS source installation: {label} failed")
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
 def _build_source(work: Path, source_ref: str) -> tuple[service.RuntimeProfile, str]:
     git, go = shutil.which("git"), shutil.which("go")
     if os.name != "posix" or not git or not go:
-        raise ValueError("BLIS source installation requires POSIX, Git, and Go 1.27.2 or newer")
-    environment = {
-        **os.environ,
-        "GOTOOLCHAIN": "local",
-        "GOENV": "off",
-        "GOWORK": "off",
-        "GOFLAGS": "",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
+        raise PrerequisiteError("BLIS source installation requires POSIX, Git, and Go 1.27.2 or newer")
+    build_env = _build_env(work)
+    binary_env = _binary_env()
     source = work / "source"
     source.mkdir()
 
-    def run(command: list[str], timeout: int = 120) -> str:
-        try:
-            return subprocess.run(
-                command,
-                cwd=source,
-                env=environment,
-                timeout=timeout,
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            ).stdout.strip()
-        except subprocess.CalledProcessError as error:
-            raise ValueError(f"BLIS source installation: {Path(command[0]).name} {command[1]} failed") from error
-        except subprocess.TimeoutExpired as error:
-            raise ValueError(f"BLIS source installation: {Path(command[0]).name} {command[1]} timed out") from error
+    def run(command: list[str], timeout: int = 120, *, env: dict[str, str] = build_env) -> str:
+        return _run_bounded(command, cwd=source, env=env, timeout=timeout)
 
     version = run([go, "env", "GOVERSION"])
     match = re.fullmatch(r"go(\d+)\.(\d+)\.(\d+)", version)
     if not match or tuple(map(int, match.groups())) < (1, 27, 2):
-        raise ValueError(f"BLIS source installation requires Go 1.27.2 or newer (found {version})")
+        raise PrerequisiteError(f"BLIS source installation requires Go 1.27.2 or newer (found {version})")
     run([git, "init", "--quiet"])
     target = service.MANAGED_SOURCE_REVISION if source_ref == "main" else source_ref
     if not re.fullmatch(r"[a-fA-F0-9]{40}", target):
@@ -169,7 +288,7 @@ def _build_source(work: Path, source_ref: str) -> tuple[service.RuntimeProfile, 
         settings = {setting["Key"]: setting.get("Value") for setting in build_info["Settings"]}
         if settings.get("vcs.revision") != revision or settings.get("vcs.modified") != "false":
             raise ValueError("BLIS binary does not match the checked-out source revision")
-        version = json.loads(run([str(binary), "version", "--json"]))
+        version = json.loads(run([str(binary), "version", "--json"], env=binary_env))
         engine = next(engine for engine in version["engines"] if engine["kind"] == "vllm")
         revisions = {
             "simulator": version["inference_sim"],
@@ -192,6 +311,20 @@ def _build_source(work: Path, source_ref: str) -> tuple[service.RuntimeProfile, 
     return profile, revision
 
 
+def _sign_record(record: dict, key: str) -> str:
+    payload = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hmac.new(key.encode("utf-8"), _SIGNATURE_DOMAIN + payload, hashlib.sha256).hexdigest()
+
+
+def _verify_record_signature(manifest: dict, signature: str) -> None:
+    master = resolve_master_key(get_settings())
+    keys = [key for key in (master.primary, *master.old) if key]
+    if not keys:
+        raise ValueError("Managed BLIS installation signature cannot be verified without a configured secret key")
+    if not any(hmac.compare_digest(signature, _sign_record(manifest, key)) for key in keys):
+        raise ValueError("Managed BLIS installation record signature is invalid")
+
+
 def _installation_record(profile: service.RuntimeProfile, *, revision: str | None = None) -> dict:
     record = {
         "schema_version": "blis-installation.v1",
@@ -209,6 +342,7 @@ def _installation_record(profile: service.RuntimeProfile, *, revision: str | Non
             revisions=profile.revisions,
             catalog_digest=profile.catalog_digest,
             registry_digest=profile.registry_digest,
+            kernel_construction=profile.kernel_construction,
         )
     return record
 
@@ -252,7 +386,11 @@ async def _install_profile(
             raise ValueError(f"BLIS installation verification failed: {code}")
         if revision:
             profile.result_digest = service.file_digest(directory / "stdout.log")
+            profile.kernel_construction = "confirmed"
         manifest = _installation_record(profile, revision=revision)
+        if revision:
+            master = ensure_master_key(get_settings())
+            manifest["signature"] = _sign_record(manifest, master.primary)
         (staging / "installation.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if root.exists() or root.is_symlink():
             raise ValueError("Installation destination was created during verification")
