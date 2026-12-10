@@ -27,7 +27,7 @@ from ..models import (
     ToolSupport,
 )
 from . import service
-from .models import AICEstimateRequest, AICExperimentRequest, AICRequest
+from .models import AICEstimateRequest, AICRequest
 
 PROFILE_ID = "aisimulate-engine-replay-v1"
 
@@ -513,10 +513,6 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
             "BLIS-specific engine settings, fabric, run controls and metric constraints do not apply to AISimulate.",
         ],
     )
-
-
-async def experiments_native(request: AICExperimentRequest):
-    return await service.experiments(request)
 
 
 async def estimate(request: EstimateRequest) -> Evaluation:
