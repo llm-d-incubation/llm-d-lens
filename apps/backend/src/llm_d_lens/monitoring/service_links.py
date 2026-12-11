@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -323,19 +323,32 @@ def prometheus_monitor_matches(
     """
     spec = monitor.get("spec") if isinstance(monitor.get("spec"), Mapping) else {}
     selector = spec.get("selector") if isinstance(spec, Mapping) else {}
-    match_labels = selector.get("matchLabels") if isinstance(selector, Mapping) else {}
-    expressions = selector.get("matchExpressions") if isinstance(selector, Mapping) else ()
+    raw_match_labels = selector.get("matchLabels") if isinstance(selector, Mapping) else {}
+    if raw_match_labels is None:
+        match_labels: Mapping[str, Any] = {}
+    elif isinstance(raw_match_labels, Mapping):
+        match_labels = raw_match_labels
+    else:
+        return False
+    raw_expressions = selector.get("matchExpressions") if isinstance(selector, Mapping) else ()
+    if raw_expressions is None:
+        expressions: Sequence[Any] = ()
+    elif isinstance(raw_expressions, Sequence) and not isinstance(raw_expressions, (str, bytes)):
+        expressions = raw_expressions
+    else:
+        return False
     metadata = monitor.get("metadata") if isinstance(monitor.get("metadata"), Mapping) else {}
     labels = metadata.get("labels") if isinstance(metadata, Mapping) else {}
     if own_monitor_name and str(metadata.get("name") or "") == own_monitor_name:
         return False
-    if not all(
-        isinstance(match_labels, Mapping) and match_labels.get(key) == value for key, value in service_selector.items()
-    ):
+    if not (match_labels or expressions):
+        return False
+    target_labels = service_labels or service_selector
+    if not all(target_labels.get(key) == value for key, value in match_labels.items()):
         return False
     if not all(
-        isinstance(expression, Mapping) and _label_expression_matches(expression, service_labels or service_selector)
-        for expression in expressions or ()
+        isinstance(expression, Mapping) and _label_expression_matches(expression, target_labels)
+        for expression in expressions
     ):
         return False
     if not all(isinstance(labels, Mapping) and labels.get(key) == value for key, value in monitoring_labels.items()):
@@ -777,7 +790,84 @@ def _configured_cluster_monitoring_namespace(
     return default
 
 
-def sync_cluster_monitoring_namespace(cluster_id: str | None, namespace: str) -> bool:
+def resolve_grafana_namespace(cluster_id: str | None, *, fallback: str) -> str:
+    """Resolve the Grafana namespace independently of the Prometheus namespace.
+
+    Detection records where the reusable Grafana lives; before detection runs,
+    the stored plan's ``monitoring.grafanaNamespace`` is authoritative. Only when
+    neither is known does the caller's fallback (usually the Prometheus
+    namespace) apply.
+    """
+    default = str(fallback or "").strip()
+    if not cluster_id:
+        return default
+    try:
+        from llm_d_lens.cluster.component_detection import authoritative_locations  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        locations = authoritative_locations(ClusterDao().get_component_detections(cluster_id))
+        entry = locations.get("monitoring.grafana") or {}
+        detected = str(entry.get("namespace") or "").strip()
+        if detected and _is_valid_dns1123_label(detected):
+            return detected
+    except Exception:  # noqa: BLE001 - detection metadata is optional
+        logger.debug("Could not read Grafana detection for %s", cluster_id, exc_info=True)
+    try:
+        from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+        cluster = registry.get_cluster(cluster_id)
+        if cluster is not None:
+            plan, _plan_hash = _load_cluster_plan_preserving_monitoring(cluster)
+            configured = str(getattr(getattr(plan, "monitoring", None), "grafana_namespace", "") or "").strip()
+            if configured and _is_valid_dns1123_label(configured):
+                return configured
+    except Exception:  # noqa: BLE001 - the plan is optional for this lookup
+        logger.debug("Could not read the Grafana plan setting for %s", cluster_id, exc_info=True)
+    return default
+
+
+def monitoring_service_reference(
+    cluster_id: str | None,
+    kind: Literal["prometheus", "grafana"],
+) -> dict[str, Any] | None:
+    """Return a persisted Prometheus/Grafana Service reference, when valid.
+
+    The administrator marker records the Service coordinates so readiness can
+    probe a ClusterIP Grafana without assuming it shares the Prometheus
+    namespace.
+    """
+    if not cluster_id:
+        return None
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        stored = ClusterDao().get_component_detections(cluster_id)
+    except Exception:  # noqa: BLE001 - persistence is an optimisation, never a hard requirement
+        logger.debug("Could not read monitoring Service references for %s", cluster_id, exc_info=True)
+        return None
+    if not isinstance(stored, Mapping):
+        return None
+    refs = stored.get("monitoringServiceRefs")
+    if not isinstance(refs, Mapping):
+        return None
+    raw = refs.get(kind)
+    if not isinstance(raw, Mapping):
+        return None
+    namespace = str(raw.get("namespace") or "").strip()
+    service = str(raw.get("service") or "").strip()
+    if not _is_valid_dns1123_label(namespace) or not _is_valid_dns1123_label(service):
+        return None
+    raw_port = raw.get("port")
+    port = raw_port if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535 else None
+    return {"namespace": namespace, "service": service, "port": port}
+
+
+def sync_cluster_monitoring_namespace(
+    cluster_id: str | None,
+    namespace: str,
+    *,
+    allow_overwrite: bool = False,
+) -> bool:
     """Persist ``namespace`` into ``provisioning_plan['monitoring']['namespace']`` when changed."""
     if not cluster_id:
         return False
@@ -801,9 +891,9 @@ def sync_cluster_monitoring_namespace(cluster_id: str | None, namespace: str) ->
     current_ns = str(getattr(plan.monitoring, "namespace", "") or "").strip()
     if current_ns == target_namespace:
         return False
-    if current_ns:
+    if current_ns and not allow_overwrite:
         # The plan namespace is authoritative once set. Only an explicit plan
-        # change (PUT/PATCH) moves the monitoring stack; a manual install
+        # change (PUT/PATCH) or an admin marker overrides it; a manual install
         # recheck must not silently rewrite it.
         return False
 
@@ -1178,6 +1268,20 @@ def _parse_marker_node_port(raw: Any) -> int | None:
     return port if _MARKER_NODE_PORT_MIN <= port <= _MARKER_NODE_PORT_MAX else None
 
 
+def _marker_service_reference(data: Mapping[str, Any], prefix: str) -> dict[str, Any] | None:
+    """A Service reference an administrator marker recorded, when valid."""
+    service = str(data.get(f"{prefix}Service") or "").strip()
+    namespace = str(data.get(f"{prefix}ServiceNamespace") or "").strip()
+    raw_port = str(data.get(f"{prefix}ServicePort") or "").strip()
+    if not service or not _is_valid_dns1123_label(namespace):
+        return None
+    return {
+        "namespace": namespace,
+        "service": service,
+        "port": int(raw_port) if raw_port.isdigit() else None,
+    }
+
+
 def _parse_marker_host(raw: Any) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -1257,7 +1361,11 @@ async def read_and_persist_monitoring_marker(
         if marker_mon_ns is not None and marker_mon_ns != plan.monitoring.namespace:
             plan.monitoring.namespace = marker_mon_ns
             if prom_port is None and graf_port is None and mon_host is None:
-                persisted = sync_cluster_monitoring_namespace(cluster_id, marker_mon_ns)
+                persisted = sync_cluster_monitoring_namespace(
+                    cluster_id,
+                    marker_mon_ns,
+                    allow_overwrite=True,
+                )
         if prom_port is not None or graf_port is not None or mon_host is not None:
             registry.persist_discovered_monitoring_endpoints(
                 cluster,
@@ -1265,6 +1373,15 @@ async def read_and_persist_monitoring_marker(
                 prometheus_node_port=prom_port,
                 grafana_node_port=graf_port,
                 host=mon_host,
+            )
+            persisted = True
+        prometheus_service = _marker_service_reference(data, "prometheus")
+        grafana_service = _marker_service_reference(data, "grafana")
+        if prometheus_service is not None or grafana_service is not None:
+            registry.persist_monitoring_service_references(
+                cluster_id,
+                prometheus=prometheus_service,
+                grafana=grafana_service,
             )
             persisted = True
 

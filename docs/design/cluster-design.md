@@ -1221,10 +1221,31 @@ A Lens-installed standalone Grafana uses the same pinned
 `kube-prometheus-stack` chart with only its Grafana subchart enabled
 (Prometheus, Alertmanager, operator and exporters disabled), so the pinned chart
 and offline mirrors keep working; its datasource points at the discovered
-Prometheus Service. Reused stacks are never deleted: cluster deletion only
-uninstalls and removes Lens-created resources. A Lens-created separate namespace
-is deleted only under the namespace-deletion option and only when
-`createdByLens` is recorded.
+Prometheus Service. The standalone Grafana Service is always exposed as a
+NodePort: a configured `monitoring.grafanaNodePort` pins the port, otherwise
+Kubernetes assigns one. An existing Grafana Deployment is reused unchanged, so a
+pre-existing separate-namespace ClusterIP install keeps its Service and relies
+on the port-forward readiness probe. Reused stacks are never deleted: cluster
+deletion only uninstalls and removes Lens-created resources. A Lens-created
+separate namespace is deleted only under the namespace-deletion option and only
+when `createdByLens` is recorded.
+
+Grafana readiness probes the configured `grafanaUrl` first, then the recorded
+`monitoringServiceRefs.grafana` over a port-forward when the URL is unset or
+stale. Diagnostic codes are: `GRAFANA_SERVICE_REFERENCE` (no URL and probing not
+attempted), `GRAFANA_PORT_FORWARD_FORBIDDEN` (the edit identity may not open the
+tunnel), `GRAFANA_PORT_FORWARD_UNAVAILABLE` (the Service/pod is gone or the
+tunnel could not be opened for another reason), `GRAFANA_PORT_FORWARD_UNREACHABLE`
+(the tunnel opened but Grafana did not answer), `GRAFANA_PROBE_TIMEOUT` (the
+bounded probe did not finish), and `GRAFANA_UNREACHABLE` (the configured URL is
+unreachable and no Service reference is available). `GRAFANA_SERVICE_REFERENCE`
+and `GRAFANA_PORT_FORWARD_FORBIDDEN` report `unknown` and do **not** degrade the
+aggregate: the component is installed but Lens cannot positively prove its data
+path from this identity. `GRAFANA_PORT_FORWARD_UNAVAILABLE`,
+`GRAFANA_PORT_FORWARD_UNREACHABLE`, `GRAFANA_PROBE_TIMEOUT`, and
+`GRAFANA_UNREACHABLE` are negative evidence and degrade. An identity that cannot
+port-forward therefore sees `unknown`, not `degraded`. Failed probes are cached
+briefly (10 s) to keep the 5 s status poll from repeatedly spawning `kubectl`.
 
 #### Reusing a monitoring stack
 
@@ -1462,7 +1483,11 @@ wrote it, so the marker can at most move it to `awaitingAdmin` until the grant
 exists and the user operation completes. Executing an operation while prerequisite
 operations are still unsatisfied returns `409 operation_dependency_missing` and
 names the missing prerequisites instead of applying the operation. Executing an
-operation that the current detection/record already made unnecessary returns
+operation that the current detection, admin record or execution ledger already
+proved done replays `200` with the operation's ledger-style status (for example
+`user_done` or `satisfied_detection`) and the current `executionOperations`, so a
+re-click is a no-op that never starts or extends a run. An optional operation
+that disappeared from the plan but has no done evidence still returns
 `409 operation_not_required`; the wizard refreshes its operation list instead of
 retrying.
 
@@ -1499,7 +1524,10 @@ The source of truth for allocation is a `coordination.k8s.io/v1` Lease named
 - Renewal or submission that finds the Lease lost relocks the same namespace when
   it is still free, otherwise moves the deployment to another namespace and tells
   the user to review the plan again. A deployment record can only release its own
-  Lease, never another holder's.
+  Lease, never another holder's. A deployment that supplies an explicit
+  `namespace_claim_id` never reallocates or takes over another holder's Lease: a
+  missing, expired, released or foreign claim is a 409 `namespace_claim_lost`, and
+  the user must claim a namespace again.
 
 Pool claims record the backend user as owner. A legacy or backend-managed entry
 without an owner uses its claim id as the ownership proof.

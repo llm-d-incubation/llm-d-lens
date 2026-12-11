@@ -98,6 +98,7 @@ from .images import (
     IMAGES_NAMESPACE,
     PULLER_IMAGE,
     prepull_images,
+    prepull_timeout_seconds,
     render_image_puller_daemonset,
 )
 from .models import LENS_HELM_RELEASE_LABELS
@@ -1450,7 +1451,14 @@ def _images_prepull_operation(plan: ProvisioningPlan, *, namespace_planned: bool
             kind="manifests",
             manifests=(manifest,),
             namespace=namespace,
-            wait=(OperationWait(kind="rollout", target=f"daemonset/{IMAGES_NAME}", namespace=namespace),),
+            wait=(
+                OperationWait(
+                    kind="rollout",
+                    target=f"daemonset/{IMAGES_NAME}",
+                    namespace=namespace,
+                    timeout_seconds=prepull_timeout_seconds(),
+                ),
+            ),
         ),
         requirement=OperationRequirement(
             checks=_combine_checks(
@@ -1500,6 +1508,40 @@ def _topological_order(operations: list[Operation]) -> tuple[Operation, ...]:
             pending = ", ".join(operation.id for operation in remaining)
             raise OperationDependencyError(f"dependency cycle among operations: {pending}")
     return tuple(ordered)
+
+
+#: ``lens_action`` values implemented by ``cluster.execution.execute_lens_operation``.
+LENS_ACTION_HANDLERS = frozenset(
+    {
+        "deployment-pool",
+        "gateway-exposure",
+        "model-cache-jobs",
+        "monitoring-dashboards",
+        "monitoring-verify",
+        "storage-satellites",
+    }
+)
+
+
+def _validate_lens_operations(operations: list[Operation]) -> None:
+    """Every operation Lens may run must have an in-process implementation.
+
+    ``lens_fallback`` operations do not need a special ``lens_action``: the
+    executor applies their own ``apply`` payload (for example
+    ``gateway.authz``). Any other unregistered action is a plan-build error, not
+    an execute-time surprise.
+    """
+    for operation in operations:
+        # ``apply.kind == "lens"`` is Lens-owned even when the splitter leaves
+        # ``executor`` at its ``auto`` default.
+        if operation.executor != "lens" and not operation.lens_fallback and operation.apply.kind != "lens":
+            continue
+        action = operation.lens_action
+        if action in LENS_ACTION_HANDLERS:
+            continue
+        if action is None and operation.lens_fallback:
+            continue
+        raise ValueError(f"Lens operation {operation.id!r} has no implementation for lens_action {action!r}")
 
 
 def _validate_operation_requirements(operations: list[Operation]) -> None:
@@ -2635,31 +2677,58 @@ def _monitoring_verify_checks(
     monitoring_namespace: str,
     grafana_namespace: str,
 ) -> tuple[CheckRule, ...]:
-    """Checks ``monitoring.verify`` needs to resolve the Prometheus endpoint.
+    """Checks ``monitoring.verify`` needs to resolve Prometheus and Grafana.
 
     An explicit ``prometheusUrl`` is health-checked directly, so Lens touches no
-    namespace objects. Otherwise verify reads Services and opens a port-forward
-    to a ClusterIP Prometheus, which needs Service discovery plus pod
-    port-forward access in the monitoring namespace. A separate Grafana
-    namespace is read only to discover its Service.
+    Prometheus namespace objects. Otherwise verify reads Services and opens a
+    port-forward to a ClusterIP Prometheus, which needs Service discovery plus
+    pod port-forward access in the monitoring namespace. Grafana readiness may
+    tunnel when its URL is unset or stale: the Grafana namespace needs Service
+    discovery and port-forward access in that case even when it is the same
+    namespace as Prometheus and an explicit Prometheus URL is configured.
     """
     monitoring = plan.monitoring
-    if monitoring.prometheus_url:
-        return ()
-    checks: list[CheckRule] = [
-        *_ns_checks(("services", "pods"), api_group="", verbs=("get", "list"), namespace=monitoring_namespace),
-        CheckRule(
-            verb="create",
-            api_group="",
-            resource="pods",
-            subresource="portforward",
-            scope="namespace",
-            namespace=monitoring_namespace,
-        ),
-    ]
-    if grafana_namespace != monitoring_namespace:
-        checks.extend(_ns_checks(("services",), api_group="", verbs=("get", "list"), namespace=grafana_namespace))
-    return tuple(checks)
+    checks: list[CheckRule] = []
+    if not monitoring.prometheus_url:
+        checks.extend(
+            [
+                *_ns_checks(
+                    ("services", "pods"),
+                    api_group="",
+                    verbs=("get", "list"),
+                    namespace=monitoring_namespace,
+                ),
+                CheckRule(
+                    verb="create",
+                    api_group="",
+                    resource="pods",
+                    subresource="portforward",
+                    scope="namespace",
+                    namespace=monitoring_namespace,
+                ),
+            ]
+        )
+    if grafana_namespace != monitoring_namespace or not monitoring.grafana_url:
+        checks.extend(
+            [
+                *_ns_checks(
+                    ("services", "pods"),
+                    api_group="",
+                    verbs=("get", "list"),
+                    namespace=grafana_namespace,
+                ),
+                CheckRule(
+                    verb="create",
+                    api_group="",
+                    resource="pods",
+                    subresource="portforward",
+                    scope="namespace",
+                    namespace=grafana_namespace,
+                ),
+            ]
+        )
+    # The Prometheus and Grafana checks can overlap when both share a namespace.
+    return tuple(dict.fromkeys(checks))
 
 
 def _monitoring_dashboard_checks(
@@ -2732,6 +2801,12 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
     monitoring_ns = monitoring.namespace or MONITORING_NAMESPACE
     grafana_ns = monitoring.grafana_namespace or monitoring_ns
     grafana_enabled_in_stack = grafana_ns == monitoring_ns
+    # A managed stack installs its own Grafana into the monitoring namespace.
+    # Emitting a separate installation operation for the same namespace would
+    # duplicate that component (and, once detection sees the stack's Grafana as
+    # healthy, leave an operation the executor no longer knows). A reused stack
+    # and a separately chosen Grafana namespace still need the standalone step.
+    standalone_grafana = not (monitoring.mode == "managed" and grafana_enabled_in_stack)
     from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
         grafana_dashboard_placement,
         prometheus_monitor_labels,
@@ -2740,7 +2815,7 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
 
     dashboard_placement = grafana_dashboard_placement(
         cluster_id,
-        default_namespace=monitoring_ns,
+        default_namespace=grafana_ns,
         lens_namespace=plan.lens_namespace,
     )
     operations: list[Operation] = []
@@ -2810,53 +2885,55 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                 component_key="monitoring",
             )
         )
-        grafana_checks = _combine_checks(
-            _cluster_checks(("namespaces",), api_group="", verbs=("get", "create", "patch")),
-            _ns_checks(
-                ("deployments", "statefulsets", "daemonsets"),
-                api_group="apps",
-                verbs=("get", "list", "watch", "create", "update", "patch"),
-                namespace=grafana_ns,
-            ),
-            _ns_checks(
-                ("services", "configmaps", "secrets", "serviceaccounts"),
-                api_group="",
-                verbs=("get", "list", "watch", "create", "update", "patch"),
-                namespace=grafana_ns,
-            ),
-            _cluster_checks(
-                ("customresourcedefinitions",),
-                api_group="apiextensions.k8s.io",
-                verbs=("get", "list", "watch", "create", "update", "patch"),
-            ),
-        )
-        operations.append(
-            Operation(
-                id="monitoring.grafana",
-                step="monitoring",
-                title="Install or reuse the cluster Grafana",
-                scope="cluster",
-                namespace=grafana_ns,
-                apply=OperationApply(
-                    kind="command",
-                    argv=("bash", "-s"),
-                    stdin=render_grafana_script(
-                        namespace=grafana_ns,
-                        monitoring_namespace=monitoring_ns,
-                        release=GRAFANA_RELEASE,
-                        dashboard_label=dashboard_placement.label,
-                        dashboard_label_value=dashboard_placement.label_value,
-                    ),
+        if standalone_grafana:
+            grafana_checks = _combine_checks(
+                _cluster_checks(("namespaces",), api_group="", verbs=("get", "create", "patch")),
+                _ns_checks(
+                    ("deployments", "statefulsets", "daemonsets"),
+                    api_group="apps",
+                    verbs=("get", "list", "watch", "create", "update", "patch"),
                     namespace=grafana_ns,
-                    apply_options=ApplyOptions(timeout_seconds=600),
                 ),
-                requirement=OperationRequirement(checks=grafana_checks),
-                depends_on=("monitoring.stack",),
-                executor="auto",
-                admin_only=False,
-                component_key="monitoring.grafana",
+                _ns_checks(
+                    ("services", "configmaps", "secrets", "serviceaccounts"),
+                    api_group="",
+                    verbs=("get", "list", "watch", "create", "update", "patch"),
+                    namespace=grafana_ns,
+                ),
+                _cluster_checks(
+                    ("customresourcedefinitions",),
+                    api_group="apiextensions.k8s.io",
+                    verbs=("get", "list", "watch", "create", "update", "patch"),
+                ),
             )
-        )
+            operations.append(
+                Operation(
+                    id="monitoring.grafana",
+                    step="monitoring",
+                    title="Install or reuse the cluster Grafana",
+                    scope="cluster",
+                    namespace=grafana_ns,
+                    apply=OperationApply(
+                        kind="command",
+                        argv=("bash", "-s"),
+                        stdin=render_grafana_script(
+                            namespace=grafana_ns,
+                            monitoring_namespace=monitoring_ns,
+                            release=GRAFANA_RELEASE,
+                            dashboard_label=dashboard_placement.label,
+                            dashboard_label_value=dashboard_placement.label_value,
+                            grafana_node_port=graf_node_port,
+                        ),
+                        namespace=grafana_ns,
+                        apply_options=ApplyOptions(timeout_seconds=600),
+                    ),
+                    requirement=OperationRequirement(checks=grafana_checks),
+                    depends_on=("monitoring.stack",),
+                    executor="auto",
+                    admin_only=False,
+                    component_key="monitoring.grafana",
+                )
+            )
         operations.append(
             Operation(
                 id="monitoring.dashboards",
@@ -2872,7 +2949,7 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                         sidecar=dashboard_placement.sidecar,
                     )
                 ),
-                depends_on=("monitoring.grafana",),
+                depends_on=("monitoring.grafana",) if standalone_grafana else ("monitoring.stack",),
                 executor="lens",
                 lens_action="monitoring-dashboards",
             )
@@ -3134,4 +3211,5 @@ def build_operations(
         operations.append(model_cache_job)
     operations.extend(_monitoring_operations(plan, cluster_id=cluster_id))
     _validate_operation_requirements(operations)
+    _validate_lens_operations(operations)
     return _topological_order(operations)

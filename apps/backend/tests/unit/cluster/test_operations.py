@@ -10,6 +10,7 @@ from dataclasses import replace
 import pytest
 import yaml
 
+from llm_d_lens.cluster import images as images_module
 from llm_d_lens.cluster import operations as operations_module
 from llm_d_lens.cluster.capabilities import CheckRule
 from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS, manifest_urls
@@ -265,7 +266,6 @@ def test_gke_does_not_apply_the_pinned_gateway_crds():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     }
@@ -279,7 +279,6 @@ def test_gateway_crds_is_omitted_without_a_configured_provider():
 
     assert [operation.id for operation in build_operations(plan)] == [
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     ]
@@ -443,7 +442,12 @@ def test_images_enabled_create_mode_adds_namespace_and_prepull():
     assert prepull.apply.kind == "manifests"
     assert prepull.apply.namespace == LENS_NAMESPACE
     assert prepull.apply.wait == (
-        OperationWait(kind="rollout", target=f"daemonset/{IMAGES_NAME}", namespace=LENS_NAMESPACE),
+        OperationWait(
+            kind="rollout",
+            target=f"daemonset/{IMAGES_NAME}",
+            namespace=LENS_NAMESPACE,
+            timeout_seconds=images_module.IMAGE_PREPULL_TIMEOUT_SECONDS,
+        ),
     )
     manifest = prepull.apply.manifests[0]
     assert manifest["kind"] == "DaemonSet"
@@ -555,7 +559,6 @@ def test_all_operations_are_returned_in_dependency_order():
         "images.namespace",
         "images.prepull",
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     ]
@@ -610,7 +613,6 @@ def test_operations_are_returned_in_dependency_order():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.verify",
     ]
@@ -2468,13 +2470,119 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     assert ("create", "", "pods", "portforward", "namespace", LENS_NAMESPACE) in verify_checks
     assert verify.depends_on == (
         "monitoring.stack",
-        "monitoring.grafana",
         "monitoring.dashboards",
         "monitoring.accelerator.intel_gpu",
         "monitoring.accelerator.intel_gpu.monitor",
         "monitoring.accelerator.nvidia_gpu",
         "monitoring.accelerator.nvidia_gpu.monitor",
     )
+
+
+@pytest.mark.parametrize(
+    "monitoring",
+    [
+        {"mode": "managed", "namespace": "prometheus-a", "grafanaNamespace": "grafana-b"},
+        {
+            "mode": "existing",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+            "prometheusUrl": "http://10.0.0.5:9090",
+        },
+    ],
+)
+def test_monitoring_grafana_uses_its_own_namespace(monitoring):
+    plan = _plan(monitoring=monitoring)
+    operations = _by_id(build_operations(plan))
+
+    assert operations["monitoring.stack"].namespace == "prometheus-a"
+    grafana = operations["monitoring.grafana"]
+    assert grafana.namespace == "grafana-b"
+    assert grafana.apply.namespace == "grafana-b"
+    assert "GRAFANA_NS=grafana-b" in (grafana.apply.stdin or "")
+    assert "MONITORING_NS=prometheus-a" in (grafana.apply.stdin or "")
+    assert "  service:\n    type: NodePort" in (grafana.apply.stdin or "")
+
+    if monitoring["mode"] == "managed":
+        assert "    nodePort:" not in (grafana.apply.stdin or "")
+    assert operations["monitoring.dashboards"].depends_on == ("monitoring.grafana",)
+    assert "monitoring.grafana" in operations["monitoring.verify"].depends_on
+
+
+@pytest.mark.parametrize("prometheus_url", [None, "http://10.0.0.5:9090"])
+@pytest.mark.parametrize("grafana_url", [None, "http://10.0.0.6:3000"])
+@pytest.mark.parametrize("same_namespace", [True, False])
+def test_monitoring_verify_grants_readiness_probe_access(same_namespace, grafana_url, prometheus_url):
+    monitoring = {
+        "mode": "managed",
+        "namespace": "prometheus-a",
+        "grafanaNamespace": "prometheus-a" if same_namespace else "grafana-b",
+    }
+    if grafana_url is not None:
+        monitoring["grafanaUrl"] = grafana_url
+    if prometheus_url is not None:
+        monitoring["prometheusUrl"] = prometheus_url
+    plan = _plan(monitoring=monitoring)
+
+    verify = _by_id(build_operations(plan))["monitoring.verify"]
+    checks = {
+        (check.verb, check.api_group, check.resource, check.subresource, check.namespace)
+        for check in verify.requirement.checks
+    }
+
+    def probe_triple(namespace):
+        return {
+            ("get", "", "services", None, namespace),
+            ("list", "", "services", None, namespace),
+            ("get", "", "pods", None, namespace),
+            ("list", "", "pods", None, namespace),
+            ("create", "", "pods", "portforward", namespace),
+        }
+
+    expected = set()
+    if prometheus_url is None:
+        expected |= probe_triple("prometheus-a")
+    if not same_namespace or grafana_url is None:
+        expected |= probe_triple("grafana-b" if not same_namespace else "prometheus-a")
+    assert checks == expected
+
+
+def test_monitoring_operator_rbac_grants_grafana_port_forward():
+    import importlib
+
+    from llm_d_lens.cluster.evaluator import namespace_operator_role_manifest
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    plan = _plan(
+        monitoring={
+            "mode": "managed",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+        }
+    )
+    operations = build_operations(plan)
+    grouped = cluster_router._monitoring_operator_checks(  # noqa: SLF001 - verifies the RBAC split
+        operations,
+        LENS_NAMESPACE,
+        admin_ids=(),
+    )
+
+    role = namespace_operator_role_manifest("grafana-b", grouped["grafana-b"])
+    resources = {resource for rule in role["rules"] for resource in rule["resources"]}
+    assert {"services", "pods", "pods/portforward"} <= resources
+
+
+def test_standalone_grafana_script_applies_a_configured_node_port():
+    plan = _plan(
+        monitoring={
+            "mode": "managed",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+            "grafanaNodePort": 31300,
+        }
+    )
+    grafana = _by_id(build_operations(plan))["monitoring.grafana"]
+
+    assert "  service:\n    type: NodePort\n    nodePort: 31300" in (grafana.apply.stdin or "")
 
 
 def test_monitoring_monitor_uses_detected_exporter_namespace(monkeypatch):
@@ -3070,3 +3178,136 @@ def test_adopted_storage_emits_no_storage_writes_and_checks_the_named_pvc():
         for check in job.requirement.checks
     )
     assert job.apply.namespace == LENS_NAMESPACE
+
+
+def test_component_unknown_promotes_transitive_admin_dependencies(monkeypatch):
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    def _component_operation(operation_id: str, *, depends_on: tuple[str, ...] = ()) -> Operation:
+        return replace(_operation(operation_id, depends_on=depends_on), component_key=f"component.{operation_id}")
+
+    operations = [
+        _component_operation("base"),
+        _component_operation("middle", depends_on=("base",)),
+        _component_operation("leaf", depends_on=("middle",)),
+    ]
+    report = OperationReport(
+        plan_hash="h" * 64,
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime.now(UTC),
+        user_operations=[{"id": operation.id, "executor": "user"} for operation in operations],
+        admin_operations=[],
+        lens_operations=[],
+        blocked_operations=[],
+        missing=[],
+        marker={},
+    )
+    calls: list[dict] = []
+    real_validate = cluster_router.validate_operation_split
+
+    def _spy(ordered, **kwargs):
+        calls.append(kwargs)
+        real_validate(ordered, **kwargs)
+
+    monkeypatch.setattr(cluster_router, "validate_operation_split", _spy)
+
+    updated = cluster_router._apply_component_states(
+        operations,
+        report,
+        {"component.leaf": {"state": "unknown", "detail": "detection failed"}},
+    )
+
+    assert [entry["id"] for entry in updated.admin_operations] == ["base", "middle", "leaf"]
+    assert updated.user_operations == []
+    assert updated.status == "admin_required"
+    assert updated.sufficient is False
+    assert calls
+    assert set(calls[-1]["admin_ids"]) == {"base", "middle", "leaf"}
+
+
+def test_component_unknown_fails_closed_when_an_admin_depends_on_lens():
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    lens_operation = replace(_operation("lens.base"), executor="lens", component_key="component.lens")
+    user_operation = replace(
+        _operation("user.dependent", depends_on=("lens.base",)),
+        component_key="component.user",
+    )
+    report = OperationReport(
+        plan_hash="h" * 64,
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime.now(UTC),
+        user_operations=[{"id": "user.dependent", "executor": "user"}],
+        admin_operations=[],
+        lens_operations=[{"id": "lens.base", "executor": "lens"}],
+        blocked_operations=[],
+        missing=[],
+        marker={},
+    )
+
+    with pytest.raises(OperationDependencyError, match="depends on lens operation"):
+        cluster_router._apply_component_states(
+            [lens_operation, user_operation],
+            report,
+            {"component.user": {"state": "unknown", "detail": "detection failed"}},
+        )
+
+
+def test_every_planned_lens_operation_has_a_dispatch_entry(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": "lens-gateway",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    operations = build_operations(plan)
+    lens_operations = [
+        operation
+        for operation in operations
+        if operation.executor == "lens" or operation.lens_fallback or operation.apply.kind == "lens"
+    ]
+
+    assert lens_operations
+    for operation in lens_operations:
+        registered = operation.lens_action in operations_module.LENS_ACTION_HANDLERS
+        generic_fallback = operation.lens_action is None and operation.lens_fallback
+        assert registered or generic_fallback, operation.id
+
+
+def test_build_operations_fails_loudly_for_an_unimplemented_lens_action(monkeypatch):
+    bad = Operation(
+        id="gateway.authz",
+        step="gateway",
+        title="Apply the Gateway ext_authz resources",
+        scope="namespace",
+        namespace=LENS_NAMESPACE,
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"}},),
+        ),
+        requirement=OperationRequirement(checks=()),
+        executor="lens",
+        lens_action="missing-handler",
+    )
+    monkeypatch.setattr(operations_module, "_monitoring_operations", lambda *_args, **_kwargs: [bad])
+
+    with pytest.raises(ValueError, match="missing-handler"):
+        build_operations(_plan())

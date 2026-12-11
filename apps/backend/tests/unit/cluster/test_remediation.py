@@ -1343,7 +1343,7 @@ def test_render_admin_script_includes_gateway_authz_without_requiring_gateway_ma
     assert "kind: Service" in decoded
     assert "kind: Endpoints" in decoded
     # The record patch must carry the same UID the policy was rendered with.
-    assert 'LENS_DETECT_META="gatewayUid=$GATEWAY_UID;"' in generated.script
+    assert 'LENS_DETECT_META="${LENS_DETECT_META}gatewayUid=$GATEWAY_UID;"' in generated.script
     assert "op.gateway.authz.gatewayUid" in generated.script
     subprocess.run(["bash", "-n", "-"], input=generated.script, text=True, check=True)
 
@@ -1413,8 +1413,19 @@ def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkey
 
     seen_calls: list[dict] = []
 
-    def fake_snippet(*, monitoring_namespace: str = "llm-d-monitoring", emit_marker_vars: bool = True) -> list[str]:
-        seen_calls.append({"monitoring_namespace": monitoring_namespace, "emit_marker_vars": emit_marker_vars})
+    def fake_snippet(
+        *,
+        monitoring_namespace: str = "llm-d-monitoring",
+        grafana_namespace: str | None = None,
+        emit_marker_vars: bool = True,
+    ) -> list[str]:
+        seen_calls.append(
+            {
+                "monitoring_namespace": monitoring_namespace,
+                "grafana_namespace": grafana_namespace,
+                "emit_marker_vars": emit_marker_vars,
+            }
+        )
         return [
             'MONITORING_PROMETHEUS_NODE_PORT="30900"',
             'MONITORING_GRAFANA_NODE_PORT="30300"',
@@ -1440,7 +1451,7 @@ def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkey
         admin_operation_ids=["monitoring.stack"],
     )
 
-    assert seen_calls == [{"monitoring_namespace": "obs-mon", "emit_marker_vars": True}]
+    assert seen_calls == [{"monitoring_namespace": "obs-mon", "grafana_namespace": "obs-mon", "emit_marker_vars": True}]
     assert generated.script.rindex("write_marker complete") > generated.script.rindex(
         'MONITORING_PROMETHEUS_NODE_PORT="30900"'
     )
@@ -1454,6 +1465,170 @@ def test_monitoring_stack_appends_nodeport_discovery_and_populates_marker(monkey
     assert 'prometheusNodePort: "30900"' in marker_text
     assert 'grafanaNodePort: "30300"' in marker_text
     assert 'monitoringHost: "10.0.0.42"' in marker_text
+
+
+def _admin_script_operation_ids(script: str) -> list[str]:
+    return [
+        operation_id
+        for line in script.splitlines()
+        if line.startswith("CURRENT_OP=")
+        if (operation_id := line.split("=", 1)[1].strip().strip("'\""))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("monitoring", "standalone_grafana"),
+    [
+        ({"mode": "managed"}, False),
+        (
+            {
+                "mode": "existing",
+                "namespace": "monitoring",
+                "prometheusUrl": "http://10.0.0.5:9090",
+            },
+            True,
+        ),
+    ],
+)
+def test_admin_script_operations_are_known_to_the_operation_catalog(monitoring, standalone_grafana):
+    """Every id the script runs must be a real plan operation.
+
+    A managed stack installs its Grafana inside the same Helm release, so the
+    script must not emit a second ``monitoring.grafana`` step for that namespace;
+    a reused stack keeps the standalone Grafana operation.
+    """
+
+    plan = _plan(monitoring=monitoring)
+    operations = _operations(plan)
+    known_ids = {operation.id for operation in operations}
+    admin_ids = [
+        operation.id
+        for operation in operations
+        if operation.executor != "lens" and operation.apply.kind != "lens" and not operation.user_owned_secrets
+    ]
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+    )
+
+    emitted_ids = _admin_script_operation_ids(generated.script)
+    assert emitted_ids
+    assert set(emitted_ids) <= known_ids
+    assert set(emitted_ids) == set(generated.admin_operations)
+    assert ("monitoring.grafana" in emitted_ids) is standalone_grafana
+    if standalone_grafana:
+        assert "Install or reuse the cluster Grafana" in generated.script
+    else:
+        # The managed kube-prometheus-stack release owns Grafana in this namespace.
+        assert "\ngrafana:" in generated.script
+        assert "\n  enabled: true" in generated.script
+        assert "Install or reuse the cluster Grafana" not in generated.script
+    subprocess.run(["bash", "-n", "-"], input=generated.script, text=True, check=True)
+
+
+@pytest.mark.parametrize("mode", ["managed", "existing"])
+def test_admin_script_grafana_step_uses_the_grafana_namespace(mode):
+    monitoring = {
+        "mode": mode,
+        "namespace": "prometheus-a",
+        "grafanaNamespace": "grafana-b",
+    }
+    if mode == "existing":
+        monitoring["prometheusUrl"] = "http://10.0.0.5:9090"
+    plan = _plan(monitoring=monitoring)
+    operations = _operations(plan)
+    admin_ids = [
+        operation.id
+        for operation in operations
+        if operation.executor != "lens" and operation.apply.kind != "lens" and not operation.user_owned_secrets
+    ]
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=admin_ids,
+    )
+
+    assert "CURRENT_OP=monitoring.grafana" in generated.script
+    assert "GRAFANA_NS=grafana-b" in generated.script
+    assert "MONITORING_NS=prometheus-a" in generated.script
+    assert "Install or reuse the cluster Grafana" in generated.script
+    subprocess.run(["bash", "-n", "-"], input=generated.script, text=True, check=True)
+
+
+def test_nodeport_discovery_runs_after_a_standalone_grafana_install(monkeypatch, tmp_path):
+    from llm_d_lens.monitoring.cluster_stack import service as cluster_stack_service
+
+    seen_calls: list[dict] = []
+
+    def fake_snippet(
+        *,
+        monitoring_namespace: str = "llm-d-monitoring",
+        grafana_namespace: str | None = None,
+        emit_marker_vars: bool = True,
+    ) -> list[str]:
+        seen_calls.append(
+            {
+                "monitoring_namespace": monitoring_namespace,
+                "grafana_namespace": grafana_namespace,
+                "emit_marker_vars": emit_marker_vars,
+            }
+        )
+        return [
+            'MONITORING_PROMETHEUS_NODE_PORT="30900"',
+            'MONITORING_GRAFANA_NODE_PORT="31300"',
+            'MONITORING_HOST="10.0.0.42"',
+        ]
+
+    monkeypatch.setattr(cluster_stack_service, "render_nodeport_discovery_snippet", fake_snippet, raising=False)
+    plan = _plan(monitoring={"mode": "managed", "namespace": "prometheus-a", "grafanaNamespace": "grafana-b"})
+    stack = _custom_operation(
+        "monitoring.stack",
+        apply=OperationApply(
+            kind="command",
+            argv=("bash", "-s"),
+            stdin="echo installing stack\n",
+            namespace="prometheus-a",
+        ),
+    )
+    grafana = _custom_operation(
+        "monitoring.grafana",
+        apply=OperationApply(
+            kind="command",
+            argv=("bash", "-s"),
+            stdin="echo installing grafana\n",
+            namespace="grafana-b",
+        ),
+        depends_on=("monitoring.stack",),
+    )
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=[stack, grafana],
+        admin_operation_ids=["monitoring.stack", "monitoring.grafana"],
+    )
+
+    assert seen_calls == [
+        {
+            "monitoring_namespace": "prometheus-a",
+            "grafana_namespace": "grafana-b",
+            "emit_marker_vars": True,
+        }
+    ]
+    assert generated.script.index('MONITORING_GRAFANA_NODE_PORT="31300"') > generated.script.index(
+        "append_done monitoring.grafana"
+    )
+
+    result, _record = _run_admin_script(tmp_path, generated.script)
+    assert result.returncode == 0, result.stderr
+    marker_text = (tmp_path / "marker.yaml").read_text()
+    assert 'prometheusNodePort: "30900"' in marker_text
+    assert 'grafanaNodePort: "31300"' in marker_text
 
 
 def test_render_admin_cleanup_script_orders_helm_rbac_and_namespace_and_validates_cluster_scoped(tmp_path):
@@ -1957,6 +2132,7 @@ def test_gateway_ipp_renders_and_executes_in_admin_remediation_script(
         '  echo "Error from server (NotFound): gatewayclasses.gateway.networking.k8s.io not found" >&2\n'
         "  exit 1\n"
         "fi\n"
+        'if [[ "$1" == "get" && "$2" == "endpoints" ]]; then printf \'10.0.0.1 \'; fi\n'
         'if [[ "$1" == "apply" ]]; then\n'
         '  prev=""\n'
         '  for arg in "$@"; do\n'
@@ -2782,6 +2958,7 @@ def _setup_isolated_bin(bindir: Path, *, exclude: set[str] | frozenset[str] = fr
         "mv",
         "printf",
         "rm",
+        "sleep",
         "tar",
         "uname",
         "wget",
@@ -2802,6 +2979,7 @@ def _install_fake_kubectl(bindir: Path) -> None:
     kubectl.write_text(
         "#!/usr/bin/env bash\n"
         "set -e\n"
+        'if [[ "$1" == "get" && "$2" == "endpoints" ]]; then printf \'10.0.0.1 \'; exit 0; fi\n'
         'if [[ "$1" == "apply" ]]; then\n'
         '  file=""; prev=""\n'
         '  for arg in "$@"; do if [[ "$prev" == "-f" ]]; then file="$arg"; fi; prev="$arg"; done\n'
@@ -4060,6 +4238,15 @@ def test_pool_only_admin_script_is_rendered_without_operations():
     assert syntax.returncode == 0, syntax.stderr
 
 
+def test_rendered_admin_script_has_no_newline_in_a_sed_replacement():
+    import re
+
+    script = _render(_plan(), ["gateway.namespace"]).script
+    pattern = re.compile(r"(?<![A-Za-z0-9_])sed\b[^\n]*?'[^']*\\n[^']*'")
+    for line in script.splitlines():
+        assert not pattern.search(line), line
+
+
 def test_component_decisions_are_detected_once_and_recorded_after_the_last_operation():
     lws_plan = _plan(stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False})
     lws_script = _render(lws_plan, ["lws.namespace", "lws.crds", "lws.controller"]).script
@@ -4482,3 +4669,630 @@ exit 0
     assert "op.op.one.state" in payload
     assert "planHash" in payload
     assert "component." not in payload
+
+
+def test_write_marker_bash32_array_safety_and_sanitized_roundtrip(tmp_path):
+    import re
+
+    import yaml
+
+    from llm_d_lens.cluster.component_detection import read_marker_components
+
+    plan = _plan(monitoring={"enabled": True, "namespace": "monitoring", "grafanaNamespace": "grafana"})
+    generated = _render(plan, ["gateway.namespace"])
+    script = generated.script
+    array_expansion = re.compile(r"\$\{!?[A-Za-z_][A-Za-z0-9_]*\[[@*]\]\}")
+    guarded_expansion = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\+"\$\{\1\[@\]\}"\}')
+
+    def _uncovered(value: str) -> list[str]:
+        guards = [match.span() for match in guarded_expansion.finditer(value)]
+        return [
+            match.group(0)
+            for match in array_expansion.finditer(value)
+            if not any(start < match.start() and match.end() <= end for start, end in guards)
+        ]
+
+    assert _uncovered(script) == []
+    # Negative case: a bare expansion is still caught, the guarded form is accepted.
+    assert _uncovered('echo "${values[@]}"') == ["${values[@]}"]
+    assert _uncovered('${values[@]+"${values[@]}"}') == []
+
+    detect_start = script.index("# --- component detection (administrator layer) ---")
+    detect_end = script.index("# --- end component detection ---")
+    detect_helpers = script[detect_start:detect_end]
+    marker_start = script.index("MARKER_NAMESPACE=")
+    marker_end = script.index("die() {", marker_start)
+    marker_helpers = script[marker_start:marker_end]
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl = bindir / "kubectl"
+    kubectl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    kubectl.chmod(0o755)
+
+    probe_dir_empty = tmp_path / "empty"
+    probe_dir_empty.mkdir()
+    probe_empty = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f"TMP_DIR={str(probe_dir_empty)!r}\n"
+        "PLAN_HASH='test-plan-hash'\n"
+        + marker_helpers
+        + "\n"
+        + detect_helpers
+        + "\n"
+        + "MARKER_COMPONENT_LINES=()\n"
+        + "write_marker complete\n"
+    )
+    empty_res = subprocess.run(
+        ["/bin/bash", "-c", probe_empty],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{bindir}:{os.environ['PATH']}"},
+    )
+    assert empty_res.returncode == 0, empty_res.stderr
+
+    probe_dir = tmp_path / "roundtrip"
+    probe_dir.mkdir()
+    probe = (
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f"TMP_DIR={str(probe_dir)!r}\n"
+        "PLAN_HASH='test-plan-hash'\n"
+        + marker_helpers
+        + "\n"
+        + detect_helpers
+        + "\n"
+        + "lens_detect_reset\n"
+        + "LENS_DETECT_DETAIL=$'line1|pipe\\rCR\\nLF'\n"
+        + "LENS_DETECT_LABELS=$'app=v1|v2\\nenv=prod'\n"
+        + "LENS_DETECT_META='legacyAuthzClusterIds=old-a,old-b;gatewayUid=gw-uid-123;'\n"
+        + "lens_detect_record 'gateway.authz' 'skipped-existing' $'ns|1' $'1.0\\n2' '1.0.0' $'ctrl|ns'\n"
+        + "lens_detect_reset\n"
+        + "LENS_DETECT_META=';'\n"
+        + "lens_detect_record 'empty.meta' 'skipped-existing' 'ns-empty' '2.0.0' '2.0.0'\n"
+        + "write_marker complete\n"
+    )
+    res = subprocess.run(
+        ["/bin/bash", "-c", probe],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": f"{bindir}:{os.environ['PATH']}"},
+    )
+    assert res.returncode == 0, res.stderr
+    marker_doc = yaml.safe_load((probe_dir / "marker.yaml").read_text(encoding="utf-8"))
+    components = read_marker_components(marker_doc["data"])
+    authz = components["gateway.authz"]
+    assert authz["state"] == "skipped-existing"
+    assert authz["namespace"] == "ns 1"
+    assert authz["version"] == "1.0 2"
+    assert authz["requiredVersion"] == "1.0.0"
+    assert authz["detail"] == "line1 pipe CR LF"
+    assert authz["controllerNamespace"] == "ctrl ns"
+    assert authz["metadata"]["monitorLabels"] == {"app": "v1 v2 env=prod"}
+    assert authz["legacyAuthzClusterIds"] == "old-a,old-b"
+    assert authz["gatewayUid"] == "gw-uid-123"
+    assert components["empty.meta"]["namespace"] == "ns-empty"
+
+
+def test_stale_istio_gatewayclass_fails_closed_and_override_installs(tmp_path):
+    from llm_d_lens.versions import gateway_provider_version
+
+    version = gateway_provider_version("istio")
+    plan = _plan(gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-inference-gateway"})
+    generated = _render(plan, ["gateway.provider.0"])
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    istioctl_log = tmp_path / "istioctl.log"
+
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+case "$1" in
+  get)
+    case "$2" in
+      gatewayclasses) printf 'istio.io/gateway-controller|istio\n' ;;
+      gatewayclass)
+        case "$*" in
+          *Accepted*) printf 'True' ;;
+          *controllerName*) printf 'istio.io/gateway-controller' ;;
+        esac ;;
+      deployments|deployments,statefulsets,daemonsets|services) exit 0 ;;
+      endpoints) printf '10.0.0.1 '; exit 0 ;;
+      validatingwebhookconfiguration) exit 0 ;;
+    esac ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    istioctl = bindir / "istioctl"
+    istioctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == version ]]; then printf \'%s\\n\' "' + str(version) + '"; exit 0; fi\n'
+        f"printf '%s\\n' \"$*\" >> {str(istioctl_log)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    istioctl.chmod(0o755)
+
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    base_env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "LENS_CACHE_DIR": str(tmp_path / "cache"),
+    }
+
+    blocked = subprocess.run(["bash", str(script)], env=base_env, capture_output=True, text=True, timeout=20)
+
+    assert blocked.returncode != 0
+    assert "no istiod control plane was found in this cluster" in blocked.stderr
+    assert "LENS_COMPONENT_GATEWAY_ISTIO=absent" in blocked.stderr
+    assert not istioctl_log.exists() or "install" not in istioctl_log.read_text(encoding="utf-8")
+
+    istioctl_log.write_text("", encoding="utf-8")
+    overridden = subprocess.run(
+        ["bash", str(script)],
+        env={**base_env, "LENS_COMPONENT_GATEWAY_ISTIO": "absent"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert overridden.returncode == 0, overridden.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+
+
+def test_failed_run_does_not_overwrite_the_admin_verification_record(tmp_path):
+    generated = _render(_plan(), ["gateway.namespace"])
+    script = generated.script
+    start = script.index("lens_marker_escape() {")
+    end = script.index("\non_exit() {", start)
+    helpers = script[start:end]
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl_log = tmp_path / "kubectl.log"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'%s\\n\' "$*" >> "$KUBECTL_LOG"\n'
+        'if [[ "$*" == *"-f -"* ]]; then cat >/dev/null; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+
+    for name in ("record-data", "crd-created", "namespace-created", "op-state"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+
+    def _run(status: str) -> str:
+        kubectl_log.write_text("", encoding="utf-8")
+        probe = (
+            "set -euo pipefail\n"
+            f"TMP_DIR={str(tmp_path)!r}\n"
+            "MARKER_NAME=marker\n"
+            "MARKER_NAMESPACE=default\n"
+            f"PLAN_HASH={'a' * 64}\n"
+            f"PLAN_HASH16={'a' * 16}\n"
+            f"CLUSTER_ID={CLUSTER_ID}\n"
+            "STARTED_AT=2026-01-01T00:00:00Z\n"
+            "DONE_OPS=gateway.namespace\n"
+            f"RECORD_DATA_FILE={str(tmp_path / 'record-data')!r}\n"
+            f"CRD_CREATED_FILE={str(tmp_path / 'crd-created')!r}\n"
+            f"NAMESPACE_CREATED_FILE={str(tmp_path / 'namespace-created')!r}\n"
+            f"OP_STATE_FILE={str(tmp_path / 'op-state')!r}\n"
+            f"LENS_RECORD_NAMESPACE={LENS_NAMESPACE}\n"
+            "LENS_RECORD_NAME=lens-admin-verification\n"
+            "MARKER_WRITTEN=0\n"
+            "MARKER_WRITING=0\n"
+            "MARKER_COMPONENT_LINES=()\n"
+            "GATEWAY_PORT=''\n"
+            "GATEWAY_NODE_ADDRESS=''\n"
+            "GATEWAY_ADDRESS=''\n"
+            "GATEWAY_UID=''\n"
+            "MONITORING_PROMETHEUS_NODE_PORT=''\n"
+            "MONITORING_GRAFANA_NODE_PORT=''\n"
+            "GRAFANA_NODE_PORT=''\n"
+            "MONITORING_PROMETHEUS_SERVICE_NAMESPACE=''\n"
+            "MONITORING_PROMETHEUS_SERVICE_PORT=''\n"
+            "MONITORING_GRAFANA_SERVICE_NAMESPACE=''\n"
+            "MONITORING_GRAFANA_SERVICE_PORT=''\n"
+            "MONITORING_HOST=''\n"
+            "MONITORING_PROMETHEUS_SERVICE=''\n"
+            "MONITORING_GRAFANA_SERVICE=''\n"
+            f"{helpers}\n"
+            f"write_marker {status}\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", probe],
+            text=True,
+            capture_output=True,
+            check=False,
+            env={
+                **os.environ,
+                "PATH": f"{bindir}:{os.environ['PATH']}",
+                "KUBECTL_LOG": str(kubectl_log),
+            },
+        )
+        assert result.returncode == 0, result.stderr
+        return kubectl_log.read_text(encoding="utf-8")
+
+    complete_log = _run("complete")
+    failed_log = _run("failed")
+
+    assert "lens-admin-verification" in complete_log
+    assert "lens-admin-verification" not in failed_log
+
+
+def _run_istio_admin_script(tmp_path, monkeypatch, *, webhook_mode: str, ready: bool = True):
+    from llm_d_lens.infrastructure.network import hostinfo
+    from llm_d_lens.versions import gateway_provider_version
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3003)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    generated = _render(
+        plan,
+        ["gateway.provider.0", "gateway.authz"],
+        completed_operation_ids=("gateway.namespace", "gateway.crds", "gateway.manifests"),
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    kubectl_log = tmp_path / "kubectl.log"
+    istioctl_log = tmp_path / "istioctl.log"
+
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        """#!/usr/bin/env bash
+set -e
+printf '%s\n' "$*" >> "$KUBECTL_LOG"
+case "$1" in
+  get)
+    case "$2" in
+      validatingwebhookconfigurations|mutatingwebhookconfigurations)
+        if [[ "$WEBHOOK_MODE" == "forbidden" ]]; then
+          echo "Error from server (Forbidden): forbidden" >&2
+          exit 1
+        fi
+        case "$2:$WEBHOOK_MODE" in
+          *:url)
+            # A URL-only webhook has no clientConfig.service. The real template
+            # emits a row only inside the service guard; an unguarded template
+            # would print <no value> here and make the script abort.
+            case "$*" in
+              *'{{if .clientConfig}}'*) ;;
+              *) printf 'istio-url-validator|url.example|<no value>|<no value>\n' ;;
+            esac
+            exit 0 ;;
+          validatingwebhookconfigurations:stale)
+            printf 'istiod-default-validator|validation.istio.io|istio-system|istiod\n' ;;
+          validatingwebhookconfigurations:live)
+            printf 'istiod-default-validator|validation.istio.io|istio-system|istiod\n' ;;
+          validatingwebhookconfigurations:namespace-forbidden|validatingwebhookconfigurations:service-forbidden)
+            printf 'istiod-default-validator|validation.istio.io|istio-system|istiod\n' ;;
+          mutatingwebhookconfigurations:namespace-forbidden|mutatingwebhookconfigurations:service-forbidden)
+            printf 'istio-sidecar-injector|rev.namespace.sidecar-injector.istio.io|istio-system|istiod\n' ;;
+          validatingwebhookconfigurations:own)
+            printf 'istiod-default-validator|validation.istio.io|lens-system-0123456789abcdef|istiod\n' ;;
+          mutatingwebhookconfigurations:stale)
+            printf 'istio-sidecar-injector|rev.namespace.sidecar-injector.istio.io|istio-system|istiod\n' ;;
+          mutatingwebhookconfigurations:live)
+            printf 'istio-sidecar-injector|rev.namespace.sidecar-injector.istio.io|istio-system|istiod\n' ;;
+        esac
+        exit 0 ;;
+      namespace)
+        if [[ "$WEBHOOK_MODE" == "stale" && "$3" == "istio-system" ]]; then
+          echo "Error from server (NotFound): namespaces not found" >&2
+          exit 1
+        fi
+        if [[ "$WEBHOOK_MODE" == "namespace-forbidden" && "$3" == "istio-system" ]]; then
+          echo "Error from server (Forbidden): namespaces \"istio-system\" is forbidden" >&2
+          exit 1
+        fi
+        printf 'namespace/%s\n' "$3" ;;
+      service)
+        if [[ "$WEBHOOK_MODE" == "stale" ]]; then
+          echo "Error from server (NotFound): services not found" >&2
+          exit 1
+        fi
+        if [[ "$WEBHOOK_MODE" == "service-forbidden" && "$3" == "istiod" ]]; then
+          echo "Error from server (Forbidden): services \"istiod\" is forbidden" >&2
+          exit 1
+        fi
+        exit 0 ;;
+      serviceaccount)
+        if [[ "$WEBHOOK_MODE" == "stale" ]]; then
+          echo "Error from server (NotFound): serviceaccounts not found" >&2
+          exit 1
+        fi
+        printf 'serviceaccount/default\n' ;;
+      gatewayclasses) printf 'istio.io/gateway-controller|istio\n' ;;
+      gatewayclass)
+        case "$*" in
+          *Accepted*) printf 'True' ;;
+          *controllerName*) printf 'istio.io/gateway-controller' ;;
+        esac ;;
+      gateway) printf 'gateway-uid' ;;
+      endpoints)
+        if [[ "$READY" == "1" ]]; then printf '10.0.0.1 '; fi ;;
+      validatingwebhookconfiguration)
+        if [[ "$READY" != "1" ]]; then
+          echo "Error from server (NotFound): validatingwebhookconfigurations not found" >&2
+          exit 1
+        fi ;;
+      *) exit 0 ;;
+    esac ;;
+  apply)
+    if [[ "$*" == *"-f -"* ]]; then
+      applied="$(cat)"
+      case "$applied" in
+        *"kind: EnvoyFilter"*|*"kind: DestinationRule"*) printf 'ISTIO_APPLY\n' >> "$KUBECTL_LOG" ;;
+      esac
+    fi
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    istioctl = bindir / "istioctl"
+    istioctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == version ]]; then printf \'%s\\n\' "' + gateway_provider_version("istio") + '"; exit 0; fi\n'
+        f"printf '%s\\n' \"$*\" >> {str(istioctl_log)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    istioctl.chmod(0o755)
+
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(kubectl_log),
+        "WEBHOOK_MODE": webhook_mode,
+        "READY": "1" if ready else "0",
+        "LENS_ISTIOD_READY_TIMEOUT_SECONDS": "1",
+        "LENS_CACHE_DIR": str(tmp_path / "cache"),
+        "LENS_COMPONENT_GATEWAY_ISTIO": "absent",
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+    return result, kubectl_log, istioctl_log
+
+
+def test_istio_stale_webhooks_stop_the_admin_script_before_apply(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="stale")
+
+    assert result.returncode != 0
+    assert "istiod-default-validator" in result.stderr
+    assert "istio-sidecar-injector" in result.stderr
+    assert "kubectl delete validatingwebhookconfiguration istiod-default-validator" in result.stderr
+    assert "kubectl delete mutatingwebhookconfiguration istio-sidecar-injector" in result.stderr
+    assert "LENS_ALLOW_STALE_ISTIO_WEBHOOKS=1" in result.stderr
+    assert not istioctl_log.exists() or "install" not in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" not in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_stale_webhook_override_proceeds(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="stale")
+    assert result.returncode != 0
+
+    # Re-run with the explicit override.
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": LENS_NAMESPACE,
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    generated = _render(
+        plan,
+        ["gateway.provider.0", "gateway.authz"],
+        completed_operation_ids=("gateway.namespace", "gateway.crds", "gateway.manifests"),
+    )
+    script = tmp_path / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    bindir = tmp_path / "bin"
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(kubectl_log),
+        "WEBHOOK_MODE": "stale",
+        "READY": "1",
+        "LENS_ISTIOD_READY_TIMEOUT_SECONDS": "1",
+        "LENS_CACHE_DIR": str(tmp_path / "cache"),
+        "LENS_COMPONENT_GATEWAY_ISTIO": "absent",
+        "LENS_ALLOW_STALE_ISTIO_WEBHOOKS": "1",
+    }
+    overridden = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+
+    assert overridden.returncode == 0, overridden.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_live_webhooks_proceed(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="live")
+    assert result.returncode == 0, result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_own_webhook_target_proceeds(tmp_path, monkeypatch):
+    result, _kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="own")
+    assert result.returncode == 0, result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_listing_forbidden_warns_and_proceeds(tmp_path, monkeypatch):
+    result, _kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="forbidden")
+    assert result.returncode == 0, result.stderr
+    assert "warning: could not list ValidatingWebhookConfigurations" in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+
+
+def test_istio_readiness_timeout_is_a_clear_error(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="live", ready=False)
+    assert result.returncode != 0
+    assert "Istio did not become ready in namespace" in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" not in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_url_only_webhook_is_skipped_by_the_preflight(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="url")
+
+    assert result.returncode == 0, result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "<no value>" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_namespace_forbidden_warns_and_proceeds(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(
+        tmp_path, monkeypatch, webhook_mode="namespace-forbidden"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "could not read namespace istio-system" in result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_service_forbidden_warns_and_proceeds(tmp_path, monkeypatch):
+    result, kubectl_log, istioctl_log = _run_istio_admin_script(tmp_path, monkeypatch, webhook_mode="service-forbidden")
+
+    assert result.returncode == 0, result.stderr
+    assert "could not read service istio-system/istiod" in result.stderr
+    assert "Stale Istio webhook" not in result.stderr
+    assert "install" in istioctl_log.read_text(encoding="utf-8")
+    assert "ISTIO_APPLY" in kubectl_log.read_text(encoding="utf-8")
+
+
+def test_istio_webhook_template_skips_url_only_webhooks_with_kubectl():
+    import shutil
+
+    import yaml
+
+    if shutil.which("kubectl") is None:
+        pytest.skip("kubectl is not available to evaluate the go-template")
+    try:
+        reachable = (
+            subprocess.run(
+                ["kubectl", "version", "--request-timeout=5s"],
+                capture_output=True,
+                timeout=10,
+            ).returncode
+            == 0
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        reachable = False
+    if not reachable:
+        pytest.skip("no reachable cluster to evaluate the go-template")
+
+    from llm_d_lens.infrastructure.kubernetes import ISTIO_WEBHOOK_ROW_TEMPLATE
+
+    template = "{{$c := .metadata.name}}{{range .webhooks}}" + ISTIO_WEBHOOK_ROW_TEMPLATE + "{{end}}"
+
+    def render(webhook: dict) -> subprocess.CompletedProcess:
+        document = {
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "istiod-default-validator"},
+            "webhooks": [webhook],
+        }
+        return subprocess.run(
+            [
+                "kubectl",
+                "create",
+                "-f",
+                "-",
+                "--dry-run=client",
+                "--validate=false",
+                "-o",
+                f"go-template={template}",
+            ],
+            input=yaml.safe_dump(document),
+            text=True,
+            capture_output=True,
+        )
+
+    url_only = render(
+        {
+            "name": "url.example",
+            "clientConfig": {"url": "https://example.com/validate"},
+            "sideEffects": "None",
+            "admissionReviewVersions": ["v1"],
+        }
+    )
+    assert url_only.returncode == 0, url_only.stderr
+    assert url_only.stdout == ""
+
+    service_target = render(
+        {
+            "name": "validation.istio.io",
+            "clientConfig": {"service": {"namespace": "istio-system", "name": "istiod"}},
+            "sideEffects": "None",
+            "admissionReviewVersions": ["v1"],
+        }
+    )
+    assert service_target.returncode == 0, service_target.stderr
+    assert "istiod-default-validator|validation.istio.io|istio-system|istiod" in service_target.stdout
+
+
+def test_gateway_repair_handoff_reuses_the_stale_webhook_preflight():
+    from llm_d_lens.infrastructure.kubernetes import render_istio_webhook_preflight_function
+    from llm_d_lens.model_service.gateway_ops import GatewayOpsService
+
+    preflight = "\n".join(render_istio_webhook_preflight_function())
+
+    def render(mode: str) -> str:
+        return GatewayOpsService._build_handoff_script(
+            cluster_id=CLUSTER_ID,
+            gw_ns=LENS_NAMESPACE,
+            mode=mode,
+            desired_hash="d" * 64,
+            marker_namespace="lens-edit",
+            marker_name="lens-ms-handoff-" + "d" * 16,
+            apply_docs=[
+                {
+                    "apiVersion": "networking.istio.io/v1alpha3",
+                    "kind": "EnvoyFilter",
+                    "metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE},
+                    "spec": {},
+                }
+            ],
+            delete_items=[],
+            epp_targets=[],
+            ipp_release=None,
+            gw_name="lens-gw",
+            gw_provider="istio",
+            lens_namespace=LENS_NAMESPACE,
+        )
+
+    for mode in ("gateway_repair", "all"):
+        script = render(mode)
+        assert preflight in script
+        assert f"LENS_INSTALL_NAMESPACE={LENS_NAMESPACE}" in script
+        assert script.index("lens_check_stale_istio_webhooks") < script.index("kubectl apply -f - <<")
+        assert subprocess.run(["bash", "-n", "-"], input=script, text=True, capture_output=True).returncode == 0
+
+    routes = render("routes")
+    assert "lens_check_stale_istio_webhooks" not in routes
+    assert "lens_istio_webhook_targets" not in routes

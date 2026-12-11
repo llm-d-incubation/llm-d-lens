@@ -652,3 +652,54 @@ test('CPU KV offload toggle configures offload bytes on estimate configuration',
     assert.match(htmlWithOffload, /CPU KV cache \(GiB\)/);
     assert.match(htmlWithOffload, /value="16"/);
 });
+
+test('estimate outcome renders deduplicated warnings as a compact list', () => {
+    const html = renderToStaticMarkup(createElement(EstimateOutcome, {
+        tool: 'blis',
+        support: {
+            tool: 'blis',
+            status: 'supported',
+            warnings: [
+                'Experimental CPU-only integration evidence, not prediction accuracy validation',
+                'Catalog/compiler support is distinct from exact-input execution evidence',
+            ],
+        },
+        result: {
+            status: 'succeeded',
+            metrics: [],
+            warnings: [
+                'Experimental CPU-only integration evidence, not prediction accuracy validation',
+                'Catalog/compiler support is distinct from exact-input execution evidence',
+            ],
+        },
+    }));
+    assert.match(html, /<ul class="mt-2 list-disc space-y-1 pl-4 text-xs text-theme-muted"><li class="break-words">Experimental CPU-only integration evidence, not prediction accuracy validation<\/li><li class="break-words">Catalog\/compiler support is distinct from exact-input execution evidence<\/li><\/ul>/);
+});
+
+test('runtime declaration precision and quantization options reflect BLIS-only, AISimulate-only, and dual selection', () => {
+    const selectHtml = (tools, label) => {
+        const html = renderToStaticMarkup(createElement(EstimateTools, {
+            context: { ...context, model: { name: 'test/model' } },
+            initialSelection: { tools },
+        }));
+        const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return html.match(new RegExp(`<select[^>]*id="[^"]+-${escaped}"[^>]*>.*?</select>`))?.[0] || '';
+    };
+    const blisQuant = selectHtml(['blis'], 'quantization');
+    for (const option of ['fp8', 'fp8_block', 'nvfp4', 'mixed_precision', 'compressed-tensors', 'mxfp4', 'mxfp8']) {
+        assert.match(blisQuant, new RegExp(`<option value="${option}">${option}</option>`));
+    }
+    assert.doesNotMatch(blisQuant, /int8_wo|fp8_static/);
+
+    const dualQuant = selectHtml(['aisimulate', 'blis'], 'quantization');
+    for (const option of ['fp8', 'fp8_block', 'nvfp4']) {
+        assert.match(dualQuant, new RegExp(`<option value="${option}">${option}</option>`));
+    }
+    assert.doesNotMatch(dualQuant, /mxfp4|mxfp8|compressed-tensors|mixed_precision|int8_wo|fp8_static/);
+
+    const aisimulateQuant = selectHtml(['aisimulate'], 'quantization');
+    for (const option of ['int8_wo', 'fp8_static', 'fp8_block', 'nvfp4', 'w4a16_nvfp4']) {
+        assert.match(aisimulateQuant, new RegExp(`<option value="${option}">${option}</option>`));
+    }
+    assert.doesNotMatch(aisimulateQuant, /mxfp4|compressed-tensors|mixed_precision/);
+});

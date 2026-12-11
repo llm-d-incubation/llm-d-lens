@@ -156,6 +156,30 @@ function canonicalEstimateModel(profile, model) {
     return matches.length === 1 ? matches[0].system.replaceAll('_', ' ') : trimmed;
 }
 
+const AISIMULATE_MODEL_OPTIONS = {
+    precision: ['bf16'],
+    quantization: ['int8_wo', 'int4_wo', 'fp8', 'fp8_static', 'sq', 'fp8_block', 'fp8_ootb', 'nvfp4', 'nvfp4_wo', 'w4a16_nvfp4'],
+};
+
+const BLIS_MODEL_OPTIONS = {
+    precision: ['bf16', 'fp16', 'fp8', 'int4', 'nvfp4', 'mxfp4'],
+    quantization: ['fp8', 'fp8_block', 'nvfp4', 'mixed_precision', 'compressed-tensors', 'mxfp4', 'mxfp8'],
+};
+
+function estimateModelOptions(tools, engine) {
+    const hasAisimulate = tools.includes('aisimulate');
+    const hasBlis = tools.includes('blis');
+    if (hasAisimulate && engine !== 'vllm') return { precision: [], quantization: [] };
+    if (hasAisimulate && hasBlis) {
+        return {
+            precision: AISIMULATE_MODEL_OPTIONS.precision.filter(item => BLIS_MODEL_OPTIONS.precision.includes(item)),
+            quantization: AISIMULATE_MODEL_OPTIONS.quantization.filter(item => BLIS_MODEL_OPTIONS.quantization.includes(item)),
+        };
+    }
+    if (hasBlis) return BLIS_MODEL_OPTIONS;
+    return AISIMULATE_MODEL_OPTIONS;
+}
+
 export function clusterEstimateHardware(hardware, profiles) {
     const accelerators = hardware?.accelerators || [];
     if (accelerators.length !== 1) return {};
@@ -563,6 +587,7 @@ function EstimateStatus({ tool, state, result, support, request, explicitSupport
 }
 
 export function EstimateOutcome({ tool, state, result, support, request, explicitSupportCheck = false, onBlisInstalled, showMetrics = true, showStatus = true }) {
+    const warnings = [...new Set([...(support?.warnings || []), ...(result?.warnings || [])])];
     return <article className="min-w-0 border-t border-theme-border py-3" aria-label={`${tool} estimate result`}>
         {showStatus && <EstimateStatus tool={tool} state={state} result={result} support={support} request={request} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={onBlisInstalled} />}
         {result && <>
@@ -582,7 +607,9 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
                 </div>)}
             </dl>}
         </>}
-        {[...(support?.warnings || []), ...(result?.warnings || [])].map((warning, index) => <p key={index} className="mt-2 break-words text-xs text-theme-muted">{warning}</p>)}
+        {warnings.length > 0 && <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-theme-muted">
+            {warnings.map((warning, index) => <li key={index} className="break-words">{warning}</li>)}
+        </ul>}
         {result && <details className="mt-3 text-xs text-theme-muted"><summary className="cursor-pointer">Provenance and request accounting</summary>
                 <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify({
                     configuration_fingerprint: result.configuration_fingerprint, resolved_input_digest: result.resolved_input_digest,
@@ -877,11 +904,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         </fieldset>
         <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer font-semibold">Runtime declarations</summary>
             <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                {Object.entries({
-                    precision: ['bf16'],
-                    quantization: ['int8_wo', 'int4_wo', 'fp8', 'fp8_static', 'sq', 'fp8_block', 'fp8_ootb', 'nvfp4', 'nvfp4_wo', 'w4a16_nvfp4'],
-                }).map(([key, choices]) => {
-                    const options = selection.tools.includes('aisimulate') && engine !== 'vllm' ? [] : choices;
+                {Object.entries(estimateModelOptions(selection.tools, engine)).map(([key, options]) => {
                     const value = effective.model[key] || '';
                     const id = `${fieldId}-${key}`;
                     return <div key={key} className="min-w-0">

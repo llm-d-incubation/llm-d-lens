@@ -51,10 +51,12 @@ from llm_d_lens.monitoring.service_links import (
     grafana_dashboard_placement,
     invalidate_monitoring_access_cache,
     monitoring_marker_name,
+    monitoring_service_reference,
     probe_monitoring_access,
     read_and_persist_monitoring_marker,
     redact_monitoring_error,
     resolve_direct_monitoring_links,
+    resolve_grafana_namespace,
     resolve_monitoring_marker_namespace,
     sync_cluster_monitoring_namespace,
 )
@@ -310,9 +312,12 @@ def _monitoring_discovery_inputs(
     namespace: str,
     settings: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
+    from llm_d_lens.monitoring.service_links import resolve_grafana_namespace  # noqa: PLC0415
+
+    grafana_namespace = resolve_grafana_namespace(cluster_id, fallback=namespace)
     placement = grafana_dashboard_placement(
         cluster_id,
-        default_namespace=namespace,
+        default_namespace=grafana_namespace,
         lens_namespace=_lens_namespace(cluster_id),
     )
     return {
@@ -321,7 +326,7 @@ def _monitoring_discovery_inputs(
         "dashboard_namespace": placement.namespace,
         "dashboard_label": placement.label,
         "dashboard_label_value": placement.label_value,
-        "grafana_namespace": _monitoring_component_namespace(cluster_id, "monitoring.grafana"),
+        "grafana_namespace": grafana_namespace,
     }
 
 
@@ -800,10 +805,15 @@ async def _reconcile_managed_post_install(
                         if prom_svc is not None
                         else None
                     )
-                grafana_ns = (
-                    plan.monitoring.grafana_namespace
-                    if plan is not None and plan.monitoring.grafana_namespace
-                    else resolved_ns
+                from llm_d_lens.monitoring.service_links import resolve_grafana_namespace  # noqa: PLC0415
+
+                grafana_ns = resolve_grafana_namespace(
+                    cluster_id,
+                    fallback=(
+                        plan.monitoring.grafana_namespace
+                        if plan is not None and plan.monitoring.grafana_namespace
+                        else resolved_ns
+                    ),
                 )
                 graf_svc = None
                 if grafana_ns == resolved_ns:
@@ -1169,17 +1179,31 @@ def _render_online_installer_script(
     extra_tolerations: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render an online installer wrapper applying multi-namespace overrides, KSM detection & RBAC."""
+    from llm_d_lens.monitoring.service_links import resolve_grafana_namespace  # noqa: PLC0415
+
     mon_ns = validate_namespace(request.namespace or DEFAULT_MONITORING_NAMESPACE)
+    graf_ns = resolve_grafana_namespace(cluster_id, fallback=mon_ns)
+    grafana_in_stack = graf_ns == mon_ns
     prom_np, graf_np = _resolve_configured_node_ports_for_cluster(cluster_id)
     stack_script = render_monitoring_stack_script(
         namespace=mon_ns,
         release=KUBE_PROMETHEUS_STACK_RELEASE,
         prometheus_node_port=prom_np,
-        grafana_node_port=graf_np,
+        grafana_node_port=graf_np if grafana_in_stack else None,
         individual=(request.mode == "individual"),
         enable_tls=bool(request.enable_tls),
         extra_tolerations=extra_tolerations,
+        grafana_enabled=grafana_in_stack,
     )
+    grafana_script = None
+    if not grafana_in_stack:
+        grafana_script = render_grafana_script(
+            namespace=graf_ns,
+            monitoring_namespace=mon_ns,
+            dashboard_label="grafana_dashboard",
+            dashboard_label_value="1",
+            grafana_node_port=graf_np,
+        )
     upstream_dir_q = shlex.quote(str(upstream_script.parent))
     rel_q = shlex.quote(KUBE_PROMETHEUS_STACK_RELEASE)
     lines = [
@@ -1213,6 +1237,16 @@ def _render_online_installer_script(
         "(",
         stack_script.rstrip(),
         ")",
+        *(
+            [
+                f'echo "Installing Grafana in namespace {shlex.quote(graf_ns)}..."',
+                "(",
+                grafana_script.rstrip(),
+                ")",
+            ]
+            if grafana_script is not None
+            else []
+        ),
         f"UPSTREAM_DIR={upstream_dir_q}",
         'if [[ -f "${UPSTREAM_DIR}/load-llm-d-dashboards.sh" && -d "${UPSTREAM_DIR}/grafana/dashboards" ]]; then',
         '  echo "Loading llm-d dashboards..."',
@@ -1235,11 +1269,20 @@ def _write_online_installer_script(
         cluster_id=cluster_id,
         extra_tolerations=extra_tolerations,
     )
+    from llm_d_lens.monitoring.service_links import resolve_grafana_namespace  # noqa: PLC0415
+
     installer_dir = prism_temp_root("cluster-stack-installers")
     installer_dir.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         installer_dir.chmod(0o700)
-    key_raw = f"{cluster_id or 'default'}:{request.namespace}:{request.mode}:{int(bool(request.enable_tls))}"
+    grafana_namespace = resolve_grafana_namespace(
+        cluster_id,
+        fallback=request.namespace or DEFAULT_MONITORING_NAMESPACE,
+    )
+    key_raw = (
+        f"{cluster_id or 'default'}:{request.namespace}:{grafana_namespace}:"
+        f"{request.mode}:{int(bool(request.enable_tls))}"
+    )
     key_digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:16]
     target_path = installer_dir / f"install-{key_digest}.sh"
     fd, tmp_name = tempfile.mkstemp(prefix=".install-", suffix=".sh", dir=installer_dir)
@@ -1327,6 +1370,47 @@ _PROMETHEUS_PORT = 9090
 _GRAFANA_PORT = 80
 
 
+async def _grafana_reference_link(cluster_id: str | None) -> ObservabilityLink | None:
+    """Build a Grafana link from the recorded Service, including a port-forward."""
+    if not cluster_id:
+        return None
+    reference = monitoring_service_reference(cluster_id, "grafana")
+    if reference is None:
+        return None
+    namespace = str(reference["namespace"])
+    service = str(reference["service"])
+    port = int(reference.get("port") or _GRAFANA_PORT)
+    try:
+        local_port = (
+            await ensure_port_forward(
+                namespace,
+                service,
+                port,
+                address="0.0.0.0",  # noqa: S104 - browser dashboard links target the Lens host
+                cluster_id=cluster_id,
+            )
+        ).local_port
+    except (PortForwardError, FileNotFoundError, TimeoutError, OSError) as error:
+        return ObservabilityLink(
+            kind="grafana",
+            label="Grafana",
+            available=False,
+            service=service,
+            namespace=namespace,
+            port=port,
+            message=redact_monitoring_error(str(error)),
+        )
+    return ObservabilityLink(
+        kind="grafana",
+        label="Grafana",
+        available=True,
+        service=service,
+        namespace=namespace,
+        port=port,
+        local_port=local_port,
+    )
+
+
 async def get_links(namespace: str | None = None, *, cluster_id: str | None = None) -> ClusterStackLinksResponse:
     """Discover Prometheus/Grafana in the Cluster infrastructure stack via direct URLs or tunnels."""
     namespace = _resolve_monitoring_namespace(namespace, cluster_id)
@@ -1373,7 +1457,10 @@ async def get_links(namespace: str | None = None, *, cluster_id: str | None = No
                     )
                 ),
             )
-            graf_link = direct_graf or ObservabilityLink(
+            graf_link = direct_graf
+            if graf_link is None:
+                graf_link = await _grafana_reference_link(cluster_id)
+            graf_link = graf_link or ObservabilityLink(
                 kind="grafana",
                 label="Grafana",
                 available=False,
@@ -1381,8 +1468,9 @@ async def get_links(namespace: str | None = None, *, cluster_id: str | None = No
                     access.error
                     if not access.reachable and access.error
                     else (
-                        "Grafana URL is not configured. Configure external monitoring URLs via Edit cluster "
-                        "on the Clusters page, or run the Orchestration administrator setup script in Observability."
+                        "Grafana URL is not configured and no Grafana Service reference is available. "
+                        "Configure external monitoring URLs via Edit cluster on the Clusters page, or run the "
+                        "Orchestration administrator setup script in Observability."
                     )
                 ),
             )
@@ -1392,9 +1480,17 @@ async def get_links(namespace: str | None = None, *, cluster_id: str | None = No
     result = await scoped.run(["kubectl", "get", "services", "-n", namespace, "-o", "json"])
     services = json.loads(result.stdout or "{}").get("items", []) if result.returncode == 0 else []
 
+    grafana_direct = direct_graf
+    if (
+        grafana_direct is None
+        and cluster_id is not None
+        and resolve_grafana_namespace(cluster_id, fallback=namespace) != namespace
+    ):
+        grafana_direct = await _grafana_reference_link(cluster_id)
+
     targets = (
         ("prometheus", lambda name: name.endswith("-prometheus"), "Prometheus", _PROMETHEUS_PORT, direct_prom),
-        ("grafana", lambda name: name.endswith("-grafana"), "Grafana", _GRAFANA_PORT, direct_graf),
+        ("grafana", lambda name: name.endswith("-grafana"), "Grafana", _GRAFANA_PORT, grafana_direct),
     )
     links: list[ObservabilityLink] = []
     for kind, predicate, label, default_port, direct_link in targets:
@@ -1850,18 +1946,28 @@ def render_grafana_script(
     dashboard_label: str = "grafana_dashboard",
     dashboard_label_value: str = "1",
     dashboard_search_namespace: str = "ALL",
+    grafana_node_port: int | None = None,
 ) -> str:
     """Render a script installing Grafana from the pinned kube-prometheus-stack chart.
 
     Only Grafana is enabled (Prometheus, Alertmanager, the operator and the
     exporters are disabled), so the existing chart source/version and offline
     mirrors keep working. The Prometheus datasource URL is discovered from the
-    reused stack's Service by prometheus-operator labels at runtime.
+    reused stack's Service by prometheus-operator labels at runtime. The
+    standalone Service is always exposed as a NodePort so the edit identity can
+    reach it without port-forward RBAC; a configured port pins the nodePort, and
+    otherwise Kubernetes assigns one. An existing Grafana Deployment is reused
+    unchanged, so a pre-existing separate-namespace ClusterIP install keeps its
+    Service and readiness relies on the port-forward probe.
     """
     grafana_ns = validate_namespace(namespace)
     mon_ns = validate_namespace(monitoring_namespace)
     rel_name = validate_namespace(release)
     label = dashboard_label or "grafana_dashboard"
+    graf_node_port = _validate_node_port(grafana_node_port, "grafana_node_port")
+    grafana_service_values = ["  service:", "    type: NodePort"]
+    if graf_node_port is not None:
+        grafana_service_values.append(f"    nodePort: {graf_node_port}")
     return (
         "\n".join(
             [
@@ -1908,6 +2014,7 @@ def render_grafana_script(
                 'cat > "$VALUES_FILE" <<EOF',
                 "grafana:",
                 "  enabled: true",
+                *grafana_service_values,
                 "  datasources:",
                 "    datasources.yaml:",
                 "      apiVersion: 1",
@@ -2373,7 +2480,11 @@ def render_accelerator_exporter_script(
 ) -> str:
     """Render a self-contained exporter install script via the accelerator registry."""
     from llm_d_lens.monitoring.accelerator.registry import get_registered_provider
-    from llm_d_lens.monitoring.service_links import grafana_dashboard_placement, prometheus_monitor_labels
+    from llm_d_lens.monitoring.service_links import (
+        grafana_dashboard_placement,
+        prometheus_monitor_labels,
+        resolve_grafana_namespace,
+    )
 
     provider = get_registered_provider(provider_id)
     if provider is None:
@@ -2381,7 +2492,7 @@ def render_accelerator_exporter_script(
     mon_ns = monitoring_namespace or DEFAULT_MONITORING_NAMESPACE
     placement = grafana_dashboard_placement(
         cluster_id,
-        default_namespace=mon_ns,
+        default_namespace=resolve_grafana_namespace(cluster_id, fallback=mon_ns),
         lens_namespace=lens_namespace,
     )
     return provider.render_install_script(
@@ -2632,17 +2743,21 @@ def render_accelerator_monitor_reconcile_script(
             '-v svc_labels="$SERVICE_LABELS" -v req="$REQUIRED_LABELS" -v own="$MONITOR_NAME" \''
             'function has_pair(list, pair, n, i, parts) { if (pair == "") return 1; '
             'n=split(list, parts, ","); for (i=1; i<=n; i++) if (parts[i] == pair) return 1; return 0 } '
+            "function match_labels_match(match_list, target_list, n, i, parts) { "
+            'n=split(match_list, parts, ","); '
+            'for (i=1; i<=n; i++) if (parts[i] != "" && !has_pair(target_list, parts[i])) return 0; return 1 } '
             'function has_all(list, n, i, pairs) { n=split(req, pairs, ";"); '
             "for (i=1; i<=n; i++) if (!has_pair(list, pairs[i])) return 0; return 1 } "
             'function is_lens_managed(list) { return has_pair(list, "app.kubernetes.io/managed-by=lens") } '
             'function label_value(list, key, n, i, pairs, prefix) { n=split(list, pairs, ","); prefix=key "="; '
             "for (i=1; i<=n; i++) if (index(pairs[i], prefix) == 1) return substr(pairs[i], length(prefix)+1); "
             'return "" } '
-            "function expressions_match(list, n, i, expressions, entry, key, rest, operator, values, value) { "
+            "function expressions_match(list, target_list, n, i, expressions, entry, "
+            "key, rest, operator, values, value) { "
             'n=split(list, expressions, ";"); for (i=1; i<=n; i++) { entry=expressions[i]; if (entry == "") continue; '
             'key=substr(entry, 1, index(entry, "=")-1); rest=substr(entry, index(entry, "=")+1); '
             'operator=substr(rest, 1, index(rest, ":")-1); values=substr(rest, index(rest, ":")+1); '
-            "value=label_value(svc_labels, key); "
+            "value=label_value(target_list, key); "
             'if (operator == "In") { if (value == "" || index("+" values, "+" value "+") == 0) return 0 } '
             'else if (operator == "NotIn") { if (value != "" && index("+" values, "+" value "+") > 0) return 0 } '
             'else if (operator == "Exists") { if (value == "") return 0 } '
@@ -2650,7 +2765,10 @@ def render_accelerator_monitor_reconcile_script(
             "else return 0 } return 1 } "
             '{ admits=($3 == "true" || index(" " $4 " ", " " target " ") > 0 '
             '|| ($4 == "" && $1 == target)); '
-            "if (admits && has_pair($5, svc_pair) && expressions_match($6) "
+            'target_labels=(svc_labels != "" ? svc_labels : svc_pair); '
+            'has_selector=($5 != "" || $6 != ""); '
+            "if (admits && has_selector && match_labels_match($5, target_labels) "
+            "&& expressions_match($6, target_labels) "
             '&& (req != "" ? has_all($7) : is_lens_managed($7)) && $2 != own) '
             "{ print $2; exit } }' || true",
             "  done",
@@ -2714,12 +2832,19 @@ def render_accelerator_monitor_reconcile_script(
 def render_nodeport_discovery_snippet(
     *,
     monitoring_namespace: str = "llm-d-monitoring",
+    grafana_namespace: str | None = None,
     emit_marker_vars: bool = True,
 ) -> list[str]:
-    """Return bash lines discovering Prometheus/Grafana NodePorts and cluster node host."""
+    """Return bash lines discovering Prometheus/Grafana NodePorts and cluster node host.
+
+    Prometheus and Grafana may live in different namespaces, so each Service is
+    discovered in its own namespace and every message names that namespace.
+    """
     mon_ns = validate_namespace(monitoring_namespace)
+    graf_ns = validate_namespace(grafana_namespace or monitoring_namespace)
     lines = [
         f"_MON_NS={shlex.quote(mon_ns)}",
+        f"_GRAF_NS={shlex.quote(graf_ns)}",
         (
             '_PROM_SVC="$(kubectl get svc -n "$_MON_NS" '
             '-o jsonpath=\'{range .items[*]}{.metadata.name}{"|"}'
@@ -2749,7 +2874,7 @@ def render_nodeport_discovery_snippet(
             "| sort -k1,1n -k2,2n -k3,3 | head -n 1 | awk '{print $3}' || true)\""
         ),
         (
-            '_GRAFANA_SVC="$(kubectl get svc -n "$_MON_NS" '
+            '_GRAFANA_SVC="$(kubectl get svc -n "$_GRAF_NS" '
             '-o jsonpath=\'{range .items[*]}{.metadata.name}{"|"}'
             '{.metadata.labels.app\\.kubernetes\\.io/name}{"|"}'
             '{.spec.clusterIP}{"\\n"}{end}\' 2>/dev/null '
@@ -2788,25 +2913,25 @@ def render_nodeport_discovery_snippet(
         '_GRAFANA_NP=""',
         'if [[ -n "$_GRAFANA_SVC" ]]; then',
         (
-            '  _GRAFANA_PORT="$(kubectl get svc "$_GRAFANA_SVC" -n "$_MON_NS" '
+            '  _GRAFANA_PORT="$(kubectl get svc "$_GRAFANA_SVC" -n "$_GRAF_NS" '
             "-o jsonpath='{.spec.ports[?(@.port==80)].port}' 2>/dev/null "
             "| awk '{print $1}' || true)\""
         ),
         '  if [[ -z "$_GRAFANA_PORT" ]]; then',
         (
-            '    _GRAFANA_PORT="$(kubectl get svc "$_GRAFANA_SVC" -n "$_MON_NS" '
+            '    _GRAFANA_PORT="$(kubectl get svc "$_GRAFANA_SVC" -n "$_GRAF_NS" '
             "-o jsonpath='{.spec.ports[0].port}' 2>/dev/null || true)\""
         ),
         "  fi",
         "  _GRAFANA_PORT=\"$(printf '%s' \"$_GRAFANA_PORT\" | tr -cd '0-9')\"",
         (
-            '  _GRAFANA_NP="$(kubectl get svc "$_GRAFANA_SVC" -n "$_MON_NS" '
+            '  _GRAFANA_NP="$(kubectl get svc "$_GRAFANA_SVC" -n "$_GRAF_NS" '
             "-o jsonpath='{.spec.ports[?(@.port==80)].nodePort}' 2>/dev/null "
             "| awk '{print $1}' || true)\""
         ),
         '  if [[ -z "$_GRAFANA_NP" ]]; then',
         (
-            '    _GRAFANA_NP="$(kubectl get svc "$_GRAFANA_SVC" -n "$_MON_NS" '
+            '    _GRAFANA_NP="$(kubectl get svc "$_GRAFANA_SVC" -n "$_GRAF_NS" '
             "-o jsonpath='{.spec.ports[0].nodePort}' 2>/dev/null || true)\""
         ),
         "  fi",
@@ -2836,7 +2961,7 @@ def render_nodeport_discovery_snippet(
                 'MONITORING_PROMETHEUS_SERVICE_NAMESPACE="$_MON_NS"',
                 'MONITORING_PROMETHEUS_SERVICE_PORT="$_PROM_PORT"',
                 'MONITORING_GRAFANA_SERVICE="$_GRAFANA_SVC"',
-                'MONITORING_GRAFANA_SERVICE_NAMESPACE="$_MON_NS"',
+                'MONITORING_GRAFANA_SERVICE_NAMESPACE="$_GRAF_NS"',
                 'MONITORING_GRAFANA_SERVICE_PORT="$_GRAFANA_PORT"',
             ]
         )
@@ -2860,7 +2985,7 @@ def render_nodeport_discovery_snippet(
             "fi",
             'if [[ -z "$_GRAFANA_NP" && -n "$_GRAFANA_SVC" ]]; then',
             "  printf 'Grafana ClusterIP Service: %s/%s:%s (Lens uses a port-forward)\\n' "
-            '"$_MON_NS" "$_GRAFANA_SVC" "$_GRAFANA_PORT"',
+            '"$_GRAF_NS" "$_GRAFANA_SVC" "$_GRAFANA_PORT"',
             "fi",
         ]
     )
@@ -2923,6 +3048,7 @@ def render_monitoring_bundle_script(
     *,
     mode: Literal["managed", "existing"] = "managed",
     namespace: str = "llm-d-monitoring",
+    grafana_namespace: str | None = None,
     prometheus_node_port: int | None = None,
     grafana_node_port: int | None = None,
     install_accelerator_exporters: bool = True,
@@ -2937,6 +3063,10 @@ def render_monitoring_bundle_script(
     if (marker_namespace is None) != (marker_name is None):
         raise ValueError("marker_namespace and marker_name must both be provided")
     mon_ns = validate_namespace(namespace)
+    graf_ns = validate_namespace(grafana_namespace or namespace)
+    # Grafana is part of the managed Helm release only when it shares the
+    # Prometheus namespace. A separate Grafana namespace gets its own step.
+    grafana_in_stack = graf_ns == mon_ns
 
     emit_marker = marker_namespace is not None and marker_name is not None
     sections: list[str] = ["#!/usr/bin/env bash", "set -euo pipefail", "umask 077"]
@@ -2944,11 +3074,28 @@ def render_monitoring_bundle_script(
         stack_script = render_monitoring_stack_script(
             namespace=mon_ns,
             prometheus_node_port=prometheus_node_port,
-            grafana_node_port=grafana_node_port,
+            grafana_node_port=None if not grafana_in_stack else grafana_node_port,
+            grafana_enabled=grafana_in_stack,
         )
         sections.extend(["", "(", stack_script.rstrip(), ")"])
+        if not grafana_in_stack:
+            grafana_script = render_grafana_script(
+                namespace=graf_ns,
+                monitoring_namespace=mon_ns,
+                dashboard_label="grafana_dashboard",
+                dashboard_label_value="1",
+                grafana_node_port=grafana_node_port,
+            )
+            sections.extend(["", "(", grafana_script.rstrip(), ")"])
         sections.extend(
-            ["", *render_nodeport_discovery_snippet(monitoring_namespace=mon_ns, emit_marker_vars=emit_marker)]
+            [
+                "",
+                *render_nodeport_discovery_snippet(
+                    monitoring_namespace=mon_ns,
+                    grafana_namespace=graf_ns,
+                    emit_marker_vars=emit_marker,
+                ),
+            ]
         )
     elif install_accelerator_exporters:
         rbac_script = render_metrics_reader_rbac_script(monitoring_namespace=mon_ns, cluster_id=cluster_id)
@@ -2999,6 +3146,7 @@ async def get_admin_script(
     explicit_ns = validate_namespace(namespace) if (namespace is not None and namespace.strip()) else None
     resolved_mode: Literal["managed", "existing"] = mode or "managed"
     resolved_ns = explicit_ns or DEFAULT_MONITORING_NAMESPACE
+    resolved_graf_ns: str | None = None
     prom_np: int | None = None
     graf_np: int | None = None
     marker_ns: str | None = None
@@ -3019,6 +3167,8 @@ async def get_admin_script(
             resolved_ns = validate_namespace(plan_ns)
         else:
             resolved_ns = _resolve_monitoring_namespace(None, cluster_id)
+        configured_graf_ns = str(plan.monitoring.grafana_namespace or "").strip()
+        resolved_graf_ns = validate_namespace(configured_graf_ns) if configured_graf_ns else resolved_ns
         prom_np = plan.monitoring.prometheus_node_port
         graf_np = plan.monitoring.grafana_node_port
         marker_ns = resolve_monitoring_marker_namespace(cluster_id, plan, plan_hash)
@@ -3046,6 +3196,7 @@ async def get_admin_script(
     script = render_monitoring_bundle_script(
         mode=resolved_mode,
         namespace=resolved_ns,
+        grafana_namespace=resolved_graf_ns,
         prometheus_node_port=prom_np,
         grafana_node_port=graf_np,
         install_accelerator_exporters=include_accelerators,
@@ -3061,10 +3212,15 @@ async def get_admin_script(
             f"'{resolved_ns}'. Then click Re-check in Lens and verify your Prometheus/Grafana URLs."
         )
     else:
+        grafana_note = (
+            f" Grafana is installed in '{resolved_graf_ns}'."
+            if resolved_graf_ns and resolved_graf_ns != resolved_ns
+            else ""
+        )
         instructions = (
             "Run this script with an Orchestration administrator kubeconfig to install or repair "
-            f"kube-prometheus-stack in '{resolved_ns}', expose NodePorts, and record the completion marker. "
-            "Then click Re-check in Lens."
+            f"kube-prometheus-stack in '{resolved_ns}', expose NodePorts, and record the completion marker."
+            f"{grafana_note} Then click Re-check in Lens."
         )
 
     return ClusterStackAdminScriptResponse(
