@@ -17,5 +17,5 @@ def model_cache_environment(
     """
     del offline, cache_mounted
     if model_source == "auto-cache":
-        return {"HF_HOME": mount_path, **_HF_OFFLINE_ENVIRONMENT}
+        return {"HF_HOME": mount_path, "HF_HUB_CACHE": f"{mount_path.rstrip('/')}/hub", **_HF_OFFLINE_ENVIRONMENT}
     return dict(_HF_OFFLINE_ENVIRONMENT)

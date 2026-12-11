@@ -12,6 +12,15 @@ export function sliceTopologyKeys(labels) {
 
 export const isDisaggregatedDraft = draft => Boolean(draft?.runtimeConfiguration?.prefillReplicas);
 
+const FIXED_TOPOLOGY_GUIDES = new Set(['wide-ep']);
+const SIZING_FIELDS = ['tp', 'replicas', 'prefillTp', 'prefillReplicas', 'slices', 'placementPolicy'];
+
+/** Drop planner sizing and slice fields when the selected Guide owns its replicas, TP and devices; the server ignores them. */
+export function withSourceOwnedTopology(runtime, guides) {
+    if (!runtime || !(guides || []).some(id => FIXED_TOPOLOGY_GUIDES.has(id)) || !SIZING_FIELDS.some(key => runtime[key] !== undefined)) return runtime;
+    return Object.fromEntries(Object.entries(runtime).filter(([key]) => !SIZING_FIELDS.includes(key)));
+}
+
 export function automaticSliceSizing(runtime) {
     const slices = runtime.slices ?? 1;
     return { slices: undefined, prefillReplicas: runtime.prefillReplicas == null ? undefined : runtime.prefillReplicas * slices, replicas: runtime.replicas == null ? undefined : runtime.replicas * slices };

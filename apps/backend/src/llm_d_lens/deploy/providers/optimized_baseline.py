@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
+from llm_d_lens.configuration.manifest_facts import is_model_server_container
 from llm_d_lens.configuration.service import CONFIGURATION_OUTPUT_DIR
 from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.data_plane import router_data_plane_args, router_data_plane_effective_values
@@ -651,7 +652,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             if workload.get("kind") != "Deployment":
                 continue
             pod = workload["spec"]["template"]["spec"]
-            container = next((item for item in pod.get("containers", []) if item.get("name") == "modelserver"), None)
+            container = next((item for item in pod.get("containers", []) if is_model_server_container(item)), None)
             if container is None:
                 continue
             workload_names.append(workload["metadata"]["name"])

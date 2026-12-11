@@ -189,6 +189,15 @@ def test_source_recipe_identity_and_markers_support_pd_precise_donor():
     )
     markers = agentic_evidence.composition_markers(4, True, precise_routing=True)
     assert markers == ("native-cpu-cache:4GiB", "prefix-routing:on", "precise-routing:on")
+    wide_ep = ["guides/wide-ep/modelserver/xpu/vllm/base", "guides/wide-ep/router/xpu.values.yaml"]
+    assert agentic_evidence.source_recipe_identity(wide_ep, has_prefill=True) == "wide-ep"
+    assert agentic_evidence.source_recipe_identity(wide_ep, has_prefill=False) == "wide-ep"
+    assert (
+        agentic_evidence.source_recipe_identity(
+            [*wide_ep, "guides/pd-disaggregation/modelserver/gpu/vllm/base"], has_prefill=True
+        )
+        is None
+    )
     pd_approx = agentic_evidence.CandidateConfiguration(
         topology="pd-disaggregation",
         decode_tp=2,

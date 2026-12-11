@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from llm_d_lens.configuration.manifest_facts import is_model_server_container
 from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
 
@@ -59,7 +60,7 @@ def apply_placement(manifest: str, placement: dict[str, Any]) -> tuple[str, int]
         if isinstance(document, dict)
         and document.get("kind") == "Deployment"
         and any(
-            isinstance(container, dict) and container.get("name") == "modelserver"
+            is_model_server_container(container)
             for container in document.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
         )
     )
@@ -115,8 +116,7 @@ def apply_placement(manifest: str, placement: dict[str, Any]) -> tuple[str, int]
                 continue
             pod_spec = template["spec"]
             if document["kind"] == "Deployment" and not any(
-                isinstance(container, dict) and container.get("name") == "modelserver"
-                for container in pod_spec.get("containers", [])
+                is_model_server_container(container) for container in pod_spec.get("containers", [])
             ):
                 continue
             template.setdefault("metadata", {}).setdefault("labels", {})["lens.llm-d.ai/placement-group"] = group

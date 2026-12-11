@@ -148,6 +148,18 @@ def workflow(monkeypatch, tmp_path):
     return service, run, proposals
 
 
+def test_option_values_resolve_references_to_the_containers_own_literal_environment():
+    container = {"env": [{"name": "TP_SIZE", "value": "2"}, {"name": "DYNAMIC", "valueFrom": {"fieldRef": {}}}]}
+    tokens = ["--tensor-parallel-size", "${TP_SIZE}", "--max-model-len", "$DYNAMIC", "--block-size", "16"]
+    assert source._option_value(container, tokens, {"--tensor-parallel-size"}, "test") == "2"
+    assert source._option_value(container, tokens, {"--block-size"}, "test") == "16"
+    assert source._option_value(container, tokens, {"--missing"}, "test") is None
+    with pytest.raises(ValueError, match="literal value"):
+        source._option_value(container, tokens, {"--max-model-len"}, "test")
+    with pytest.raises(ValueError, match="literal value"):
+        source._option_value({}, tokens, {"--tensor-parallel-size"}, "test")
+
+
 def test_manual_compares_final_features_persists_revision_and_restores(workflow):
     service, run, proposals = workflow
     run.configuration_plan.resource_estimate = {"available_accelerators": 99}

@@ -14,7 +14,7 @@ from typing import Any
 import yaml
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
-from llm_d_lens.configuration.manifest_facts import workload_roles
+from llm_d_lens.configuration.manifest_facts import is_model_server_container, workload_roles
 from llm_d_lens.configuration.router_compatibility import compatible_router_values
 from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.data_plane import _deep_merge, router_data_plane_args, router_data_plane_effective_values
@@ -165,7 +165,7 @@ class PdDisaggregationAdapter:
                 continue
             workload["spec"]["replicas"] = parameters[role]["replicas"]
             container = next(
-                (item for item in workload["pod"].get("containers", []) if item.get("name") == "modelserver"),
+                (item for item in workload["pod"].get("containers", []) if is_model_server_container(item)),
                 None,
             )
             if container is None:
@@ -232,7 +232,7 @@ class PdDisaggregationAdapter:
             if role not in {"prefill", "decode"}:
                 continue
             container = next(
-                (item for item in workload["pod"].get("containers", []) if item.get("name") == "modelserver"),
+                (item for item in workload["pod"].get("containers", []) if is_model_server_container(item)),
                 None,
             )
             if container is None:

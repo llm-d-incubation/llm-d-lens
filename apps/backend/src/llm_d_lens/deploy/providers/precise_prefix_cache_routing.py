@@ -32,7 +32,12 @@ from typing import Any
 import yaml
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _model_argument, _option
+from llm_d_lens.configuration.manifest_facts import (
+    _invocation_tokens,
+    _model_argument,
+    _option,
+    is_model_server_container,
+)
 from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.data_plane import router_data_plane_args, router_data_plane_effective_values
 from llm_d_lens.deploy.providers import deployment_bundle
@@ -85,7 +90,7 @@ def _modelserver_invocations(manifest_text: str):
         deployment_name = str((document.get("metadata") or {}).get("name") or "precise")
         containers = document.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
         for container in containers:
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             tokens = _invocation_tokens(container, deployment_name)
             yield deployment_name, tokens
@@ -872,7 +877,7 @@ class PrecisePrefixCacheRoutingAdapter:
             )
         deployment["spec"]["replicas"] = parameters["replicas"]
         container = next(
-            item for item in deployment["spec"]["template"]["spec"]["containers"] if item["name"] == "modelserver"
+            item for item in deployment["spec"]["template"]["spec"]["containers"] if is_model_server_container(item)
         )
         resolved_mount = parameters.get("resolved_mount")
         model_source = resolved_mount["model_source"] if resolved_mount else "shared-path"

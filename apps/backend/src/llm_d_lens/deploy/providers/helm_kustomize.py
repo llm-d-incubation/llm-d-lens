@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
+from llm_d_lens.configuration.manifest_facts import is_model_server_container
 from llm_d_lens.core.hashing import stable_hash
 from llm_d_lens.deploy.data_plane import router_data_plane_args, router_data_plane_effective_values
 from llm_d_lens.deploy.providers import deployment_bundle
@@ -445,7 +446,7 @@ class HelmKustomizeGuideAdapter:
         # claim is being prepared.
         deployment["spec"]["progressDeadlineSeconds"] = 1800
         container = next(
-            item for item in deployment["spec"]["template"]["spec"]["containers"] if item["name"] == "modelserver"
+            item for item in deployment["spec"]["template"]["spec"]["containers"] if is_model_server_container(item)
         )
         container["image"] = parameters["image"]
         args = list(container.get("args") or [])

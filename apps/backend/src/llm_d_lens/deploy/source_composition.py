@@ -22,9 +22,10 @@ from typing import Any
 import yaml
 
 from llm_d_lens.cluster.registry import validate_container_image_ref
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
+from llm_d_lens.configuration.manifest_facts import _invocation_tokens, is_model_server_container, workload_roles
 from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
 from llm_d_lens.deploy.providers.hardware_profile import resolve_cluster_vllm_image
+from llm_d_lens.deploy.providers.model_cache_environment import model_cache_environment
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
 from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
@@ -46,6 +47,7 @@ from .guide_sources import require_internal_permission, validate_planning_sessio
 from .source_catalog import DEFINITION, authorized_inventory, checksum, command, documents, source_facts, source_file
 
 logger = logging.getLogger(__name__)
+HF_MODULES_PATH = "/hf-modules"
 # Uvicorn's handler is the only INFO sink configured for this service.
 timing_logger = logging.getLogger("uvicorn.error").getChild("guide_composition")
 _CACHE_LOCKS: dict[str, asyncio.Lock] = {}
@@ -602,12 +604,12 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
     count = 0
     for workload in workload_roles(parsed):
         leader = workload["spec"].get("leaderWorkerTemplate", {}).get("leaderTemplate", {}).get("spec", {})
-        if any(container.get("name") == "modelserver" for container in leader.get("containers", [])):
+        if any(is_model_server_container(container) for container in leader.get("containers", [])):
             raise GuideError("Model-serving leader templates require a dedicated cache and runtime adapter.")
         pod = workload["pod"]
         has_modelserver = False
         for container in pod.get("containers", []):
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 _strip_hf_secret_env(container)
                 continue
             has_modelserver = True
@@ -633,7 +635,14 @@ def bind_model(parsed: list[dict], binding: dict, image: str | None = None) -> N
                 pod.setdefault("volumes", []).append(volume)
             if mount not in mounts:
                 mounts.append(mount)
-            env = {"HF_HOME": "/model-cache", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+            # trust_remote_code models write generated modules to HF_MODULES_CACHE; keep it off the read-only cache.
+            scratch = {"name": "lens-hf-modules", "emptyDir": {}}
+            if scratch not in pod.setdefault("volumes", []):
+                pod["volumes"].append(scratch)
+            scratch_mount = {"name": scratch["name"], "mountPath": HF_MODULES_PATH}
+            if scratch_mount not in mounts:
+                mounts.append(scratch_mount)
+            env = {**model_cache_environment("auto-cache"), "HF_MODULES_CACHE": HF_MODULES_PATH}
             container["env"] = [
                 item for item in container.get("env", []) if item.get("name") not in env and not _is_hf_secret_env(item)
             ]
@@ -722,7 +731,15 @@ def pod_claim_templates(parsed: list[dict], pod: dict, namespace: str) -> list[d
     return claims
 
 
-def apply_runtime(parsed: list[dict], runtime: dict, model: str) -> None:
+FIXED_TOPOLOGY_GUIDES = frozenset({"wide-ep"})
+
+
+def has_fixed_topology(body: dict) -> bool:
+    """Whether the selected serving Guide owns its replica, TP and device counts."""
+    return bool(FIXED_TOPOLOGY_GUIDES & set((body.get("guideSelection") or {}).get("guides") or []))
+
+
+def apply_runtime(parsed: list[dict], runtime: dict, model: str, *, fixed_topology: bool = False) -> None:
     if not runtime:
         return
     profile = next((item for item in all_profiles() if item.id == runtime.get("profileId")), None)
@@ -733,9 +750,16 @@ def apply_runtime(parsed: list[dict], runtime: dict, model: str) -> None:
     claim_sizes = {}
     for workload in workload_roles(parsed):
         engines = [
-            container for container in workload["pod"].get("containers", []) if container.get("name") == "modelserver"
+            container for container in workload["pod"].get("containers", []) if is_model_server_container(container)
         ]
         if not engines:
+            continue
+        if fixed_topology:
+            # tp=0 keeps the Guide's TP; replicas and per-Pod devices stay as rendered.
+            role = "prefill" if workload["role"] == "prefill" else "decode"
+            for container in engines:
+                configure_model_server(container, model, 0, model, True)
+                apply_runtime_overrides(container, [row for row in rows if row.get("target") in {"both", role}])
             continue
         if workload["kind"] != "Deployment":
             group = workload["spec"].get("leaderWorkerTemplate", {})
@@ -790,6 +814,8 @@ def apply_runtime(parsed: list[dict], runtime: dict, model: str) -> None:
                     owner = resolve_by_resource(key)
                     if owner and owner.id == profile.id:
                         container["resources"][group][key] = tp
+    if fixed_topology:
+        return
     if counts["decode"] != 1 or counts["prefill"] != (1 if runtime.get("prefillReplicas") is not None else 0):
         raise GuideError("Rendered serving roles do not match the requested topology.")
 
@@ -861,7 +887,7 @@ def router_controls(parsed: list[dict], catalog: dict, overrides: dict) -> None:
 def engine_controls(parsed: list[dict], overrides: dict, intent: dict) -> None:
     for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             words = _invocation_tokens(container, workload["name"])
             switches = [
@@ -922,7 +948,7 @@ def validate_engine_parameters(parsed: list[dict]) -> None:
     }
     for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             words = _invocation_tokens(container, workload["name"])
             seen = set()
@@ -934,6 +960,8 @@ def validate_engine_parameters(parsed: list[dict]) -> None:
                     raise GuideError(f"Duplicate --{name} parameters.")
                 seen.add(name)
                 value = value or (words[index + 1] if index + 1 < len(words) else "")
+                if value.startswith("$"):
+                    continue  # resolved by the shell at runtime, e.g. --data-parallel-size $((A * B))
                 if name in positive:
                     positive_int(value, name)
                 elif not re.fullmatch(r"\d+(?:\.\d+)?", value) or not 0 < float(value) <= 1:
@@ -948,7 +976,7 @@ def rendered_optimizations(parsed: list[dict], commit: str) -> dict:
             if volume.get("configMap", {}).get("name"):
                 mounted.add(volume["configMap"]["name"])
         for container in workload["pod"].get("containers", []):
-            if container.get("name") == "modelserver":
+            if is_model_server_container(container):
                 fact = source_facts(
                     f"{workload['kind']}/{workload['name']}/{workload['role']}/modelserver", [container]
                 )
@@ -1672,6 +1700,28 @@ def apply_reviewed_placement(parsed: list[dict], runtime: dict, placement: dict 
     return documents(content)
 
 
+_SOURCE_PLACEHOLDER = re.compile(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE")
+
+
+def unresolved_placeholders(node, defined: frozenset = frozenset()):
+    """Yield source placeholders left in the YAML; `${NAME}` is a shell reference when its container sets NAME."""
+    if isinstance(node, dict):
+        env = node.get("env")
+        if isinstance(env, list):
+            defined = defined | {
+                item["name"] for item in env if isinstance(item, dict) and isinstance(item.get("name"), str)
+            }
+        for value in node.values():
+            yield from unresolved_placeholders(value, defined)
+    elif isinstance(node, list):
+        for value in node:
+            yield from unresolved_placeholders(value, defined)
+    elif isinstance(node, str):
+        for match in _SOURCE_PLACEHOLDER.findall(node):
+            if not (match.startswith("${") and match[2:-1] in defined):
+                yield match
+
+
 async def compose(request, body: dict, shared: dict | None = None) -> dict:
     if not isinstance(body.get("clusterId"), str) or not body["clusterId"]:
         raise GuideError("Select a target cluster.")
@@ -1860,9 +1910,10 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         provenance.append({"path": donor["path"], "checksum": checksum(rendered["content"])})
         lap("cpu_cache")
     bind_model(parsed, binding, explicit_image if explicit_override else cluster_vllm_image)
-    apply_runtime(parsed, body.get("runtimeConfiguration"), binding["model"])
+    fixed_topology = has_fixed_topology(body)
+    apply_runtime(parsed, body.get("runtimeConfiguration"), binding["model"], fixed_topology=fixed_topology)
     reconcile_precise_routing(parsed, binding["model"])
-    slice_layout = await resolve_slice_layout(request, body, parsed)
+    slice_layout = None if fixed_topology else await resolve_slice_layout(request, body, parsed)
     lap("slice_layout")
     validate_engine_parameters(parsed)
     parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
@@ -1895,17 +1946,12 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         validate_engine_parameters(parsed)
         parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
 
-    def resolved(text):
-        placeholders = re.findall(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE", text)
-        if placeholders:
-            names = ", ".join(dict.fromkeys(placeholders))
-            raise GuideError(f"Final YAML contains unresolved source placeholders: {names}.")
-        return text
-
-    transform(parsed, resolved)
+    placeholders = list(dict.fromkeys(unresolved_placeholders(parsed)))
+    if placeholders:
+        raise GuideError(f"Final YAML contains unresolved source placeholders: {', '.join(placeholders)}.")
     for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
-            if container.get("name") == "modelserver":
+            if is_model_server_container(container):
                 try:
                     validate_container_image_ref(container.get("image"), field="modelserver.image", allow_empty=False)
                 except ValueError as error:

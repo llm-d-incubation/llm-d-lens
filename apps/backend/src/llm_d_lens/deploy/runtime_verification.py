@@ -13,6 +13,7 @@ import httpx
 from prometheus_client.parser import text_string_to_metric_families
 
 from llm_d_lens.configuration.disaggregated_set import workload_pods
+from llm_d_lens.configuration.manifest_facts import is_model_server_container
 from llm_d_lens.deploy.prepared_plans import inventory
 from llm_d_lens.infrastructure.artifacts.store import register_artifacts
 from llm_d_lens.infrastructure.kubernetes import scoped_runner
@@ -178,9 +179,7 @@ async def _metrics(cluster_id, namespace, pods):
     result = {}
     for pod in pods:
         containers = [
-            container
-            for container in pod.get("spec", {}).get("containers", [])
-            if container.get("name") == "modelserver"
+            container for container in pod.get("spec", {}).get("containers", []) if is_model_server_container(container)
         ]
         ports = [
             port["containerPort"]
