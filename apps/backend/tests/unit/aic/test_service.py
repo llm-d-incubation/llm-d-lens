@@ -130,6 +130,31 @@ def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch):
     assert agg_args["native_host_offload"]["num_host_blocks"] == 512
 
 
+def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
+    from aisimulate import capacity
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("aisimulate.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 0)
+    with pytest.raises(service.AICError, match="bytes per token must be a positive integer"):
+        service.estimate_sync(
+            estimate_request(
+                model_name="test/model",
+                scenario="inference_scheduling",
+                tp=2,
+                gpu_count=2,
+                offload_bytes=163840 * 16 * 512,
+                engine_settings={"block_size": 16},
+            )
+        )
+
+
 def test_recommend_uses_engine_sweeper_without_replica_scaling(monkeypatch):
     from aisimulate.sweeper import Sweeper
 

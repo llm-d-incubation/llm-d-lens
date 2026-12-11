@@ -321,14 +321,25 @@ export function estimateCardTopology(count, capacities, declared) {
 }
 
 export function estimateSemanticProblems(effective, selection, draft) {
-    if (!selection.tools.includes('aisimulate')) return [];
     const problems = [];
+    let settings;
+    try { settings = JSON.parse(draft.engineSettings); } catch { settings = null; }
+    if (effective.configuration.offload) {
+        if (!(effective.configuration.offload.tiers?.[0]?.bytes > 0)) {
+            problems.push('CPU KV cache size must be greater than zero.');
+        }
+        if (settings?.enable_prefix_caching === false) {
+            problems.push('KV offloading requires prefix caching to be enabled.');
+        }
+        if (selection.tools.includes('blis') && effective.configuration.mode === 'disagg') {
+            problems.push('BLIS does not support P/D disaggregation with CPU KV offload.');
+        }
+    }
+    if (!selection.tools.includes('aisimulate')) return problems;
     const vllm = effective.configuration.engine === 'vllm';
     const replaySettings = vllm ? VLLM_REPLAY_SETTINGS : effective.configuration.engine === 'sglang' ? ['cp_size', 'dcp_size', 'prefill', 'decode'] : [];
     if (!vllm && (effective.model.precision || effective.model.quantization)) problems.push('Explicit precision and quantization require vLLM replay.');
     if (effective.configuration.offload && !vllm) problems.push('AISimulate KV offloading is only supported for vLLM.');
-    let settings;
-    try { settings = JSON.parse(draft.engineSettings); } catch { settings = null; }
     if (BATCH_SIZE_FIELDS.some(key => settings?.[key] != null)) problems.push('AISimulate engine replay does not support explicit batch sizes.');
     if (Object.keys(settings || {}).some(key => !BATCH_SIZE_FIELDS.includes(key) && !replaySettings.includes(key))) problems.push('AISimulate cannot verify these explicit engine settings.');
     if (!vllm && effective.configuration.roles.some(role => role.expert_parallel || (role.pp ?? 1) !== 1 || (role.dp ?? 1) !== 1)) problems.push('AISimulate cannot represent this parallel topology.');
@@ -374,6 +385,9 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
         if (value != null && (!Number.isSafeInteger(value) || value < 1)) throw new Error(`${key} must be a positive whole number.`);
     }
     const configuration = { ...effective.configuration, engine: estimateEngine(effective.configuration.engine), engine_settings: engineSettings };
+    if (configuration.offload && !(configuration.offload.tiers?.[0]?.bytes > 0)) {
+        throw new Error('CPU KV cache size must be greater than zero.');
+    }
     if (mode === 'deployment_exact' && selection.tools.includes('blis') && configuration.mode === 'disagg' && draft.blisRouterSettings?.trim()) {
         const routerSettings = JSON.parse(draft.blisRouterSettings);
         if (!routerSettings || typeof routerSettings !== 'object' || Array.isArray(routerSettings) || !Object.keys(routerSettings).length) {
