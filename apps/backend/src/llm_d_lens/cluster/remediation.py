@@ -32,6 +32,7 @@ from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     extract_helm_upgrade_target,
     render_helm_pending_recovery_function,
+    render_istio_webhook_preflight_function,
     render_node_schedulability_preflight_function,
 )
 from llm_d_lens.model_service.gateway_providers import (
@@ -1224,6 +1225,24 @@ def _resolve_command_tool(apply: OperationApply, operation_id: str, argv: list[s
         ) from error
 
 
+def _istio_readiness_lines() -> list[str]:
+    """Wait for the installed istiod Service endpoints and its validator config."""
+    return r"""lens_wait_istiod_ready() {
+  local ns="$1" svc="$2" timeout="${LENS_ISTIOD_READY_TIMEOUT_SECONDS:-120}"
+  local deadline=$((SECONDS + timeout)) endpoints="" validator="istio-validator-$1"
+  local endpoint_path='{range .subsets[*]}{.addresses[*].ip}{" "}{end}'
+  while (( SECONDS < deadline )); do
+    endpoints="$(kubectl get endpoints "$svc" -n "$ns" -o "jsonpath=$endpoint_path" 2>/dev/null || true)"
+    if [[ -n "${endpoints// /}" ]] && kubectl get validatingwebhookconfiguration "$validator" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  die "Istio did not become ready in namespace $ns within ${timeout}s: \
+Service $svc has no endpoints or $validator does not exist"
+}""".splitlines()
+
+
 def _istioctl_helper_lines() -> list[str]:
     return [
         'LENS_ISTIOCTL_BIN=""',
@@ -1500,6 +1519,17 @@ def _text_stripped(value: str, field: str) -> str:
     return value
 
 
+def _operation_applies_istio_cr(operation: Operation) -> bool:
+    """Whether the operation applies a networking.istio.io / security.istio.io object."""
+    for document in operation.apply.manifests:
+        if not isinstance(document, Mapping):
+            continue
+        api_version = str(document.get("apiVersion") or "")
+        if api_version.startswith(("networking.istio.io/", "security.istio.io/")):
+            return True
+    return False
+
+
 def _order_admin_operations(
     operations: Iterable[Operation],
     admin_operation_ids: tuple[str, ...],
@@ -1549,6 +1579,8 @@ def _marker_lines(
         f"MARKER_NAME={_quote(marker_name, 'marker name')}",
         f"LENS_RECORD_NAMESPACE={_quote(lens_namespace, 'lens record namespace')}",
         f"LENS_RECORD_NAME={_quote(ADMIN_VERIFICATION_CONFIGMAP, 'lens record name')}",
+        f"LENS_INSTALL_NAMESPACE={_quote(lens_namespace, 'install namespace')}",
+        "LENS_ISTIOD_SERVICE='istiod'",
         f"CLUSTER_ID={_quote(cluster_id, 'cluster id')}",
         f"PLAN_HASH16={_quote(plan_hash16_value, 'plan hash16')}",
         'DONE_OPS=""',
@@ -1739,7 +1771,7 @@ def _marker_lines(
         # version) so Lens can cache where existing components live.
         "  if [[ ${#MARKER_COMPONENT_LINES[@]} -gt 0 ]]; then",
         "    local entry ckey cstate cns cversion crequired cdetail ccontroller clabels cmeta meta_pair meta_key safe",
-        '    for entry in "${MARKER_COMPONENT_LINES[@]}"; do',
+        '    for entry in ${MARKER_COMPONENT_LINES[@]+"${MARKER_COMPONENT_LINES[@]}"}; do',
         '      IFS="|" read -r ckey cstate cns cversion crequired cdetail ccontroller clabels cmeta <<< "$entry"',
         "      safe=\"$(printf '%s' \"$ckey\" | sed -E 's/[^A-Za-z0-9_.-]+/-/g')\"",
         '      lens_marker_line "component.$safe.key" "$ckey"',
@@ -1754,9 +1786,10 @@ def _marker_lines(
         '      if [[ -n "$cmeta" ]]; then',
         '        local seen_meta=";"',
         '        IFS=";" read -ra meta_pairs <<< "$cmeta"',
-        '        for meta_pair in "${meta_pairs[@]}"; do',
-        '          [[ -n "$meta_pair" ]] || continue',
+        '        for meta_pair in ${meta_pairs[@]+"${meta_pairs[@]}"}; do',
+        '          [[ -n "$meta_pair" && "$meta_pair" == *=* ]] || continue',
         '          meta_key="${meta_pair%%=*}"',
+        '          [[ -n "$meta_key" ]] || continue',
         '          [[ "$seen_meta" == *";$meta_key;"* ]] && continue',
         '          seen_meta="${seen_meta}${meta_key};"',
         '          lens_marker_line "component.$safe.$meta_key" "${meta_pair#*=}"',
@@ -2045,6 +2078,9 @@ def render_admin_operations_script(
 
     cluster = _validate_cluster_id(cluster_id)
     admin_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in admin_operation_ids))
+    # A standalone Grafana install runs after monitoring.stack. Discover both
+    # Services only after Grafana exists; otherwise its marker entries are empty.
+    separate_grafana_admin = "monitoring.grafana" in admin_ids
     synthetic_done_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in synthetic_done_operation_ids))
     if not admin_ids and not pool_script and not synthetic_done_ids:
         raise AdminScriptValidationError("at least one admin operation is required")
@@ -2164,7 +2200,18 @@ def render_admin_operations_script(
     detection_required = {spec.key: spec.required_version or "" for spec in detection_specs}
     lines.extend(render_admin_detection_lines(detection_specs, cluster_id=cluster_id))
     uses_helm = False
-    uses_istioctl = False
+    uses_istioctl = any(
+        operation.apply.kind == "command" and operation.apply.argv and Path(operation.apply.argv[0]).name == "istioctl"
+        for operation in ordered
+    )
+    applies_istio_cr = any(_operation_applies_istio_cr(operation) for operation in ordered)
+    needs_istio_webhook_preflight = uses_istioctl or applies_istio_cr
+    if needs_istio_webhook_preflight:
+        lines.extend(render_istio_webhook_preflight_function())
+        lines.append("")
+    if uses_istioctl:
+        lines.extend(_istio_readiness_lines())
+        lines.append("")
     body_lines: list[str] = []
     source_digests: dict[str, str] = {}
     component_operation_ids: dict[str, list[str]] = {}
@@ -2174,6 +2221,8 @@ def render_admin_operations_script(
             component_operation_ids.setdefault(key, []).append(operation.id)
     component_decided: set[str] = set()
     body_lines.append("create_marker")
+    if needs_istio_webhook_preflight:
+        body_lines.extend(["lens_check_stale_istio_webhooks", ""])
     pool_block: list[str] = []
     if pool_script:
         # Pool namespaces must exist before the storage-satellite operation
@@ -2363,6 +2412,17 @@ def render_admin_operations_script(
             )
         elif apply.kind in {"helm", "command"}:
             op_lines.extend(_render_command(apply, operation.id))
+            if (
+                apply.kind == "command"
+                and apply.argv
+                and Path(apply.argv[0]).name == "istioctl"
+                and "install" in apply.argv
+            ):
+                op_lines.append(
+                    "lens_wait_istiod_ready "
+                    f"{_quote(plan.lens_namespace, 'install namespace')} "
+                    f"{_quote('istiod', 'istiod service')}"
+                )
         else:
             raise AdminScriptValidationError(
                 f"admin operation {operation.id!r} has unsupported apply kind {apply.kind!r}"
@@ -2426,8 +2486,8 @@ def render_admin_operations_script(
             )
             var = _bash_component_var(detection_key)
             state_expr = "${" + var + "}"
-            detail_expr = "${" + var + "_DETAIL}"
-            ns_expr = "${" + var + "_NS}"
+            detail_expr = "${" + var + "_DETAIL:-}"
+            ns_expr = "${" + var + "_NS:-}"
             is_last = operation.id == component_operation_ids[detection_key][-1]
             wrapper = [
                 'if lens_state_is_skip "' + state_expr + '"; then',
@@ -2459,7 +2519,7 @@ def render_admin_operations_script(
         append_component_var = _bash_component_var(detection_key) if detection_key else ""
         quoted_component_var = _quote(append_component_var, "component variable") if append_component_var else "''"
         body_lines.append(f"append_done {_quote(operation.id, 'operation id')} {quoted_component_var}")
-        if operation.id == "monitoring.stack":
+        if (operation.id == "monitoring.stack" and not separate_grafana_admin) or operation.id == "monitoring.grafana":
             from llm_d_lens.monitoring.cluster_stack.service import (  # noqa: PLC0415
                 render_nodeport_discovery_snippet,
             )
@@ -2467,6 +2527,7 @@ def render_admin_operations_script(
             body_lines.extend(
                 render_nodeport_discovery_snippet(
                     monitoring_namespace=plan.monitoring.namespace,
+                    grafana_namespace=plan.monitoring.grafana_namespace or plan.monitoring.namespace,
                     emit_marker_vars=True,
                 )
             )

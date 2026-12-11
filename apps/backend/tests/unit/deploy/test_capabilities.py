@@ -105,6 +105,7 @@ class _FakeBootstrapRunner:
         sa_accessible: bool = False,
         marker_doc: dict | None = None,
         allowed_fn=None,
+        cluster_role_bindings: list[dict] | None = None,
     ) -> None:
         self.username = username
         self.whoami_username = whoami_username
@@ -114,6 +115,7 @@ class _FakeBootstrapRunner:
         self.sa_accessible = sa_accessible
         self.marker_doc = marker_doc
         self.allowed_fn = allowed_fn or (lambda _attrs: True)
+        self.cluster_role_bindings = cluster_role_bindings
         self.calls: list[list[str]] = []
 
     async def run(self, argv, *, input=None, timeout=15):  # noqa: A002
@@ -170,9 +172,16 @@ class _FakeBootstrapRunner:
                 return CommandResult(argv=tuple(argv), returncode=0, stdout="serviceaccount/default\n", stderr="")
             return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr="serviceaccounts is forbidden")
         if argv[:3] == ["kubectl", "get", "clusterrolebindings"]:
-            # The edit identity cannot list cluster-scoped RBAC; the completion
-            # marker is the fallback evidence.
-            return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr="forbidden")
+            if self.cluster_role_bindings is None:
+                # The edit identity cannot list cluster-scoped RBAC; the
+                # completion marker is the fallback evidence.
+                return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr="forbidden")
+            return CommandResult(
+                argv=tuple(argv),
+                returncode=0,
+                stdout=json.dumps({"items": self.cluster_role_bindings}),
+                stderr="",
+            )
         if argv[:4] == ["kubectl", "get", "configmap", "lens-deployment-bootstrap"]:
             if self.marker_doc is None:
                 return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="")
@@ -234,6 +243,344 @@ def test_ssar_preflight_admin_sufficient_and_non_admin_denied(monkeypatch):
     assert ("gateway.networking.k8s.io", "referencegrants") in missing_resources
     assert ("monitoring.coreos.com", "servicemonitors") in missing_resources
     assert ("monitoring.coreos.com", "podmonitors") in missing_resources
+
+
+def _cluster_rbac_manifest(*, include_namespaced: bool = True) -> str:
+    documents = [
+        """
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: optimized-baseline-lens-deploy-45-epp
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+""",
+        """
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: optimized-baseline-lens-deploy-45-epp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: optimized-baseline-lens-deploy-45-epp
+subjects:
+  - kind: ServiceAccount
+    name: optimized-baseline-epp
+    namespace: lens-deploy-45
+""",
+    ]
+    if include_namespaced:
+        documents.extend(
+            [
+                """
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: namespaced-role
+  namespace: lens-deploy-45
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get]
+""",
+                """
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: namespaced-role
+  namespace: lens-deploy-45
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: namespaced-role
+subjects:
+  - kind: ServiceAccount
+    name: optimized-baseline-epp
+    namespace: lens-deploy-45
+""",
+            ]
+        )
+    return "\n---\n".join(documents)
+
+
+def test_cluster_scoped_rbac_preflight_hands_off_optimized_baseline(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+
+    manifest = _cluster_rbac_manifest()
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-45"},
+        "data": {
+            "clusterId": "cluster-a",
+            "namespace": "lens-deploy-45",
+            "bootstrapDigest": "a" * 64,
+            "eppServiceAccounts": "optimized-baseline-epp",
+            "status": "completed",
+        },
+    }
+    runner = _FakeBootstrapRunner(
+        namespace_exists=True,
+        marker_doc=marker_doc,
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-45",
+    )
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        provider_ref="optimized-baseline",
+        uses_router=True,
+        manifest=manifest,
+    )
+
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+    assert report["status"] == "admin_required"
+    assert report["sufficient"] is False
+    operation = next(item for item in report["adminOperations"] if item["id"] == "deploy.cluster-rbac")
+    assert operation["title"] == "Grant cluster-scoped RBAC for optimized-baseline"
+    # The per-deployment chart names are rewritten to the stable per-namespace
+    # RBAC, so a later deployment in the same pool namespace reuses it.
+    assert {(item["kind"], item["name"]) for item in operation["objects"]} == {
+        ("ClusterRole", "llm-d-prism-epp-metrics-auth"),
+        ("ClusterRoleBinding", "llm-d-prism-epp-metrics-auth-lens-deploy-45"),
+    }
+    missing = {
+        (item["apiGroup"], item["resource"])
+        for item in report["missing"]
+        if item["operationId"] == "deploy.cluster-rbac"
+    }
+    assert missing == {
+        ("rbac.authorization.k8s.io", "clusterroles"),
+        ("rbac.authorization.k8s.io", "clusterrolebindings"),
+    }
+
+    remediation = asyncio.run(caps.generate_deployment_bootstrap_script(request, runner=runner))
+    script = remediation["script"]
+    assert "<<'LENS_CLUSTER_RBAC_EOF'" in script
+    assert script.count("llm-d-prism-epp-metrics-auth") >= 3
+    assert "optimized-baseline-lens-deploy-45-epp" not in script
+    assert "namespaced-role" not in script
+
+    # Once the administrator applied those stable objects, the user's Helm
+    # apply set strips the validated metrics-auth RBAC instead of retrying a
+    # forbidden create.
+    digest = caps._cluster_scoped_objects_digest(report["clusterScopedObjects"])
+    runner.marker_doc["data"]["clusterRbac"] = digest
+    runner.marker_doc["data"]["eppAuthDelegator"] = "applied"
+    runner.marker_doc["data"]["eppSubjectScope"] = "namespace_serviceaccounts"
+    assert asyncio.run(deployment_bundle.resolve_helm_rbac_mode("lens-deploy-45", ssar_runner=runner)) is True
+    filtered = deployment_bundle.filter_helm_manifest_yaml(manifest, "lens-deploy-45")
+    assert "optimized-baseline-lens-deploy-45-epp" not in filtered
+    assert "namespaced-role" in filtered
+
+    after = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+    assert after["sufficient"] is True
+    assert after["adminOperations"] == []
+
+
+def test_reused_pool_namespace_auth_delegator_binding_skips_cluster_rbac(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+    runner = _FakeBootstrapRunner(
+        namespace_exists=True,
+        cluster_role_bindings=[
+            {
+                "metadata": {"name": "llm-d-prism-epp-auth-delegator-lens-deploy-45"},
+                "roleRef": {"kind": "ClusterRole", "name": "system:auth-delegator"},
+                "subjects": [
+                    {"kind": "Group", "name": "system:serviceaccounts:lens-deploy-45"},
+                    {"kind": "ServiceAccount", "name": "optimized-baseline-epp", "namespace": "lens-deploy-45"},
+                ],
+            }
+        ],
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-45",
+    )
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        provider_ref="optimized-baseline",
+        uses_router=True,
+        manifest=_cluster_rbac_manifest(),
+    )
+
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+
+    op_ids = [item["id"] for item in report["adminOperations"]]
+    assert "deploy.cluster-rbac" not in op_ids
+    assert "deploy.epp_auth_delegator" not in op_ids
+
+
+def test_cluster_rolebindings_unreadable_marker_grants_skip_cluster_rbac(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-45"},
+        "data": {
+            "clusterId": "cluster-a",
+            "namespace": "lens-deploy-45",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "eppServiceAccounts": "optimized-baseline-epp",
+            "status": "completed",
+        },
+    }
+    runner = _FakeBootstrapRunner(
+        namespace_exists=True,
+        marker_doc=marker_doc,
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-45",
+    )
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        provider_ref="optimized-baseline",
+        uses_router=True,
+        manifest=_cluster_rbac_manifest(),
+    )
+
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+
+    op_ids = [item["id"] for item in report["adminOperations"]]
+    assert "deploy.cluster-rbac" not in op_ids
+    assert "deploy.epp_auth_delegator" not in op_ids
+
+
+def test_stable_metrics_auth_rbac_is_reused_by_a_second_deployment(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-45"},
+        "data": {"clusterId": "cluster-a", "namespace": "lens-deploy-45", "status": "completed"},
+    }
+    runner = _FakeBootstrapRunner(
+        namespace_exists=True,
+        marker_doc=marker_doc,
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-45",
+    )
+    first = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="first-deployment",
+        provider_ref="optimized-baseline",
+        uses_router=True,
+        manifest=_cluster_rbac_manifest(),
+    )
+    first_report = asyncio.run(caps.check_deployment_permissions(first, runner=runner))
+    digest = caps._cluster_scoped_objects_digest(first_report["clusterScopedObjects"])
+    runner.marker_doc["data"]["clusterRbac"] = digest
+
+    second_manifest = _cluster_rbac_manifest().replace(
+        "optimized-baseline-lens-deploy-45-epp", "optimized-baseline-lens-deploy-45-epp-v2"
+    )
+    second = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="second-deployment",
+        provider_ref="optimized-baseline",
+        uses_router=True,
+        manifest=second_manifest,
+    )
+    second_report = asyncio.run(caps.check_deployment_permissions(second, runner=runner))
+
+    assert "deploy.cluster-rbac" not in [item["id"] for item in second_report["adminOperations"]]
+    assert {item["name"] for item in second_report["clusterScopedObjects"]} == {
+        "llm-d-prism-epp-metrics-auth",
+        "llm-d-prism-epp-metrics-auth-lens-deploy-45",
+    }
+
+
+def test_cluster_scoped_rbac_preflight_skips_admin_handoff_for_cluster_admin(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+
+    runner = _FakeBootstrapRunner(namespace_exists=True, allowed_fn=lambda _attrs: True)
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        provider_ref="optimized-baseline",
+        uses_router=True,
+        manifest=_cluster_rbac_manifest(),
+    )
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+    assert report["sufficient"] is True
+    assert report["adminOperations"] == []
+    user_operation = next(item for item in report["userOperations"] if item["id"] == "deploy.cluster-rbac")
+    assert {item["kind"] for item in user_operation["objects"]} == {"ClusterRole", "ClusterRoleBinding"}
+
+
+def test_namespaced_rbac_is_not_treated_as_cluster_scoped(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+
+    runner = _FakeBootstrapRunner(namespace_exists=True, allowed_fn=lambda _attrs: False)
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        uses_router=False,
+        manifest=_cluster_rbac_manifest(include_namespaced=True).split("\n---\n", 2)[2],
+    )
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+    assert report["clusterScopedObjects"] == []
+    admin_ids = [item["id"] for item in report["adminOperations"]]
+    assert "deploy.cluster-rbac" not in admin_ids
+    assert "deploy.rbac" in admin_ids
 
 
 def test_ssar_preflight_surfaces_401_immediately_and_validates_inputs(monkeypatch):
@@ -568,6 +915,45 @@ def test_capability_security_hardening_isolation_and_redaction(monkeypatch) -> N
     assert busy_err.value.code == "namespace_in_use"
     assert busy_err.value.status_code == 409
     assert "lens-edit" in caps.PROTECTED_NAMESPACES
+
+
+def test_namespace_in_use_check_is_scoped_to_the_execution_cluster(monkeypatch):
+    """A ready execution on another cluster must not block the same pool namespace here."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from llm_d_lens.deploy import capabilities as caps
+    from llm_d_lens.deploy import executions as deploy_executions
+    from llm_d_lens.deploy.contracts import DeploymentStatus
+
+    sprocean_exec = SimpleNamespace(
+        execution_id="exec-sprocean",
+        namespace="lens-deploy-01",
+        status=DeploymentStatus.READY,
+        provenance={"cluster_server_id": "sprocean"},
+    )
+    monkeypatch.setattr(deploy_executions, "_store", SimpleNamespace(list_executions=lambda: [sprocean_exec]))
+
+    # a100 may reuse lens-deploy-01 while sprocean's deployment is still ready there...
+    caps._ensure_namespace_not_owned("lens-deploy-01", cluster_id="a100")
+
+    # ...but not on sprocean itself.
+    with pytest.raises(caps.DeploymentCapabilityValidationError) as busy:
+        caps._ensure_namespace_not_owned("lens-deploy-01", cluster_id="sprocean")
+    assert busy.value.code == "namespace_in_use"
+    assert busy.value.status_code == 409
+
+    # Unknown cluster provenance keeps blocking (fail closed).
+    legacy_exec = SimpleNamespace(
+        execution_id="exec-legacy",
+        namespace="lens-deploy-01",
+        status=DeploymentStatus.READY,
+    )
+    monkeypatch.setattr(deploy_executions, "_store", SimpleNamespace(list_executions=lambda: [legacy_exec]))
+    with pytest.raises(caps.DeploymentCapabilityValidationError) as legacy_busy:
+        caps._ensure_namespace_not_owned("lens-deploy-01", cluster_id="a100")
+    assert legacy_busy.value.code == "namespace_in_use"
 
 
 def test_source_composition_deploy_handles_already_exists_plus_403_with_bootstrap_marker(tmp_path):
@@ -1543,6 +1929,7 @@ def test_multi_target_bootstrap_script_and_verification_lifecycle(monkeypatch) -
             "clusterId": "cluster-a",
             "namespace": "lens-deploy-30",
             "bootstrapDigest": "f" * 64,
+            "bootstrapContract": "1",
             "status": "completed",
         },
     }
@@ -1552,10 +1939,13 @@ def test_multi_target_bootstrap_script_and_verification_lifecycle(monkeypatch) -
     assert stale_res["marker"]["status"] == "stale"
     assert stale_res["marker"]["verified"] is False
     assert stale_res["targets"][1]["status"] == "stale"
+    assert "contract 2" in stale_res["message"]
+    assert "Re-run the pool bootstrap script for lens-deploy-30" in stale_res["message"]
 
     # Both match per-target digests -> verified; shared deployment_name NOT bound, prepared_plan_id IS bound
     caps.clear_verified_namespaces()
     runner2.markers["lens-deploy-30"]["data"]["bootstrapDigest"] = digest_2
+    runner2.markers["lens-deploy-30"]["data"]["bootstrapContract"] = caps.BOOTSTRAP_CONTRACT_VERSION
     verified_res = asyncio.run(caps.verify_deployment_bootstrap(verify_req, owner_user_id="alice", runner=runner2))
     assert verified_res["verified"] is True
     assert verified_res["status"] == "verified"
@@ -3232,3 +3622,232 @@ def test_multi_target_bootstrap_collects_failures_and_continues(monkeypatch, tmp
     calls = log.read_text()
     assert "lens-deploy-01" in calls
     assert "lens-deploy-02" in calls
+
+
+def _marker_verify_environment(monkeypatch, marker_doc):
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+    return _FakeBootstrapRunner(
+        namespace_exists=True,
+        marker_doc=marker_doc,
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-01",
+    )
+
+
+def test_verify_accepts_a_marker_from_an_earlier_pool_registration(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-01"},
+        "data": {
+            "clusterId": "b75cac0d",
+            "namespace": "lens-deploy-01",
+            "bootstrapDigest": "a" * 64,
+            "subjectName": "system:serviceaccount:lens-edit:lens-edit",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "eppServiceAccounts": "previous-epp",
+            "status": "completed",
+        },
+    }
+    runner = _marker_verify_environment(monkeypatch, marker_doc)
+    request = caps.DeploymentBootstrapVerifyRequest(
+        cluster_id="current-cluster",
+        namespace="lens-deploy-01",
+        expected_digest="b" * 64,
+    )
+
+    result = asyncio.run(caps.verify_deployment_bootstrap(request, runner=runner))
+
+    assert result["verified"] is True
+    assert result["status"] == "verified"
+    assert "stale" not in result["message"].lower()
+
+
+def test_verify_rejects_an_incomplete_bootstrap_marker(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-01"},
+        "data": {
+            "clusterId": "b75cac0d",
+            "namespace": "lens-deploy-01",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "status": "partial",
+        },
+    }
+    runner = _marker_verify_environment(monkeypatch, marker_doc)
+    request = caps.DeploymentBootstrapVerifyRequest(cluster_id="current-cluster", namespace="lens-deploy-01")
+
+    result = asyncio.run(caps.verify_deployment_bootstrap(request, runner=runner))
+
+    assert result["verified"] is False
+    assert result["status"] == "pending"
+
+
+def test_verify_reports_an_older_bootstrap_contract_with_an_action(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-01"},
+        "data": {
+            "clusterId": "b75cac0d",
+            "namespace": "lens-deploy-01",
+            "bootstrapContract": "1",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "status": "completed",
+        },
+    }
+    runner = _marker_verify_environment(monkeypatch, marker_doc)
+    request = caps.DeploymentBootstrapVerifyRequest(cluster_id="current-cluster", namespace="lens-deploy-01")
+
+    result = asyncio.run(caps.verify_deployment_bootstrap(request, runner=runner))
+
+    assert result["verified"] is False
+    assert result["status"] == "stale"
+    assert "contract 1" in result["message"]
+    assert "contract 2" in result["message"]
+    assert "Re-run the pool bootstrap script for lens-deploy-01" in result["message"]
+
+
+def _source_manifest_for(namespace: str) -> str:
+    return _cluster_rbac_manifest().replace("lens-deploy-45", namespace)
+
+
+def test_metrics_auth_rbac_with_prism_namespace_placeholder_is_recognized(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+    manifest = _cluster_rbac_manifest().replace("namespace: lens-deploy-45", "namespace: __PRISM_NAMESPACE__")
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-45"},
+        "data": {
+            "clusterId": "previous-registration",
+            "namespace": "lens-deploy-45",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "status": "completed",
+        },
+    }
+    runner = _FakeBootstrapRunner(
+        namespace_exists=True,
+        marker_doc=marker_doc,
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-45",
+    )
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        uses_router=True,
+        manifest=manifest,
+    )
+
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+
+    assert "deploy.cluster-rbac" not in [item["id"] for item in report["adminOperations"]]
+
+
+def test_metrics_auth_rbac_rendered_for_a_source_namespace_is_recognized(monkeypatch):
+    import asyncio
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+    marker_doc = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": caps.BOOTSTRAP_MARKER_NAME, "namespace": "lens-deploy-45"},
+        "data": {
+            "clusterId": "previous-registration",
+            "namespace": "lens-deploy-45",
+            "eppAuthDelegator": "applied",
+            "eppSubjectScope": "namespace_serviceaccounts",
+            "status": "completed",
+        },
+    }
+    runner = _FakeBootstrapRunner(
+        namespace_exists=True,
+        marker_doc=marker_doc,
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-45",
+    )
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        uses_router=True,
+        manifest=_source_manifest_for("lens-system-josh-2"),
+    )
+
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+
+    assert "deploy.cluster-rbac" not in [item["id"] for item in report["adminOperations"]]
+    assert report["clusterScopedObjects"] == []
+
+
+def test_uncovered_metrics_auth_rbac_binds_the_target_namespace(monkeypatch):
+    import asyncio
+
+    import yaml
+
+    import llm_d_lens.deploy.capabilities as caps
+    from llm_d_lens.cluster import egress as cluster_egress
+    from llm_d_lens.cluster import registry as cluster_registry
+
+    monkeypatch.setenv("LLM_D_BENCH_NAMESPACE_PREFIX", "lens-deploy-")
+    monkeypatch.setattr(cluster_egress, "validate_stored_cluster_egress", lambda _cid: None)
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: None)
+    runner = _FakeBootstrapRunner(
+        namespace_exists=True,
+        allowed_fn=lambda attrs: attrs.get("namespace") == "lens-deploy-45",
+    )
+    request = caps.DeploymentPermissionCheckRequest(
+        cluster_id="cluster-a",
+        namespace="lens-deploy-45",
+        deployment_name="optimized-baseline",
+        uses_router=True,
+        manifest=_source_manifest_for("lens-system-josh-2"),
+    )
+
+    report = asyncio.run(caps.check_deployment_permissions(request, runner=runner))
+
+    operation = next(item for item in report["adminOperations"] if item["id"] == "deploy.cluster-rbac")
+    assert {item["name"] for item in operation["objects"]} == {
+        "llm-d-prism-epp-metrics-auth",
+        "llm-d-prism-epp-metrics-auth-lens-deploy-45",
+    }
+    binding = yaml.safe_load(
+        next(item["manifest"] for item in report["clusterScopedObjects"] if item["kind"] == "ClusterRoleBinding")
+    )
+    service_accounts = [subject for subject in binding["subjects"] if subject["kind"] == "ServiceAccount"]
+    assert service_accounts
+    assert all(subject["namespace"] == "lens-deploy-45" for subject in service_accounts)
