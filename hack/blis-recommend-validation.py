@@ -190,8 +190,12 @@ async def run(args) -> None:
                     ):
                         native = aic.search_sync(aic_request)
                     rows = {
-                        "agg": [row for row in native.configs if row.get("mode") == "agg"],
-                        "disagg": [row for row in native.configs if row.get("mode") == "disagg"],
+                        "agg": [
+                            row for row in native.configs if row.get("mode") == "agg"
+                        ],
+                        "disagg": [
+                            row for row in native.configs if row.get("mode") == "disagg"
+                        ],
                     }
                     eligible = [
                         row
