@@ -239,6 +239,8 @@ def search_sync(
     load_domain: tuple[str, list] | None = None,
     e2e_target_ms: float | None = None,
     workload_options: dict[str, Any] | None = None,
+    goal_options: dict[str, Any] | None = None,
+    sweep_options: dict[str, Any] | None = None,
 ) -> AICSearchResponse:
     """Recommend only configurations evaluated by the native engine replay sweeper."""
     deadline = monotonic() + 60.0
@@ -292,6 +294,34 @@ def search_sync(
                 load_choices=choices,
                 load_integer=field == "concurrency",
             )
+        goal_overrides = {key: value for key, value in (goal_options or {}).items() if value is not None}
+        goal_target = goal_overrides.get("target", "min_gpus" if has_load else "throughput")
+        goal_config = {
+            "target": goal_target,
+            "strict_sla": True,
+            "sla": (
+                {"e2e_ms": e2e_target_ms}
+                if e2e_target_ms is not None
+                else {"ttft_ms": request.ttft_target_ms or 2000.0, "itl_ms": request.tpot_target_ms or 30.0}
+            ),
+            **(
+                {"min_goodput_rps": request.target_request_rate}
+                if goal_target == "min_gpus" and has_load and request.target_request_rate is not None
+                else {}
+            ),
+            **goal_overrides,
+        }
+        strict_sla = bool(goal_config.get("strict_sla", True))
+        sweep_config = {
+            "algorithm": "random",
+            "parallel_evals": 1,
+            "max_rounds": request.max_evaluations,
+            "max_trials": request.max_evaluations,
+            "candidates_per_round": 1,
+            "max_eval_seconds": 20.0,
+            "seed": 42,
+            **{key: value for key, value in (sweep_options or {}).items() if value is not None},
+        }
         config = SmartSearchConfig.model_validate(
             {
                 "search_space": {
@@ -305,29 +335,8 @@ def search_sync(
                 },
                 "adapters": {},
                 "workload": workload,
-                "goal": {
-                    "target": "min_gpus" if has_load else "throughput",
-                    "strict_sla": True,
-                    "sla": (
-                        {"e2e_ms": e2e_target_ms}
-                        if e2e_target_ms is not None
-                        else {"ttft_ms": request.ttft_target_ms or 2000.0, "itl_ms": request.tpot_target_ms or 30.0}
-                    ),
-                    **(
-                        {"min_goodput_rps": request.target_request_rate}
-                        if has_load and request.target_request_rate is not None
-                        else {}
-                    ),
-                },
-                "sweep": {
-                    "algorithm": "random",
-                    "parallel_evals": 1,
-                    "max_rounds": request.max_evaluations,
-                    "max_trials": request.max_evaluations,
-                    "candidates_per_round": 1,
-                    "max_eval_seconds": 20.0,
-                    "seed": 42,
-                },
+                "goal": goal_config,
+                "sweep": sweep_config,
             }
         )
         records = []
@@ -373,7 +382,8 @@ def search_sync(
                 or metrics.get("num_ttft_samples", 0) <= 0
                 or metrics.get("num_tpot_samples", 0) <= 0
                 or (
-                    e2e_target_ms is None
+                    strict_sla
+                    and e2e_target_ms is None
                     and (
                         metrics["mean_ttft_ms"] > (request.ttft_target_ms or 2000)
                         or metrics["mean_tpot_ms"] > (request.tpot_target_ms or 30)
@@ -390,9 +400,13 @@ def search_sync(
                 for shape in grid
             ):
                 continue
-            if e2e_target_ms is not None and not (
-                metrics.get("num_e2e_latency_samples", 0) > 0
-                and 0 < metrics.get("mean_e2e_latency_ms", math.inf) <= e2e_target_ms
+            if (
+                strict_sla
+                and e2e_target_ms is not None
+                and not (
+                    metrics.get("num_e2e_latency_samples", 0) > 0
+                    and 0 < metrics.get("mean_e2e_latency_ms", math.inf) <= e2e_target_ms
+                )
             ):
                 continue
             prefixes = ("",) if mode == "agg" else ("prefill_", "decode_")
@@ -418,7 +432,19 @@ def search_sync(
                 "engine_configuration": {
                     key: value
                     for key, value in topology.items()
-                    if key == "backend_version"
+                    if key
+                    in {
+                        "backend_version",
+                        "moe_backend",
+                        "attention_backend",
+                        "moe_kernel_source",
+                        "enable_eplb",
+                        "wideep_num_slots",
+                        "speculation",
+                        "kv_transfer_bytes_per_token",
+                        "kv_transfer_bandwidth",
+                        "kv_transfer_timing_mode",
+                    }
                     or any(
                         key.startswith(f"{role}_")
                         and key.removeprefix(f"{role}_")

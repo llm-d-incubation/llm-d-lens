@@ -68,12 +68,17 @@ def _sanitize_replay_error(error: Exception) -> str:
     return "AISimulate engine replay failed"
 
 
-def system_name(request: Request) -> str | None:
+def _hardware_sku(profile_id: str, hardware_model: str | None) -> str | None:
+    """Resolve an AISimulate hardware SKU from a Lens hardware profile ID."""
     try:
-        profile = get_profile(request.hardware.profile_id)
+        profile = get_profile(profile_id)
     except HardwareProfileNotFoundError:
         return None
-    return profile.planning.aic_system_for_models([request.hardware.model])
+    return profile.planning.aic_system_for_models([hardware_model])
+
+
+def system_name(request: Request) -> str | None:
+    return _hardware_sku(request.hardware.profile_id, request.hardware.model)
 
 
 def replay_engine_settings(request: Request, role: str | None = None, *, overrides_only: bool = False) -> dict:
@@ -272,12 +277,78 @@ RECOMMENDATION_SCHEDULER = {
     "kv_cache_bytes_per_token",
     "host_offload",
 }
+SEARCHABLE_ENGINE_SETTINGS = {
+    "max_num_seqs",
+    "max_num_batched_tokens",
+    "block_size",
+    "gpu_memory_utilization",
+}
+RECOMMENDATION_DISAGG_SETTINGS = {
+    "kv_transfer_bytes_per_token",
+    "kv_transfer_bandwidth",
+    "kv_transfer_timing_mode",
+}
+RECOMMENDATION_BACKEND_SETTINGS = {
+    "moe_backend",
+    "attention_backend",
+    "moe_kernel_source",
+    "enable_eplb",
+    "wideep_num_slots",
+    "speculation",
+    *RECOMMENDATION_DISAGG_SETTINGS,
+}
+
+
+def _validate_backend_setting(key: str, value: object, *, mode: str):
+    """Validate and normalize a SearchSpace-level AISimulate backend or P/D setting."""
+    if key in RECOMMENDATION_DISAGG_SETTINGS and mode != "disagg":
+        raise ValueError(f"{key} requires P/D serving")
+    if key in {"moe_backend", "attention_backend", "moe_kernel_source", "kv_transfer_timing_mode"}:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Unsupported AISimulate value for {key}")
+        return value
+    if key == "enable_eplb":
+        if not isinstance(value, bool):
+            raise ValueError("Unsupported AISimulate value for enable_eplb")
+        return value
+    if key == "wideep_num_slots":
+        if type(value) is not int or value <= 0:
+            raise ValueError("Unsupported AISimulate value for wideep_num_slots")
+        return value
+    if key == "speculation":
+        from aisimulate.config.engine import NgramSpeculationConfig
+
+        return NgramSpeculationConfig.model_validate(value).model_dump(mode="json")
+    if key == "kv_transfer_bytes_per_token":
+        if not ((type(value) is int and value > 0) or (isinstance(value, str) and value.strip())):
+            raise ValueError("Unsupported AISimulate value for kv_transfer_bytes_per_token")
+        return value
+    if key == "kv_transfer_bandwidth":
+        if type(value) not in (int, float) or value <= 0:
+            raise ValueError("Unsupported AISimulate value for kv_transfer_bandwidth")
+        return value
+    raise ValueError(f"Unsupported AISimulate value for {key}")
+
+
+def _validate_searchable_engine_grid(grid: dict[str, list], *, scope: str) -> None:
+    """Validate searchable per-role/global engine setting axes."""
+    if unsupported := grid.keys() - SEARCHABLE_ENGINE_SETTINGS:
+        raise ValueError(f"AISimulate cannot search {scope} engine settings: {', '.join(sorted(unsupported))}")
+    for key, values in grid.items():
+        for item in values:
+            if problem := service.vllm_settings_problem({key: item}):
+                raise ValueError(problem)
 
 
 def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]:
     declared = request.configuration.engine_settings
     fixed = {key: value for key, value in declared.items() if key not in {"prefill", "decode"}}
-    accepted = RECOMMENDATION_SCHEDULER | RECOMMENDATION_DTYPES.keys() | {"enable_chunked_prefill"}
+    accepted = (
+        RECOMMENDATION_SCHEDULER
+        | RECOMMENDATION_DTYPES.keys()
+        | RECOMMENDATION_BACKEND_SETTINGS
+        | {"enable_chunked_prefill"}
+    )
     if unsupported := fixed.keys() - accepted:
         raise ValueError(f"AISimulate recommendation cannot pin engine settings: {', '.join(sorted(unsupported))}")
     if request.configuration.engine != "vllm" and request.configuration.engine_version is not None:
@@ -302,15 +373,22 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
             continue
         if fixed.setdefault("gemm_dtype", dtype) != dtype:
             raise ValueError("Model precision or quantization conflicts with gemm_dtype")
-    if problem := service.vllm_settings_problem(fixed):
+    if problem := service.vllm_settings_problem(
+        {key: value for key, value in fixed.items() if key not in RECOMMENDATION_BACKEND_SETTINGS}
+    ):
         raise ValueError(problem)
     options = {native: fixed[key] for key, native in RECOMMENDATION_DTYPES.items() if key in fixed}
+    for key in RECOMMENDATION_BACKEND_SETTINGS & fixed.keys():
+        normalized = _validate_backend_setting(key, fixed[key], mode=request.configuration.mode)
+        fixed[key] = normalized
+        options[key] = normalized
     if "enable_chunked_prefill" in fixed:
         options["enable_chunked_prefill"] = fixed["enable_chunked_prefill"]
     if request.configuration.engine_version is not None:
         options["backend_version"] = request.configuration.engine_version
     if request.configuration.mode == "agg" and ({"prefill", "decode"} & declared.keys()):
         raise ValueError("Per-role settings require P/D serving")
+    _validate_searchable_engine_grid(request.space.engine_settings, scope="space")
     for role in request.configuration.roles:
         overrides = declared.get(role.role, {}) if role.role != "colocated" else {}
         if not isinstance(overrides, dict) or overrides.keys() - RECOMMENDATION_SCHEDULER:
@@ -335,6 +413,11 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
                 key, key
             )
             options[f"{prefix}_{native}"] = [value] if key in {"max_num_seqs", "max_num_batched_tokens"} else value
+        role_grid = request.space.role_grids.get(role.role)
+        role_search = role_grid.engine_settings if role_grid is not None else {}
+        _validate_searchable_engine_grid(role_search, scope=role.role)
+        for key, values in {**request.space.engine_settings, **role_search}.items():
+            options[f"{prefix}_{key}"] = list(values)
     return options, fixed
 
 
@@ -435,9 +518,63 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
             if request.space.request_rates
             else ("concurrency", sorted(request.space.concurrencies))
         )
+    extra_search_options = {
+        key: value
+        for key, value in (
+            ("database_mode", request.aisimulate_database_mode),
+            ("estimation_mode", request.aisimulate_estimation_mode),
+        )
+        if value is not None
+    }
+    for role, profile_id in (
+        ("prefill", request.aisimulate_prefill_hardware_profile_id),
+        ("decode", request.aisimulate_decode_hardware_profile_id),
+    ):
+        if profile_id is None:
+            continue
+        if request.configuration.mode != "disagg":
+            return ToolRecommendations(
+                tool="aisimulate",
+                status="unsupported",
+                reason=Problem(
+                    code="settings_not_representable",
+                    message=f"aisimulate_{role}_hardware_profile_id requires P/D serving",
+                ),
+            )
+        sku = _hardware_sku(profile_id, request.hardware.model)
+        if sku is None:
+            return ToolRecommendations(
+                tool="aisimulate",
+                status="unsupported",
+                reason=Problem(
+                    code="hardware_mapping_missing",
+                    message=f"No AISimulate mapping for {role} hardware profile {profile_id}",
+                ),
+            )
+        extra_search_options[f"{role}_hardware_sku"] = sku
+    goal_options = {
+        key: value
+        for key, value in (
+            ("target", request.aisimulate_target),
+            ("pareto_objectives", request.aisimulate_pareto_objectives or None),
+            ("strict_sla", request.aisimulate_strict_sla),
+            ("min_goodput_rps", request.aisimulate_min_goodput_rps),
+        )
+        if value is not None
+    }
+    sweep_options = {
+        key: value
+        for key, value in (
+            ("algorithm", request.aisimulate_sweep_algorithm),
+            ("candidates_per_round", request.aisimulate_candidates_per_round),
+            ("max_rounds", request.aisimulate_max_rounds),
+            ("seed", request.aisimulate_sweep_seed),
+        )
+        if value is not None
+    }
     response = service.search_sync(
         native,
-        search_space={"deployment_mode": [mode], **topologies, **options},
+        search_space={"deployment_mode": [mode], **topologies, **options, **extra_search_options},
         load_domain=load_domain,
         e2e_target_ms=request.aisimulate_e2e_target_ms,
         workload_options={
@@ -447,6 +584,8 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
             **({"random_seed": run.seed, "arrival_seed": run.seed} if run.seed is not None else {}),
             **({"max_sim_time_ms": run.horizon_s * 1000} if run.horizon_s is not None else {}),
         },
+        **({"goal_options": goal_options} if goal_options else {}),
+        **({"sweep_options": sweep_options} if sweep_options else {}),
     )
     candidates = []
     for item in response.configs:
@@ -455,8 +594,11 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
         engine_settings = {
             key: value
             for key, value in fixed.items()
-            if key in RECOMMENDATION_DTYPES or key == "enable_chunked_prefill"
+            if key in RECOMMENDATION_DTYPES or key in RECOMMENDATION_BACKEND_SETTINGS or key == "enable_chunked_prefill"
         }
+        for key in RECOMMENDATION_BACKEND_SETTINGS & settings.keys():
+            if settings[key] is not None:
+                engine_settings[key] = settings[key]
         for role in ("colocated",) if mode == "agg" else ("prefill", "decode"):
             prefix = "" if role == "colocated" else f"{role}_"
             roles.append(

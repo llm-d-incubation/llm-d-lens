@@ -473,6 +473,7 @@ class EstimateService:
             request.space.mode != "find_configuration"
             or request.configuration.mode != "agg"
             or request.space.role_grids
+            or request.space.engine_settings
             or any(role.pp != 1 or role.dp != 1 or role.expert_parallel for role in request.configuration.roles)
         ):
             return ToolRecommendations(
