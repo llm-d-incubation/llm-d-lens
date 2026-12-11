@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ExecutionProgressDetail } from './CreateClusterWizard.jsx';
 import {
     EXECUTION_TOKEN_KEY_PREFIX,
     GATEWAY_DEFAULTS,
@@ -24,12 +27,14 @@ import {
     createResumeGate,
     defaultMonitoringNamespace,
     defaultStorageNamespace,
+    deletionKeepsLensNamespace,
     executeDisabledReason,
     executionCompletedForPlan,
     executionFailureAction,
     handoffFallbackFromVerifyError,
     hfTokenSatisfiedForRun,
     hfTokenSecretValid,
+    lensNamespaceValidationError,
     loadExecutionToken,
     loadResumeDraftId,
     loadResumeStep,
@@ -37,15 +42,22 @@ import {
     monitoringValidationError,
     nextExecutionCompleted,
     operationLedgerForRun,
+    operationDone,
+    operationSatisfied,
+    operationSkipped,
+    reconcileNotRequiredSkips,
     operationProgressForLedger,
     permissionPanelVisible,
     planConfigFromWizardState,
+    planExecutionRecovery,
     planFromWizardState,
     planInvalidatesRun,
     planSyncFromPermissionReport,
     planToWizardFields,
     plannedStorageVolumeName,
+    preferredStorageCandidate,
     proxyFieldsFromCluster,
+    resolveLensNamespace,
     resolveStackRowStatus,
     resumeStepForPlan,
     saveExecutionToken,
@@ -58,6 +70,12 @@ import {
     shouldShowSetupProgress,
     storageNamespaceValid,
     storageStepValid,
+    applyReuseDefaults,
+    componentReused,
+    reuseComponentLabel,
+    reuseResetFields,
+    reuseSummaries,
+    shouldResetReuseForInspection,
     validateContainerImageRef,
     verificationBlocksRun,
     verificationFailureAction,
@@ -109,6 +127,7 @@ const STORED_PLAN = {
         hostPath: '/data/models',
         nfsServer: null,
         nfsPath: null,
+        adoptExisting: { pvcName: 'prism-storage-storage-07754e68', pvName: 'prism-storage-storage-07754e68' },
     },
     modelCache: {
         enabled: true,
@@ -154,6 +173,10 @@ test('planToWizardFields maps every stored plan section back to wizard state', (
     assert.equal(fields.ippVersion, 'ipp-v1');
     assert.equal(fields.lwsVersion, 'lws-v1');
     assert.equal(fields.storageKind, 'local-disk');
+    assert.deepEqual(fields.storageAdoptExisting, {
+        pvcName: 'prism-storage-storage-07754e68',
+        pvName: 'prism-storage-storage-07754e68',
+    });
     assert.equal(fields.storageVolumeId, 'storage-abc12345');
     assert.equal(fields.storageCapacity, '100Gi');
     // Custom storageVolumeRef is restored into the editable storageName.
@@ -329,6 +352,7 @@ test('execution token survives a refresh per cluster and clears', () => {
 
 const FULL_STATE = {
     clusterId: 'cluster-1',
+    lensNamespace: 'lens-system-cluster-1',
     gatewayProvider: 'istio',
     gatewayPort: '30080',
     gatewayPublicUrl: '10.0.0.5',
@@ -355,7 +379,7 @@ const FULL_STATE = {
 test('planFromWizardState emits a valid plan with gateway defaults and the cache', () => {
     const plan = planFromWizardState(FULL_STATE);
     assert.equal(plan.gateway.provider, 'istio');
-    assert.equal(plan.gateway.namespace, GATEWAY_DEFAULTS.namespace);
+    assert.equal(plan.gateway.namespace, 'lens-system-cluster-1');
     assert.equal(plan.gateway.name, GATEWAY_DEFAULTS.name);
     assert.equal(plan.gateway.port, 30080);
     assert.deepEqual(plan.accelerators, [
@@ -366,7 +390,11 @@ test('planFromWizardState emits a valid plan with gateway defaults and the cache
     assert.deepEqual(plan.storage.purposes, ['model-cache']);
     assert.equal(plan.modelCache.enabled, true);
     assert.equal(plan.modelCache.storageVolumeRef, 'team-models');
-    assert.equal(plan.hfTokenSecret.secretNamespace, 'team-a');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    // Lens creates the Secret under its fixed namespace-stable name; a stale
+    // typed name must never reach the API for a create-secret plan.
+    assert.equal(plan.hfTokenSecret.tokenSource, 'create-secret');
+    assert.equal(plan.hfTokenSecret.secretName, 'lens-hf-token');
     assert.equal(plan.runtime.inotifyLimit, 4096);
     assert.equal(plan.stack.imagePrepullEnabled, true);
     assert.equal(plan.stack.routerVersion, 'router-v1');
@@ -374,11 +402,95 @@ test('planFromWizardState emits a valid plan with gateway defaults and the cache
     assert.equal(plan.stack.ippVersion, 'ipp-v1');
 });
 
-test('planFromWizardState keeps the backend effective gateway namespace on later saves', () => {
-    const plan = planFromWizardState({ ...FULL_STATE, gatewayNamespace: 'lens-gateway-abc123' });
-    assert.equal(plan.gateway.namespace, 'lens-gateway-abc123');
-    // Without a stored effective namespace a new plan starts from the default.
-    assert.equal(planFromWizardState(FULL_STATE).gateway.namespace, GATEWAY_DEFAULTS.namespace);
+test('planFromWizardState keeps the unified lens namespace on later saves', () => {
+    const plan = planFromWizardState({ ...FULL_STATE, lensNamespace: 'team-lens' });
+    assert.equal(plan.gateway.namespace, 'team-lens');
+    // Without an explicit lens namespace the wizard derives lens-system-<id>.
+    assert.equal(planFromWizardState({ ...FULL_STATE, lensNamespace: '' }).gateway.namespace, 'lens-system-cluster-1');
+});
+
+test('one lens namespace drives every namespaced component and survives re-edits', () => {
+    const stale = {
+        ...FULL_STATE,
+        gatewayNamespace: 'old-gateway',
+        secretNamespace: 'llm-d-bench-storage-cluster-1',
+        secretNamespaceMode: 'existing',
+        storageNamespace: 'lens-storage-cluster-1',
+        storageNamespaceMode: 'existing',
+        monitoringNamespace: 'lens-monitoring-cluster-1',
+    };
+    const assertAllUse = (namespace) => (plan) => {
+        assert.equal(plan.lensNamespace, namespace);
+        assert.equal(plan.gateway.namespace, namespace);
+        assert.equal(plan.storage.namespace, namespace);
+        assert.equal(plan.hfTokenSecret.secretNamespace, namespace);
+        // The monitoring namespace is independent and keeps the user's value.
+        assert.equal(plan.monitoring.namespace, 'lens-monitoring-cluster-1');
+        assert.equal(plan.monitoring.grafanaNamespace, 'lens-monitoring-cluster-1');
+        assert.equal(plan.stack.imagesNamespace, namespace);
+    };
+
+    const first = planFromWizardState({ ...stale, lensNamespace: 'my-lens' });
+    assertAllUse('my-lens')(first);
+
+    // Editing the Step 1 field again must immediately move every component.
+    const second = planFromWizardState({ ...stale, lensNamespace: 'my-lens-2' });
+    assertAllUse('my-lens-2')(second);
+
+    // The plan builder also carries the field so the backend cannot substitute
+    // the cluster-id default for the plan.
+    assert.equal(first.lensNamespace, 'my-lens');
+    assert.equal(planConfigFromWizardState({ ...stale, lensNamespace: 'my-lens' }).lensNamespace, 'my-lens');
+});
+
+test('resolveLensNamespace keeps the draft record namespace across reloads', () => {
+    // A draft registered with the user's value wins even before a plan exists.
+    assert.equal(resolveLensNamespace({ cluster: { id: 'cluster-1', lensNamespace: 'my-lens' } }), 'my-lens');
+    // A stored plan supplies it when the cluster payload is partial.
+    assert.equal(
+        resolveLensNamespace({ cluster: { id: 'cluster-1' }, plan: { lensNamespace: 'plan-lens' } }),
+        'plan-lens',
+    );
+    // Only a cluster with neither value falls back to lens-system-<id>.
+    assert.equal(resolveLensNamespace({ cluster: { id: 'cluster-1' } }), 'lens-system-cluster-1');
+});
+
+test('lensNamespaceValidationError mirrors backend DNS/protected/pool rules', () => {
+    assert.equal(lensNamespaceValidationError(''), 'Lens namespace is required.');
+    assert.match(lensNamespaceValidationError('Bad_NS'), /DNS-1123/);
+    assert.match(lensNamespaceValidationError('a'.repeat(64)), /63/);
+    assert.match(lensNamespaceValidationError('kube-system'), /protected/);
+    assert.match(lensNamespaceValidationError('lens-deploy-01'), /reserved/);
+    // The kubeconfig's own namespace is allowed even when it is protected.
+    assert.equal(lensNamespaceValidationError('kube-system', { kubeconfigNamespace: 'kube-system' }), '');
+    assert.equal(lensNamespaceValidationError('my-lens'), '');
+});
+
+test('existing external HF secrets keep their explicit namespace and name', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'my-lens',
+        hfTokenExternal: true,
+        secretNamespace: 'team-secrets',
+        secretName: 'shared-hf-token',
+        secretNamespaceMode: 'create',
+    });
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:shared-hf-token');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'team-secrets');
+    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'existing');
+    assert.equal(hfTokenSecretValid({ ...FULL_STATE, lensNamespace: 'my-lens', hfTokenExternal: true, secretNamespace: 'team-secrets' }), true);
+    assert.equal(hfTokenSecretValid({ ...FULL_STATE, lensNamespace: 'my-lens', hfTokenExternal: true, secretNamespace: '' }), false);
+});
+
+test('CreateClusterWizard disables and persists the namespace on a pristine draft only', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /const lensNamespaceImmutable = Boolean\(/);
+    assert.match(source, /disabled=\{lensNamespaceImmutable\}/);
+    assert.match(source, /The Lens namespace is fixed once the cluster is finalized or its plan starts executing/);
+    assert.match(source, /JSON\.stringify\(\{ lensNamespace: nextLensNamespace \}\)/);
+    assert.match(source, /setCluster\(patched\.cluster\)/);
+    assert.match(source, /if \('plan' in patched\)\s*\{\s*setPlan\(patched\.plan \|\| null\);\s*setPlanHash\(patched\.planHash \|\| null\);/);
+    assert.match(source, /The Lens namespace changed, but the plan could not be reloaded/);
 });
 
 test('planFromWizardState references the actual storage volume name', () => {
@@ -400,12 +512,12 @@ test('planFromWizardState keeps early steps valid by deferring storage and cache
     assert.equal(early.modelCache.storageVolumeRef, null);
     // The plan still carries the gateway/secret fields the backend requires.
     assert.equal(early.gateway.provider, 'istio');
-    assert.equal(early.hfTokenSecret.secretNamespace, 'team-a');
+    assert.equal(early.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
 });
 
-test('planFromWizardState falls back to the cluster-scoped secret namespace', () => {
+test('planFromWizardState places the HF secret in the lens namespace', () => {
     const plan = planFromWizardState({ ...FULL_STATE, secretNamespace: '' });
-    assert.equal(plan.hfTokenSecret.secretNamespace, 'llm-d-bench-storage-cluster-1');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
     assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'create');
 });
 
@@ -475,7 +587,67 @@ test('hfTokenSecretValid accepts typed, draft-saved, or external secrets', () =>
     assert.equal(hfTokenSecretValid({ ...base, hfTokenSaved: true }), true);
     assert.equal(hfTokenSecretValid({ ...base, hfTokenExternal: true }), true);
     assert.equal(hfTokenSecretValid({ secretNamespace: '', secretName: 'hf-token-1', hfTokenSaved: true }), false);
-    assert.equal(hfTokenSecretValid({ secretNamespace: 'ns', secretName: '', hfTokenSaved: true }), false);
+    // A create-secret plan uses the fixed name, so an empty typed name is fine;
+    // an external Secret still needs one.
+    assert.equal(hfTokenSecretValid({ secretNamespace: 'ns', secretName: '', hfTokenSaved: true }), true);
+    assert.equal(
+        hfTokenSecretValid({ secretNamespace: 'ns', secretName: '', hfTokenExternal: true, hfToken: 'hf_abc' }),
+        false,
+    );
+});
+
+test('a create-secret plan always uses the fixed namespace-stable HF Secret name', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        hfTokenExternal: false,
+        secretName: 'my-own-token',
+    });
+    assert.equal(plan.hfTokenSecret.tokenSource, 'create-secret');
+    assert.equal(plan.hfTokenSecret.secretName, 'lens-hf-token');
+});
+
+test('an existing-secret plan keeps the user-chosen HF Secret name', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        hfTokenExternal: true,
+        secretNamespace: 'team-secrets',
+        secretName: 'shared-hf-token',
+    });
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:shared-hf-token');
+    assert.equal(plan.hfTokenSecret.secretName, 'shared-hf-token');
+});
+
+test('the wizard and edit modal show the create-secret name read-only with the reuse hint', () => {
+    const wizardSource = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(wizardSource, /value=\{hfTokenExternal \? secretName : LENS_HF_SECRET_NAME\}/);
+    assert.match(wizardSource, /disabled=\{!hfTokenExternal\}/);
+    assert.match(
+        wizardSource,
+        /Fixed per Lens namespace so a reused namespace needs no administrator\./,
+    );
+
+    const modalSource = readFileSync(new URL('./EditClusterModal.jsx', import.meta.url), 'utf8');
+    assert.match(modalSource, /value=\{effectiveHfTokenName\}/);
+    assert.match(modalSource, /disabled=\{busy \|\| !hfTokenExternal\}/);
+    assert.match(modalSource, /name: effectiveHfTokenName/);
+    assert.match(
+        modalSource,
+        /Fixed per Lens namespace so a reused namespace needs no administrator\./,
+    );
+});
+
+test('the edit modal accepts a blank existing Prometheus URL', () => {
+    const modalSource = readFileSync(new URL('./EditClusterModal.jsx', import.meta.url), 'utf8');
+    // Blank is meaningful for existing mode: the backend discovers the in-cluster
+    // Prometheus Service and port-forwards to it. Only a typed URL is validated.
+    assert.match(
+        modalSource,
+        /validateMonitoringUrl\(prometheusUrl, 'Prometheus URL'\)/,
+    );
+    // A cleared URL is sent as null, not an empty string.
+    assert.match(modalSource, /monitoringPatch\.prometheusUrl = trimmedPromUrl \|\| null/);
+    assert.doesNotMatch(modalSource, /Prometheus URL is required when using existing monitoring/);
+    assert.doesNotMatch(modalSource, /id="edit-monitoring-prometheus-url"[\s\S]{0,400}\brequired\b/);
 });
 
 test('hfTokenSatisfiedForRun honors typed, saved, external, completed, and active-run ledger state', () => {
@@ -548,6 +720,21 @@ test('fresh verify ledger drives operation progress instead of stale operations'
 
     assert.deepEqual(operationProgressForLedger(report, stale).map((item) => item.state), ['done', 'done']);
     assert.deepEqual(operationProgressForLedger(report, fresh).map((item) => item.state), ['done', 'pending']);
+});
+
+
+test('verified pool-only handoff is complete and does not auto-verify again', () => {
+    const handoff = {
+        status: 'complete',
+        adminOperations: [{ id: 'namespace-pool.admin', executor: 'admin', title: 'Deployment namespace pool' }],
+        remainingOperations: [],
+        marker: { status: 'complete', verified: true },
+    };
+    const ledger = { 'namespace-pool.admin': 'admin_done' };
+    assert.deepEqual(operationProgressForLedger(handoff, ledger).map((item) => item.state), ['done']);
+    assert.deepEqual(operationProgressForLedger(handoff, {}).map((item) => item.state), ['pending']);
+    assert.equal(shouldAutoVerifyHandoff(handoff, { hasToken: true, ledger }), false);
+    assert.equal(shouldAutoVerifyHandoff(handoff, { hasToken: true, ledger: {} }), true);
 });
 
 
@@ -743,16 +930,19 @@ test('CreateClusterWizard persists draft HF token on save/inline and omits stale
     );
 });
 
-test('kubeconfigNamespace defaults secretNamespace, existing mode, and handoff.namespace', () => {
+test('the unified Lens namespace drives the HF secret while handoff prefers the kubeconfig namespace', () => {
     const plan = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
         kubeconfigNamespace: 'lens-edit',
     });
-    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-edit');
-    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'existing');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    assert.equal(plan.hfTokenSecret.secretNamespaceMode, 'create');
+    // The completion marker must be readable by the edit identity, so the
+    // handoff prefers the kubeconfig's own namespace over the Lens namespace.
     assert.equal(plan.handoff.namespace, 'lens-edit');
 
+    // Legacy per-step namespace state cannot move the secret out of the Lens namespace.
     const customHandoff = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: 'lens-edit',
@@ -760,10 +950,12 @@ test('kubeconfigNamespace defaults secretNamespace, existing mode, and handoff.n
         kubeconfigNamespace: 'lens-edit',
         handoffNamespace: 'custom-handoff',
     });
+    assert.equal(customHandoff.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    assert.equal(customHandoff.hfTokenSecret.secretNamespaceMode, 'create');
     assert.equal(customHandoff.handoff.namespace, 'custom-handoff');
 
     const restored = planToWizardFields(customHandoff);
-    assert.equal(restored.secretNamespaceMode, 'existing');
+    assert.equal(restored.secretNamespaceMode, 'create');
     assert.equal(restored.handoffNamespace, 'custom-handoff');
 });
 
@@ -848,6 +1040,24 @@ test('handoffFallbackFromVerifyError maps verify error codes to non-ready handof
         assert.equal(fallback.marker.status, expectedStatus);
         assert.equal(fallback.marker.verified, false);
     }
+});
+
+test('operationDone and operationProgressForLedger treat detection-satisfied operations as done', () => {
+    assert.equal(operationDone({ 'monitoring.stack': 'satisfied_detection' }, 'monitoring.stack'), true);
+    assert.equal(operationDone({ 'monitoring.stack': 'failed' }, 'monitoring.stack'), false);
+
+    const report = {
+        adminOperations: [{ id: 'monitoring.stack', title: 'Install monitoring' }],
+        userOperations: [{ id: 'cache.hf-secret', title: 'Write the HF token Secret' }],
+    };
+    const progress = operationProgressForLedger(report, {
+        'monitoring.stack': 'satisfied_detection',
+        'cache.hf-secret': 'user_done',
+    });
+    assert.deepEqual(progress.map((row) => [row.key, row.state]), [
+        ['monitoring.stack', 'done'],
+        ['cache.hf-secret', 'done'],
+    ]);
 });
 
 test('operationProgressForLedger includes deduplicated admin and user operations', () => {
@@ -981,6 +1191,8 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         plan: alignedPlan,
         planHash: 'hash-2',
         planVersion: 3,
+        lensNamespace: null,
+        grafanaNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
         storageNamespace: null,
@@ -1007,11 +1219,13 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
         plan: null,
         planHash: null,
         planVersion: null,
+        lensNamespace: null,
         secretNamespace: null,
         secretNamespaceMode: null,
         storageNamespace: null,
         storageNamespaceMode: null,
         monitoringNamespace: null,
+        grafanaNamespace: null,
         handoffNamespace: null,
         planChanged: false,
     });
@@ -1020,17 +1234,17 @@ test('planSyncFromPermissionReport extracts aligned plan, hashes, and planChange
 test('CreateClusterWizard syncs auto-aligned plans across savePlan and all permissionCheck call sites', () => {
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
 
-    // savePlan adopts secretNamespace and marks it touched alongside mode and handoff.
-    const savePlanMatch = source.match(/const savePlan = async \(\) => \{[\s\S]*?\n    \};/);
+    // savePlan adopts the backend-normalized secret namespace and mode.
+    const savePlanMatch = source.match(/const savePlan = async \(\) => \{[\s\S]*?\n {4}\};/);
     assert.ok(savePlanMatch);
-    assert.match(savePlanMatch[0], /savedPlan\.hfTokenSecret\?\.secretNamespace\)\s*\{[\s\S]*?setSecretNamespace\(savedPlan\.hfTokenSecret\.secretNamespace\)[\s\S]*?setSecretNamespaceTouched\(true\)/);
+    assert.match(savePlanMatch[0], /savedPlan\.hfTokenSecret\?\.secretNamespace\)\s*\{[\s\S]*?setSecretNamespace\(savedPlan\.hfTokenSecret\.secretNamespace\)/);
+    assert.equal(savePlanMatch[0].includes('setSecretNamespaceTouched'), false);
 
     // adoptPermissionCheckPlan syncs fields and clears stale run state when planChanged is true.
-    const adoptMatch = source.match(/const adoptPermissionCheckPlan = useCallback\(\(report, clusterId, currentPlanHash\) => \{[\s\S]*?\n    \}, \[\]\);/);
+    const adoptMatch = source.match(/const adoptPermissionCheckPlan = useCallback\(\(report, clusterId, currentPlanHash\) => \{[\s\S]*?\n {4}\}, \[\]\);/);
     assert.ok(adoptMatch);
     assert.match(adoptMatch[0], /planSyncFromPermissionReport\(report, \{ currentPlanHash \}\)/);
     assert.match(adoptMatch[0], /setSecretNamespace\(sync\.secretNamespace\)/);
-    assert.match(adoptMatch[0], /setSecretNamespaceTouched\(true\)/);
     assert.match(adoptMatch[0], /setSecretNamespaceMode\(sync\.secretNamespaceMode\)/);
     assert.match(adoptMatch[0], /setHandoffNamespace\(sync\.handoffNamespace\)/);
     assert.match(adoptMatch[0], /setPlanHash\(sync\.planHash\)/);
@@ -1061,9 +1275,11 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         ledger: {},
         draftHfTokenSaved: null,
         alignPlan: false,
+        grafanaNamespace: null,
         plan: null,
         planHash: null,
         planVersion: null,
+        lensNamespace: null,
         secretNamespace: null,
         secretNamespaceMode: null,
         storageNamespace: null,
@@ -1106,6 +1322,8 @@ test('clusterDetailSyncForReport extracts ledger, draftHfTokenSaved, and safely 
         plan: alignedPlan,
         planHash: 'hash-report',
         planVersion: 4,
+        lensNamespace: null,
+        grafanaNamespace: null,
         secretNamespace: 'lens-edit',
         secretNamespaceMode: 'existing',
         storageNamespace: 'lens-edit',
@@ -1436,7 +1654,7 @@ test('monitoringValidationError and monitoringStepValid validate namespace, Node
     assert.match(monitoringValidationError({ monitoringHost: 'http://10.0.0.5' }), /not a URL/);
     assert.match(monitoringValidationError({ monitoringHost: '10.0.0.5/path' }), /not a URL/);
 
-    assert.match(monitoringValidationError({ monitoringMode: 'existing', prometheusUrl: '' }), /required/);
+    assert.equal(monitoringValidationError({ monitoringMode: 'existing', prometheusUrl: '' }), '');
     assert.match(
         monitoringValidationError({ monitoringMode: 'existing', prometheusUrl: 'ftp://prom.example.com' }),
         /http:\/\/ or https:\/\//,
@@ -1466,7 +1684,7 @@ test('monitoringValidationError and monitoringStepValid validate namespace, Node
         true,
     );
 
-    assert.equal(wizardStepCanAdvance('versions', { monitoringMode: 'existing', prometheusUrl: '' }), false);
+    assert.equal(wizardStepCanAdvance('versions', { monitoringMode: 'existing', prometheusUrl: '' }), true);
     assert.equal(
         wizardStepCanAdvance('versions', { monitoringMode: 'existing', prometheusUrl: 'http://10.0.0.5:9090' }),
         true,
@@ -1489,6 +1707,7 @@ test('planConfigFromWizardState clears mode-irrelevant monitoring fields and pla
         enabled: true,
         mode: 'managed',
         namespace: 'obs-managed',
+        grafanaNamespace: 'obs-managed',
         prometheusUrl: null,
         grafanaUrl: null,
         prometheusNodePort: 30900,
@@ -1512,8 +1731,9 @@ test('planConfigFromWizardState clears mode-irrelevant monitoring fields and pla
         enabled: true,
         mode: 'existing',
         namespace: 'obs-existing',
-        prometheusUrl: 'https://prom.example.com',
-        grafanaUrl: 'https://grafana.example.com',
+        grafanaNamespace: 'obs-existing',
+        prometheusUrl: null,
+        grafanaUrl: null,
         prometheusNodePort: null,
         grafanaNodePort: null,
         host: null,
@@ -1557,7 +1777,7 @@ test('completeFailureAction preserves token for monitoring_* codes and CreateClu
     }
 
     const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    const wizardStateBlock = source.match(/const wizardState = \{[\s\S]*?\n    \};/);
+    const wizardStateBlock = source.match(/const wizardState = \{[\s\S]*?\n {4}\};/);
     assert.ok(wizardStateBlock);
     for (const field of [
         'gatewayPort',
@@ -1579,7 +1799,7 @@ test('completeFailureAction preserves token for monitoring_* codes and CreateClu
     assert.match(source, /action\.reason === 'monitoring_failed'/);
 });
 
-test('storageNamespace defaults to lens-storage-<clusterId> in create mode, preserves explicit overrides and hfTokenSecret/handoff, and syncs cleanly', () => {
+test('storage/HF/handoff plan namespaces follow the unified Lens namespace and sync cleanly', () => {
     // 0. Constants and defaultStorageNamespace DNS-1123 formatting.
     assert.equal(STORAGE_NAMESPACE, 'llm-d-bench-storage');
     assert.equal(STORAGE_NAMESPACE_PREFIX, 'lens-storage');
@@ -1595,8 +1815,9 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
     assert.equal(truncated.endsWith('-'), false);
     assert.equal(storageNamespaceValid(truncated), true);
 
-    // 1. With kubeconfigNamespace set (Non-Admin), storageNamespace still defaults to lens-storage-<clusterId> + 'create',
-    //    while hfTokenSecret and handoff.namespace keep their kubeconfigNamespace alignment.
+    // 1. With a kubeconfigNamespace hint (Non-Admin), storage and the HF secret
+    //    use the unified Lens namespace, while the completion marker prefers the
+    //    kubeconfig's own readable namespace.
     const nonAdminDefault = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
@@ -1604,14 +1825,15 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
         storageNamespaceMode: '',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(nonAdminDefault.storage.namespace, 'lens-storage-cluster-1');
+    assert.equal(nonAdminDefault.storage.namespace, 'lens-system-cluster-1');
     assert.equal(nonAdminDefault.storage.namespaceMode, 'create');
-    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespace, 'team-edit');
-    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespaceMode, 'existing');
+    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
+    assert.equal(nonAdminDefault.hfTokenSecret.secretNamespaceMode, 'create');
     assert.equal(nonAdminDefault.handoff.namespace, 'team-edit');
 
-    // 2. Without kubeconfigNamespace (Admin), storageNamespace also defaults to lens-storage-<clusterId> + 'create',
-    //    while hfTokenSecret keeps llm-d-bench-storage-<clusterId> and handoff defaults to 'default'.
+    // 2. Without a kubeconfigNamespace hint (Admin), the Lens namespace is used
+    //    for storage, the HF secret and handoff; the admin script grants the
+    //    edit identity get on the marker.
     const adminDefault = planFromWizardState({
         ...FULL_STATE,
         secretNamespace: '',
@@ -1619,41 +1841,45 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
         storageNamespaceMode: '',
         kubeconfigNamespace: '',
     });
-    assert.equal(adminDefault.storage.namespace, 'lens-storage-cluster-1');
+    assert.equal(adminDefault.storage.namespace, 'lens-system-cluster-1');
     assert.equal(adminDefault.storage.namespaceMode, 'create');
-    assert.equal(adminDefault.hfTokenSecret.secretNamespace, 'llm-d-bench-storage-cluster-1');
+    assert.equal(adminDefault.hfTokenSecret.secretNamespace, 'lens-system-cluster-1');
     assert.equal(adminDefault.hfTokenSecret.secretNamespaceMode, 'create');
-    assert.equal(adminDefault.handoff.namespace, 'default');
+    assert.equal(adminDefault.handoff.namespace, 'lens-system-cluster-1');
 
-    // 3. Missing clusterId falls back to bare 'lens-storage' + 'create'.
+    // 3. Missing clusterId falls back to the bare 'lens-system' namespace.
     const missingClusterDefault = planFromWizardState({
         ...FULL_STATE,
         clusterId: '',
+        lensNamespace: '',
         storageNamespace: '',
         storageNamespaceMode: '',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(missingClusterDefault.storage.namespace, 'lens-storage');
+    assert.equal(missingClusterDefault.storage.namespace, 'lens-system');
     assert.equal(missingClusterDefault.storage.namespaceMode, 'create');
 
-    // 4. Explicit custom namespace ('team-inference') derives 'create', while explicit kubeconfigNamespace derives 'existing'.
+    // 4. Legacy per-step storage namespace state is ignored; the one Lens
+    //    namespace always wins, even when a kubeconfig hint is present.
     const customWithHint = planFromWizardState({
         ...FULL_STATE,
+        lensNamespace: 'team-lens',
         storageNamespace: 'team-inference',
-        storageNamespaceMode: '',
+        storageNamespaceMode: 'existing',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(customWithHint.storage.namespace, 'team-inference');
+    assert.equal(customWithHint.storage.namespace, 'team-lens');
     assert.equal(customWithHint.storage.namespaceMode, 'create');
 
     const explicitKubeconfigNs = planFromWizardState({
         ...FULL_STATE,
+        lensNamespace: 'team-lens',
         storageNamespace: 'team-edit',
-        storageNamespaceMode: '',
+        storageNamespaceMode: 'existing',
         kubeconfigNamespace: 'team-edit',
     });
-    assert.equal(explicitKubeconfigNs.storage.namespace, 'team-edit');
-    assert.equal(explicitKubeconfigNs.storage.namespaceMode, 'existing');
+    assert.equal(explicitKubeconfigNs.storage.namespace, 'team-lens');
+    assert.equal(explicitKubeconfigNs.storage.namespaceMode, 'create');
 
     // 5. Early-step storage.kind === 'none' does NOT poison storageNamespace or storageNamespaceMode.
     const earlyNoneFields = planToWizardFields({
@@ -1706,34 +1932,24 @@ test('storageNamespace defaults to lens-storage-<clusterId> in create mode, pres
 
     // 9. CreateClusterWizard wires defaultStorageNamespace(cluster.id) without kubeconfigNamespace prefill.
     const wizardSource = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
-    assert.match(wizardSource, /const \[storageNamespace, setStorageNamespace\] = useState\(''\);/);
-    assert.match(
-        wizardSource,
-        /if \(storageNamespaceTouched \|\| !cluster\?\.id\) return;\s*setStorageNamespace\(defaultStorageNamespace\(cluster\.id\)\);\s*setStorageNamespaceMode\('create'\);\s*\}, \[cluster\?\.id, storageNamespaceTouched\]\);/,
-    );
-    assert.match(wizardSource, /setStorageNamespace\(''\);/);
+    assert.match(wizardSource, /const \[lensNamespace, setLensNamespace\] = useState\(''\);/);
+    assert.match(wizardSource, /id="wizard-lens-namespace"/);
     assert.match(wizardSource, /id="wizard-storage-namespace"/);
-    assert.match(wizardSource, /const effective = next\.trim\(\) \|\| defaultStorageNamespace\(cluster\?\.id\);/);
-    assert.match(wizardSource, /placeholder=\{defaultStorageNamespace\(cluster\?\.id\)\}/);
-    assert.match(wizardSource, /kubeconfigNamespace && effective === kubeconfigNamespace/);
-    assert.match(wizardSource, /savedPlan\.storage\?\.kind && savedPlan\.storage\.kind !== 'none'/);
-    assert.match(
-        wizardSource,
-        /plan\?\.storage\?\.namespace \|\| storageNamespace\.trim\(\) \|\| defaultStorageNamespace\(cluster\?\.id\)/,
-    );
+    assert.match(wizardSource, /value=\{lensNamespace\}/);
+    assert.match(wizardSource, /defaultLensNamespace\(cluster\.id\)/);
+    assert.match(wizardSource, /savedPlan\.lensNamespace/);
 
-    // 10. CreateStorageVolumeModal generates lens-storage-<8hex> once per mount via crypto.randomUUID and never prefills kubeconfigNamespace.
+    // 10. CreateStorageVolumeModal leaves the PVC namespace blank so the
+    // backend resolves the cluster's unified lens namespace.
     const modalSource = readFileSync(
         new URL('../../storage/ui/StorageManagement/CreateStorageVolumeModal.jsx', import.meta.url),
         'utf8',
     );
-    assert.match(modalSource, /const STORAGE_NAMESPACE_PREFIX = 'lens-storage';/);
-    assert.match(modalSource, /crypto\?\.randomUUID\?\.\(\)\?\.slice\(0, 8\)/);
-    assert.match(modalSource, /`\$\{STORAGE_NAMESPACE_PREFIX\}-\$\{shortId\}`/);
-    assert.match(modalSource, /const defaultNamespaceRef = useRef\(null\);/);
-    assert.match(modalSource, /const \[namespace, setNamespace\] = useState\(defaultNamespace\);/);
-    assert.equal(modalSource.split('placeholder={defaultNamespace}').length - 1, 2);
-    assert.equal(modalSource.split('namespace: trimmedNamespace || defaultNamespace').length - 1, 2);
+    assert.equal(modalSource.includes('STORAGE_NAMESPACE_PREFIX'), false);
+    assert.equal(modalSource.includes('generateDefaultStorageNamespace'), false);
+    assert.match(modalSource, /const \[namespace, setNamespace\] = useState\(''\);/);
+    assert.match(modalSource, /namespacePlaceholder/);
+    assert.equal(modalSource.includes('trimmedNamespace || defaultNamespace'), false);
     assert.equal(modalSource.includes('kubeconfigNamespace'), false);
     assert.equal(modalSource.includes('DEFAULT_STORAGE_NAMESPACE'), false);
     assert.equal(modalSource.includes('llm-d-bench-storage'), false);
@@ -1836,7 +2052,7 @@ test('full-privilege ready report skips handoff/marker verification and runtime-
     );
 });
 
-test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves legacy/custom namespaces on resume, and keeps CreateClusterWizard free of hardcoded llm-d-monitoring', () => {
+test('monitoring and Grafana namespaces default to the Lens namespace but keep explicit choices, and CreateClusterWizard has no hardcoded llm-d-monitoring', () => {
     // 0. Constants and defaultMonitoringNamespace DNS-1123 formatting.
     assert.equal(MONITORING_NAMESPACE, 'llm-d-monitoring');
     assert.equal(MONITORING_NAMESPACE_PREFIX, 'lens-monitoring');
@@ -1852,11 +2068,11 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
     assert.equal(truncated.endsWith('-'), false);
     assert.equal(monitoringValidationError({ monitoringNamespace: truncated }), '');
 
-    // 1. planConfigFromWizardState / planFromWizardState defaults monitoring.namespace to lens-monitoring-<clusterId>
-    //    regardless of kubeconfigNamespace or mode, and falls back to 'lens-monitoring' when clusterId is missing.
+    // 1. An omitted monitoring namespace defaults to the Lens namespace (then to
+    //    the bare lens prefix without a cluster id).
     assert.equal(
         planConfigFromWizardState({ ...FULL_STATE, monitoringNamespace: '' }).monitoring.namespace,
-        'lens-monitoring-cluster-1',
+        'lens-system-cluster-1',
     );
     assert.equal(
         planFromWizardState({
@@ -1864,15 +2080,16 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
             monitoringNamespace: '   ',
             kubeconfigNamespace: 'team-edit',
         }).monitoring.namespace,
-        'lens-monitoring-cluster-1',
+        'lens-system-cluster-1',
     );
     assert.equal(
         planFromWizardState({
             ...FULL_STATE,
             clusterId: '',
+            lensNamespace: '',
             monitoringNamespace: '',
         }).monitoring.namespace,
-        'lens-monitoring',
+        'lens-system',
     );
     assert.equal(
         planFromWizardState({
@@ -1881,10 +2098,17 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
             monitoringNamespace: '',
             prometheusUrl: 'https://prom.example.com',
         }).monitoring.namespace,
-        'lens-monitoring-cluster-1',
+        'lens-system-cluster-1',
     );
 
-    // 2. Explicit legacy 'llm-d-monitoring' and custom namespaces survive planConfigFromWizardState / planFromWizardState.
+    // 2. Explicit separate monitoring and Grafana namespaces are preserved.
+    const separate = planFromWizardState({
+        ...FULL_STATE,
+        monitoringNamespace: 'custom-obs',
+        grafanaNamespace: 'custom-grafana',
+    });
+    assert.equal(separate.monitoring.namespace, 'custom-obs');
+    assert.equal(separate.monitoring.grafanaNamespace, 'custom-grafana');
     assert.equal(
         planFromWizardState({
             ...FULL_STATE,
@@ -1892,11 +2116,9 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
         }).monitoring.namespace,
         'llm-d-monitoring',
     );
+    // Grafana defaults to the monitoring namespace when not edited.
     assert.equal(
-        planFromWizardState({
-            ...FULL_STATE,
-            monitoringNamespace: 'custom-obs',
-        }).monitoring.namespace,
+        planFromWizardState({ ...FULL_STATE, monitoringNamespace: 'custom-obs' }).monitoring.grafanaNamespace,
         'custom-obs',
     );
 
@@ -1914,6 +2136,10 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
         'custom-obs',
     );
     assert.equal(planToWizardFields({ monitoring: { mode: 'managed', namespace: '   ' } }).monitoringNamespace, undefined);
+    assert.equal(
+        planToWizardFields({ monitoring: { mode: 'managed', namespace: 'mon', grafanaNamespace: 'grafana' } }).grafanaNamespace,
+        'grafana',
+    );
     assert.equal(planToWizardFields({}).monitoringNamespace, undefined);
 
     // 4. planSyncFromPermissionReport and clusterDetailSyncForReport surface monitoringNamespace.
@@ -1939,26 +2165,16 @@ test('monitoringNamespace defaults to lens-monitoring-<clusterId>, preserves leg
     const wizardSource = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
     assert.equal(wizardSource.includes('llm-d-monitoring'), false);
     assert.match(wizardSource, /const \[monitoringNamespace, setMonitoringNamespace\] = useState\(''\);/);
-    assert.match(wizardSource, /const \[monitoringNamespaceTouched, setMonitoringNamespaceTouched\] = useState\(false\);/);
-    assert.match(
-        wizardSource,
-        /if \(monitoringNamespaceTouched \|\| !cluster\?\.id\) return;\s*setMonitoringNamespace\(defaultMonitoringNamespace\(cluster\.id\)\);\s*\}, \[cluster\?\.id, monitoringNamespaceTouched\]\);/,
-    );
-    assert.match(
-        wizardSource,
-        /if \(fields\.monitoringNamespace !== undefined\)\s*\{\s*setMonitoringNamespace\(fields\.monitoringNamespace\);\s*setMonitoringNamespaceTouched\(true\);\s*\}/,
-    );
-    assert.match(wizardSource, /setMonitoringNamespace\(''\);\s*setMonitoringNamespaceTouched\(false\);/);
-    assert.equal(wizardSource.split('placeholder={defaultMonitoringNamespace(cluster?.id)}').length - 1, 2);
-    assert.equal(
-        wizardSource.split('setMonitoringNamespaceTouched(true);\n                                                    setMonitoringNamespace(event.target.value);').length - 1
-        + wizardSource.split('setMonitoringNamespaceTouched(true);\n                                                setMonitoringNamespace(event.target.value);').length - 1,
-        2,
-    );
-    assert.match(
-        wizardSource,
-        /const ns = mon\.namespace \|\| monitoringNamespace\.trim\(\) \|\| defaultMonitoringNamespace\(cluster\?\.id\);/,
-    );
+    assert.equal(wizardSource.includes('monitoringNamespaceTouched'), false);
+    assert.match(wizardSource, /if \(fields\.monitoringNamespace !== undefined\)/);
+    assert.match(wizardSource, /const defaulted = !fields\.monitoringNamespace/);
+    assert.match(wizardSource, /setMonitoringNamespaceEdited\(!defaulted\)/);
+    assert.match(wizardSource, /setMonitoringNamespace\(''\);/);
+    assert.match(wizardSource, /id="wizard-lens-namespace"/);
+    assert.match(wizardSource, /Every namespaced Lens component|The Lens namespace is fixed/);
+    assert.match(wizardSource, /const ns = mon\.namespace \|\| effectiveMonitoringNamespace \|\| '—';/);
+    assert.match(wizardSource, /id="wizard-grafana-namespace"/);
+    assert.match(wizardSource, /const \[grafanaNamespace, setGrafanaNamespace\] = useState\(''\);/);
 });
 
 test('vllmImageValidationError gates versions step and round-trips through wizard plan helpers', () => {
@@ -2168,4 +2384,1209 @@ test('resolveStackRowStatus covers CRD, LWS, download, and plain rows cleanly', 
             tooltip: 'network timeout',
         },
     );
+});
+
+test('lens warnings are visible and count as completed progress', () => {
+    assert.equal(operationDone({ 'monitoring.dashboards': 'lens_warning' }, 'monitoring.dashboards'), true);
+    const progress = operationProgressForLedger(
+        { adminOperations: [{ id: 'monitoring.dashboards', title: 'Provision dashboards' }], userOperations: [] },
+        { 'monitoring.dashboards': 'lens_warning' },
+    );
+    assert.equal(progress[0].state, 'warning');
+    assert.match(progress[0].detail, /warning/i);
+});
+
+test('operationProgressForLedger surfaces administrator script per-step states', () => {
+    const report = {
+        adminOperations: [{ id: 'monitoring.stack', title: 'Install monitoring' }, { id: 'gateway.manifests', title: 'Apply Gateway' }],
+        userOperations: [],
+    };
+    const marker = {
+        status: 'failed',
+        operationStates: {
+            'monitoring.stack': { state: 'done' },
+            'gateway.manifests': { state: 'failed', detail: 'command failed: kubectl apply' },
+        },
+    };
+    const progress = operationProgressForLedger(report, {}, marker);
+    assert.deepEqual(progress.map((row) => [row.key, row.state]), [
+        ['monitoring.stack', 'done'],
+        ['gateway.manifests', 'failed'],
+    ]);
+    assert.equal(progress[1].detail, 'command failed: kubectl apply');
+
+    const stale = operationProgressForLedger(report, {}, { ...marker, status: 'stale' });
+    assert.deepEqual(stale.map((row) => row.state), ['pending', 'pending']);
+});
+
+test('execution failure action refreshes a disappeared optional operation', async () => {
+    const { executionFailureAction } = await import('./clusterWizardState.js');
+    assert.deepEqual(
+        executionFailureAction({ code: 'operation_not_required', status: 409 }),
+        {
+            blocked: false,
+            markFailed: false,
+            clearRun: false,
+            reclass: false,
+            refreshSplit: false,
+            reloadLedger: false,
+            reason: 'not_required',
+        },
+    );
+});
+
+const REUSE_INSPECTION = {
+    exists: true,
+    lensNamespace: 'lens-system-josh-1',
+    evidenceSource: 'legacy-marker',
+    verifiedAt: '2026-02-01T00:00:00Z',
+    gateway: { provider: 'istio', name: 'lens-inference-gateway', namespace: 'lens-system-josh-1' },
+    storage: {
+        pvcName: 'prism-storage-storage-07754e68',
+        pvName: 'prism-storage-storage-07754e68',
+        ownerId: 'storage-07754e68',
+        capacity: '50Gi',
+        accessMode: 'ReadWriteMany',
+        kind: 'local-disk',
+        hostPath: null,
+        source: 'admin-record',
+        sourceVerified: true,
+    },
+    hfSecret: { name: 'hf-token-926f1a64', namespace: 'lens-system-josh-1' },
+    components: [
+        { key: 'gateway.crds', state: 'skipped-existing', source: 'legacy-marker', verifiedAt: '2026-02-01T00:00:00Z' },
+        { key: 'gateway:istio', state: 'skipped-existing', source: 'admin-record', verifiedAt: '2026-02-02T00:00:00Z' },
+    ],
+    suggestions: {
+        gateway: { provider: 'istio', name: 'lens-inference-gateway', namespace: 'lens-system-josh-1' },
+        accelerators: [{ vendor: 'intel', mode: 'dra' }],
+        monitoring: { mode: 'existing', namespace: 'monitoring', grafanaNamespace: 'monitoring' },
+        hfTokenSecret: {
+            tokenSource: 'existing-secret:hf-token-926f1a64',
+            secretName: 'hf-token-926f1a64',
+            secretNamespace: 'lens-system-josh-1',
+            secretNamespaceMode: 'existing',
+        },
+        storage: {
+            adoptExisting: {
+                pvcName: 'prism-storage-storage-07754e68',
+                pvName: 'prism-storage-storage-07754e68',
+                ownerId: 'storage-07754e68',
+                capacity: '50Gi',
+                accessMode: 'ReadWriteMany',
+            },
+        },
+        installAcceleratorExporters: true,
+    },
+};
+
+test('applyReuseDefaults maps inspection evidence to wizard fields', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+
+    assert.equal(fields.lensNamespaceReused, true);
+    assert.equal(fields.gatewayProvider, 'istio');
+    assert.equal(fields.gatewayName, 'lens-inference-gateway');
+    assert.deepEqual(fields.selectedAccelerators, { intel: ['dra'] });
+    assert.equal(fields.monitoringMode, 'existing');
+    assert.equal(fields.monitoringNamespace, 'monitoring');
+    assert.equal(fields.grafanaNamespace, '');
+    // The exporter stays enabled: the accelerator inventory needs its metrics.
+    assert.equal(fields.installAcceleratorExporters, undefined);
+    assert.equal(fields.hfTokenExternal, true);
+    assert.equal(fields.secretName, 'hf-token-926f1a64');
+    assert.equal(fields.storageAdoptExisting.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(fields.storageAdoptSourceOrigin, 'admin-record');
+    assert.equal(fields.storageAdoptSourceVerified, true);
+    assert.equal(fields.storageKind, 'local-disk');
+    assert.equal(fields.storageCapacity, '50Gi');
+    assert.equal(fields.storageNamespaceMode, 'existing');
+});
+
+test('a reused known storage source does not ask for hostPath again', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: {
+            ...REUSE_INSPECTION.storage,
+            kind: 'local-disk',
+            hostPath: '/mnt/data/huggingface-cache',
+            source: 'pvc-annotation',
+            sourceVerified: false,
+        },
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal(fields.storageAdoptSourceUnknown, false);
+    assert.equal(fields.storageAdoptSourceOrigin, 'pvc-annotation');
+    assert.equal(fields.storageAdoptSourceVerified, false);
+    assert.equal(fields.hostPath, '/mnt/data/huggingface-cache');
+
+    const state = { ...FULL_STATE, ...fields, storageCapacity: '50Gi' };
+    assert.equal(storageStepValid(state), true);
+    assert.equal(wizardStepCanAdvance('storage', state), true);
+});
+
+test('a reused existing HF secret satisfies the review step without a token', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+    const state = {
+        ...FULL_STATE,
+        ...fields,
+        hfToken: '',
+        hfTokenSaved: false,
+        storageCapacity: '50Gi',
+        permissionsSufficient: true,
+        permissionsFresh: true,
+    };
+
+    assert.equal(fields.hfTokenExternal, true);
+    assert.equal(state.secretName, 'hf-token-926f1a64');
+    assert.equal(hfTokenSatisfiedForRun(state), true);
+    assert.equal(wizardStepCanAdvance('review', state), true);
+    assert.equal(
+        planConfigFromWizardState(state).hfTokenSecret.tokenSource,
+        'existing-secret:hf-token-926f1a64',
+    );
+});
+
+test('a reused existing monitoring stack needs no Prometheus URL', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+    const state = { ...FULL_STATE, ...fields, prometheusUrl: '' };
+
+    // The backend resolves the in-cluster Prometheus Service itself, so the
+    // Versions step must not wait for a URL the wizard no longer collects.
+    assert.equal(monitoringValidationError(state), '');
+    assert.equal(wizardStepCanAdvance('versions', state), true);
+    assert.equal(planConfigFromWizardState(state).monitoring.prometheusUrl, null);
+
+    // A URL that is present is still validated.
+    assert.match(monitoringValidationError({ ...state, prometheusUrl: 'ftp://prom.example.com' }), /http/);
+});
+
+test('reuse defaults with monitoring in another namespace advance every step without a Prometheus URL', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSE_INSPECTION);
+    const state = {
+        ...FULL_STATE,
+        ...fields,
+        name: 'Reused cluster',
+        proxyMode: 'auto',
+        prometheusUrl: '',
+        permissionsSufficient: true,
+        permissionsFresh: true,
+    };
+
+    for (const stepId of WIZARD_STEP_IDS.filter((step) => step !== 'execute')) {
+        assert.equal(wizardStepCanAdvance(stepId, state), true, stepId);
+    }
+    assert.equal(planConfigFromWizardState(state).monitoring.prometheusUrl, null);
+});
+
+test('a fully reusable ready plan enables Execute and has no operation rows', () => {
+    assert.equal(canExecuteOperationRun({ reportStatus: 'ready', adminVerified: false, hasToken: false }), true);
+    const report = {
+        status: 'ready',
+        adminOperations: [],
+        userOperations: [],
+        lensOperations: [{ id: 'gateway.exposure' }],
+        blockedOperations: [],
+    };
+    assert.deepEqual(operationProgressForLedger(report, {}, null), []);
+});
+
+test('applyReuseDefaults mirrors an absent authz and image pre-pull', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            gateway: { ...REUSE_INSPECTION.suggestions.gateway, authzPresent: false },
+            imagePrepullEnabled: false,
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal(fields.gatewayAuthzHost, '');
+    assert.equal(fields.imagePrepullEnabled, false);
+});
+
+test('applyReuseDefaults leaves the current choice when authz/pre-pull are unverifiable', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            gateway: { ...REUSE_INSPECTION.suggestions.gateway, authzPresent: null },
+            imagePrepullEnabled: null,
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal('gatewayAuthzHost' in fields, false);
+    assert.equal('imagePrepullEnabled' in fields, false);
+});
+
+test('applyReuseDefaults keeps the authz host and pre-pull when they exist', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            gateway: { ...REUSE_INSPECTION.suggestions.gateway, authzPresent: true, authzHost: '10.0.0.5' },
+            imagePrepullEnabled: true,
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+
+    assert.equal(fields.gatewayAuthzHost, '10.0.0.5');
+    assert.equal(fields.imagePrepullEnabled, true);
+});
+
+test('planConfigFromWizardState honors the reused image pre-pull decision', () => {
+    assert.equal(planConfigFromWizardState({ ...FULL_STATE, imagePrepullEnabled: false }).stack.imagePrepullEnabled, false);
+    assert.equal(planConfigFromWizardState({ ...FULL_STATE, imagePrepullEnabled: true }).stack.imagePrepullEnabled, true);
+    // Unset keeps the accelerator-derived default for new clusters.
+    assert.equal(planConfigFromWizardState({ ...FULL_STATE }).stack.imagePrepullEnabled, true);
+});
+
+test('applyReuseDefaults does nothing for a namespace that does not exist', () => {
+    assert.deepEqual(applyReuseDefaults({}, { exists: false }), {});
+});
+
+test('storageStepValid accepts an adopted volume whose source is unreadable', () => {
+    const adopted = { pvcName: 'prism-storage-storage-07754e68' };
+    assert.equal(
+        storageStepValid({
+            lensNamespace: 'lens-system-josh-1',
+            storageAdoptExisting: adopted,
+            storageCapacity: '50Gi',
+        }),
+        true,
+    );
+    assert.equal(
+        storageStepValid({
+            lensNamespace: 'lens-system-josh-1',
+            storageAdoptExisting: adopted,
+            storageCapacity: '',
+        }),
+        false,
+    );
+});
+
+test('planConfigFromWizardState preserves adopted names and the existing secret', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'lens-system-josh-1',
+        storageAdoptExisting: REUSE_INSPECTION.suggestions.storage.adoptExisting,
+        storageKind: 'local-disk',
+        storageCapacity: '50Gi',
+        hfTokenExternal: true,
+        secretName: 'hf-token-926f1a64',
+        secretNamespace: 'lens-system-josh-1',
+    });
+
+    assert.equal(plan.storage.namespaceMode, 'existing');
+    assert.deepEqual(plan.storage.adoptExisting, {
+        ...REUSE_INSPECTION.suggestions.storage.adoptExisting,
+        sourceSupplied: false,
+        sourceVerified: false,
+    });
+    assert.equal(plan.storage.accessMode, 'ReadWriteMany');
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:hf-token-926f1a64');
+    assert.equal(plan.hfTokenSecret.secretNamespace, 'lens-system-josh-1');
+});
+
+test('reuseComponentLabel distinguishes administrator and legacy evidence', () => {
+    assert.equal(reuseComponentLabel(REUSE_INSPECTION, 'gateway.crds'), 'Reused (earlier admin handoff on 2026-02-01)');
+    assert.equal(reuseComponentLabel(REUSE_INSPECTION, 'gateway:istio'), 'Reused (verified by administrator on 2026-02-02)');
+    assert.equal(reuseComponentLabel(REUSE_INSPECTION, 'ipp'), null);
+});
+
+test('applyReuseDefaults never disables the accelerator exporter', () => {
+    const fields = applyReuseDefaults(
+        { lensNamespace: 'lens-system-josh-1' },
+        {
+            ...REUSE_INSPECTION,
+            suggestions: { ...REUSE_INSPECTION.suggestions, installAcceleratorExporters: false },
+        },
+    );
+    assert.equal(fields.installAcceleratorExporters, undefined);
+});
+
+test('an adopted volume with an unreadable PV requires the operator to supply its source', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: { ...REUSE_INSPECTION.storage, kind: null, hostPath: null },
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptSourceUnknown, true);
+    assert.equal(fields.storageKind, 'local-disk');
+
+    const base = {
+        ...FULL_STATE,
+        lensNamespace: 'lens-system-josh-1',
+        storageKind: 'local-disk',
+        storageCapacity: '50Gi',
+        storageAdoptExisting: fields.storageAdoptExisting,
+        storageAdoptSourceUnknown: true,
+    };
+    assert.equal(storageStepValid({ ...base, hostPath: '' }), false);
+    assert.equal(storageStepValid({ ...base, hostPath: '/mnt/data/huggingface-cache' }), true);
+});
+
+test('a user-supplied adopted source is marked on the plan', () => {
+    const plan = planConfigFromWizardState({
+        ...FULL_STATE,
+        lensNamespace: 'lens-system-josh-1',
+        storageKind: 'local-disk',
+        storageCapacity: '50Gi',
+        hostPath: '/mnt/data/huggingface-cache',
+        storageAdoptExisting: {
+            pvcName: 'prism-storage-storage-07754e68',
+            pvName: 'prism-storage-storage-07754e68',
+            ownerId: 'storage-07754e68',
+        },
+        storageAdoptSourceUnknown: true,
+    });
+
+    assert.equal(plan.storage.hostPath, '/mnt/data/huggingface-cache');
+    assert.equal(plan.storage.adoptExisting.sourceSupplied, true);
+});
+
+const REUSABLE_INSPECTION = {
+    ...REUSE_INSPECTION,
+    gateway: {
+        name: 'lens-inference-gateway',
+        namespace: 'lens-system-josh-1',
+        provider: 'istio',
+        healthy: true,
+    },
+    hfSecret: { name: 'hf-token-926f1a64', namespace: 'lens-system-josh-1' },
+    storage: {
+        ...REUSE_INSPECTION.storage,
+        kind: 'local-disk',
+        hostPath: '/mnt/data/huggingface-cache',
+        source: 'admin-record',
+        sourceVerified: true,
+    },
+    components: [
+        ...REUSE_INSPECTION.components,
+        { key: 'gateway.authz', state: 'skipped-existing' },
+        { key: 'inotify', state: 'running' },
+        { key: 'accelerator:intel:dra', state: 'installed' },
+        { key: 'monitoring', state: 'skipped-existing' },
+        { key: 'monitoring.grafana', state: 'skipped-existing' },
+    ],
+};
+
+test('reuse summaries expose only items the inspection proved reusable', () => {
+    const reuse = reuseSummaries(REUSABLE_INSPECTION);
+
+    assert.equal(componentReused(REUSABLE_INSPECTION, 'gateway.crds'), true);
+    assert.deepEqual(reuse.gateway, {
+        provider: 'istio',
+        name: 'lens-inference-gateway',
+        namespace: 'lens-system-josh-1',
+    });
+    assert.deepEqual(reuse.authz, { namespace: 'lens-system-josh-1', host: '' });
+    assert.deepEqual(reuse.inotify, { namespace: 'lens-system-josh-1' });
+    assert.deepEqual(reuse.accelerators, {
+        namespace: 'lens-system-josh-1',
+        items: [{ vendor: 'intel', mode: 'dra' }],
+    });
+    assert.deepEqual(reuse.monitoring, {
+        namespace: 'monitoring',
+        grafanaNamespace: 'monitoring',
+        grafanaReused: true,
+    });
+    assert.deepEqual(reuse.hfSecret, { name: 'hf-token-926f1a64', namespace: 'lens-system-josh-1' });
+    assert.equal(reuse.storage.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(reuse.storage.kind, 'local-disk');
+    assert.equal(reuse.storage.capacity, '50Gi');
+    assert.equal(reuse.storage.sourceVerified, true);
+});
+
+test('reuse summaries keep inputs when evidence is missing, unhealthy or unknown', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        gateway: null,
+        hfSecret: null,
+        storage: { ...REUSABLE_INSPECTION.storage, kind: null },
+        components: [
+            { key: 'gateway.authz', state: 'unhealthy' },
+            { key: 'inotify', state: 'unknown' },
+            { key: 'accelerator:intel:dra', state: 'version-mismatch' },
+            { key: 'monitoring', state: 'error' },
+        ],
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            hfTokenSecret: undefined,
+        },
+    };
+
+    const reuse = reuseSummaries(inspection);
+
+    assert.equal(reuse.gateway, null);
+    assert.equal(reuse.authz, null);
+    assert.equal(reuse.inotify, null);
+    assert.equal(reuse.accelerators, null);
+    assert.equal(reuse.monitoring, null);
+    assert.equal(reuse.hfSecret, null);
+    // The retained volume's source is unknown, so the operator still supplies it.
+    assert.equal(reuse.storage, null);
+    assert.deepEqual(reuseSummaries({ exists: false }), {
+        gateway: null,
+        gatewayCandidates: [],
+        gatewayProviderKnown: false,
+        authz: null,
+        inotify: null,
+        accelerators: null,
+        monitoring: null,
+        monitoringCandidates: [],
+        hfSecret: null,
+        storage: null,
+        storageCandidates: [],
+    });
+});
+
+test('reused items keep their plan values and do not block the gateway step', () => {
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSABLE_INSPECTION);
+    const state = {
+        ...FULL_STATE,
+        ...fields,
+        // The inspection proves ext_authz exists, but a previous default could
+        // still be empty; the reused Gateway itself must never block Next.
+        gatewayAuthzHost: '',
+        gatewayReused: Boolean(reuseSummaries(REUSABLE_INSPECTION).gateway),
+        monitoringNamespace: 'monitoring',
+        grafanaNamespace: 'monitoring',
+        storageCapacity: '50Gi',
+    };
+
+    assert.equal(wizardStepCanAdvance('gateway', state), true);
+    assert.equal(wizardStepCanAdvance('versions', state), true);
+    assert.equal(wizardStepCanAdvance('storage', state), true);
+
+    const plan = planConfigFromWizardState(state);
+    assert.equal(plan.gateway.provider, 'istio');
+    assert.equal(plan.gateway.name, 'lens-inference-gateway');
+    assert.deepEqual(plan.accelerators.map((entry) => [entry.vendor, entry.mode]), [['intel', 'dra']]);
+    assert.equal(plan.monitoring.mode, 'existing');
+    assert.equal(plan.monitoring.namespace, 'monitoring');
+    assert.equal(plan.hfTokenSecret.tokenSource, 'existing-secret:hf-token-926f1a64');
+    assert.equal(plan.storage.adoptExisting.pvcName, 'prism-storage-storage-07754e68');
+    assert.equal(plan.storage.kind, 'local-disk');
+});
+
+test('changing the Lens namespace resets every reuse-derived field', () => {
+    const reused = {
+        ...FULL_STATE,
+        ...applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, REUSABLE_INSPECTION),
+        monitoringNamespace: 'monitoring',
+        grafanaNamespace: 'monitoring',
+        storageCapacity: '50Gi',
+    };
+    const reset = reuseResetFields({ lensHosts: ['lens.example.com'] });
+
+    assert.deepEqual(reset.selectedAccelerators, {});
+    assert.equal(reset.monitoringMode, 'managed');
+    assert.equal(reset.monitoringNamespace, '');
+    assert.equal(reset.secretName, 'lens-hf-token');
+    assert.equal(reset.secretNamespace, '');
+    assert.equal(reset.storageAdoptExisting, null);
+    assert.equal(reset.storageAdoptSourceUnknown, false);
+    assert.equal(reset.storageCapacity, '');
+    assert.equal(reset.hostPath, '');
+    assert.equal(reset.gatewayAuthzHost, 'lens.example.com');
+
+    const state = { ...reused, ...reset, hfToken: '', hfTokenSaved: false };
+    const plan = planConfigFromWizardState(state);
+    assert.deepEqual(plan.accelerators, []);
+    assert.equal(plan.monitoring.mode, 'managed');
+    assert.equal(plan.monitoring.namespace, state.lensNamespace);
+    assert.equal(plan.hfTokenSecret.tokenSource, 'create-secret');
+    // Nothing is configured for the new namespace until Storage is filled in.
+    assert.equal(plan.storage.kind, 'none');
+    assert.equal(plan.stack.imagePrepullEnabled, false);
+});
+
+test('the wizard renders reuse summaries in place of inputs and resets them on a namespace change', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+
+    assert.match(source, /const reuse = useMemo\(\(\) => reuseSummaries\(reuseInspection\), \[reuseInspection\]\)/);
+    assert.match(source, /function ReuseSummary/);
+    for (const item of ['gateway', 'authz', 'inotify', 'accelerators', 'monitoring', 'hfSecret']) {
+        assert.match(source, new RegExp(`reuse\\.${item} \\?`), item);
+    }
+    assert.match(source, /storageSummaryVisible \?/);
+    assert.match(source, /storagePickerVisible/);
+    assert.match(source, /reuse\.monitoringCandidates\.length > 0/);
+    assert.match(source, /if \(namespaceChanged\) resetReuseState\(\);/);
+    assert.match(source, /const keepExistingNamespace = reuseInspection\?\.exists === true;/);
+});
+
+test('a fresh inspection without reuse evidence keeps operator inputs', () => {
+    // Back -> Next on a namespace that never proved reuse must not wipe the
+    // fields the operator just filled in.
+    assert.equal(shouldResetReuseForInspection(null, { exists: false }), false);
+    assert.equal(shouldResetReuseForInspection({ exists: false }, { exists: false }), false);
+    // Losing earlier reuse evidence does invalidate the reused values.
+    assert.equal(shouldResetReuseForInspection({ exists: true }, { exists: false }), true);
+    assert.equal(shouldResetReuseForInspection({ exists: true }, null), true);
+    // A reusable namespace keeps its values and is re-applied, not reset.
+    assert.equal(shouldResetReuseForInspection(null, { exists: true }), false);
+    assert.equal(shouldResetReuseForInspection({ exists: true }, { exists: true }), false);
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(
+        source,
+        /else if \(shouldResetReuseForInspection\(reuseInspection, inspection\)\) \{[\s\S]*resetReuseState\(\);/,
+    );
+});
+
+test('an existing HF secret is restored from the plan into wizard state, not read back from the plan', () => {
+    const fields = planToWizardFields({
+        ...STORED_PLAN,
+        hfTokenSecret: {
+            tokenSource: 'existing-secret:hf-token-926f1a64',
+            secretName: 'hf-token-926f1a64',
+            secretNamespace: 'lens-system-josh-1',
+            secretNamespaceMode: 'existing',
+        },
+    });
+    assert.equal(fields.hfTokenExternal, true);
+    assert.equal(planToWizardFields(STORED_PLAN).hfTokenExternal, false);
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.equal(source.includes('plan?.hfTokenSecret?.tokenSource'), false);
+    assert.match(source, /const hfTokenExternal = Boolean\(hfTokenExternalReuse\);/);
+    assert.match(source, /const hfSecretNamespace = hfTokenExternal\s*\n\s*\? \(secretNamespace \|\| lensNamespace\)/);
+});
+
+test('applyReuseDefaults falls back to the inspection storage capacity', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: {
+            ...REUSE_INSPECTION.storage,
+            kind: 'local-disk',
+            capacity: '75Gi',
+        },
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            storage: {
+                adoptExisting: {
+                    pvcName: 'prism-storage-storage-07754e68',
+                    pvName: 'prism-storage-storage-07754e68',
+                    ownerId: 'storage-07754e68',
+                },
+            },
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1', storageCapacity: '10Gi' }, inspection);
+    assert.equal(fields.storageCapacity, '75Gi');
+});
+
+test('a reused authz also satisfies the gateway step and the plan carries it', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /gatewayReused: Boolean\(reuse\.gateway \|\| reuse\.authz\)/);
+
+    const state = {
+        ...FULL_STATE,
+        gatewayProvider: 'istio',
+        gatewayAuthzHost: '',
+        gatewayReused: true,
+    };
+    assert.equal(wizardStepCanAdvance('gateway', state), true);
+    assert.equal(planConfigFromWizardState(state).gateway.authzHost, '');
+});
+
+test('applyReuseDefaults carries the existing namespace, gateway class and storage name into the plan', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            gateway: {
+                ...REUSABLE_INSPECTION.suggestions.gateway,
+                providerKnown: true,
+                gatewayClassName: 'istio-admin',
+            },
+            storage: {
+                adoptExisting: {
+                    pvcName: 'prism-storage-storage-07754e68',
+                    pvName: 'prism-storage-storage-07754e68',
+                    ownerId: 'storage-07754e68',
+                    storageName: 'team-cache',
+                    capacity: '50Gi',
+                    accessMode: 'ReadWriteMany',
+                },
+            },
+        },
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.gatewayNamespaceMode, 'existing');
+    assert.equal(fields.gatewayClassName, 'istio-admin');
+    assert.equal(fields.storageName, 'team-cache');
+
+    const plan = planConfigFromWizardState({ ...FULL_STATE, ...fields, storageCapacity: '50Gi' });
+    assert.equal(plan.gateway.namespaceMode, 'existing');
+    assert.equal(plan.gateway.gatewayClassName, 'istio-admin');
+    assert.equal(plan.storage.adoptExisting.storageName, 'team-cache');
+    assert.equal(plan.modelCache.storageVolumeRef, 'team-cache');
+
+    const restored = planToWizardFields(plan);
+    assert.equal(restored.gatewayNamespaceMode, 'existing');
+    assert.equal(restored.gatewayClassName, 'istio-admin');
+});
+
+test('gateway reuse waits for a single candidate with a known provider', () => {
+    const candidates = [
+        { name: 'gw-a', gatewayClassName: 'istio', provider: 'istio', healthy: true, namespace: 'lens-system-josh-1' },
+        { name: 'gw-b', gatewayClassName: 'istio', provider: 'istio', healthy: true, namespace: 'lens-system-josh-1' },
+    ];
+    const multiple = reuseSummaries({ ...REUSABLE_INSPECTION, gatewayCandidates: candidates });
+    assert.equal(multiple.gateway, null);
+    assert.equal(multiple.gatewayCandidates.length, 2);
+
+    // The picker preselects the first healthy candidate with a known provider.
+    const preselected = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, {
+        ...REUSABLE_INSPECTION,
+        gatewayCandidates: [
+            { name: 'gw-unhealthy', provider: 'istio', healthy: false, namespace: 'lens-system-josh-1' },
+            { name: 'gw-unknown', provider: '', healthy: true, namespace: 'lens-system-josh-1' },
+            { name: 'gw-known', gatewayClassName: 'istio', provider: 'istio', healthy: true, namespace: 'lens-system-josh-1' },
+        ],
+    });
+    assert.equal(preselected.gatewayName, 'gw-known');
+    assert.equal(preselected.gatewayProvider, 'istio');
+
+    const unknownProvider = reuseSummaries({
+        ...REUSABLE_INSPECTION,
+        suggestions: {
+            ...REUSABLE_INSPECTION.suggestions,
+            gateway: { ...REUSABLE_INSPECTION.suggestions.gateway, providerKnown: false },
+        },
+    });
+    assert.equal(unknownProvider.gateway, null);
+    assert.equal(unknownProvider.gatewayProviderKnown, false);
+
+    const single = reuseSummaries({
+        ...REUSABLE_INSPECTION,
+        gatewayCandidates: [{
+            name: 'lens-gw',
+            gatewayClassName: 'istio-class',
+            provider: 'istio',
+            healthy: true,
+            namespace: 'lens-system-josh-1',
+        }],
+    });
+    assert.equal(single.gateway.gatewayClassName, 'istio-class');
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /wizard-gateway-candidate/);
+    assert.match(source, /wizard-gateway-name/);
+    assert.match(source, /wizard-gateway-class/);
+
+    // Manual picks in an existing namespace can mirror an absent ext_authz.
+    assert.equal(wizardStepCanAdvance('gateway', {
+        gatewayProvider: 'istio',
+        gatewayAuthzHost: '',
+        gatewayNamespaceMode: 'existing',
+    }), true);
+    assert.equal(wizardStepCanAdvance('gateway', {
+        gatewayProvider: 'istio',
+        gatewayAuthzHost: '',
+        gatewayNamespaceMode: 'create',
+    }), false);
+});
+
+test('unlabelled adoptable storage is adopted by default', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [{
+            pvcName: 'data-pvc',
+            pvName: 'data-pv',
+            storageName: 'shared-cache',
+            lensOwned: false,
+            adoptable: true,
+            kind: 'nfs',
+            capacity: '200Gi',
+            accessMode: 'ReadWriteMany',
+            nfsServer: 'nfs.example.com',
+            nfsPath: '/models',
+            source: 'live',
+            sourceVerified: true,
+        }],
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'data-pvc');
+    assert.equal(fields.storageAdoptSourceUnknown, false);
+    assert.equal(fields.storageKind, 'nfs');
+    assert.equal(fields.storageName, 'shared-cache');
+
+    const plan = planConfigFromWizardState({ ...FULL_STATE, ...fields, storageCapacity: '200Gi' });
+    assert.equal(plan.storage.adoptExisting.pvcName, 'data-pvc');
+    assert.equal(plan.storage.adoptExisting.storageName, 'shared-cache');
+    assert.equal(plan.modelCache.storageVolumeRef, 'shared-cache');
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /storageSummaryVisible \?/);
+});
+
+test('several storage candidates prefer ReadWriteMany before capacity', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [
+            {
+                pvcName: 'small-rwx-pvc', storageName: 'small', adoptable: true, kind: 'local-disk',
+                capacity: '50Gi', accessMode: 'ReadWriteMany', hostPath: '/small',
+                modelCacheSuitable: true, bound: true,
+            },
+            {
+                pvcName: 'large-rwo-pvc', storageName: 'large', adoptable: true, kind: 'nfs',
+                capacity: '500Gi', accessMode: 'ReadWriteOnce', nfsServer: 'nfs', nfsPath: '/large',
+                modelCacheSuitable: true, bound: true,
+            },
+        ],
+    };
+    const reuse = reuseSummaries(inspection);
+    assert.equal(reuse.storageCandidates[0].pvcName, 'small-rwx-pvc');
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'small-rwx-pvc');
+    assert.equal(fields.storageCapacity, '50Gi');
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /wizard-storage-adopt/);
+    assert.match(source, /storagePickerVisible/);
+    assert.match(source, /Create a new volume/);
+});
+
+test('unsuitable or unbound PVCs are listed but never preselected', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [
+            {
+                pvcName: 'pending-pvc', storageName: 'pending', kind: 'nfs', capacity: '500Gi',
+                accessMode: 'ReadWriteMany', nfsServer: 'nfs', nfsPath: '/pending',
+                modelCacheSuitable: false, bound: false,
+            },
+            {
+                pvcName: 'bound-pvc', storageName: 'bound', kind: 'nfs', capacity: '100Gi',
+                accessMode: 'ReadWriteMany', nfsServer: 'nfs', nfsPath: '/bound',
+                modelCacheSuitable: true, bound: true,
+            },
+        ],
+    };
+    const reuse = reuseSummaries(inspection);
+    assert.equal(reuse.storageCandidates.length, 2);
+    assert.equal(reuse.storageCandidates[0].pvcName, 'pending-pvc');
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'bound-pvc');
+
+    const onlyUnsuitable = {
+        ...inspection,
+        storageCandidates: [inspection.storageCandidates[0]],
+    };
+    assert.equal(preferredStorageCandidate(onlyUnsuitable), null);
+    assert.equal(applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, onlyUnsuitable).storageAdoptExisting, undefined);
+});
+
+test('the backend storage suggestion wins over a larger candidate', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storage: { ...REUSE_INSPECTION.storage, kind: 'nfs', nfsServer: 'nfs', nfsPath: '/suggested' },
+        storageCandidates: [{
+            pvcName: 'larger-pvc', storageName: 'larger', adoptable: true, kind: 'nfs',
+            capacity: '900Gi', accessMode: 'ReadWriteMany', nfsServer: 'nfs', nfsPath: '/larger',
+            modelCacheSuitable: true, bound: true,
+        }],
+        suggestions: {
+            ...REUSE_INSPECTION.suggestions,
+            storage: {
+                adoptExisting: {
+                    pvcName: 'suggested-pvc',
+                    storageName: 'suggested',
+                    capacity: '10Gi',
+                    accessMode: 'ReadWriteOnce',
+                },
+            },
+        },
+    };
+
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'suggested-pvc');
+    assert.equal(fields.storageCapacity, '10Gi');
+});
+
+test('a PVC whose PV source is unreadable still defaults to adoption', () => {
+    const inspection = {
+        ...REUSABLE_INSPECTION,
+        storage: null,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, storage: undefined },
+        storageCandidates: [{
+            pvcName: 'unknown-pvc',
+            lensOwned: false,
+            adoptable: false,
+            kind: null,
+            capacity: '10Gi',
+            source: 'unknown',
+        }],
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, 'unknown-pvc');
+    assert.equal(fields.storageAdoptSourceUnknown, true);
+    assert.equal(fields.storageKind, 'local-disk');
+    assert.equal(fields.storageCapacity, '10Gi');
+
+    const state = { ...FULL_STATE, ...fields, lensNamespace: 'lens-system-josh-1', hostPath: '' };
+    assert.equal(storageStepValid({ ...state, hostPath: '/mnt/cache' }), true);
+
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /Its PersistentVolume source is unreadable with your kubeconfig/);
+});
+
+test('a Lens-owned storage suggestion wins over unlabelled candidates', () => {
+    const inspection = {
+        ...REUSE_INSPECTION,
+        storageCandidates: [{
+            pvcName: 'data-pvc', storageName: 'data', adoptable: true, kind: 'local-disk',
+            capacity: '200Gi', accessMode: 'ReadWriteMany', hostPath: '/data',
+        }],
+    };
+    const fields = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, inspection);
+    assert.equal(fields.storageAdoptExisting.pvcName, REUSE_INSPECTION.suggestions.storage.adoptExisting.pvcName);
+});
+
+test('monitoring candidates outside the default namespace are offered', () => {
+    const reuse = reuseSummaries({
+        ...REUSABLE_INSPECTION,
+        monitoringCandidates: [
+            { namespace: 'monitoring', name: 'main', source: 'prometheus-crd' },
+            { namespace: 'platform-observability', name: 'prom', source: 'prometheus-crd' },
+        ],
+    });
+
+    assert.deepEqual(reuse.monitoringCandidates.map((candidate) => candidate.namespace), ['platform-observability']);
+
+    const fallback = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, {
+        ...REUSABLE_INSPECTION,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, monitoring: undefined },
+        monitoringCandidates: [{ namespace: 'platform-observability', name: 'prom', source: 'prometheus-crd' }],
+    });
+    assert.equal(fallback.monitoringMode, 'existing');
+    assert.equal(fallback.monitoringNamespace, 'platform-observability');
+
+    const defaultOnly = applyReuseDefaults({ lensNamespace: 'lens-system-josh-1' }, {
+        ...REUSABLE_INSPECTION,
+        suggestions: { ...REUSABLE_INSPECTION.suggestions, monitoring: undefined },
+        monitoringCandidates: [{ namespace: 'monitoring', name: 'main', source: 'prometheus-crd' }],
+    });
+    assert.equal(defaultOnly.monitoringMode, undefined);
+});
+
+test('deletionKeepsLensNamespace detects the preexisting-namespace warning', () => {
+    assert.equal(deletionKeepsLensNamespace({
+        warnings: [{ code: 'lens_namespace_preexisting', message: 'kept' }],
+    }), true);
+    assert.equal(deletionKeepsLensNamespace({
+        warnings: [{ code: 'lens_namespace_protected', message: 'protected' }],
+    }), false);
+    assert.equal(deletionKeepsLensNamespace(null), false);
+
+    const source = readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
+    assert.match(source, /deletionKeepsLensNamespace\(deletePreview\)/);
+    assert.match(source, /was not created by Lens, so it will be kept/);
+});
+
+test('the wizard runs user operations asynchronously and applies the polled result', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const backend = readFileSync(new URL('./clusterPermissionBackend.js', import.meta.url), 'utf8');
+
+    assert.match(source, /background: true/);
+    assert.match(source, /await waitForExecutionOperation\(/);
+    assert.match(source, /progress\.status !== 'succeeded'/);
+    assert.match(source, /return progress\.result \|\| \{\}/);
+    assert.match(source, /result\?\.token \|\| started\?\.token \|\| token/);
+    assert.match(source, /executionProgressPollRef/);
+    assert.match(source, /wizardMountedRef\.current = false;/);
+    assert.match(source, /stopExecutionProgressPoll\(\)/);
+    assert.match(backend, /X-Lens-Async-Completion/);
+});
+
+test('the wizard re-arms the mount ref for StrictMode', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /wizardMountedRef\.current = true;/);
+});
+
+test('planExecutionRecovery decides how to resume, retry, cancel or surface a lost run', () => {
+    const running = {
+        ledger: { 'gateway.namespace': 'user_done' },
+        token: 'run-token',
+        progress: { status: 'running' },
+    };
+    assert.deepEqual(
+        planExecutionRecovery({ recovered: running, mounted: true }),
+        {
+            action: 'retry',
+            progress: { status: 'running' },
+            token: 'run-token',
+            ledger: { 'gateway.namespace': 'user_done' },
+        },
+    );
+
+    assert.deepEqual(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'succeeded', result: { token: 'done-token' } } },
+            mounted: true,
+        }),
+        {
+            action: 'resume',
+            result: { token: 'done-token' },
+            token: null,
+            ledger: null,
+        },
+    );
+
+    const failed = planExecutionRecovery({
+        recovered: { progress: { status: 'failed', error: { code: 'operation_failed' } } },
+        mounted: true,
+    });
+    assert.equal(failed.action, 'show-error');
+    assert.deepEqual(failed.error, { code: 'operation_failed' });
+
+    const transient = planExecutionRecovery({
+        recovered: { progress: null, ledger: null, token: null },
+        mounted: true,
+    });
+    assert.equal(transient.action, 'show-error');
+    assert.equal(transient.retryable, true);
+
+    const idle = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' } },
+        mounted: true,
+    });
+    assert.equal(idle.action, 'retry');
+    assert.equal(idle.revalidate, true);
+
+    assert.deepEqual(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'idle' } },
+            mounted: true,
+            idleRetried: true,
+        }),
+        { action: 'cancel', reason: 'idle' },
+    );
+
+    assert.deepEqual(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'running' }, token: 'run-token', ledger: { a: 'user_done' } },
+            mounted: true,
+            notRequired: true,
+        }),
+        { action: 'resume', token: 'run-token', ledger: { a: 'user_done' } },
+    );
+
+    assert.equal(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'idle' }, token: null },
+            mounted: true,
+            notRequired: true,
+        }).action,
+        'retry',
+    );
+    assert.equal(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'idle' }, token: null },
+            mounted: true,
+            notRequired: true,
+            idleRetried: true,
+        }).action,
+        'cancel',
+    );
+    assert.equal(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'succeeded', result: {} }, token: null },
+            mounted: true,
+            notRequired: true,
+        }).action,
+        'cancel',
+    );
+
+    assert.deepEqual(
+        planExecutionRecovery({ recovered: running, mounted: false }),
+        { action: 'show-error', reason: 'unmounted', retryable: false },
+    );
+});
+
+test('not_required resumes with the token already held by the wizard', () => {
+    const decision = planExecutionRecovery({
+        recovered: { progress: { status: 'succeeded', result: {} }, token: null, ledger: {} },
+        mounted: true,
+        notRequired: true,
+        currentToken: 'held-token',
+    });
+    assert.deepEqual(decision, { action: 'resume', token: 'held-token', ledger: {} });
+
+    const idle = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' }, token: null, ledger: {} },
+        mounted: true,
+        currentToken: 'held-token',
+    });
+    assert.equal(idle.action, 'show-error');
+    assert.equal(idle.retryable, true);
+});
+
+test('not_required without a live run cancels once before a fresh check', () => {
+    const decision = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' }, token: null, ledger: {} },
+        mounted: true,
+        notRequired: true,
+        idleRetried: true,
+    });
+    assert.deepEqual(decision, { action: 'cancel', reason: 'idle' });
+    // A fresh permission check lists only pending operations; the satisfied
+    // operation is gone, so the next run starts normally.
+    assert.equal(operationSatisfied({
+        ledger: {},
+        statuses: [{ key: 'gateway.manifests', state: 'pending' }],
+        operationId: 'gateway.manifests',
+    }), false);
+});
+
+test('operations already satisfied by the report or ledger are skipped', () => {
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'satisfied_detection' },
+        statuses: [],
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSatisfied({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'done' }],
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'failed' },
+        statuses: [{ key: 'hf-secret.namespace', state: 'failed' }],
+        operationId: 'hf-secret.namespace',
+    }), false);
+    // The next operation still runs.
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'satisfied_detection' },
+        statuses: [],
+        operationId: 'gateway.manifests',
+    }), false);
+});
+
+test('image progress renders pulling and ready images without error styling', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        progressItems: [
+            { label: 'vllm/vllm-openai:v0.30.0', state: 'pulling' },
+            { label: 'busybox:1.36', state: 'ready' },
+        ],
+    }));
+
+    assert.match(html, /Pulling images · 1 of 2 ready/);
+    assert.match(html, /role="progressbar"/);
+    assert.match(html, /text-sky-600/);
+    assert.doesNotMatch(html, /text-rose-600/);
+});
+
+test('failed image progress uses the error style and shows its message', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        progressItems: [
+            { label: 'vllm/vllm-openai:v0.30.0', state: 'failed', message: 'ImagePullBackOff' },
+        ],
+    }));
+
+    assert.match(html, /text-rose-600/);
+    assert.match(html, /ImagePullBackOff/);
+});
+
+test('image progress falls back to detail when structured items are absent', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        detail: 'Pulling images · 5 of 6 ready',
+    }));
+
+    assert.match(html, /Pulling images · 5 of 6 ready/);
+    assert.doesNotMatch(html, /role="progressbar"/);
+    assert.doesNotMatch(html, /text-rose-600/);
+});
+
+test('long image references are middle-truncated with the full title preserved', () => {
+    const label = 'registry.example.com/very/long/team/model-server-image:v0.30.0-cuda12';
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        progressItems: [{ label, state: 'waiting' }],
+    }));
+
+    assert.ok(html.includes(`title="${label}"`));
+    assert.ok(html.includes('…'));
+    assert.ok(!html.includes(`>${label}<`));
+});
+
+test('not_required skips stay in the run and a manual recheck can clear them', () => {
+    const skips = new Set(['hf-secret.namespace']);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+        notRequiredSkips: skips,
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'gateway.manifests', state: 'pending' }],
+        notRequiredSkips: skips,
+        operationId: 'gateway.manifests',
+    }), false);
+
+    const stillSatisfied = reconcileNotRequiredSkips(skips, {
+        userOperations: [{ id: 'gateway.manifests' }],
+    });
+    assert.equal(stillSatisfied.has('hf-secret.namespace'), true);
+
+    const requiredAgain = reconcileNotRequiredSkips(skips, {
+        userOperations: [{ id: 'hf-secret.namespace' }],
+    });
+    assert.equal(requiredAgain.has('hf-secret.namespace'), false);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+        notRequiredSkips: requiredAgain,
+        operationId: 'hf-secret.namespace',
+    }), false);
+});
+
+test('a live token never enters the repeated not_required cancel loop', () => {
+    const ledger = { 'gateway.namespace': 'user_done' };
+    const skips = new Set();
+    const token = 'live-token';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        const skipped = operationSkipped({
+            ledger,
+            statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+            notRequiredSkips: skips,
+            operationId: 'hf-secret.namespace',
+        });
+        assert.equal(skipped, attempt > 0);
+        if (!skipped) {
+            const decision = planExecutionRecovery({
+                recovered: { progress: { status: 'succeeded', result: {} }, token: null, ledger },
+                mounted: true,
+                notRequired: true,
+                currentToken: token,
+            });
+            assert.deepEqual(decision, { action: 'resume', token, ledger });
+            // The backend proved the operation satisfied; the next Execute
+            // skips it instead of asking again.
+            skips.add('hf-secret.namespace');
+        }
+    }
 });

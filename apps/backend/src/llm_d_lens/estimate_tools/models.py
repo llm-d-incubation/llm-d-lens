@@ -51,7 +51,6 @@ class Hardware(Contract):
     nodes: PositiveInt
     devices_per_node: PositiveInt
     fabric: NonemptyString | None = None
-    aisimulate_system: Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")] | None = None
 
     @property
     def device_count(self) -> int:
@@ -103,8 +102,55 @@ class Configuration(Contract):
         return self
 
 
+class BLISLengthDistribution(Contract):
+    type: Literal["constant", "gaussian", "exponential", "lognormal", "pareto_lognormal", "empirical"]
+    params: dict[str, Annotated[float, Field(strict=True, allow_inf_nan=False)]]
+
+    @model_validator(mode="after")
+    def check_params(self) -> Self:
+        if self.type == "empirical":
+            if (
+                not self.params
+                or any(
+                    not key.isascii()
+                    or not key.isdecimal()
+                    or len(key) > 16
+                    or str(int(key)) != key
+                    or not 0 < int(key) <= 2**53 - 1
+                    or value <= 0
+                    for key, value in self.params.items()
+                )
+                or not math.isfinite(sum(self.params.values()))
+            ):
+                raise ValueError("Empirical lengths require positive integer token bins and positive finite weights")
+            return self
+        required, optional = {
+            "constant": ({"value"}, set()),
+            "gaussian": ({"mean", "std_dev", "min", "max"}, set()),
+            "exponential": ({"mean"}, {"min", "max"}),
+            "lognormal": ({"mu", "sigma"}, {"min", "max"}),
+            "pareto_lognormal": ({"alpha", "xm", "mu", "sigma", "mix_weight"}, set()),
+        }[self.type]
+        if required - self.params.keys() or self.params.keys() - (required | optional):
+            mandatory = ", ".join(sorted(required))
+            accepted = ", ".join(sorted(optional)) or "none"
+            raise ValueError(f"{self.type} requires {mandatory}; optional: {accepted}")
+        for key, value in self.params.items():
+            if key in {"value", "min", "max"} and not (value.is_integer() and 0 < value <= 2**53 - 1):
+                raise ValueError(f"{key} must be a positive integer token count")
+            if key in {"mean", "alpha", "xm"} and value <= 0:
+                raise ValueError(f"{key} must be positive")
+            if key in {"std_dev", "sigma"} and value < 0:
+                raise ValueError(f"{key} cannot be negative")
+            if key == "mix_weight" and not 0 <= value <= 1:
+                raise ValueError("mix_weight must be in [0, 1]")
+        if self.params.get("min", 0) > self.params.get("max", math.inf):
+            raise ValueError("min cannot exceed max")
+        return self
+
+
 class Workload(Contract):
-    distribution: Literal["native_mean", "constant", "native_random", "trace"] = "native_mean"
+    distribution: Literal["native_mean", "constant", "native_random", "blis_native", "trace"] = "native_mean"
     input_tokens: PositiveInt = 4000
     output_tokens: PositiveInt = 1000
     request_rate: PositiveFloat | None = None
@@ -113,9 +159,17 @@ class Workload(Contract):
     trace_artifact: NonemptyString | None = None
     prefix_tokens: Annotated[int, Field(strict=True, ge=0)] = 0
     input_includes_prefix: bool = True
+    blis_input_distribution: BLISLengthDistribution | None = None
+    blis_output_distribution: BLISLengthDistribution | None = None
 
     @model_validator(mode="after")
     def check_load(self) -> Self:
+        lengths = (self.blis_input_distribution, self.blis_output_distribution)
+        if self.distribution == "blis_native":
+            if not all(lengths) or self.prefix_tokens:
+                raise ValueError("BLIS native lengths require input and output distributions and no shared prefix")
+        elif any(lengths):
+            raise ValueError("BLIS length declarations require blis_native distribution")
         if (self.distribution == "native_random") != (self.random_range_ratio is not None):
             raise ValueError("native_random requires random_range_ratio in (0, 1)")
         if self.request_rate is not None and self.concurrency is not None:
@@ -125,8 +179,8 @@ class Workload(Contract):
                 raise ValueError("Trace mode needs an artifact and cannot also specify a load target")
         elif self.trace_artifact is not None:
             raise ValueError("trace_artifact requires trace distribution")
-        if self.distribution == "constant" and self.request_rate is None and self.concurrency is None:
-            raise ValueError("Constant workloads require an explicit load target")
+        if self.distribution in {"constant", "blis_native"} and self.request_rate is None and self.concurrency is None:
+            raise ValueError("Synthetic workloads require an explicit load target")
         if self.input_includes_prefix and self.prefix_tokens >= self.input_tokens and self.prefix_tokens:
             raise ValueError("Prefix-inclusive input must include non-prefix prompt tokens")
         return self
@@ -391,6 +445,7 @@ class ToolSupport(Contract):
     resolved_input_digest: Digest | None = None
     capabilities: list[Capability] = Field(default_factory=list)
     approved_inputs: list[EffectiveConfiguration] = Field(default_factory=list)
+    model_variants: list[dict[str, JsonValue]] = Field(default_factory=list)
     revisions: dict[str, str] = Field(default_factory=dict)
     reason: Problem | None = None
     warnings: list[str] = Field(default_factory=list)
@@ -400,6 +455,7 @@ class Evaluation(Contract):
     tool: ToolId
     strategy: NonemptyString
     runtime_profile: str | None = None
+    run_id: str | None = None
     configuration_fingerprint: Digest
     status: ExecutionStatus
     constraint_assessment: ConstraintAssessment = "unknown"

@@ -38,6 +38,7 @@ from llm_d_lens.deploy.providers.hardware_profile import active_profile, apply_r
 from llm_d_lens.deploy.providers.model_cache_environment import model_cache_environment
 from llm_d_lens.deploy.providers.storage_mount import resolve_mount
 from llm_d_lens.deploy.providers.target_node import configured_target_node
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 
 CommandRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
 
@@ -368,7 +369,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             generated_name = "router-neutral-plugins.yaml"
             epp["pluginsConfigFile"] = generated_name
             epp["pluginsCustomConfig"] = {
-                generated_name: yaml.safe_dump(
+                generated_name: yaml_dumps(
                     {
                         "apiVersion": "llm-d.ai/v1alpha1",
                         "kind": "EndpointPickerConfig",
@@ -383,7 +384,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                     sort_keys=False,
                 )
             }
-            return yaml.safe_dump(values, sort_keys=False)
+            return yaml_dumps(values, sort_keys=False)
         if profile not in {"load-only", "affinity-only"}:
             raise ValueError(f"unsupported optimized-baseline router profile: {profile}")
         custom = epp.get("pluginsCustomConfig") or {}
@@ -406,8 +407,8 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             ]
         generated_name = f"optimized-baseline-{profile}-plugins.yaml"
         epp["pluginsConfigFile"] = generated_name
-        epp["pluginsCustomConfig"] = {generated_name: yaml.safe_dump(plugin_document, sort_keys=False)}
-        return yaml.safe_dump(values, sort_keys=False)
+        epp["pluginsCustomConfig"] = {generated_name: yaml_dumps(plugin_document, sort_keys=False)}
+        return yaml_dumps(values, sort_keys=False)
 
     @staticmethod
     def _deployment_parameters_from_artifact(artifact: GuideDeploymentArtifact) -> dict[str, Any]:
@@ -547,10 +548,28 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         namespace = str(execution["namespace"])
         if self._policy.retain_namespace_on_failure and not force:
             return {"cleaned_up": False, "retained": True, "output": "", "error": None}
+        release = str(execution.get("router_release_name") or self._policy.router_release_name or "")
+        helm_error: str | None = None
+        if release:
+            # Uninstall the Router release before deleting the namespace. Helm
+            # owns cluster-scoped Router RBAC (e.g. <release>-<namespace>-epp);
+            # deleting only the namespace leaves those objects behind.
+            try:
+                helm_status, helm_stdout, helm_stderr = await self._command_runner(
+                    ["helm", "uninstall", release, "--namespace", namespace]
+                )
+            except (FileNotFoundError, OSError, TimeoutError) as error:
+                helm_error = f"Router Helm release cleanup failed: {error}"
+            else:
+                if helm_status != 0:
+                    helm_detail = (helm_stderr or helm_stdout or "").strip()
+                    if "not found" not in helm_detail.lower():
+                        helm_error = helm_detail or "Router Helm release cleanup failed"
         status, stdout, stderr = await self._command_runner(
             ["kubectl", "delete", "namespace", namespace, "--ignore-not-found=true"]
         )
-        return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
+        error = helm_error or stderr or None
+        return {"cleaned_up": status == 0 and helm_error is None, "output": stdout, "error": error}
 
     def remove_rendered_overlay(self, artifact: GuideDeploymentArtifact) -> bool:
         """Remove a deployment-owned overlay without touching the upstream Guide."""
@@ -733,9 +752,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         guide = getattr(self._command_runner, "_guide", None)
         if guide is not None:
             self._command_runner._guide = replace(guide, readiness_deployment_name=workload_names[0])
-        (rendered_overlay / "manifest.yaml").write_text(
-            yaml.safe_dump_all(documents, sort_keys=False), encoding="utf-8"
-        )
+        (rendered_overlay / "manifest.yaml").write_text(yaml_dumps_all(documents, sort_keys=False), encoding="utf-8")
         (rendered_overlay / "kustomization.yaml").write_text("resources:\n  - manifest.yaml\n", encoding="utf-8")
         return rendered_overlay.resolve()
 
@@ -962,7 +979,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             f"              readOnly: {str(read_only).lower()}\n",
             1,
         )
-        dumped = yaml.safe_dump({"name": "model-cache", **volume_source}, sort_keys=False).rstrip("\n")
+        dumped = yaml_dumps({"name": "model-cache", **volume_source}, sort_keys=False).rstrip("\n")
         lines = dumped.splitlines()
         volume_block = "\n".join([f"        - {lines[0]}", *(f"          {line}" for line in lines[1:])]) + "\n"
         return patch.replace(volumes_marker, f"{volumes_marker}{volume_block}", 1)

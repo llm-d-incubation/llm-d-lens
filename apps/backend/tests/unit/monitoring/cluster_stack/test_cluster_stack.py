@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +16,15 @@ from llm_d_lens.infrastructure.process import CommandResult
 from llm_d_lens.monitoring.cluster_stack.discovery import discover_cluster_stack
 from llm_d_lens.monitoring.cluster_stack.models import ClusterStackInstallRequest
 from llm_d_lens.monitoring.cluster_stack.service import validate_namespace
+
+
+@pytest.fixture(autouse=True)
+def _clear_grafana_probe_cache():
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+
+    stack_discovery.invalidate_grafana_probe_cache()
+    yield
+    stack_discovery.invalidate_grafana_probe_cache()
 
 
 def _result(argv: list[str], stdout: str = "", stderr: str = "", returncode: int = 0) -> CommandResult:
@@ -27,12 +39,14 @@ class FakeRunner:
         include_pods: bool = False,
         use_labels: bool = True,
         drop_kube_state: bool = False,
+        drop_alertmanager: bool = False,
         external_kube_state: bool = False,
     ) -> None:
         self.installed = installed
         self.include_pods = include_pods
         self.use_labels = use_labels
         self.drop_kube_state = drop_kube_state
+        self.drop_alertmanager = drop_alertmanager
         self.external_kube_state = external_kube_state
 
     def executable(self, name: str) -> str | None:
@@ -61,7 +75,16 @@ class FakeRunner:
                 ),
             )
         if command.startswith("helm list"):
-            return _result(argv, json.dumps([{"chart": "kube-prometheus-stack-72.0.0"}]))
+            return _result(
+                argv,
+                json.dumps(
+                    [{"name": "llmd", "chart": "kube-prometheus-stack-72.0.0", "status": "deployed"}]
+                    if self.installed
+                    else []
+                ),
+            )
+        if "pods,deployments,statefulsets,daemonsets,services" in command and "-n" in command and "-l" not in command:
+            return _result(argv, json.dumps({"items": []}))
         if "app.kubernetes.io/instance=llmd" in command:
             items = []
             if self.installed:
@@ -83,17 +106,27 @@ class FakeRunner:
                 if self.include_pods:
                     items = [
                         self._pod("prometheus-llmd-kube-prometheus-stack-prometheus-0", 2, 2, "prometheus"),
-                        self._pod("alertmanager-llmd-kube-prometheus-stack-alertmanager-0", 2, 2, "alertmanager"),
                     ]
+                    if not self.drop_alertmanager:
+                        items.append(
+                            self._pod("alertmanager-llmd-kube-prometheus-stack-alertmanager-0", 2, 2, "alertmanager")
+                        )
                 else:
                     items = [
                         self._statefulset("prometheus-llmd-kube-prometheus-stack-prometheus", "prometheus"),
-                        self._statefulset("alertmanager-llmd-kube-prometheus-stack-alertmanager", "alertmanager"),
                     ]
+                    if not self.drop_alertmanager:
+                        items.append(
+                            self._statefulset("alertmanager-llmd-kube-prometheus-stack-alertmanager", "alertmanager")
+                        )
             return _result(argv, json.dumps({"items": items}))
         if "app.kubernetes.io/name=prometheus-operator" in command:
             items = [self._deployment("shared-prometheus-operator")] if self.installed and self.use_labels else []
             return _result(argv, json.dumps({"items": items}))
+        if "app.kubernetes.io/component=prometheus-operator" in command:
+            return _result(argv, json.dumps({"items": []}))
+        if "app.kubernetes.io/name=prometheus-node-exporter" in command:
+            return _result(argv, json.dumps({"items": []}))
         if "app.kubernetes.io/name=kube-state-metrics" in command:
             items = (
                 [self._deployment("shared-kube-state-metrics")]
@@ -182,6 +215,250 @@ async def test_discovery_reports_ready_with_external_operator():
     assert components["monitoring_crds"].ready == 3
 
 
+class _ReusedKubePrometheusRunner(FakeRunner):
+    """A reused kube-prometheus-stack release in the configured namespace."""
+
+    def __init__(
+        self,
+        *,
+        include_prometheus: bool = True,
+        include_alertmanager: bool = True,
+        include_adapter: bool = False,
+        release_status: str = "deployed",
+    ) -> None:
+        super().__init__(installed=True)
+        self.dashboard_names = [f"llm-d-dashboard-{index}" for index in range(12)]
+        self.include_prometheus = include_prometheus
+        self.include_alertmanager = include_alertmanager
+        self.include_adapter = include_adapter
+        self.release_status = release_status
+
+    async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+        del timeout
+        command = " ".join(argv)
+        if command.startswith("helm status"):
+            return _result(argv, stderr="Error: release: not found", returncode=1)
+        if command.startswith("helm list"):
+            return _result(
+                argv,
+                json.dumps(
+                    [
+                        {
+                            "name": "monitoring",
+                            "chart": "kube-prometheus-stack-88.5.4",
+                            "status": self.release_status,
+                            "revision": 1,
+                        }
+                    ]
+                ),
+            )
+        if command == "kubectl get pods,deployments,statefulsets,daemonsets,services -n monitoring -o json":
+            items = []
+            if self.include_prometheus:
+                items.append(self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"))
+                if self.include_alertmanager:
+                    items.append(
+                        self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager")
+                    )
+            items.extend(
+                [
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-kube-prometheus-operator",
+                            "labels": {
+                                "app.kubernetes.io/name": "kube-prometheus-stack-prometheus-operator",
+                                "app.kubernetes.io/component": "prometheus-operator",
+                            },
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    },
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-grafana",
+                            "labels": {"app.kubernetes.io/name": "grafana"},
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    },
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-kube-state-metrics",
+                            "labels": {"app.kubernetes.io/name": "kube-state-metrics"},
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    },
+                    {
+                        "kind": "DaemonSet",
+                        "metadata": {
+                            "name": "monitoring-prometheus-node-exporter",
+                            "labels": {"app.kubernetes.io/name": "prometheus-node-exporter"},
+                        },
+                        "status": {"numberReady": 1, "desiredNumberScheduled": 1},
+                    },
+                ]
+            )
+            if self.include_adapter:
+                items.append(
+                    {
+                        "kind": "Deployment",
+                        "metadata": {
+                            "name": "monitoring-prometheus-adapter",
+                            "labels": {"app.kubernetes.io/name": "prometheus-adapter"},
+                        },
+                        "spec": {"replicas": 1},
+                        "status": {"replicas": 1, "readyReplicas": 1},
+                    }
+                )
+            return _result(argv, json.dumps({"items": items}))
+        if command.startswith("kubectl get pods,statefulsets") and "app.kubernetes.io/name in" in command:
+            items = []
+            if self.include_prometheus:
+                items.append(self._statefulset("prometheus-monitoring-kube-prometheus-prometheus", "prometheus"))
+                if self.include_alertmanager:
+                    items.append(
+                        self._statefulset("alertmanager-monitoring-kube-prometheus-alertmanager", "alertmanager")
+                    )
+            return _result(argv, json.dumps({"items": items}))
+        if command.startswith("kubectl get configmaps -n lens-system-josh-1"):
+            return _result(
+                argv,
+                json.dumps(
+                    {"items": [{"kind": "ConfigMap", "metadata": {"name": name}} for name in self.dashboard_names]}
+                ),
+            )
+        if command.startswith("kubectl get configmaps -n monitoring"):
+            return _result(argv, json.dumps({"items": []}))
+        return await super().run(argv, timeout=10)
+
+
+class _CrdForbiddenRunner(FakeRunner):
+    """CRD objects are unreadable; discovery may or may not answer."""
+
+    def __init__(self, *, discovery: str | None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.discovery = discovery
+
+    async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+        command = " ".join(argv)
+        if command.startswith("kubectl get crd"):
+            return _result(
+                argv,
+                stderr="Error from server (Forbidden): customresourcedefinitions is forbidden",
+                returncode=1,
+            )
+        if command.startswith("kubectl api-resources"):
+            if self.discovery is None:
+                return _result(argv, stderr="Error from server (Forbidden)", returncode=1)
+            return _result(argv, self.discovery)
+        return await super().run(argv, timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_monitoring_crds_use_discovery_when_the_crd_read_is_forbidden():
+    runner = _CrdForbiddenRunner(
+        installed=True,
+        discovery="\n".join(
+            [
+                "servicemonitors.monitoring.coreos.com",
+                "podmonitors.monitoring.coreos.com",
+                "prometheusrules.monitoring.coreos.com",
+            ]
+        ),
+    )
+
+    status = await discover_cluster_stack("llm-d-monitoring", runner)
+
+    components = {component.name: component for component in status.components}
+    assert components["monitoring_crds"].status == "ready"
+    assert components["monitoring_crds"].ready == 3
+
+
+@pytest.mark.asyncio
+async def test_monitoring_crds_report_unknown_when_discovery_is_forbidden():
+    status = await discover_cluster_stack("llm-d-monitoring", _CrdForbiddenRunner(installed=True, discovery=None))
+
+    components = {component.name: component for component in status.components}
+    assert components["monitoring_crds"].status == "unknown"
+    assert components["monitoring_crds"].ready == 0
+
+
+@pytest.mark.asyncio
+async def test_discovery_ready_for_reused_kube_prometheus_stack_and_lens_dashboards():
+    runner = _ReusedKubePrometheusRunner()
+    expected = runner.dashboard_names
+
+    status = await discover_cluster_stack(
+        "monitoring",
+        runner,
+        expected_dashboards=expected,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+
+    assert status.status == "ready"
+    assert status.release.name == "monitoring"
+    assert status.release.chart == "kube-prometheus-stack-88.5.4"
+    components = {component.name: component for component in status.components}
+    for name in (
+        "prometheus",
+        "grafana",
+        "prometheus_operator",
+        "alertmanager",
+        "kube_state_metrics",
+        "node_exporter",
+    ):
+        assert components[name].status == "ready", name
+    assert components["llm_d_dashboards"].status == "ready"
+    assert components["llm_d_dashboards"].ready == 12
+    assert components["llm_d_dashboards"].desired == 12
+
+
+@pytest.mark.asyncio
+async def test_discovery_prometheus_missing_when_only_adapter_and_node_exporter_exist():
+    runner = _ReusedKubePrometheusRunner(include_prometheus=False, include_adapter=True)
+
+    status = await discover_cluster_stack(
+        "monitoring",
+        runner,
+        expected_dashboards=runner.dashboard_names,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+
+    components = {component.name: component for component in status.components}
+    assert components["prometheus"].status == "missing"
+    assert components["alertmanager"].status == "missing"
+    assert components["grafana"].status == "ready"
+    assert status.status == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_discovery_reused_failed_release_keeps_stack_degraded():
+    runner = _ReusedKubePrometheusRunner(release_status="failed")
+
+    status = await discover_cluster_stack(
+        "monitoring",
+        runner,
+        expected_dashboards=runner.dashboard_names,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+
+    assert status.release.status == "failed"
+    assert status.status == "degraded"
+
+
 @pytest.mark.asyncio
 async def test_discovery_reports_degraded_when_one_of_eight_components_is_not_ready():
     # Regression test: the aggregate status computation used to only look at
@@ -198,6 +475,32 @@ async def test_discovery_reports_degraded_when_one_of_eight_components_is_not_re
     assert len(components) == 8
     assert components["kube_state_metrics"].status == "missing"
     assert status.status == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_discovery_reused_stack_ready_without_alertmanager_but_managed_stays_degraded():
+    reused_runner = _ReusedKubePrometheusRunner(include_alertmanager=False)
+    reused_status = await discover_cluster_stack(
+        "monitoring",
+        reused_runner,
+        expected_dashboards=reused_runner.dashboard_names,
+        reused=True,
+        cluster_id="ddccd6bf",
+        dashboard_namespace="lens-system-josh-1",
+        grafana_namespace="monitoring",
+    )
+    reused_components = {component.name: component for component in reused_status.components}
+    assert reused_components["alertmanager"].status == "missing"
+    assert reused_status.status == "ready"
+
+    managed_status = await discover_cluster_stack(
+        "llm-d-monitoring",
+        FakeRunner(installed=True, drop_alertmanager=True),
+        reused=False,
+    )
+    managed_components = {component.name: component for component in managed_status.components}
+    assert managed_components["alertmanager"].status == "missing"
+    assert managed_status.status == "degraded"
 
 
 @pytest.mark.asyncio
@@ -245,6 +548,65 @@ async def test_discovery_reports_expected_dashboard_counts():
     assert missing_components["llm_d_dashboards"].ready == 0
     assert missing_components["llm_d_dashboards"].desired == 2
     assert missing_status.status == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_get_status_passes_reused_detection_for_managed_mode(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    runner = _ReusedKubePrometheusRunner()
+    monkeypatch.setattr(
+        stack_service,
+        "_safe_monitoring_settings",
+        lambda _cluster_id: {"monitoring_mode": "managed", "monitoring_namespace": "monitoring"},
+    )
+    monkeypatch.setattr(stack_service, "_monitoring_stack_is_reused", lambda _cluster_id: True)
+    monkeypatch.setattr(stack_service, "_lens_namespace", lambda _cluster_id: "lens-system-josh-1")
+    monkeypatch.setattr(
+        stack_service,
+        "_monitoring_component_namespace",
+        lambda _cluster_id, _key: "monitoring",
+    )
+    monkeypatch.setattr(stack_service, "_runner", lambda _cluster_id: runner)
+    monkeypatch.setattr(
+        stack_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="admin",
+                can_manage=True,
+                context="kind-test",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        stack_service,
+        "expected_dashboard_names",
+        AsyncMock(return_value=runner.dashboard_names),
+    )
+    monkeypatch.setattr(stack_service, "operations", SimpleNamespace(active_id=lambda *_args: None))
+    monkeypatch.setattr("llm_d_lens.cluster.guard.load_plan", lambda _cluster_id: None)
+
+    status = await stack_service.get_status(namespace="monitoring", cluster_id="ddccd6bf")
+
+    assert status.status == "ready"
+    assert status.monitoring_mode == "managed"
+    assert status.release.name == "monitoring"
+    assert status.release.chart == "kube-prometheus-stack-88.5.4"
+
+
+def test_parse_release_revision_is_defensive():
+    from llm_d_lens.monitoring.cluster_stack.discovery import _parse_release_revision
+
+    assert _parse_release_revision("3") == 3
+    assert _parse_release_revision(4) == 4
+    assert _parse_release_revision(0) is None
+    assert _parse_release_revision("not-a-revision") is None
+    assert _parse_release_revision(None) is None
 
 
 def test_install_request_forbids_unknown_fields_and_validates_namespace():
@@ -450,6 +812,101 @@ async def test_cluster_links_open_tunnels(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_cluster_links_non_admin_reports_prometheus_port_forward(monkeypatch):
+    from llm_d_lens.monitoring import prometheus as prom_mod
+    from llm_d_lens.monitoring.cluster_stack import service as cluster_service
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    monkeypatch.setattr(
+        cluster_service,
+        "resolve_direct_monitoring_links",
+        lambda *_args, **_kwargs: (None, None),
+    )
+    monkeypatch.setattr(
+        cluster_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="non_admin",
+                can_manage=False,
+            )
+        ),
+    )
+
+    async def fake_resolve(*_args, **_kwargs):
+        return prom_mod.PrometheusEndpoint(
+            base_url="http://127.0.0.1:18081",
+            source="port_forward",
+            namespace="monitoring",
+            local_port=18081,
+        )
+
+    monkeypatch.setattr(prom_mod, "resolve_prometheus_endpoint", fake_resolve)
+
+    response = await cluster_service.get_links("monitoring", cluster_id="c-edit")
+    links = {link.kind: link for link in response.links}
+
+    assert links["prometheus"].available is True
+    assert links["prometheus"].local_port == 18081
+    assert links["prometheus"].namespace == "monitoring"
+
+
+@pytest.mark.asyncio
+async def test_cluster_links_non_admin_uses_the_recorded_grafana_service(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring import prometheus as prom_mod
+    from llm_d_lens.monitoring.cluster_stack import service as cluster_service
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    monkeypatch.setattr(cluster_service, "resolve_direct_monitoring_links", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(
+        cluster_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="non_admin",
+                can_manage=False,
+            )
+        ),
+    )
+
+    async def fake_resolve(*_args, **_kwargs):
+        return prom_mod.PrometheusEndpoint(
+            base_url="http://127.0.0.1:18081",
+            source="port_forward",
+            namespace="monitoring",
+            local_port=18081,
+        )
+
+    monkeypatch.setattr(prom_mod, "resolve_prometheus_endpoint", fake_resolve)
+    monkeypatch.setattr(
+        cluster_service,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+
+    async def fake_forward(namespace, service, port, **kwargs):
+        assert kwargs["address"] == "0.0.0.0"  # noqa: S104 - asserted browser link address
+        return SimpleNamespace(local_port=18082)
+
+    monkeypatch.setattr(cluster_service, "ensure_port_forward", fake_forward)
+
+    response = await cluster_service.get_links("monitoring", cluster_id="c-edit")
+    grafana = {link.kind: link for link in response.links}["grafana"]
+
+    assert grafana.available is True
+    assert grafana.namespace == "grafana-b"
+    assert grafana.service == "lens-grafana"
+    assert grafana.port == 80
+    assert grafana.local_port == 18082
+
+
+@pytest.mark.asyncio
 async def test_cluster_links_reports_unavailable_when_services_missing(monkeypatch):
     from llm_d_lens.monitoring.cluster_stack import service as cluster_service
     from llm_d_lens.monitoring.cluster_stack.service import get_links
@@ -477,8 +934,6 @@ def _assert_bash_syntax(script: str) -> None:
 def _setup_stub_bin(
     tmp_path: Path, *, kubectl_body: str, helm_body: str = "#!/usr/bin/env bash\nexit 0\n"
 ) -> tuple[Path, dict[str, str]]:
-    import os
-
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name, body in (("kubectl", kubectl_body), ("helm", helm_body)):
@@ -535,6 +990,7 @@ def test_render_monitoring_stack_script_validation_and_contract():
     assert "set -euo pipefail" in script
     assert "umask 077" in script
     assert "trap 'rm -rf -- \"$TMP_DIR\"' EXIT" in script
+    assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
     assert "~/.cache/lens/llm-d" not in script
     assert "jq" not in script
     assert "python" not in script
@@ -749,11 +1205,16 @@ def test_render_nodeport_discovery_snippet_ipv4_and_ipv6(tmp_path: Path):
     kubectl_script = """#!/usr/bin/env bash
 set -euo pipefail
 if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
-  printf 'llmd-kube-prometheus-stack-prometheus\\nllmd-grafana\\n'
+  if [[ "$*" == *"operated-prometheus"* ]]; then
+    printf '%s\\n' 'llmd-kube-prometheus-alertmanager|10.0.0.2|||kube-prometheus-stack-alertmanager|alertmanager||http-web:9093 '
+    printf '%s\\n' 'llmd-kube-prometheus-stack-prometheus|10.0.0.1|||kube-prometheus-stack-prometheus|prometheus||http-web:9090 '
+  else
+    printf '%s\\n' 'llmd-grafana|grafana|10.0.0.3'
+  fi
 elif [[ "$1" == "get" && "$2" == "svc" && "$3" == *prometheus* ]]; then
-  printf '31900'
+  if [[ "$*" == *"nodePort"* ]]; then printf '31900'; else printf '9090'; fi
 elif [[ "$1" == "get" && "$2" == "svc" && "$3" == *grafana* ]]; then
-  printf '31300'
+  if [[ "$*" == *"nodePort"* ]]; then printf '31300'; else printf '80'; fi
 elif [[ "$1" == "get" && "$2" == "nodes" ]]; then
   if [[ "$*" == *"InternalIP"* ]]; then
     printf '%s' "${NODE_INTERNAL_IP:-}"
@@ -778,6 +1239,397 @@ fi
     assert proc_v6.returncode == 0, proc_v6.stderr
     assert "Prometheus URL: http://[fd00::10]:31900" in proc_v6.stdout
     assert "Grafana URL: http://[fd00::10]:31300" in proc_v6.stdout
+
+
+def test_nodeport_discovery_snippet_uses_a_separate_grafana_namespace():
+    from llm_d_lens.monitoring.cluster_stack.service import render_nodeport_discovery_snippet
+
+    snippet = render_nodeport_discovery_snippet(
+        monitoring_namespace="prometheus-a",
+        grafana_namespace="grafana-b",
+        emit_marker_vars=True,
+    )
+    joined = "\n".join(snippet)
+    assert "_MON_NS=prometheus-a" in joined
+    assert "_GRAF_NS=grafana-b" in joined
+    assert '_GRAFANA_SVC="$(kubectl get svc -n "$_GRAF_NS"' in joined
+    assert 'MONITORING_GRAFANA_SERVICE_NAMESPACE="$_GRAF_NS"' in joined
+    wrapped = "\n".join(["#!/usr/bin/env bash", "set -euo pipefail", *snippet])
+    _assert_bash_syntax(wrapped)
+
+
+def test_nodeport_discovery_snippet_picks_sprocean_prometheus_not_alertmanager(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_nodeport_discovery_snippet
+
+    snippet = render_nodeport_discovery_snippet(monitoring_namespace="monitoring", emit_marker_vars=True)
+    wrapped = "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            *snippet,
+            'printf "VARS=%s|%s|%s|%s|%s|%s\\n" '
+            '"$MONITORING_PROMETHEUS_SERVICE" "$MONITORING_PROMETHEUS_SERVICE_PORT" '
+            '"$MONITORING_PROMETHEUS_SERVICE_NAMESPACE" "$MONITORING_GRAFANA_SERVICE" '
+            '"$MONITORING_GRAFANA_SERVICE_PORT" "$MONITORING_GRAFANA_SERVICE_NAMESPACE"',
+        ]
+    )
+    _assert_bash_syntax(wrapped)
+
+    kubectl_script = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
+  if [[ "$*" == *"operated-prometheus"* ]]; then
+    printf '%s\\n' 'alertmanager-operated|None|true|||prometheus||http-web:9093 '
+    printf '%s\\n' 'monitoring-kube-prometheus-alertmanager|10.233.22.230|||kube-prometheus-stack-alertmanager|alertmanager||http-web:9093 reloader-web:8080 '
+    printf '%s\\n' 'monitoring-kube-prometheus-operator|10.233.10.53||kube-prometheus-stack-prometheus-operator|||https:443 '
+    printf '%s\\n' 'monitoring-kube-prometheus-prometheus|10.233.63.80|||kube-prometheus-stack-prometheus|prometheus|monitoring-kube-prometheus-prometheus|http-web:9090 reloader-web:8080 '
+    printf '%s\\n' 'monitoring-prometheus-node-exporter|10.233.53.242||prometheus-node-exporter|prometheus-node-exporter||http-metrics:9100 '
+    printf '%s\\n' 'prometheus-operated|None|true|||prometheus||http-web:9090 '
+  else
+    printf '%s\\n' 'monitoring-grafana|grafana|10.233.42.185'
+  fi
+elif [[ "$1" == "get" && "$2" == "svc" ]]; then
+  if [[ "$*" == *"nodePort"* ]]; then
+    :
+  elif [[ "$*" == *"port==9090"* ]]; then
+    printf '9090'
+  elif [[ "$*" == *"port==80"* ]]; then
+    printf '80'
+  elif [[ "$3" == *grafana* ]]; then
+    printf '80'
+  else
+    printf '9090'
+  fi
+elif [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf '10.0.0.5'
+fi
+"""
+    _, env = _setup_stub_bin(tmp_path, kubectl_body=kubectl_script)
+    proc = subprocess.run(["bash", "-s"], input=wrapped, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "VARS=monitoring-kube-prometheus-prometheus|9090|monitoring|monitoring-grafana|80|monitoring" in proc.stdout
+    assert "monitoring-kube-prometheus-alertmanager" not in proc.stdout
+    assert "Prometheus ClusterIP Service: monitoring/monitoring-kube-prometheus-prometheus:9090" in proc.stdout
+    assert "Grafana ClusterIP Service: monitoring/monitoring-grafana:80" in proc.stdout
+
+
+def test_nodeport_discovery_snippet_falls_back_to_headless_prometheus_operated(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_nodeport_discovery_snippet
+
+    snippet = render_nodeport_discovery_snippet(monitoring_namespace="monitoring", emit_marker_vars=True)
+    wrapped = "\n".join(
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            *snippet,
+            'printf "VARS=%s|%s\\n" "$MONITORING_PROMETHEUS_SERVICE" "$MONITORING_PROMETHEUS_SERVICE_PORT"',
+        ]
+    )
+    kubectl_script = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
+  if [[ "$*" == *"operated-prometheus"* ]]; then
+    printf '%s\\n' 'alertmanager-operated|None|true|||alertmanager||http-web:9093 '
+    printf '%s\\n' 'prometheus-operated|None|true|||prometheus||http-web:9090 '
+  else
+    printf '%s\\n' 'monitoring-grafana|grafana|10.233.42.185'
+  fi
+elif [[ "$1" == "get" && "$2" == "svc" ]]; then
+  if [[ "$*" == *"nodePort"* ]]; then
+    :
+  elif [[ "$*" == *"port==9090"* ]]; then
+    printf '9090'
+  elif [[ "$*" == *"port==80"* ]]; then
+    printf '80'
+  else
+    printf '9090'
+  fi
+elif [[ "$1" == "get" && "$2" == "nodes" ]]; then
+  printf '10.0.0.5'
+fi
+"""
+    _, env = _setup_stub_bin(tmp_path, kubectl_body=kubectl_script)
+    proc = subprocess.run(["bash", "-s"], input=wrapped, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "VARS=prometheus-operated|9090" in proc.stdout
+    assert "alertmanager-operated" not in proc.stdout
+    assert "Prometheus ClusterIP Service: monitoring/prometheus-operated:9090" in proc.stdout
+
+
+def test_accelerator_monitor_reconcile_creates_lens_monitor_for_reused_selector(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor-cluster",
+        service_name_pattern="xpumd|intel-xpumanager",
+        exporter_namespace="lens-x",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-x",
+        monitoring_labels={"release": "monitoring"},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080, 29999),
+        cluster_id="cluster-a",
+    )
+    _assert_bash_syntax(script)
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then printf 'xpumd\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then
+    printf 'metrics\\t8080\\n'
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then
+    printf 'app.kubernetes.io/name=xpumd,accelerator=intel,'
+  else
+    printf 'xpumd\\t\\t\\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" ]]; then
+  if [[ "${4:-}" == "lens-x" ]]; then printf '%s\\n' "${EXISTING_SM_LINE:-}"; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "podmonitor" ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${SM_CAPTURE:-/dev/null}"; exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+    env["SM_CAPTURE"] = str(tmp_path / "applied.yaml")
+    env["EXISTING_SM_LINE"] = "lens-x|old-xpumd|true||app.kubernetes.io/name=xpumd,||release=llmd,"
+
+    mismatch = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert mismatch.returncode == 0, mismatch.stderr
+    applied = (tmp_path / "applied.yaml").read_text(encoding="utf-8")
+    assert 'name: "lens-intel-gpu-exporter-monitor-cluster"' in applied
+    assert 'namespace: "lens-x"' in applied
+    assert '"release": "monitoring"' in applied
+    assert '"llm-d-prism.io/cluster-id": "cluster-a"' in applied
+    assert "matchNames:" in applied and '- "lens-x"' in applied
+
+    (tmp_path / "applied.yaml").unlink()
+    env["EXISTING_SM_LINE"] = "lens-x|existing-xpumd|true||app.kubernetes.io/name=xpumd,||release=monitoring,"
+    matching = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert matching.returncode == 0, matching.stderr
+    assert "Existing foreign monitor existing-xpumd" in matching.stdout
+    assert not (tmp_path / "applied.yaml").exists()
+
+    env["EXISTING_SM_LINE"] = (
+        "lens-x|expr-xpumd|true||app.kubernetes.io/name=xpumd,|accelerator=In:intel+;|release=monitoring,"
+    )
+    expression_match = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False
+    )
+    assert expression_match.returncode == 0, expression_match.stderr
+    assert "Existing foreign monitor expr-xpumd" in expression_match.stdout
+    assert not (tmp_path / "applied.yaml").exists()
+
+    env["EXISTING_SM_LINE"] = (
+        "lens-x|wrong-expr|true||app.kubernetes.io/name=xpumd,|accelerator=NotIn:intel+;|release=monitoring,"
+    )
+    expression_mismatch = subprocess.run(
+        ["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False
+    )
+    assert expression_mismatch.returncode == 0, expression_mismatch.stderr
+    assert (tmp_path / "applied.yaml").exists()
+
+    # Lens's own existing monitor is not a "foreign match": apply it again so an
+    # older Lens-owned ServiceMonitor without the pod-node relabeling converges.
+    (tmp_path / "applied.yaml").unlink()
+    env["EXISTING_SM_LINE"] = (
+        "lens-x|lens-intel-gpu-exporter-monitor-cluster|true||app.kubernetes.io/name=xpumd,||release=monitoring,"
+    )
+    own_match = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert own_match.returncode == 0, own_match.stderr
+    assert "applying Lens monitor" in own_match.stdout
+    assert "Existing foreign monitor" not in own_match.stdout
+    assert (tmp_path / "applied.yaml").exists()
+
+
+def test_accelerator_monitor_reconcile_bash_match_labels_subset_and_empty_rules(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor-cluster",
+        service_name_pattern="xpumd|intel-xpumanager",
+        exporter_namespace="lens-x",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-x",
+        monitoring_labels={"release": "monitoring"},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080, 29999),
+        cluster_id="cluster-a",
+    )
+    _assert_bash_syntax(script)
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then printf 'xpumd\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then
+    printf 'metrics\\t8080\\n'
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then
+    printf 'app.kubernetes.io/name=xpumd,accelerator=intel,'
+  else
+    printf 'xpumd\\t\\t\\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" ]]; then
+  if [[ "${4:-}" == "lens-x" ]]; then printf '%s\\n' "${EXISTING_SM_LINE:-}"; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "podmonitor" ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${SM_CAPTURE:-/dev/null}"; exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+    captured = tmp_path / "applied.yaml"
+    env["SM_CAPTURE"] = str(captured)
+
+    # Extra matchLabels key not on the Service must NOT match (inverted subset regression)
+    env["EXISTING_SM_LINE"] = "lens-x|extra-label|true||app.kubernetes.io/name=xpumd,env=prod,||release=monitoring,"
+    extra = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert extra.returncode == 0, extra.stderr
+    assert "Existing foreign monitor" not in extra.stdout
+    assert captured.exists()
+
+    # Empty matchLabels and empty matchExpressions must NOT match
+    captured.unlink()
+    env["EXISTING_SM_LINE"] = "lens-x|empty-sel|true||||release=monitoring,"
+    empty_sel = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert empty_sel.returncode == 0, empty_sel.stderr
+    assert "Existing foreign monitor" not in empty_sel.stdout
+    assert captured.exists()
+
+    # matchLabels matching another Service label (not SM_SELECTOR_PAIR) must match
+    captured.unlink()
+    env["EXISTING_SM_LINE"] = "lens-x|alt-label|true||accelerator=intel,||release=monitoring,"
+    alt_label = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert alt_label.returncode == 0, alt_label.stderr
+    assert "Existing foreign monitor alt-label" in alt_label.stdout
+    assert not captured.exists()
+
+    # Empty matchLabels with matching matchExpressions must match
+    env["EXISTING_SM_LINE"] = "lens-x|expr-only|true|||accelerator=In:intel+;|release=monitoring,"
+    expr_only = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert expr_only.returncode == 0, expr_only.stderr
+    assert "Existing foreign monitor expr-only" in expr_only.stdout
+    assert not captured.exists()
+
+
+def test_accelerator_monitor_reconcile_discovers_real_reused_prometheus_and_exporter(tmp_path: Path):
+    """Captured from the sprocean cluster.
+
+    Prometheus ``monitoring-kube-prometheus-prometheus`` selects
+    ``release=monitoring``; the only exporter Service is ``intel-xpumd/xpumd``
+    (port ``http``/8080); its existing ServiceMonitor is labelled
+    ``release=llmd`` and is therefore not selected. The plan could not read any
+    of this when the administrator script was rendered, so the rendered script
+    must discover it at run time and still create a monitor Prometheus selects.
+    """
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor-a94698ea",
+        service_name_pattern="xpumd|intel-xpumanager",
+        exporter_namespace="lens-e2e-q",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-e2e-q",
+        monitoring_labels={},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080, 29999),
+        endpoint_relabelings=(
+            {
+                "action": "replace",
+                "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+                "targetLabel": "node",
+            },
+            {
+                "action": "replace",
+                "sourceLabels": ["__meta_kubernetes_pod_name"],
+                "targetLabel": "pod",
+                # A literal "$1" must survive the unquoted heredoc.
+                "replacement": "$1",
+            },
+        ),
+        cluster_id="a94698ea",
+    )
+    _assert_bash_syntax(script)
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "prometheus" ]]; then
+  if [[ "$*" == *serviceMonitorSelector.matchLabels* ]] && [[ "$*" != *NamespaceSelector* ]]; then
+    printf 'release=monitoring;'; exit 0
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "--all-namespaces" ]]; then
+  printf 'intel-xpumd|xpumd\\n'; exit 0
+fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then
+  if [[ "$4" == "intel-xpumd" ]]; then printf 'xpumd\\n'; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then
+    printf 'http\\t8080\\n'
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then
+    printf 'app.kubernetes.io/instance=xpumd,app.kubernetes.io/managed-by=Helm,app.kubernetes.io/name=xpumd,'
+  else
+    printf 'xpumd\\t\\t\\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" && "$4" == "intel-xpumd" ]]; then
+  printf '%s\\n' 'intel-xpumd|xpumd|||app.kubernetes.io/instance=xpumd,app.kubernetes.io/name=xpumd,||app.kubernetes.io/managed-by=Helm,release=llmd,'
+  exit 0
+fi
+if [[ "$1" == "get" && ( "$2" == "servicemonitor" || "$2" == "podmonitor" ) ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${SM_CAPTURE:-/dev/null}"; exit 0; fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+    env["SM_CAPTURE"] = str(tmp_path / "applied.yaml")
+    result = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+    applied = (tmp_path / "applied.yaml").read_text(encoding="utf-8")
+    assert '"release": "monitoring"' in applied
+    assert '"app.kubernetes.io/name": "xpumd"' in applied
+    assert '- "intel-xpumd"' in applied
+    assert 'port: "http"' in applied
+    assert 'namespace: "lens-e2e-q"' in applied
+    # xpumd series carry no node label; copy the exporter's own relabeling so
+    # Prometheus synthesizes GPU capacity onto the four worker nodes.
+    assert "relabelings:" in applied
+    assert "targetLabel: node" in applied
+    assert "__meta_kubernetes_pod_node_name" in applied
+    import yaml
+
+    applied_doc = yaml.safe_load(applied)
+    relabelings = applied_doc["spec"]["endpoints"][0]["relabelings"]
+    assert relabelings[1]["replacement"] == "$1"
 
 
 def test_render_accelerator_and_bundle_scripts():
@@ -809,6 +1661,9 @@ def test_render_accelerator_and_bundle_scripts():
     assert managed_bundle.count("LENS_DCGM_VALUES") == 2  # deduplicated per provider_id (start + end heredoc)
     assert "dcgm-exporter-dashboard" in managed_bundle
     assert "xpumd" in managed_bundle
+    # The managed-mode fallback ServiceMonitor must also copy the xpumd
+    # pod-node relabeling, or Prometheus cannot attribute GPUs to nodes.
+    assert "targetLabel: node" in managed_bundle
     assert "LENS_FALLBACK_SM" in managed_bundle
 
     existing_bundle = render_monitoring_bundle_script(
@@ -1079,7 +1934,7 @@ async def test_discover_cluster_stack_non_admin_and_existing_grafana_optional(mo
     from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
 
     async def fake_resolve(_cid, *, allow_port_forward=True, use_cache=True):
-        assert allow_port_forward is False
+        assert allow_port_forward is True
         assert use_cache is False
         return PrometheusEndpoint(
             base_url="http://10.0.0.10:30900", source="explicit_url", namespace="llm-d-monitoring"
@@ -1125,6 +1980,8 @@ async def test_discover_cluster_stack_non_admin_and_existing_grafana_optional(mo
     assert comps["grafana"].diagnostics[0].severity == "info"
     assert comps["kube_state_metrics"].status == "ready"
     assert comps["node_exporter"].ready == 2
+    assert comps["prometheus_operator"].status == "unknown"
+    assert comps["llm_d_dashboards"].status == "unknown"
 
     # In managed mode with grafana_url unset, stack is degraded
     managed_status = await stack_discovery.discover_cluster_stack_non_admin(
@@ -1135,6 +1992,289 @@ async def test_discover_cluster_stack_non_admin_and_existing_grafana_optional(mo
     assert managed_status.status == "degraded"
     assert {c.name: c for c in managed_status.components}["grafana"].diagnostics[0].code == "GRAFANA_URL_UNSET"
     del prom_mod
+
+
+@pytest.mark.asyncio
+async def test_http_discovery_uses_a_grafana_service_reference_without_a_url(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+    from llm_d_lens.monitoring import service_links
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+    from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
+
+    async def fake_resolve(_cid, *, allow_port_forward=False, use_cache=True):
+        del allow_port_forward, use_cache
+        return PrometheusEndpoint(
+            base_url="http://10.0.0.10:30900",
+            source="explicit_url",
+            namespace="llm-d-monitoring",
+        )
+
+    @asynccontextmanager
+    async def fake_client(*_args, **_kwargs):
+        yield object()
+
+    async def fake_query(*_args, **_kwargs):
+        return [{"value": [0, "2"]}]
+
+    async def fake_health(*_args, **_kwargs):
+        return True
+
+    forward_calls: list[tuple[str, str, int, str | None]] = []
+
+    async def fake_forward(namespace, service, port, *, cluster_id=None):
+        forward_calls.append((namespace, service, port, cluster_id))
+        return SimpleNamespace(local_port=43211)
+
+    monkeypatch.setattr(stack_discovery, "resolve_prometheus_endpoint", fake_resolve)
+    monkeypatch.setattr(stack_discovery, "create_prometheus_client", fake_client)
+    monkeypatch.setattr(stack_discovery, "query_vector", fake_query)
+    monkeypatch.setattr(stack_discovery, "check_prometheus_health", fake_health)
+    monkeypatch.setattr(stack_discovery.hardware_registry, "all_profiles", lambda: [])
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", fake_forward)
+
+    async def grafana_reachable(url, **_kwargs):
+        return url.startswith("http://127.0.0.1:")
+
+    monkeypatch.setattr(stack_discovery, "check_http_endpoint_reachable", grafana_reachable)
+
+    probed = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-ref",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert probed.status == "ready"
+    grafana = {component.name: component for component in probed.components}["grafana"]
+    assert grafana.status == "ready"
+    assert grafana.diagnostics[0].code == "GRAFANA_SERVICE_PORT_FORWARD"
+    assert forward_calls == [("grafana-b", "lens-grafana", 80, "c-grafana-ref")]
+
+    # Without port-forward permission the Service reference is still evidence of
+    # an install; report unknown (not missing) so the aggregate stays ready.
+    probed_without_forward = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-ref",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=False,
+    )
+    assert probed_without_forward.status == "ready"
+    grafana = {component.name: component for component in probed_without_forward.components}["grafana"]
+    assert grafana.status == "unknown"
+    assert grafana.diagnostics[0].code == "GRAFANA_SERVICE_REFERENCE"
+
+    # A stale URL must not hide a healthy recorded Service.
+    stale_url = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-ref",
+        settings={
+            "monitoring_mode": "managed",
+            "prometheus_url": "http://10.0.0.10:30900",
+            "grafana_url": "http://stale-grafana.example.test",
+        },
+        allow_port_forward=True,
+    )
+    assert stale_url.status == "ready"
+    grafana = {component.name: component for component in stale_url.components}["grafana"]
+    assert grafana.status == "ready"
+    assert grafana.diagnostics[0].code == "GRAFANA_SERVICE_PORT_FORWARD"
+
+
+@pytest.mark.asyncio
+async def test_http_discovery_grafana_service_probe_failures_are_accurate(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+    from llm_d_lens.monitoring import service_links
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+    from llm_d_lens.monitoring.prometheus import PrometheusEndpoint
+
+    async def fake_resolve(_cid, *, allow_port_forward=False, use_cache=True):
+        del allow_port_forward, use_cache
+        return PrometheusEndpoint(
+            base_url="http://10.0.0.10:30900",
+            source="explicit_url",
+            namespace="llm-d-monitoring",
+        )
+
+    @asynccontextmanager
+    async def fake_client(*_args, **_kwargs):
+        yield object()
+
+    async def fake_query(*_args, **_kwargs):
+        return [{"value": [0, "2"]}]
+
+    async def fake_health(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(stack_discovery, "resolve_prometheus_endpoint", fake_resolve)
+    monkeypatch.setattr(stack_discovery, "create_prometheus_client", fake_client)
+    monkeypatch.setattr(stack_discovery, "query_vector", fake_query)
+    monkeypatch.setattr(stack_discovery, "check_prometheus_health", fake_health)
+    monkeypatch.setattr(stack_discovery.hardware_registry, "all_profiles", lambda: [])
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+
+    async def reachable(_url, **_kwargs):
+        return False
+
+    monkeypatch.setattr(stack_discovery, "check_http_endpoint_reachable", reachable)
+
+    async def fake_forward(*_args, **_kwargs):
+        return SimpleNamespace(local_port=43212)
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", fake_forward)
+    unreachable = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-unreachable",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert unreachable.status == "degraded"
+    grafana = {component.name: component for component in unreachable.components}["grafana"]
+    assert grafana.status == "degraded"
+    assert grafana.diagnostics[0].code == "GRAFANA_PORT_FORWARD_UNREACHABLE"
+
+    async def forbidden_forward(*_args, **_kwargs):
+        raise kubernetes_module.PortForwardError("Error from server (Forbidden): pods is forbidden")
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", forbidden_forward)
+    forbidden = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-forbidden",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert forbidden.status == "ready"
+    grafana = {component.name: component for component in forbidden.components}["grafana"]
+    assert grafana.status == "unknown"
+    assert grafana.diagnostics[0].code == "GRAFANA_PORT_FORWARD_FORBIDDEN"
+
+    async def unavailable_forward(*_args, **_kwargs):
+        raise kubernetes_module.PortForwardError("pods not found")
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", unavailable_forward)
+    unavailable = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-unavailable",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert unavailable.status == "degraded"
+    grafana = {component.name: component for component in unavailable.components}["grafana"]
+    assert grafana.status == "degraded"
+    assert grafana.diagnostics[0].code == "GRAFANA_PORT_FORWARD_UNAVAILABLE"
+
+    import asyncio
+
+    async def slow_forward(*_args, **_kwargs):
+        await asyncio.sleep(0.05)
+        return SimpleNamespace(local_port=43214)
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", slow_forward)
+    monkeypatch.setattr(stack_discovery, "_GRAFANA_PROBE_TIMEOUT_SECONDS", 0.01)
+    timed_out = await stack_discovery.discover_cluster_stack_via_http(
+        "llm-d-monitoring",
+        "c-grafana-timeout",
+        settings={"monitoring_mode": "managed", "prometheus_url": "http://10.0.0.10:30900", "grafana_url": None},
+        allow_port_forward=True,
+    )
+    assert timed_out.status == "degraded"
+    grafana = {component.name: component for component in timed_out.components}["grafana"]
+    assert grafana.status == "degraded"
+    assert grafana.diagnostics[0].code == "GRAFANA_PROBE_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_grafana_service_probe_negative_cache(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+    from llm_d_lens.monitoring import service_links
+    from llm_d_lens.monitoring.cluster_stack import discovery as stack_discovery
+
+    forward_calls: list[tuple[str, str, int]] = []
+
+    async def fake_forward(namespace, service, port, **_kwargs):
+        forward_calls.append((namespace, service, port))
+        return SimpleNamespace(local_port=43213)
+
+    monkeypatch.setattr(kubernetes_module, "ensure_port_forward", fake_forward)
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda _cid, kind: (
+            {"namespace": "grafana-b", "service": "lens-grafana", "port": 80} if kind == "grafana" else None
+        ),
+    )
+
+    reachable = {"value": False}
+
+    async def fake_reachable(_url, **_kwargs):
+        return reachable["value"]
+
+    monkeypatch.setattr(stack_discovery, "check_http_endpoint_reachable", fake_reachable)
+
+    first = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    second = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    assert first.status == second.status == "degraded"
+    assert len(forward_calls) == 1
+
+    cache_key = ("c-cache", "grafana-b", "lens-grafana", 80, True)
+    component, _expiry = stack_discovery._GRAFANA_REF_CACHE[cache_key]  # noqa: SLF001 - cache contract
+    stack_discovery._GRAFANA_REF_CACHE[cache_key] = (component, 0.0)  # noqa: SLF001 - force expiry
+    third = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    assert third.status == "degraded"
+    assert len(forward_calls) == 2
+
+    reachable["value"] = True
+    component, _expiry = stack_discovery._GRAFANA_REF_CACHE[cache_key]  # noqa: SLF001 - cache contract
+    stack_discovery._GRAFANA_REF_CACHE[cache_key] = (component, 0.0)  # noqa: SLF001 - force expiry
+    fourth = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    fifth = await stack_discovery._probe_grafana_component(  # noqa: SLF001 - cache contract
+        None,
+        "managed",
+        cluster_id="c-cache",
+        allow_port_forward=True,
+    )
+    assert fourth.status == fifth.status == "ready"
+    # Success is never cached, so each poll re-probes a working tunnel.
+    assert len(forward_calls) == 4
 
 
 @pytest.mark.asyncio
@@ -1209,7 +2349,12 @@ async def test_cluster_stack_service_non_admin_links_preflight_script_and_rechec
     assert exc_info.value.code == "INSUFFICIENT_PERMISSIONS"
 
     # 3. _load_cluster_plan_preserving_monitoring + get_admin_script + marker persistence
-    fake_cluster = SimpleNamespace(id="abcd1234", gateway_public_url="https://gw.local", gateway_port=30080)
+    fake_cluster = SimpleNamespace(
+        id="abcd1234",
+        gateway_public_url="https://gw.local",
+        gateway_port=30080,
+        lens_namespace="my-lens",
+    )
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda cid: fake_cluster if cid == "abcd1234" else None)
     monkeypatch.setattr(cluster_registry, "cluster_kubeconfig_namespace", lambda _cid: "team-a")
     monkeypatch.setattr(guard, "load_plan", lambda _cid: None)
@@ -1709,7 +2854,12 @@ async def test_cluster_stack_custom_monitoring_namespace_resolution_and_registry
         "installAcceleratorExporters": True,
         "autoDiscovered": ["prometheusUrl", "grafanaUrl"],
     }
-    fake_cluster = SimpleNamespace(id="2790b2ae", gateway_public_url=None, gateway_port=None)
+    fake_cluster = SimpleNamespace(
+        id="2790b2ae",
+        gateway_public_url=None,
+        gateway_port=None,
+        lens_namespace="my-lens",
+    )
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda cid: fake_cluster if cid == "2790b2ae" else None)
     monkeypatch.setattr(guard, "load_plan", lambda _cid: None)
     monkeypatch.setattr(ClusterDao, "get_provisioning_plan", lambda _self, _cid: {"monitoring": dict(current_mon_plan)})
@@ -1831,16 +2981,14 @@ async def test_cluster_stack_custom_monitoring_namespace_resolution_and_registry
         await captured_verifier["fn"]("custom-install-ns")
         assert updated_plans == []
 
-        # Ready verification syncs cluster.monitoring_namespace while preserving URLs
+        # Ready verification must not move the monitoring stack away from the
+        # unified Lens namespace; the loaded plan already resolves to my-lens.
         status_by_ns["custom-install-ns"] = "ready"
         await captured_verifier["fn"]("custom-install-ns")
-        assert len(updated_plans) == 1
-        assert updated_plans[0][0] == "2790b2ae"
-        assert updated_plans[0][1]["namespace"] == "custom-install-ns"
-        assert updated_plans[0][1]["prometheusUrl"] == "http://10.0.0.5:30900"
-        assert updated_plans[0][2] is False
+        assert updated_plans == []
 
-        # 4. Recheck on an absent custom namespace does NOT clobber; recheck on a ready custom namespace DOES sync
+        # 4. Recheck on an absent or differently named namespace does NOT clobber
+        # the unified Lens namespace.
         updated_plans.clear()
         status_by_ns["absent-other-ns"] = "absent"
         rc_absent = client.post(
@@ -1852,8 +3000,7 @@ async def test_cluster_stack_custom_monitoring_namespace_resolution_and_registry
         status_by_ns["ready-other-ns"] = "ready"
         rc_ready = client.post("/api/v1/monitoring/cluster-stack/recheck?cluster_id=2790b2ae&namespace=ready-other-ns")
         assert rc_ready.status_code == 200
-        assert len(updated_plans) == 1
-        assert updated_plans[0][1]["namespace"] == "ready-other-ns"
+        assert updated_plans == []
 
 
 @pytest.mark.asyncio
@@ -1891,7 +3038,12 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
         "installAcceleratorExporters": True,
         "autoDiscovered": ["prometheusUrl", "grafanaUrl", "host"],
     }
-    fake_cluster = SimpleNamespace(id="c-reinstall", gateway_public_url=None, gateway_port=None)
+    fake_cluster = SimpleNamespace(
+        id="c-reinstall",
+        gateway_public_url=None,
+        gateway_port=None,
+        lens_namespace="my-lens",
+    )
     monkeypatch.setattr(cluster_registry, "get_cluster", lambda cid: fake_cluster if cid == "c-reinstall" else None)
     monkeypatch.setattr(guard, "load_plan", lambda _cid: None)
     monkeypatch.setattr(ClusterDao, "get_provisioning_plan", lambda _self, _cid: {"monitoring": dict(current_mon_plan)})
@@ -2052,7 +3204,7 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
     assert reconcile_runner.services_state["llmd-grafana"]["spec"]["ports"][0]["nodePort"] == 30300
 
     # metrics-reader RBAC applied for custom-obs-ns with discovered Prometheus SA & per-namespace binding
-    expected_binding = stack_service.metrics_reader_binding_name("custom-obs-ns")
+    expected_binding = stack_service.metrics_reader_binding_name("custom-obs-ns", cluster_id="c-reinstall")
     assert expected_binding != METRICS_READER_BINDING
     roles = [d for d in reconcile_runner.applied_manifests if d.get("kind") == "ClusterRole"]
     bindings = [d for d in reconcile_runner.applied_manifests if d.get("kind") == "ClusterRoleBinding"]
@@ -2100,23 +3252,6 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
     assert updated_calls[0][1]["grafanaNodePort"] == 31301
     assert updated_calls[0][2] is False
 
-    # 3. Existing-mode cluster does NOT patch services or overwrite external URLs during verify_status
-    updated_calls.clear()
-    reconcile_runner.patch_commands.clear()
-    current_mon_plan.update(
-        {
-            "mode": "existing",
-            "namespace": "custom-obs-ns",
-            "prometheusUrl": "https://ext-prom.example.com",
-            "grafanaUrl": "https://ext-graf.example.com",
-            "prometheusNodePort": None,
-            "grafanaNodePort": None,
-        }
-    )
-    await stack_service.verify_status("custom-obs-ns", cluster_id="c-reinstall")
-    assert reconcile_runner.patch_commands == []
-    assert updated_calls == []
-
     # 4. Explicit user-configured monitoring.host is preserved (never overwritten by node InternalIP)
     #    and SSRF-blocked node IP is skipped in favor of next valid node IP.
     updated_calls.clear()
@@ -2161,7 +3296,7 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
     monkeypatch.setattr(
         cluster_plan,
         "normalize_monitoring_plan",
-        lambda _p: (_ for _ in ()).throw(cluster_plan.PlanValidationError("invalid monitoring plan")),
+        lambda _p, **_kwargs: (_ for _ in ()).throw(cluster_plan.PlanValidationError("invalid monitoring plan")),
     )
     assert await stack_service._reconcile_managed_post_install("c-reinstall", "custom-obs-ns", reconcile_runner) is None
     assert updated_calls == []
@@ -3421,3 +4556,374 @@ async def test_cluster_stack_install_blocks_with_422_on_zero_schedulable_nodes(m
         )
     assert exc_reinstall.value.status_code == 422
     assert exc_reinstall.value.code == "NO_SCHEDULABLE_NODES"
+
+
+def test_render_grafana_script_reuses_existing_or_installs_standalone():
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    script = stack_service.render_grafana_script(namespace="grafana", monitoring_namespace="monitoring")
+    assert "GRAFANA_NS=grafana" in script
+    assert "MONITORING_NS=monitoring" in script
+    assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
+    assert "grep -Fim1 grafana" in script
+    assert "http://${PROM_SVC}.${MONITORING_NS}.svc.cluster.local:${PROM_PORT}" in script
+    assert "grafana_dashboard" in script
+    # The pinned kube-prometheus-stack source is reused; no extra Helm repo.
+    assert "kube-prometheus-stack" in script
+    assert "prometheus-community.github.io" in script
+    assert "grafana.github.io" not in script
+    assert "prometheus:\n  enabled: false" in script
+    assert "operated-prometheus=true" in script
+    assert 'name=="web"' in script
+    assert "  service:\n    type: NodePort" in script
+    assert "    nodePort:" not in script
+
+    with_port = stack_service.render_grafana_script(
+        namespace="grafana",
+        monitoring_namespace="monitoring",
+        grafana_node_port=31300,
+    )
+    assert "  service:\n    type: NodePort\n    nodePort: 31300" in with_port
+
+
+def test_monitoring_stack_values_can_disable_grafana_for_a_separate_grafana():
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    script = stack_service.render_monitoring_stack_script(namespace="monitoring", grafana_enabled=False)
+    assert "enabled: false" in script
+
+
+@pytest.mark.asyncio
+async def test_cluster_dashboards_follow_a_reused_grafana_sidecar(monkeypatch, tmp_path):
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    dashboard = tmp_path / "gpu.json"
+    dashboard.write_text('{"title": "GPU"}', encoding="utf-8")
+
+    async def fake_dashboards_dir(_cluster_id=None):
+        return tmp_path
+
+    monkeypatch.setattr(stack_service, "dashboards_dir", fake_dashboards_dir)
+    stored = {
+        "authoritative": {
+            "monitoring.grafana": {
+                "state": "skipped-existing",
+                "namespace": "platform-grafana",
+                "metadata": {
+                    "dashboardLabel": "release",
+                    "dashboardLabelValue": "monitoring",
+                    "dashboardNamespace": "platform-grafana",
+                    "dashboardFolder": "Platform",
+                    "dashboardFolderAnnotation": "grafana_folder",
+                },
+            }
+        }
+    }
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+    manifests, placement = await stack_service.cluster_dashboard_manifests(
+        "cluster-1", monitoring_namespace="monitoring"
+    )
+    assert placement.sidecar is True
+    names = {item["metadata"]["name"] for item in manifests}
+    assert "llm-d-overview" in names and "gpu" in names
+    for item in manifests:
+        assert item["metadata"]["namespace"] == "platform-grafana"
+        assert item["metadata"]["labels"]["release"] == "monitoring"
+        assert item["metadata"]["labels"]["llm-d-prism.io/cluster-id"] == "cluster-1"
+        assert item["metadata"]["annotations"]["grafana_folder"] == "Platform"
+
+    stored["authoritative"]["monitoring.grafana"]["metadata"] = {}
+    manifests, placement = await stack_service.cluster_dashboard_manifests(
+        "cluster-1", monitoring_namespace="monitoring"
+    )
+    assert manifests == []
+    assert placement.sidecar is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_uses_grafana_own_state_when_prometheus_is_reused(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import registry as cluster_registry
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+
+    plan = normalize_plan(
+        {
+            "lensNamespace": "lens-x",
+            "gateway": {"provider": "istio", "name": "gw"},
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {"tokenSource": "create-secret"},
+            "monitoring": {"namespace": "monitoring", "grafanaNamespace": "grafana"},
+        },
+        cluster_id="c1",
+    )
+
+    class Runner:
+        async def run(self, argv, *, timeout=15, **_kwargs):
+            argv = list(argv)
+            if argv[:3] == ["kubectl", "get", "services"]:
+                namespace = argv[argv.index("-n") + 1]
+                name = "prometheus" if namespace == "monitoring" else "grafana"
+                return _result(
+                    argv,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": name, "labels": {"app.kubernetes.io/name": name}},
+                                    "spec": {"clusterIP": "10.0.0.10", "ports": [{"name": "web", "port": 9090}]},
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if argv[:3] == ["kubectl", "get", "nodes"]:
+                return _result(argv, json.dumps({"items": []}))
+            return _result(argv, "{}")
+
+    monkeypatch.setattr(cluster_registry, "get_cluster", lambda _cid: SimpleNamespace(id="c1"))
+    monkeypatch.setattr(
+        stack_service,
+        "_load_cluster_plan_preserving_monitoring",
+        lambda _cluster: (plan, "hash"),
+    )
+    monkeypatch.setattr(
+        stack_service,
+        "_monitoring_component_is_reused",
+        lambda _cid, key="monitoring": key == "monitoring",
+    )
+    ensure_rbac = AsyncMock()
+    monkeypatch.setattr(stack_service, "_ensure_metrics_reader_rbac", ensure_rbac)
+    ensure_nodeport = AsyncMock(return_value=31300)
+    monkeypatch.setattr(stack_service, "_ensure_service_nodeport", ensure_nodeport)
+    persisted: list[dict] = []
+    monkeypatch.setattr(
+        cluster_registry,
+        "update_cluster_monitoring",
+        lambda _cid, payload, invalidate_execution=False: persisted.append(payload),
+    )
+
+    await stack_service._reconcile_managed_post_install("c1", "monitoring", Runner())
+
+    ensure_rbac.assert_not_awaited()
+    assert ensure_nodeport.await_count == 1
+    assert ensure_nodeport.await_args.args[2]["metadata"]["name"] == "grafana"
+    assert ensure_nodeport.await_args.args[1] == "grafana"
+
+
+@pytest.mark.parametrize("cluster_id", ["07754e68", "12345678", "1e100000", "0x1f", "true"])
+def test_id_like_cluster_labels_stay_strings_in_dashboard_yaml(cluster_id):
+    from llm_d_lens.infrastructure import yaml_dumps_all
+    from llm_d_lens.monitoring.cluster_stack.service import _overview_dashboard_manifest
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(namespace="lens-x", label="grafana_dashboard", label_value="1")
+    manifest = _overview_dashboard_manifest("monitoring", placement=placement, cluster_id=cluster_id)
+    rendered = yaml_dumps_all([manifest], sort_keys=False)
+    import yaml
+
+    parsed = list(yaml.safe_load_all(rendered))[0]
+    assert parsed["metadata"]["labels"]["llm-d-prism.io/cluster-id"] == cluster_id
+    # Kubernetes resolves an unquoted ``07754e68``/``1e100000`` as a number.
+    assert f'llm-d-prism.io/cluster-id: "{cluster_id}"' in rendered
+
+
+def test_yaml_dumps_quotes_sexagesimal_strings():
+    import yaml
+
+    from llm_d_lens.infrastructure import yaml_dumps
+
+    for value in ("1:20", "12:34:56", "1:20:30.5"):
+        rendered = yaml_dumps({"value": value}, sort_keys=False)
+        assert f'value: "{value}"' in rendered
+        assert yaml.safe_load(rendered)["value"] == value
+
+
+def test_metrics_reader_binding_cluster_label_is_quoted():
+    from llm_d_lens.infrastructure import yaml_dumps_all
+    from llm_d_lens.monitoring.cluster_stack.service import _cluster_stack_metrics_reader_manifests
+
+    manifests = _cluster_stack_metrics_reader_manifests(
+        "monitoring-kube-prometheus-prometheus",
+        monitoring_namespace="monitoring",
+        cluster_id="07754e68",
+    )
+    rendered = yaml_dumps_all(manifests, sort_keys=False)
+    assert 'lens.llm-d.ai/cluster: "07754e68"' in rendered
+
+
+@pytest.mark.asyncio
+async def test_dashboard_apply_quotes_id_like_cluster_label(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring.cluster_stack import service as stack_service
+    from llm_d_lens.monitoring.cluster_stack.service import _overview_dashboard_manifest
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(namespace="lens-x", label="grafana_dashboard", label_value="1")
+
+    async def fake_manifests(*_args, **_kwargs):
+        return (
+            [_overview_dashboard_manifest("monitoring", placement=placement, cluster_id="07754e68")],
+            placement,
+        )
+
+    monkeypatch.setattr(stack_service, "cluster_dashboard_manifests", fake_manifests)
+    captured: dict[str, str] = {}
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            captured["input"] = input or ""
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    await stack_service.apply_cluster_dashboards(
+        "07754e68",
+        monitoring_namespace="monitoring",
+        lens_namespace="lens-x",
+        runner=_Runner(),
+    )
+    assert 'llm-d-prism.io/cluster-id: "07754e68"' in captured["input"]
+
+
+def test_legacy_accelerator_monitor_names_selects_only_lens_owned_siblings():
+    from llm_d_lens.monitoring.cluster_stack.service import legacy_accelerator_monitor_names
+
+    lens_labels = {
+        "app.kubernetes.io/managed-by": "lens",
+        "llm-d-prism.io/component": "accelerator-monitor",
+        "llm-d-prism.io/provider": "intel_gpu",
+    }
+    monitors = [
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor-07754e68",
+                "namespace": "lens-system-josh-1",
+                "labels": lens_labels,
+            }
+        },
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor-foreign",
+                "namespace": "lens-system-josh-1",
+                "labels": {**lens_labels, "app.kubernetes.io/managed-by": "vendor"},
+            }
+        },
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor",
+                "namespace": "lens-system-josh-1",
+                "labels": lens_labels,
+            }
+        },
+        {
+            "metadata": {
+                "name": "lens-intel-gpu-exporter-monitor-other-ns",
+                "namespace": "monitoring",
+                "labels": lens_labels,
+            }
+        },
+    ]
+
+    names = legacy_accelerator_monitor_names(
+        monitors,
+        provider_id="intel_gpu",
+        monitor_name="lens-intel-gpu-exporter-monitor",
+        namespace="lens-system-josh-1",
+    )
+
+    assert names == ["lens-intel-gpu-exporter-monitor-07754e68"]
+
+
+def test_accelerator_monitor_reconcile_deletes_only_legacy_lens_monitors(tmp_path: Path):
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_monitor_reconcile_script
+
+    monitor_name = "lens-intel-gpu-exporter-monitor"
+    script = render_accelerator_monitor_reconcile_script(
+        provider_id="intel_gpu",
+        monitor_name=monitor_name,
+        service_name_pattern="xpumd",
+        exporter_namespace="lens-x",
+        monitoring_namespace="monitoring",
+        monitor_namespace="lens-x",
+        monitoring_labels={"release": "monitoring"},
+        metrics_port_names=("metrics",),
+        metrics_port_numbers=(8080,),
+    )
+    _assert_bash_syntax(script)
+    legacy = "lens-intel-gpu-exporter-monitor-07754e68"
+    foreign = "lens-intel-gpu-exporter-monitor-foreign"
+    custom = tmp_path / "kubectl"
+    custom.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == "get" && "$2" == "crd" ]]; then exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "-n" ]]; then printf 'xpumd\\n'; exit 0; fi
+if [[ "$1" == "get" && "$2" == "svc" && "$3" == "xpumd" ]]; then
+  if [[ "$*" == *"spec.ports"* ]]; then printf 'metrics\\t8080\\n';
+  elif [[ "$*" == *'range $k,$v := .metadata.labels'* ]]; then printf 'app.kubernetes.io/name=xpumd,';
+  else printf 'xpumd\\t\\t\\n'; fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitors.monitoring.coreos.com" ]]; then
+  printf '{legacy}\\n{foreign}\\n{monitor_name}\\n'
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "servicemonitor" ]]; then
+  if [[ "$*" == *"llm-d-prism.io/component"* ]]; then
+    case "${{3:-}}" in
+      {legacy}) printf 'lens|accelerator-monitor|intel_gpu' ;;
+      {foreign}) printf 'vendor|accelerator-monitor|intel_gpu' ;;
+      *) printf '' ;;
+    esac
+    exit 0
+  fi
+  exit 0
+fi
+if [[ "$1" == "get" && "$2" == "podmonitor" ]]; then exit 0; fi
+if [[ "$1" == "apply" ]]; then cat > "${{APPLIED_CAPTURE:-/dev/null}}"; exit 0; fi
+if [[ "$1" == "delete" && "$2" == "servicemonitor" ]]; then
+  printf '%s|%s\\n' "${{3:-}}" "${{5:-}}" >> "${{DELETED_CAPTURE:-/dev/null}}"
+  exit 0
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
+    custom.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{tmp_path}:{env.get('PATH', '')}"
+
+    # The rule is namespace-relative: the same script must clean the lens
+    # namespace and the shared monitoring namespace variant.
+    for placement in ("lens-x", "monitoring"):
+        script = render_accelerator_monitor_reconcile_script(
+            provider_id="intel_gpu",
+            monitor_name=monitor_name,
+            service_name_pattern="xpumd",
+            exporter_namespace="lens-x",
+            monitoring_namespace="monitoring",
+            monitor_namespace=placement,
+            monitoring_labels={"release": "monitoring"},
+            metrics_port_names=("metrics",),
+            metrics_port_numbers=(8080,),
+        )
+        _assert_bash_syntax(script)
+        applied_path = tmp_path / f"applied-{placement}.yaml"
+        deleted_path = tmp_path / f"deleted-{placement}.txt"
+        for path in (applied_path, deleted_path):
+            path.unlink(missing_ok=True)
+        env["APPLIED_CAPTURE"] = str(applied_path)
+        env["DELETED_CAPTURE"] = str(deleted_path)
+
+        result = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+
+        assert result.returncode == 0, result.stderr
+        applied = applied_path.read_text(encoding="utf-8")
+        assert f'name: "{monitor_name}"' in applied
+        assert f'namespace: "{placement}"' in applied
+        deleted = deleted_path.read_text(encoding="utf-8").splitlines()
+        assert deleted == [f"{legacy}|{placement}"]

@@ -209,6 +209,10 @@ class StorageVolume(StrictModel):
     dynamic_pvc: DynamicPvcSpec | None = Field(default=None, alias="dynamicPvc")
     pvc_name: str | None = Field(default=None, alias="pvcName")
     pv_name: str | None = Field(default=None, alias="pvName")
+    #: True when the volume reuses an administrator-provided PVC/PV that Lens
+    #: did not create (no Lens ownership label). Lens never deletes or relabels
+    #: those objects or their model files; only its own satellites are removed.
+    adopted_foreign: bool = Field(default=False, alias="adoptedForeign")
     # Snapshot of ready+schedulable node names captured the moment a
     # ``local-disk`` volume last became ready (see ``discover_nodes``).
     # ``local-disk``/hostPath content is expected to be replicated
@@ -313,6 +317,19 @@ class StorageVolumeDeletePreflightRequest(StrictModel):
     """Options for storage volume deletion permission preflight."""
 
     keep_model_files: bool = Field(default=False, alias="keepModelFiles")
+    keep_kubernetes_objects: bool = Field(default=False, alias="keepKubernetesObjects")
+    # Alias accepted from older clients; equivalent to keepKubernetesObjects.
+    keep_pv_and_pvc: bool | None = Field(default=None, alias="keepPvAndPvc")
+
+    @property
+    def keeps_kubernetes_objects(self) -> bool:
+        return bool(self.keep_kubernetes_objects or self.keep_pv_and_pvc)
+
+    @model_validator(mode="after")
+    def _keeping_objects_keeps_files(self):
+        if self.keeps_kubernetes_objects:
+            self.keep_model_files = True
+        return self
 
 
 class StorageDeletePreflightResponse(StrictModel):
@@ -325,6 +342,11 @@ class StorageDeletePreflightResponse(StrictModel):
     namespace: str
     keep_model_files: bool = Field(alias="keepModelFiles")
     model_cache_count: int = Field(alias="modelCacheCount")
+    model_cache_owned_paths: list[str] = Field(default_factory=list, alias="modelCacheOwnedPaths")
+    keep_kubernetes_objects: bool = Field(default=False, alias="keepKubernetesObjects")
+    #: True when the home PVC/PV are administrator-owned; Lens keeps them and
+    #: their files regardless of the requested delete options.
+    adopted_foreign: bool = Field(default=False, alias="adoptedForeign")
     missing_permissions: list[StoragePermissionRule] = Field(default_factory=list, alias="missingPermissions")
     script: str | None = None
     script_filename: str | None = Field(default=None, alias="scriptFilename")
@@ -336,7 +358,19 @@ class StorageVolumeDeleteVerifyRequest(StrictModel):
     """Request to verify Orchestration administrator cleanup and delete the Lens volume record."""
 
     keep_model_files: bool = Field(default=True, alias="keepModelFiles")
+    keep_kubernetes_objects: bool = Field(default=False, alias="keepKubernetesObjects")
+    keep_pv_and_pvc: bool | None = Field(default=None, alias="keepPvAndPvc")
     confirm_cleanup: bool = Field(default=False, alias="confirmCleanup")
+
+    @property
+    def keeps_kubernetes_objects(self) -> bool:
+        return bool(self.keep_kubernetes_objects or self.keep_pv_and_pvc)
+
+    @model_validator(mode="after")
+    def _keeping_objects_keeps_files(self):
+        if self.keeps_kubernetes_objects:
+            self.keep_model_files = True
+        return self
 
 
 class StorageDeleteVerifyResponse(StrictModel):

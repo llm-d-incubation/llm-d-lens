@@ -12,18 +12,19 @@ sections 5, 10.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import os
 import re
 import tarfile
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-import yaml
-
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.kubernetes import DAEMONSET_NOSCHEDULE_TOLERATIONS, merge_tolerations
 from llm_d_lens.infrastructure.network import hostinfo
@@ -54,6 +55,38 @@ INFERENCE_MODEL_REWRITE_API = "llm-d.ai/v1alpha2"
 #: resource belongs to, so the chosen implementation is visible on the cluster.
 GATEWAY_PROVIDER_LABEL = "lens.ai/gateway-provider"
 IPP_MANAGED_LABEL = "inference.llm-d.ai/ipp-managed"
+#: Marks the provider ext_authz policy/Service documents in a handoff manifest set.
+AUTHZ_DOC_ANNOTATION = "lens.llm-d.ai/authz"
+#: Content hash of a rendered route/model document. Lens writes it so live
+#: verification can prove the object matches the current desired manifest.
+CONTENT_HASH_ANNOTATION = "lens.llm-d.ai/content-hash"
+
+
+def document_content_hash(document: Mapping[str, Any]) -> str:
+    """Stable hash of a manifest excluding its own content-hash annotation."""
+    clone = dict(document)
+    metadata = dict(clone.get("metadata") or {})
+    annotations = dict(metadata.get("annotations") or {})
+    annotations.pop(CONTENT_HASH_ANNOTATION, None)
+    if annotations:
+        metadata["annotations"] = annotations
+    else:
+        metadata.pop("annotations", None)
+    clone["metadata"] = metadata
+    canonical = json.dumps(clone, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def stamp_document_content_hash(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``document`` carrying its content-hash annotation."""
+    stamped = dict(document)
+    metadata = dict(stamped.get("metadata") or {})
+    annotations = dict(metadata.get("annotations") or {})
+    annotations[CONTENT_HASH_ANNOTATION] = document_content_hash(document)
+    metadata["annotations"] = annotations
+    stamped["metadata"] = metadata
+    return stamped
+
 
 GatewayProvider = Literal["istio", "gke", "agentgateway", "envoy-ai-gateway"]
 
@@ -89,13 +122,130 @@ def authz_tls_insecure_enabled() -> bool:
 
 
 def authz_path(cluster_id: str | None) -> str:
-    """Authz path carrying the Gateway's cluster id.
-
-    The same public model name can be served from several clusters, so Lens must
-    resolve the model within the cluster the request arrived at; the ext_authz
-    path is the one hook every provider forwards intact.
-    """
+    """Legacy authz path carrying the Lens cluster record id."""
     return f"{AUTHZ_PATH}/cluster/{cluster_id}" if cluster_id else AUTHZ_PATH
+
+
+def authz_gateway_path(gateway_uid: str | None) -> str:
+    """Authz path carrying the live Gateway object UID."""
+    return f"{AUTHZ_PATH}/gateway/{gateway_uid}" if gateway_uid else AUTHZ_PATH
+
+
+def _clean_authz_path(path: str | None) -> str | None:
+    if not isinstance(path, str):
+        return None
+    cleaned = path.strip()
+    # Agentgateway ``path`` is a CEL expression; Lens pins it as a string literal.
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1]
+    return cleaned
+
+
+def authz_path_gateway_uid(path: str | None) -> str | None:
+    """Live Gateway UID embedded in one ext_authz authorize path, if any."""
+    cleaned = _clean_authz_path(path)
+    if cleaned is None:
+        return None
+    prefix = f"{AUTHZ_PATH}/gateway/"
+    if not cleaned.startswith(prefix):
+        return None
+    identifier = cleaned[len(prefix) :].strip("/")
+    return identifier.split("/", 1)[0] or None
+
+
+def authz_path_cluster_id(path: str | None) -> str | None:
+    """Cluster id embedded in one legacy ext_authz authorize path, if any."""
+    cleaned = _clean_authz_path(path)
+    if cleaned is None:
+        return None
+    prefix = f"{AUTHZ_PATH}/cluster/"
+    if not cleaned.startswith(prefix):
+        return None
+    identifier = cleaned[len(prefix) :].strip("/")
+    return identifier.split("/", 1)[0] or None
+
+
+def authz_policy_matches_cluster(
+    policy: Mapping[str, Any],
+    provider: str,
+    cluster_id: str,
+    gateway_uid: str | None = None,
+    legacy_cluster_ids: Iterable[str] = (),
+) -> bool:
+    """Whether every readable authorize path targets this cluster or live Gateway."""
+    paths = authz_policy_paths(provider, policy)
+    if not paths:
+        return False
+    accepted_cluster_ids = {cluster_id, *[str(item) for item in legacy_cluster_ids if str(item)]}
+    for path in paths:
+        if gateway_uid and authz_path_gateway_uid(path) == gateway_uid:
+            continue
+        if authz_path_cluster_id(path) in accepted_cluster_ids:
+            continue
+        return False
+    return True
+
+
+def authz_policy_targets_gateway(
+    policy: Mapping[str, Any],
+    provider: str,
+    *,
+    namespace: str,
+    gateway_name: str,
+) -> bool:
+    """Whether a provider ext_authz policy is attached to the given shared Gateway."""
+    spec = policy.get("spec") if isinstance(policy.get("spec"), Mapping) else {}
+    if provider == "istio":
+        selector = spec.get("workloadSelector") if isinstance(spec.get("workloadSelector"), Mapping) else {}
+        labels = selector.get("labels") if isinstance(selector.get("labels"), Mapping) else {}
+        return labels.get("gateway.networking.k8s.io/gateway-name") == gateway_name
+    refs = spec.get("targetRefs")
+    if not isinstance(refs, list):
+        single = spec.get("targetRef")
+        refs = [single] if isinstance(single, Mapping) else []
+    for ref in refs:
+        if not isinstance(ref, Mapping):
+            continue
+        if str(ref.get("kind") or "") != "Gateway":
+            continue
+        if str(ref.get("name") or "") != gateway_name:
+            continue
+        if str(ref.get("namespace") or namespace) != namespace:
+            continue
+        return True
+    return False
+
+
+def authz_policy_paths(provider: str, document: Mapping[str, Any]) -> tuple[str, ...]:
+    """Every authorize path carried by one provider ext_authz policy document."""
+    spec = document.get("spec") if isinstance(document.get("spec"), Mapping) else {}
+    paths: list[str] = []
+    if provider == "istio":
+        for patch in spec.get("configPatches") or ():
+            if not isinstance(patch, Mapping):
+                continue
+            value = (patch.get("patch") or {}).get("value") if isinstance(patch.get("patch"), Mapping) else None
+            if not isinstance(value, Mapping):
+                continue
+            typed = value.get("typed_config") if isinstance(value.get("typed_config"), Mapping) else {}
+            http_service = typed.get("http_service") if isinstance(typed.get("http_service"), Mapping) else {}
+            path = http_service.get("path_prefix")
+            if isinstance(path, str):
+                paths.append(path)
+    elif provider == "envoy-ai-gateway":
+        ext_auth = spec.get("extAuth") if isinstance(spec.get("extAuth"), Mapping) else {}
+        http = ext_auth.get("http") if isinstance(ext_auth.get("http"), Mapping) else {}
+        path = http.get("path")
+        if isinstance(path, str):
+            paths.append(path)
+    elif provider == "agentgateway":
+        traffic = spec.get("traffic") if isinstance(spec.get("traffic"), Mapping) else {}
+        ext_auth = traffic.get("extAuth") if isinstance(traffic.get("extAuth"), Mapping) else {}
+        http = ext_auth.get("http") if isinstance(ext_auth.get("http"), Mapping) else {}
+        path = http.get("path")
+        if isinstance(path, str):
+            paths.append(path)
+    return tuple(paths)
 
 
 @dataclass(frozen=True)
@@ -346,6 +496,7 @@ def render_inference_gateway(
     authz_host: str | None = None,
     authz_port: int | None = None,
     authz_cluster_id: str | None = None,
+    authz_gateway_uid: str | None = None,
     authz_tls_insecure: bool = False,
 ) -> str:
     """Render the cluster-level shared Gateway (GatewayClass + Gateway).
@@ -416,7 +567,7 @@ def render_inference_gateway(
             cm_data["service"] = "\n".join(service_spec) + "\n"
         if safe_tolerations:
             deployment_doc = {"spec": {"template": {"spec": {"tolerations": safe_tolerations}}}}
-            cm_data["deployment"] = yaml.safe_dump(deployment_doc, sort_keys=False)
+            cm_data["deployment"] = yaml_dumps(deployment_doc, sort_keys=False)
         documents.append(
             {
                 "apiVersion": "v1",
@@ -481,10 +632,11 @@ def render_inference_gateway(
                 authz_host=authz_host,
                 authz_port=authz_port,
                 authz_cluster_id=authz_cluster_id,
+                authz_gateway_uid=authz_gateway_uid,
                 authz_tls_insecure=authz_tls_insecure,
             )
         )
-    return yaml.safe_dump_all(documents, sort_keys=False)
+    return yaml_dumps_all(documents, sort_keys=False)
 
 
 def render_gateway_ext_auth(
@@ -495,6 +647,7 @@ def render_gateway_ext_auth(
     authz_host: str,
     authz_port: int,
     authz_cluster_id: str | None = None,
+    authz_gateway_uid: str | None = None,
     authz_tls_insecure: bool = False,
 ) -> list[dict]:
     """Render ext_authz resources that inject Lens' identity headers upstream.
@@ -515,7 +668,7 @@ def render_gateway_ext_auth(
         return []
     labels = {MANAGED_LABEL: MANAGED_VALUE, GATEWAY_PROVIDER_LABEL: provider}
     target = [{"group": GATEWAY_API_GROUP, "kind": "Gateway", "name": gateway_name}]
-    authz_route = authz_path(authz_cluster_id)
+    authz_route = authz_gateway_path(authz_gateway_uid) if authz_gateway_uid else authz_path(authz_cluster_id)
     documents: list[dict] = [
         {
             "apiVersion": "v1",
@@ -622,6 +775,7 @@ def render_gateway_ext_auth(
                                                 for header in (
                                                     "authorization",
                                                     "x-lens-model",
+                                                    "x-lens-probe",
                                                     BASE_MODEL_HEADER.lower(),
                                                 )
                                             ]
@@ -676,6 +830,10 @@ def render_gateway_ext_auth(
                 },
             }
         )
+    for document in documents:
+        metadata = document.setdefault("metadata", {})
+        annotations = metadata.setdefault("annotations", {})
+        annotations[AUTHZ_DOC_ANNOTATION] = "true"
     return documents
 
 
@@ -706,6 +864,7 @@ def istio_authz_overlay(namespace: str, authz_port: int = AUTHZ_SERVICE_PORT, cl
                             "includeRequestHeadersInCheck": [
                                 "authorization",
                                 "x-lens-model",
+                                "x-lens-probe",
                                 "x-gateway-base-model-name",
                             ],
                             "headersToUpstreamOnAllow": list(AUTHZ_HEADERS),
@@ -718,7 +877,7 @@ def istio_authz_overlay(namespace: str, authz_port: int = AUTHZ_SERVICE_PORT, cl
             },
         },
     }
-    return yaml.safe_dump(spec, sort_keys=False)
+    return yaml_dumps(spec, sort_keys=False)
 
 
 def render_model_route(
@@ -806,7 +965,10 @@ def render_model_route(
             "adapters": "".join(f"- {adapter}\n" for adapter in adapters),
         },
     }
-    return yaml.safe_dump_all([http_route, *grants, model_map], sort_keys=False)
+    return yaml_dumps_all(
+        [stamp_document_content_hash(doc) for doc in (http_route, *grants, model_map)],
+        sort_keys=False,
+    )
 
 
 def model_rewrite_name(model_name: str, pool_name: str) -> str:
@@ -863,7 +1025,11 @@ def render_model_rewrites(
                 },
             }
         )
-    return yaml.safe_dump_all(documents, sort_keys=False) if documents else ""
+    return (
+        yaml_dumps_all([stamp_document_content_hash(document) for document in documents], sort_keys=False)
+        if documents
+        else ""
+    )
 
 
 #: DaemonSet that raises the per-uid inotify instance limit on every node.
@@ -909,7 +1075,7 @@ def render_node_inotify_daemonset(limit: int, namespace: str, image: str | None 
             },
         },
     }
-    return yaml.safe_dump(manifest, sort_keys=False)
+    return yaml_dumps(manifest, sort_keys=False)
 
 
 _ISTIO_VERSION_RE = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?\Z")

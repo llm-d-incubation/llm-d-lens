@@ -167,7 +167,9 @@ class GatewayStatusCluster(StrictModel):
     gateway_ready: bool | None = Field(default=None, alias="gatewayReady")
     #: Whether the Gateway's data-plane Deployment has a ready replica. ``False``
     #: while it is installed but scaled to zero (the "Stop" action), which the
-    #: Gateway resource's ``Programmed`` condition does not report.
+    #: Gateway resource's ``Programmed`` condition does not report. Non-Admin
+    #: identities that cannot read the controller namespace see the Gateway's
+    #: ``Programmed``/``Accepted`` readiness instead.
     gateway_running: bool | None = Field(default=None, alias="gatewayRunning")
     #: The Gateway's published address (node IP / LoadBalancer hostname), when assigned.
     gateway_address: str | None = Field(default=None, alias="gatewayAddress")
@@ -191,8 +193,11 @@ class GatewayStatusCluster(StrictModel):
     can_manage_gateway_infra: bool = Field(default=True, alias="canManageGatewayInfra")
     can_manage_gateway_config: bool = Field(default=True, alias="canManageGatewayConfig")
     can_reconcile_routes: bool = Field(default=True, alias="canReconcileRoutes")
+    can_read_authz_policy: bool = Field(default=True, alias="canReadAuthzPolicy")
     access_mode: GatewayAccessMode = Field(default="admin", alias="accessMode")
     auth_error: str | None = Field(default=None, alias="authError")
+    authz_state: Literal["matches", "stale", "unknown"] | None = Field(default=None, alias="authzState")
+    gateway_repair_required: bool = Field(default=False, alias="gatewayRepairRequired")
     reconcile_status: GatewayReconcileStatus = Field(default="synced", alias="reconcileStatus")
     handoff_mode: GatewayRemediationMode | None = Field(default=None, alias="handoffMode")
     pending_operations_count: int = Field(default=0, alias="pendingOperationsCount")
@@ -219,6 +224,8 @@ class PendingOperationItem(StrictModel):
     namespace: str
     name: str
     summary: str
+    #: Canonical content hash of the rendered document for live verification.
+    content_hash: str | None = Field(default=None, alias="contentHash")
 
 
 class GatewayHandoffPayload(StrictModel):

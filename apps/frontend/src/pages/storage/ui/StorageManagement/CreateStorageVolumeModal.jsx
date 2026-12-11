@@ -1,5 +1,6 @@
 import { useSubmission } from '../../../../shared/lib/useSubmission';
 import { useClipboard } from '../../../../shared/lib/useClipboard';
+import { PASTE_SAFE_SCRIPT_HINT, wrapScriptForClipboard } from '../../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../../shared/lib/download';
 import { cn } from '../../../../shared/lib/cn';
 import { FormError } from '../../../../shared/ui/FormError';
@@ -19,16 +20,7 @@ import { PURPOSE_OPTIONS, formatMissingPermissionRule, purposeLabel } from './st
 
 const CAPACITY_PATTERN = /^\d+(Gi|Mi|Ti)$/;
 const DNS1123_LABEL_PATTERN = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
-const STORAGE_NAMESPACE_PREFIX = 'lens-storage';
 const NAME_LIMIT = 63;
-
-function generateDefaultStorageNamespace() {
-    const fromCrypto = globalThis.crypto?.randomUUID?.()?.slice(0, 8)?.toLowerCase();
-    const shortId = fromCrypto && /^[a-f0-9]{8}$/.test(fromCrypto)
-        ? fromCrypto
-        : Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0');
-    return `${STORAGE_NAMESPACE_PREFIX}-${shortId}`;
-}
 
 function applyResolvedNamespace(payload, resolvedNamespace) {
     const targetNamespace = String(resolvedNamespace || '').trim();
@@ -70,12 +62,7 @@ export function CreateStorageVolumeModal({
     const [nfsServer, setNfsServer] = useState('');
     const [nfsPath, setNfsPath] = useState('');
     const [storageClass, setStorageClass] = useState('');
-    const defaultNamespaceRef = useRef(null);
-    if (!defaultNamespaceRef.current) {
-        defaultNamespaceRef.current = generateDefaultStorageNamespace();
-    }
-    const defaultNamespace = defaultNamespaceRef.current;
-    const [namespace, setNamespace] = useState(defaultNamespace);
+    const [namespace, setNamespace] = useState('');
     const [accessMode, setAccessMode] = useState('ReadWriteOnce');
     const [nodes, setNodes] = useState([]);
     const [storageClasses, setStorageClasses] = useState([]);
@@ -128,6 +115,8 @@ export function CreateStorageVolumeModal({
 
     const capacityValid = CAPACITY_PATTERN.test(capacity.trim());
     const nameValid = !name.trim() || name.trim().length <= NAME_LIMIT;
+    const selectedCluster = clusters.find((clusterItem) => clusterItem.id === clusterId);
+    const namespacePlaceholder = selectedCluster?.lensNamespace || 'cluster lens namespace';
     const trimmedNamespace = namespace.trim();
     const namespaceValid = !trimmedNamespace || (trimmedNamespace.length <= NAME_LIMIT && DNS1123_LABEL_PATTERN.test(trimmedNamespace));
     const modelCacheSelected = purposes.includes('model-cache');
@@ -168,8 +157,8 @@ export function CreateStorageVolumeModal({
                 capacity: capacity.trim(),
                 readOnly,
                 purposes,
-                ...(kind === 'local-disk' ? { localDisk: { hostPath: hostPath.trim(), namespace: trimmedNamespace || defaultNamespace } } : {}),
-                ...(kind === 'nfs' ? { nfs: { server: nfsServer.trim(), path: nfsPath.trim(), namespace: trimmedNamespace || defaultNamespace } } : {}),
+                ...(kind === 'local-disk' ? { localDisk: { hostPath: hostPath.trim(), ...(trimmedNamespace ? { namespace: trimmedNamespace } : {}) } } : {}),
+                ...(kind === 'nfs' ? { nfs: { server: nfsServer.trim(), path: nfsPath.trim(), ...(trimmedNamespace ? { namespace: trimmedNamespace } : {}) } } : {}),
                 ...(kind === 'dynamic-pvc'
                     ? { dynamicPvc: { storageClass: storageClass.trim(), namespace: trimmedNamespace, accessMode } }
                     : {}),
@@ -221,7 +210,7 @@ export function CreateStorageVolumeModal({
 
     const handleCopyScript = async () => {
         if (!preflight?.script) return;
-        const ok = await copy(preflight.script);
+        const ok = await copy(wrapScriptForClipboard(preflight.script));
         if (!ok) {
             setError('Could not copy the Orchestration administrator setup script. Download it instead.');
         }
@@ -364,6 +353,7 @@ export function CreateStorageVolumeModal({
                                     <Download size={13} aria-hidden="true" /> Download
                                 </Button>
                             </div>
+                            <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>
                             <details className="group border-t border-theme-border pt-2">
                                 <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-theme-muted hover:text-theme-text [&::-webkit-details-marker]:hidden">
                                     <ChevronRight size={13} className="shrink-0 transition-transform group-open:rotate-90" aria-hidden="true" />
@@ -524,7 +514,7 @@ export function CreateStorageVolumeModal({
                             <Input
                                 id="storage-namespace"
                                 value={namespace}
-                                placeholder={defaultNamespace}
+                                placeholder={namespacePlaceholder}
                                 error={Boolean(trimmedNamespace) && !namespaceValid}
                                 onChange={(event) => setNamespace(event.target.value.trim())}
                                 disabled={creating}
@@ -547,7 +537,7 @@ export function CreateStorageVolumeModal({
                         <Input
                             id="storage-pvc-namespace"
                             value={namespace}
-                            placeholder={defaultNamespace}
+                            placeholder={namespacePlaceholder}
                             error={!namespaceValid}
                             onChange={(event) => setNamespace(event.target.value)}
                             disabled={creating}

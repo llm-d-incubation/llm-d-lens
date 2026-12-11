@@ -20,6 +20,9 @@ class StandardKubernetesServiceRequest(BaseModel):
     deployment_name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=1000)
     cluster_session_id: str = Field(min_length=36, max_length=36)
+    #: Ownership proof for a claimed deployment-pool namespace (see
+    #: ``namespace_pool.validate_claim``); required when the run reuses one.
+    namespace_claim_id: str | None = Field(default=None, max_length=120)
     replicas: int = Field(ge=1, le=32)
     tensor_parallel_size: int = Field(ge=1, le=16)
     placement_replicas: Literal["prefer-same-node", "same-node", "balanced", "spread"] = "prefer-same-node"
@@ -162,5 +165,6 @@ def build_standard_kubernetes_service_configuration(
             "deployment_name": request.deployment_name,
             "description": request.description.strip(),
             "storage_type": request.storage_type,
+            **({"namespace_claim_id": request.namespace_claim_id} if request.namespace_claim_id else {}),
         },
     )

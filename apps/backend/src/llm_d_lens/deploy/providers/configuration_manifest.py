@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -24,6 +25,7 @@ from llm_d_lens.configuration.manifest_facts import (
     workload_roles,
 )
 from llm_d_lens.core.hashing import stable_hash
+from llm_d_lens.deploy.contracts import DeploymentCleanupNotAttemptedError
 from llm_d_lens.deploy.providers.deployment_bundle import validate_deployment_bundle
 from llm_d_lens.deploy.providers.guide_adapter import (
     GuideAdapter,
@@ -45,6 +47,7 @@ from llm_d_lens.deploy.providers.shared_memory import (
     prepare_shared_memory,
 )
 from llm_d_lens.deploy.providers.target_node import apply_placement, configured_target_node, write_pinned_manifest
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.artifacts.manifests import (
     DEPLOYMENT_MANIFEST_DIR,
     text_checksum,
@@ -334,7 +337,7 @@ def prepare_graceful_shutdown_manifest(manifest: str) -> tuple[str, dict[str, An
     }
     if not entries:
         return manifest, report
-    return yaml.safe_dump_all(documents, sort_keys=False), report
+    return yaml_dumps_all(documents, sort_keys=False), report
 
 
 def prepare_single_slice_disaggregated_set_manifest(manifest: str) -> tuple[str, dict[str, Any]]:
@@ -772,7 +775,7 @@ class ConfigurationManifestAdapter:
                 )
                 changed = True
             if changed:
-                rendered = yaml.safe_dump_all(documents, sort_keys=False)
+                rendered = yaml_dumps_all(documents, sort_keys=False)
                 checksum = text_checksum(rendered)
                 if reference.is_dir():
                     path.write_text(rendered)
@@ -968,6 +971,18 @@ class ConfigurationManifestAdapter:
         self, artifact, namespace, *, cluster_id: str | None = None, prepared_plan_id: str | None = None
     ):
         prepared_namespace = artifact.deployment_contract.get("preparedNamespace")
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+        if is_pool_namespace(namespace) and artifact.deployment_contract.get("namespaceLabels"):
+            metadata = (prepared_namespace or {}).get("metadata") or {}
+            prepared_namespace = {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {
+                    "name": namespace,
+                    "labels": {**artifact.deployment_contract["namespaceLabels"], **(metadata.get("labels") or {})},
+                },
+            }
         if prepared_namespace:
             from llm_d_lens.deploy.slice_capacity import (
                 ClusterInventoryAuthError,
@@ -977,7 +992,7 @@ class ConfigurationManifestAdapter:
             )
 
             namespace_path = Path(artifact.manifest_ref).parent / "namespace.yaml"
-            namespace_path.write_text(yaml.safe_dump(prepared_namespace, sort_keys=False), encoding="utf-8")
+            namespace_path.write_text(yaml_dumps(prepared_namespace, sort_keys=False), encoding="utf-8")
             status, stdout, stderr = await self._runner(["kubectl", "create", "--filename", str(namespace_path)])
             if status != 0:
                 if is_unauthorized_output(stdout, stderr):
@@ -1062,12 +1077,20 @@ class ConfigurationManifestAdapter:
             # referencing a PVC that doesn't exist in its own namespace.
             volume = await get_ready_volume(storage_volume_id, cluster_id=cluster_id or None)
             if "preparedStorage" in artifact.deployment_contract:
-                from llm_d_lens.storage.service import _satellite_pv_manifest, _satellite_pvc_manifest
+                from llm_d_lens.storage.service import (
+                    _satellite_pv_manifest,
+                    _satellite_pvc_manifest,
+                    volume_source_unknown,
+                )
 
-                current = [
-                    _satellite_pv_manifest(volume, namespace=namespace),
-                    _satellite_pvc_manifest(volume, namespace=namespace),
-                ]
+                current = (
+                    []
+                    if volume_source_unknown(volume)
+                    else [
+                        _satellite_pv_manifest(volume, namespace=namespace),
+                        _satellite_pvc_manifest(volume, namespace=namespace),
+                    ]
+                )
                 if current != artifact.deployment_contract["preparedStorage"]:
                     raise ValueError("Storage resources changed after plan review")
             from llm_d_lens.deploy.providers.storage_mount import is_pvc_bound_in_namespace
@@ -1293,19 +1316,26 @@ class ConfigurationManifestAdapter:
         return data if isinstance(data, dict) else {}
 
     @staticmethod
-    def _marker_matches_target(marker: dict[str, Any] | None, *, namespace: str, cluster_id: str | None = None) -> bool:
-        if marker is None or marker.get("status") != "completed":
-            return False
-        marker_ns = marker.get("namespace")
-        if marker_ns is not None and (
-            not isinstance(marker_ns, str) or (bool(marker_ns.strip()) and marker_ns.strip() != namespace)
-        ):
-            return False
-        clean_cluster = (cluster_id or "").strip()
-        marker_cluster = marker.get("clusterId")
-        return marker_cluster is None or (
-            isinstance(marker_cluster, str)
-            and (not marker_cluster.strip() or not clean_cluster or marker_cluster.strip() == clean_cluster)
+    def _marker_matches_target(
+        marker: dict[str, Any] | None,
+        *,
+        namespace: str,
+        cluster_id: str | None = None,
+        subject: str | None = None,
+        epp_service_accounts: Sequence[str] = (),
+        epp_coverage: Mapping[str, set[str]] | None = None,
+        require_epp: bool = False,
+    ) -> bool:
+        from llm_d_lens.deploy.capabilities import bootstrap_marker_authorizes
+
+        return bootstrap_marker_authorizes(
+            marker,
+            namespace=namespace,
+            cluster_id=cluster_id,
+            subject=subject,
+            epp_service_accounts=epp_service_accounts,
+            epp_coverage=epp_coverage,
+            require_epp=require_epp,
         )
 
     @staticmethod
@@ -1358,12 +1388,58 @@ class ConfigurationManifestAdapter:
             redact_kubectl_error,
         )
 
-        expected = artifact.deployment_contract.get("preparedNamespace")
-        if expected is None:
-            return
         namespace = self._namespace(execution)
         cluster_id = self._cluster_id_from_context(execution)
         prepared_plan_id = self._prepared_plan_id_from_context(execution)
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace, pool_namespace_owned_by
+
+        if is_pool_namespace(namespace):
+            # Pool namespace ownership is the claim Lease, not the per-bootstrap
+            # marker: an admin script run for an earlier deployment in this
+            # reused namespace can leave a stale preparedRequest behind.
+            execution_id = (
+                (execution.get("_lens_execution_id") or execution.get("execution_id"))
+                if isinstance(execution, dict)
+                else getattr(execution, "execution_id", None)
+            )
+            provenance = (
+                execution.get("provenance") if isinstance(execution, dict) else getattr(execution, "provenance", None)
+            )
+            draft_id = (
+                (execution.get("_lens_draft_id") if isinstance(execution, dict) else None)
+                or (provenance or {}).get("namespace_claim_id")
+                or (execution.get("request_id") if isinstance(execution, dict) else None)
+            )
+            if not cluster_id and not execution_id and not draft_id:
+                # Direct provider-level cleanup without pool-claim context; the
+                # restricted runner still keeps the namespace itself.
+                return
+            if not cluster_id:
+                raise DeploymentCleanupNotAttemptedError(
+                    "Cannot verify pool namespace ownership without a cluster id; cleanup was not attempted"
+                )
+            try:
+                from llm_d_lens.infrastructure.kubernetes import scoped_runner
+
+                owned, detail = await pool_namespace_owned_by(
+                    cluster_id,
+                    namespace,
+                    draft_id=str(draft_id) if draft_id else None,
+                    execution_id=str(execution_id) if execution_id else None,
+                    runner=scoped_runner(cluster_id),
+                )
+            except Exception as error:  # noqa: BLE001 - fail closed without touching resources
+                raise DeploymentCleanupNotAttemptedError(
+                    f"Could not verify pool namespace ownership: {error}; cleanup was not attempted"
+                ) from error
+            if not owned:
+                raise DeploymentCleanupNotAttemptedError(
+                    f"Namespace {namespace} is not owned by this deployment: {detail}. Cleanup was not attempted."
+                )
+            return
+        expected = artifact.deployment_contract.get("preparedNamespace")
+        if expected is None:
+            return
         status, stdout, stderr = await self._runner(
             ["kubectl", "get", "namespace", namespace, "--ignore-not-found=true", "-o", "json"]
         )
@@ -1602,7 +1678,7 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                     doc["roleRef"]["name"] = roles[doc["roleRef"]["name"]]
                     doc["subjects"][0]["namespace"] = namespace
             self.router_rbac(documents, namespace)
-            content = yaml.safe_dump_all(documents, sort_keys=False)
+            content = yaml_dumps_all(documents, sort_keys=False)
             checksum = text_checksum(content)
             directory = self._output_root / checksum.removeprefix("sha256:")
             directory.mkdir(parents=True, exist_ok=True)
@@ -1665,9 +1741,8 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
 
         async def _confirm_epp_bootstrap() -> bool:
             marker = await self._read_bootstrap_marker_via_runner(namespace)
-            return (
-                self._marker_matches_target(marker, namespace=namespace, cluster_id=exec_cluster_id)
-                and marker.get("eppAuthDelegator") == "applied"
+            return self._marker_matches_target(
+                marker, namespace=namespace, cluster_id=exec_cluster_id, require_epp=True
             )
 
         if rbac:
@@ -1752,7 +1827,7 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                     doc["metadata"]["ownerReferences"] = [owner]
                     rbac_name = f"{doc['kind'].lower()}-{doc['metadata']['name']}.yaml"
                     path = Path(artifact.manifest_ref).with_name(rbac_name)
-                    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+                    path.write_text(yaml_dumps(doc), encoding="utf-8")
                     register_artifacts(
                         path.parent,
                         owner_type="deployment-manifest",
@@ -1774,7 +1849,7 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                             bootstrapped_via_admin = True
                             break
                         raise RuntimeError(redact_kubectl_error(stderr or stdout or f"Could not create {resource}"))
-            content = yaml.safe_dump_all([doc for doc in documents if doc not in rbac], sort_keys=False)
+            content = yaml_dumps_all([doc for doc in documents if doc not in rbac], sort_keys=False)
             checksum = text_checksum(content)
             directory = self._output_root / checksum.removeprefix("sha256:")
             directory.mkdir(parents=True, exist_ok=True)
@@ -1789,11 +1864,13 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                 retention_class="configuration",
             )
         labels = artifact.deployment_contract.get("namespaceLabels")
-        if labels and not bootstrapped_via_admin:
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+        if labels and not bootstrapped_via_admin and not is_pool_namespace(namespace):
             namespace = self._namespace(execution_context)
             path = Path(artifact.manifest_ref).with_name(f"{namespace}-namespace.yaml")
             path.write_text(
-                yaml.safe_dump(
+                yaml_dumps(
                     {
                         "apiVersion": "v1",
                         "kind": "Namespace",
@@ -1842,6 +1919,8 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
             return result
         namespace = self._namespace(execution)
         for resource in artifact.deployment_contract.get("routerRbac", []):
+            from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
             name = f"{resource['kind'].lower()}/{resource['name']}"
             status, stdout, stderr = await self._runner(
                 ["kubectl", "get", name, "--namespace", namespace, "--ignore-not-found=true", "-o", "json"]
@@ -1850,25 +1929,44 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                 raise ClusterInventoryAuthError(
                     redact_kubectl_error((stderr or stdout or "Kubernetes authentication failed (401)").strip())
                 )
-            if status and is_forbidden_output(stdout, stderr):
+            if status and is_forbidden_output(stdout, stderr) and not is_pool_namespace(namespace):
                 continue
             if not status and stdout.strip():
-                status, stdout, stderr = await self._runner(
-                    [
-                        "kubectl",
-                        "wait",
-                        name,
-                        "--namespace",
-                        namespace,
-                        "--for=delete",
-                        f"--timeout={self._readiness_timeout_seconds}s",
-                    ]
-                )
+                if is_pool_namespace(namespace):
+                    owners = (json.loads(stdout).get("metadata") or {}).get("ownerReferences", [])
+                    status, stdout, stderr = await self._runner(
+                        ["kubectl", "get", "namespace", namespace, "--namespace", namespace, "-o", "json"]
+                    )
+                    if not status:
+                        uid = (json.loads(stdout).get("metadata") or {}).get("uid")
+                        if not uid or not any(
+                            owner.get("apiVersion") == "v1"
+                            and owner.get("kind") == "Namespace"
+                            and owner.get("name") == namespace
+                            and owner.get("uid") == uid
+                            for owner in owners
+                        ):
+                            return {"cleaned_up": False, "error": f"Refusing to delete unowned Router RBAC: {name}"}
+                        status, stdout, stderr = await self._runner(
+                            ["kubectl", "delete", name, "--namespace", namespace, "--ignore-not-found=true"]
+                        )
+                else:
+                    status, stdout, stderr = await self._runner(
+                        [
+                            "kubectl",
+                            "wait",
+                            name,
+                            "--namespace",
+                            namespace,
+                            "--for=delete",
+                            f"--timeout={self._readiness_timeout_seconds}s",
+                        ]
+                    )
                 if status and is_unauthorized_output(stdout, stderr):
                     raise ClusterInventoryAuthError(
                         redact_kubectl_error((stderr or stdout or "Kubernetes authentication failed (401)").strip())
                     )
-                if status and is_forbidden_output(stdout, stderr):
+                if status and is_forbidden_output(stdout, stderr) and not is_pool_namespace(namespace):
                     continue
             if status and (
                 ("(NotFound)" in stderr and resource["name"] in stderr)

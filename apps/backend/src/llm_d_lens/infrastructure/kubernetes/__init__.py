@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +22,133 @@ from llm_d_lens.infrastructure.process import CommandResult, CommandRunner, Scop
 router = APIRouter(prefix="/api/cluster", tags=["cluster"])
 
 logger = logging.getLogger(__name__)
+
+
+_MISSING_RESOURCE_TYPE_TOKENS = (
+    "doesn't have a resource type",
+    "no matches for kind",
+    "could not find the requested resource",
+    "the server could not find the requested resource",
+)
+_FORBIDDEN_OUTPUT_TOKENS = (
+    "forbidden",
+    "is forbidden",
+    "http 403",
+    "cannot create resource",
+    "cannot get resource",
+    "cannot list resource",
+    "cannot patch resource",
+    "cannot update resource",
+    "cannot delete resource",
+)
+_UNAUTHORIZED_OUTPUT_TOKENS = (
+    "unauthorized",
+    "must be logged in",
+    "http 401",
+    "invalid bearer token",
+    "token has expired",
+    "x509: certificate has expired",
+    "provide credentials",
+    "system:anonymous",
+)
+
+
+def command_output_is_object_not_found(text: str | None) -> bool:
+    """Whether output describes a Kubernetes API object NotFound response.
+
+    Covers the CLI form (``Error from server (NotFound): ...``) and the
+    in-process SDK adapter form (``Kubernetes get failed (NotFound, HTTP 404)``).
+    Deliberately rejects generic local errors such as ``executable file not
+    found``, ``context "x" not found`` or a missing kubeconfig file.
+    """
+    lowered = str(text or "").lower()
+    if "notfound" in lowered or "http 404" in lowered:
+        return True
+    return "from server" in lowered and "not found" in lowered
+
+
+def command_result_is_object_not_found(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_object_not_found(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
+
+
+def command_output_is_missing_resource_type(text: str | None) -> bool:
+    """Whether output says the requested API resource type is not installed."""
+    lowered = str(text or "").lower()
+    return any(token in lowered for token in _MISSING_RESOURCE_TYPE_TOKENS)
+
+
+def command_result_is_missing_resource_type(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_missing_resource_type(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
+
+
+def command_output_is_not_found(text: str | None, *, include_missing_resource_type: bool = False) -> bool:
+    """Whether output is an object NotFound, optionally including a missing CRD kind."""
+    if command_output_is_object_not_found(text):
+        return True
+    return include_missing_resource_type and command_output_is_missing_resource_type(text)
+
+
+def command_result_is_not_found(result: CommandResult, *, include_missing_resource_type: bool = False) -> bool:
+    if getattr(result, "returncode", 1) == 0:
+        return False
+    return command_output_is_not_found(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}",
+        include_missing_resource_type=include_missing_resource_type,
+    )
+
+
+def command_output_mentions_namespace_not_found(text: str | None) -> bool:
+    """Whether an object NotFound explicitly names a Namespace object."""
+    lowered = str(text or "").lower()
+    return "namespace" in lowered and command_output_is_object_not_found(lowered)
+
+
+def command_output_is_forbidden(text: str | None) -> bool:
+    lowered = str(text or "").lower()
+    return any(token in lowered for token in _FORBIDDEN_OUTPUT_TOKENS)
+
+
+def command_result_is_forbidden(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_forbidden(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
+
+
+async def crd_api_served(run: Any, crd_name: str) -> bool | None:
+    """Whether API discovery serves one CRD's resource.
+
+    ``run`` may be a ``CommandRunner``-like object or an async kubectl callable.
+    Returns ``None`` when discovery cannot answer (forbidden/unreachable) so a
+    caller can report "unknown" instead of "missing" for an unreadable
+    cluster-scoped CRD.
+    """
+    group = crd_name.partition(".")[2].strip()
+    if not group:
+        return None
+    runner = getattr(run, "run", run)
+    try:
+        result = await runner(["kubectl", "api-resources", "--api-group", group, "-o", "name"])
+    except (FileNotFoundError, TimeoutError, OSError):
+        return None
+    if getattr(result, "returncode", 1) != 0:
+        return None
+    names = str(getattr(result, "stdout", "") or "").split()
+    return crd_name in names
+
+
+def command_output_is_unauthorized(text: str | None) -> bool:
+    lowered = str(text or "").lower()
+    return any(token in lowered for token in _UNAUTHORIZED_OUTPUT_TOKENS)
+
+
+def command_result_is_unauthorized(result: CommandResult) -> bool:
+    return getattr(result, "returncode", 1) != 0 and command_output_is_unauthorized(
+        f"{getattr(result, 'stderr', '')}\n{getattr(result, 'stdout', '')}"
+    )
 
 
 _NAMESPACE = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
@@ -1585,7 +1713,7 @@ def render_helm_pending_recovery_function() -> list[str]:
             '        if [[ -n "$hook_job" && ${#hook_job} -le 253 '
             '&& "$hook_job" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]; then'
         ),
-        '          kubectl delete job --namespace "$ns" --ignore-not-found -- "$hook_job" || true',
+        '          kubectl delete "job/$hook_job" --namespace "$ns" --ignore-not-found || true',
         "        fi",
         f"      done < <(printf '%s\\n' \"$hook_jobs_raw\" | awk -F'\\t' -v rel=\"$release\" '{jobs_awk}' || true)",
         "    fi",
@@ -1593,6 +1721,112 @@ def render_helm_pending_recovery_function() -> list[str]:
         "  return 0",
         "}",
     ]
+
+
+#: go-template row for one webhook that targets a Service. A webhook that only
+#: configures ``clientConfig.url`` has no ``.clientConfig.service``; the guards
+#: below drop it instead of printing ``<no value>`` or failing the whole listing.
+ISTIO_WEBHOOK_ROW_TEMPLATE = (
+    "{{if .clientConfig}}{{if .clientConfig.service}}"
+    "{{$c}}|{{.name}}|{{.clientConfig.service.namespace}}|{{.clientConfig.service.name}}"
+    '{{"\\n"}}{{end}}{{end}}'
+)
+ISTIO_WEBHOOK_TEMPLATE = (
+    "{{range .items}}{{$c := .metadata.name}}{{range .webhooks}}" + ISTIO_WEBHOOK_ROW_TEMPLATE + "{{end}}{{end}}"
+)
+
+
+def render_istio_webhook_preflight_function() -> list[str]:
+    """Return bash lines for the stale Istio webhook preflight.
+
+    The preflight lists Validating/MutatingWebhookConfigurations, keeps the
+    entries whose config or webhook name mentions Istio, and reports only the
+    ones whose target namespace or Service is genuinely ``NotFound``. Any other
+    lookup failure (for example 403) warns and continues, so an unreadable
+    optional check never blocks the administrator apply. The template skips
+    URL-only webhooks, which have no Service to verify.
+
+    Both the cluster administrator script and the model-service ``gateway_repair``
+    handoff render this same function.
+    """
+    body = r"""lens_istio_webhook_targets() {
+  local kind="$1" entries="$2" cfg wh ns svc cfg_lower wh_lower reason
+  local ns_err="" svc_err="" ns_rc=0 svc_rc=0
+  while IFS='|' read -r cfg wh ns svc; do
+    [[ -n "$cfg" && -n "$wh" ]] || continue
+    case "$ns" in ""|'<no value>') continue ;; esac
+    case "$svc" in ""|'<no value>') continue ;; esac
+    ns_rc=0
+    svc_rc=0
+    cfg_lower="$(printf '%s' "$cfg" | tr '[:upper:]' '[:lower:]')"
+    wh_lower="$(printf '%s' "$wh" | tr '[:upper:]' '[:lower:]')"
+    case "$cfg_lower$wh_lower" in *istio*) ;; *) continue ;; esac
+    if [[ "$ns" == "$LENS_INSTALL_NAMESPACE" && "$svc" == "$LENS_ISTIOD_SERVICE" ]]; then
+      continue
+    fi
+    ns_err="$(kubectl get namespace "$ns" 2>&1 >/dev/null)" || ns_rc=$?
+    if (( ns_rc != 0 )); then
+      case "$ns_err" in
+        *NotFound*|*"not found"*)
+          reason="namespace $ns not found" ;;
+        *)
+          printf 'warning: could not read namespace %s (%s); skipping the stale webhook check for %s\n' \
+            "$ns" "$ns_err" "$cfg" >&2
+          continue ;;
+      esac
+    else
+      svc_err="$(kubectl get service "$svc" -n "$ns" 2>&1 >/dev/null)" || svc_rc=$?
+      if (( svc_rc != 0 )); then
+        case "$svc_err" in
+          *NotFound*|*"not found"*)
+            reason="service $ns/$svc not found" ;;
+          *)
+            printf 'warning: could not read service %s/%s (%s); skipping the stale webhook check for %s\n' \
+              "$ns" "$svc" "$svc_err" "$cfg" >&2
+            continue ;;
+        esac
+      else
+        continue
+      fi
+    fi
+    printf '%s|%s|%s/%s|%s\n' "$kind" "$cfg" "$ns" "$svc" "$reason"
+  done <<< "$entries"
+}
+
+lens_check_stale_istio_webhooks() {
+  local allow="${LENS_ALLOW_STALE_ISTIO_WEBHOOKS:-0}"
+  local template=__LENS_ISTIO_WEBHOOK_TEMPLATE__
+  local validating="" mutating="" validating_rc=0 mutating_rc=0 stale="" seen="" kind cfg target reason
+  if [[ "$allow" == "1" ]]; then return 0; fi
+  validating="$(kubectl get validatingwebhookconfigurations -o go-template="$template" 2>/dev/null)" || validating_rc=$?
+  mutating="$(kubectl get mutatingwebhookconfigurations -o go-template="$template" 2>/dev/null)" || mutating_rc=$?
+  if (( validating_rc != 0 )); then
+    printf 'warning: could not list ValidatingWebhookConfigurations; skipping the stale Istio webhook preflight\n' >&2
+  else
+    stale="$(lens_istio_webhook_targets validatingwebhookconfiguration "$validating")"
+  fi
+  if (( mutating_rc != 0 )); then
+    printf 'warning: could not list MutatingWebhookConfigurations; skipping the stale Istio webhook preflight\n' >&2
+  else
+    stale="${stale}${stale:+$'\n'}$(lens_istio_webhook_targets mutatingwebhookconfiguration "$mutating")"
+  fi
+  [[ -n "$stale" ]] || return 0
+  printf 'Stale Istio webhook configurations target missing objects and would reject the administrator apply:\n' >&2
+  while IFS='|' read -r kind cfg target reason; do
+    [[ -n "$kind" ]] || continue
+    printf '  %s %s -> %s (%s)\n' "$kind" "$cfg" "$target" "$reason" >&2
+  done <<< "$stale"
+  printf 'Verify they are stale, then delete them:\n' >&2
+  while IFS='|' read -r kind cfg target reason; do
+    [[ -n "$kind" ]] || continue
+    if [[ "$seen" == *"|$kind|$cfg|"* ]]; then continue; fi
+    seen="${seen}|$kind|$cfg|"
+    printf '  kubectl delete %s %s\n' "$kind" "$cfg" >&2
+  done <<< "$stale"
+  printf 'Re-run with LENS_ALLOW_STALE_ISTIO_WEBHOOKS=1 to skip this check after verifying.\n' >&2
+  exit 1
+}"""
+    return body.replace("__LENS_ISTIO_WEBHOOK_TEMPLATE__", shlex.quote(ISTIO_WEBHOOK_TEMPLATE)).splitlines()
 
 
 async def namespace_exists(namespace: str, *, cluster_id: str | None = None) -> bool:
@@ -2070,6 +2304,14 @@ async def stop_port_forward_for(
     forward = _port_forwards.get((namespace, service, remote_port, address, cluster_id))
     if forward is not None:
         await _stop_port_forward(forward)
+
+
+async def stop_port_forwards_for_cluster(cluster_id: str | None) -> None:
+    """Stop every cached tunnel owned by a cluster (used when its record is removed)."""
+    if cluster_id is None:
+        return
+    forwards = [forward for forward in _port_forwards.values() if forward.cluster_id == cluster_id]
+    await asyncio.gather(*(_stop_port_forward(forward) for forward in forwards), return_exceptions=True)
 
 
 @router.delete("/sessions/{session_id}/port-forwards", status_code=204)

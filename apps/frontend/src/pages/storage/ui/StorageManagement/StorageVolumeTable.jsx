@@ -1,4 +1,4 @@
-import { Database, HardDrive, Info, Loader2, Network, Trash2 } from 'lucide-react';
+import { Database, HardDrive, Info, Loader2, Network, Search, Trash2 } from 'lucide-react';
 import { PermissionGate } from '../../../auth';
 import {
     deletionBlockedReason,
@@ -101,12 +101,31 @@ function resourceStatusTitle(item, pvc, pv, statusSource) {
     return `${statusLabel(item.status)} (PVC: ${pvcText}, PV: ${pvText})`;
 }
 
-function RowActions({ item, busy, onDelete }) {
+function RowActions({ item, busy, onDelete, onScan }) {
     const blocked = deletionBlockedReason(item);
     const name = volumeTitle(item);
+    const canScan = Array.isArray(item.purposes) && item.purposes.includes('model-cache');
+    const scanDisabled = busy || item.status !== 'ready';
     return (
         <div className="flex items-center justify-end gap-1">
             {busy && <Loader2 size={14} className="mr-1 animate-spin text-cyan-300" aria-hidden="true" />}
+            <PermissionGate permission="storage:volume:scan">
+                {canScan && (
+                    <button
+                        type="button"
+                        onClick={(event) => {
+                            event.stopPropagation();
+                            onScan?.(item);
+                        }}
+                        disabled={scanDisabled}
+                        aria-label={`Scan ${name} for models`}
+                        title={item.status === 'ready' ? 'Scan for models' : 'Scan available when the volume is ready'}
+                        className="rounded-lg p-1.5 text-slate-400 transition hover:bg-sky-500/10 hover:text-sky-300 disabled:opacity-40"
+                    >
+                        <Search size={14} />
+                    </button>
+                )}
+            </PermissionGate>
             <PermissionGate permission="storage:volume:delete">
                 <button
                     type="button"
@@ -126,7 +145,7 @@ function RowActions({ item, busy, onDelete }) {
     );
 }
 
-export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, clusterNameById = {}, onDelete, selectedId, onSelectRow }) {
+export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, clusterNameById = {}, onDelete, onScan, selectedId, onSelectRow }) {
     return (
         <>
             {/* Desktop table */}
@@ -172,6 +191,11 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                             </span>
                                         </div>
                                         <PurposeBadges item={item} purposes={item.purposes} inline />
+                                        {item.satelliteReadiness && (
+                                            <div className="mt-0.5 text-[10px] text-slate-500">
+                                                Ready in {item.satelliteReadiness.ready}/{item.satelliteReadiness.total} pool namespaces
+                                            </div>
+                                        )}
                                         {item.status === 'failed' && item.failureDetail && (
                                             <div className="mt-0.5 line-clamp-2 text-[11px] text-rose-300" title={item.failureDetail}>
                                                 {item.failureDetail}
@@ -179,7 +203,7 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                         )}
                                     </td>
                                     <td className="border-l-2 border-l-transparent px-3 py-3.5">
-                                        <RowActions item={item} busy={busy} onDelete={onDelete} />
+                                        <RowActions item={item} busy={busy} onDelete={onDelete} onScan={onScan} />
                                     </td>
                                 </tr>
                             );
@@ -210,6 +234,11 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                     </div>
                                     <div className="mt-0.5 text-[11px] text-slate-500">{kindLabel(item.kind)}</div>
                                     <PurposeBadges item={item} purposes={item.purposes} />
+                                    {item.satelliteReadiness && (
+                                        <div className="mt-0.5 text-[10px] text-slate-500">
+                                            Ready in {item.satelliteReadiness.ready}/{item.satelliteReadiness.total} pool namespaces
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                             <dl className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
@@ -227,7 +256,7 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                 </div>
                             </dl>
                             <div className="mt-3 border-t border-slate-800/60 pt-2">
-                                <RowActions item={item} busy={busy} onDelete={onDelete} />
+                                <RowActions item={item} busy={busy} onDelete={onDelete} onScan={onScan} />
                             </div>
                         </div>
                     );

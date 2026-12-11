@@ -13,7 +13,7 @@ import re
 import shutil
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +30,8 @@ from llm_d_lens.db.dao.simulation_task import SimulationTaskDao
 from llm_d_lens.infrastructure.artifacts.store import artifact_uri, register_artifacts
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.storage.paths import storage_path
+from llm_d_lens.monitoring.profiling.service import _prometheus_endpoint, _safe_promql_namespace
+from llm_d_lens.monitoring.prometheus import create_prometheus_client, query_vector
 
 from .backends import (
     completion_timeline_from_artifacts,
@@ -50,6 +52,7 @@ from .errors import (
     SimulationResultParseError,
 )
 from .forensics import analyze_forensics
+from .incluster import resolve_incluster_target
 from .models import (
     SimulationAIAnalysisRequest,
     SimulationAIAnalysisResponse,
@@ -59,6 +62,7 @@ from .models import (
     SimulationPrompt,
     SimulationResponseCodeIssuePage,
     SimulationResponseCodeIssueSlice,
+    SimulationResult,
     SimulationScenario,
     SimulationTask,
     SimulationTaskCreateRequest,
@@ -103,6 +107,7 @@ TASK_ID_PATTERN = re.compile(r"^[0-9a-f]{8}$")
 tasks: dict[str, SimulationTask] = {}
 controllers: dict[str, asyncio.Event] = {}
 runners: dict[str, asyncio.Task[None]] = {}
+finalizing_tasks: set[str] = set()
 save_locks: dict[str, asyncio.Lock] = {}
 save_jobs: dict[str, set[asyncio.Task[None]]] = {}
 pending_creates = 0
@@ -461,6 +466,173 @@ def _positive_environment(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+_SCRAPE_READY_TIMEOUT_ENV = "SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS"
+_DEFAULT_SCRAPE_READY_TIMEOUT_SECONDS = 90
+_SCRAPE_READY_POLL_SECONDS = 2.5
+_FINALIZE_REPORT_TIMEOUT_ENV = "SIMULATION_FINALIZE_REPORT_TIMEOUT_SECONDS"
+_DEFAULT_FINALIZE_REPORT_TIMEOUT_SECONDS = 300
+_VERIFY_CONTEXT_TIMEOUT_ENV = "SIMULATION_VERIFY_CONTEXT_TIMEOUT_SECONDS"
+_DEFAULT_VERIFY_CONTEXT_TIMEOUT_SECONDS = 120
+_FINALIZE_REPORT_TIMEOUT_SECONDS = float(
+    _positive_environment(_FINALIZE_REPORT_TIMEOUT_ENV, _DEFAULT_FINALIZE_REPORT_TIMEOUT_SECONDS)
+)
+_VERIFY_CONTEXT_TIMEOUT_SECONDS = float(
+    _positive_environment(_VERIFY_CONTEXT_TIMEOUT_ENV, _DEFAULT_VERIFY_CONTEXT_TIMEOUT_SECONDS)
+)
+#: Running-request gauges for the model-server runtimes this stack deploys.
+#: There is no engine-metric registry; keep the list explicit and small.
+_SERVING_ENGINE_RUNNING_METRICS = ("vllm:num_requests_running", "sglang:num_running_reqs")
+
+
+def _prom_scalar(entry: Mapping[str, Any]) -> float | None:
+    value = entry.get("value")
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return None
+    try:
+        parsed = float(value[1])
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _metric_pod(entry: Mapping[str, Any]) -> str | None:
+    metric = entry.get("metric")
+    if not isinstance(metric, Mapping):
+        return None
+    pod = str(metric.get("pod") or "").strip()
+    return pod or None
+
+
+async def _query_serving_scrape_state(client: Any, namespace: str) -> tuple[bool, dict[str, Any]]:
+    """Check whether Prometheus has scraped the namespace's model servers yet.
+
+    ``up`` confirms a target is reachable, while ``count_over_time`` on a
+    running-requests gauge confirms at least two samples so rate queries used
+    by the collector can span scrapes. A pod must satisfy both when pod labels
+    are present. vLLM and SGLang are the model-server runtimes whose metrics
+    this deployment stack emits.
+    """
+    safe_ns = _safe_promql_namespace(namespace)
+    sample_matcher = f'{{namespace="{safe_ns}"}}'
+    sample_query = " or ".join(
+        f"count_over_time({metric}{sample_matcher}[30s])" for metric in _SERVING_ENGINE_RUNNING_METRICS
+    )
+    up_rows, sample_rows = await asyncio.gather(
+        query_vector(client, f"up{sample_matcher}"),
+        query_vector(client, sample_query),
+    )
+    healthy = [entry for entry in up_rows or () if isinstance(entry, Mapping) and _prom_scalar(entry) == 1.0]
+    measured = [
+        entry for entry in sample_rows or () if isinstance(entry, Mapping) and (_prom_scalar(entry) or 0.0) >= 2.0
+    ]
+    healthy_pods = {pod for entry in healthy if (pod := _metric_pod(entry))}
+    measured_pods = {pod for entry in measured if (pod := _metric_pod(entry))}
+    matched_pods = healthy_pods & measured_pods
+    # Some deployments omit a pod label on one side; fall back to the
+    # namespace-level signal rather than waiting forever.
+    ready = bool(matched_pods) if healthy_pods and measured_pods else bool(healthy) and bool(measured)
+    serving_pods = sorted(matched_pods)
+    return ready, {
+        "namespace": namespace,
+        "healthy_targets": len(healthy),
+        "measured_targets": len(measured),
+        "serving_pods": serving_pods,
+    }
+
+
+async def _wait_for_serving_metrics_readiness(
+    task: SimulationTask,
+    log: Callable[[str], None],
+    *,
+    timeout_seconds: float | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any] | None:
+    """Wait (bounded) for Prometheus to scrape the deployment's model servers.
+
+    Applies only to in-cluster deployment benchmarks whose Lens-owned
+    Prometheus telemetry is enabled. A timeout is not fatal: the benchmark
+    still runs, with a clear warning that serving metrics may be missing.
+    """
+    target = resolve_incluster_target(task)
+    if target is None:
+        return None
+    options = task.simulation.backend_options
+    if not options.get("collect_server_telemetry", True):
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        raise SimulationCancelledError("Simulation was cancelled")
+    namespace, cluster_id = target
+    if timeout_seconds is None:
+        timeout_seconds = float(_positive_environment(_SCRAPE_READY_TIMEOUT_ENV, _DEFAULT_SCRAPE_READY_TIMEOUT_SECONDS))
+    timeout_seconds = max(0.0, timeout_seconds)
+    try:
+        endpoint = await _prometheus_endpoint(cluster_id)
+    except Exception as error:  # noqa: BLE001 - readiness probing must not fail the run
+        log(
+            "Warning: could not resolve Prometheus for serving-metrics readiness: "
+            f"{redact_secret_text(str(error), max_len=200)}"
+        )
+        return None
+    if endpoint is None:
+        log("Prometheus is not configured or reachable; skipping serving-metrics scrape readiness check")
+        return None
+    try:
+        client_context = create_prometheus_client(endpoint, timeout=5.0)
+    except Exception as error:  # noqa: BLE001 - readiness probing must not fail the run
+        log(
+            "Warning: could not create Prometheus client for serving-metrics readiness: "
+            f"{redact_secret_text(str(error), max_len=200)}"
+        )
+        return None
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    next_progress = 10.0
+    log(f"Waiting up to {timeout_seconds:.0f}s for Prometheus to scrape model serving targets in namespace {namespace}")
+    async with client_context as client:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SimulationCancelledError("Simulation was cancelled")
+            try:
+                ready, metadata = await _query_serving_scrape_state(client, namespace)
+            except Exception as error:  # noqa: BLE001 - readiness probing must not fail the run
+                log(
+                    "Warning: serving-metrics scrape readiness check failed: "
+                    f"{redact_secret_text(str(error), max_len=200)}; continuing"
+                )
+                return None
+            elapsed = loop.time() - started
+            if ready:
+                pods = ", ".join(metadata.get("serving_pods") or []) or "none labeled"
+                log(
+                    f"Prometheus is scraping model serving targets in namespace {namespace} "
+                    f"(after {elapsed:.0f}s; healthy={metadata.get('healthy_targets', 0)}, "
+                    f"measured={metadata.get('measured_targets', 0)}; serving pods: {pods}); starting benchmark"
+                )
+                return metadata
+            if elapsed >= timeout_seconds:
+                log(
+                    "Warning: Prometheus has not scraped the model server yet; serving metrics may be missing "
+                    f"(healthy={metadata.get('healthy_targets', 0)}, measured={metadata.get('measured_targets', 0)} "
+                    f"in namespace {namespace})"
+                )
+                return metadata
+            if elapsed >= next_progress:
+                log(
+                    f"Waiting for Prometheus to scrape model serving targets in namespace {namespace} "
+                    f"({elapsed:.0f}s elapsed)"
+                )
+                next_progress += 10.0
+            pause = min(_SCRAPE_READY_POLL_SECONDS, max(0.0, timeout_seconds - elapsed))
+            if cancel_event is None:
+                await asyncio.sleep(pause)
+                continue
+            try:
+                await asyncio.wait_for(cancel_event.wait(), timeout=pause)
+            except TimeoutError:
+                continue
+            raise SimulationCancelledError("Simulation was cancelled")
+
+
 def task_root() -> Path:
     return storage_path("data", "artifacts", "simulations")
 
@@ -686,6 +858,10 @@ async def get_task(task_id: str) -> SimulationTask | None:
         return await asyncio.to_thread(_enrich_task_hardware, response)
     summary = task.result.summary if task.result is not None else None
     backend_registered = get_registered_backend_or_none(task.simulation.backend) is not None
+    # Only completed runs get timeline backfills. Failed/cancelled runs now
+    # carry a minimal result (so their report artifacts are visible), but their
+    # empty summary must not trigger per-request parsing and a save on every GET.
+    can_backfill = task.status == "completed" and backend_registered and isinstance(summary, dict)
     timeline = summary.get("completion_timeline") if isinstance(summary, dict) else None
     needs_timeline = not isinstance(timeline, list) or (
         bool(timeline)
@@ -695,25 +871,21 @@ async def get_task(task_id: str) -> SimulationTask | None:
             or "failed_requests" not in timeline[0]
         )
     )
-    if backend_registered and isinstance(summary, dict) and needs_timeline:
+    if can_backfill and needs_timeline:
         try:
             summary["completion_timeline"] = await asyncio.to_thread(completion_timeline_from_artifacts, task)
             await save_task(task)
         except (SimulationResultParseError, SimulationConfigurationError):
             logger.warning("Unable to derive completion timeline for task %s", task_id, exc_info=True)
-    if (
-        backend_registered
-        and isinstance(summary, dict)
-        and (
-            "latency_timeline" not in summary
-            or "ttft_timeline" not in summary
-            or "tpot_timeline" not in summary
-            or "ttft_heatmap" not in summary
-            or "tpot_heatmap" not in summary
-            or not isinstance(summary.get("tpot_heatmap"), dict)
-            or summary["tpot_heatmap"].get("sequence_length") != "output"
-            or summary["tpot_heatmap"].get("sequence_length_source") != "requested"
-        )
+    if can_backfill and (
+        "latency_timeline" not in summary
+        or "ttft_timeline" not in summary
+        or "tpot_timeline" not in summary
+        or "ttft_heatmap" not in summary
+        or "tpot_heatmap" not in summary
+        or not isinstance(summary.get("tpot_heatmap"), dict)
+        or summary["tpot_heatmap"].get("sequence_length") != "output"
+        or summary["tpot_heatmap"].get("sequence_length_source") != "requested"
     ):
         try:
             summary.update(await asyncio.to_thread(latency_timelines_from_artifacts, task))
@@ -730,7 +902,7 @@ async def get_task(task_id: str) -> SimulationTask | None:
         if isinstance(summary, dict)
         else False
     )
-    if backend_registered and isinstance(summary, dict) and needs_rate_timelines:
+    if can_backfill and needs_rate_timelines:
         try:
             throughput_timeline, error_timeline = await asyncio.to_thread(rate_timelines_from_artifacts, task)
             summary["throughput_timeline"] = throughput_timeline
@@ -738,13 +910,13 @@ async def get_task(task_id: str) -> SimulationTask | None:
             await save_task(task)
         except (SimulationResultParseError, SimulationConfigurationError):
             logger.warning("Unable to derive throughput and error timelines for task %s", task_id, exc_info=True)
-    if backend_registered and isinstance(summary, dict) and "goodput_timeline" not in summary:
+    if can_backfill and "goodput_timeline" not in summary:
         try:
             summary["goodput_timeline"] = await asyncio.to_thread(goodput_timeline_from_artifacts, task)
             await save_task(task)
         except (SimulationResultParseError, SimulationConfigurationError):
             logger.warning("Unable to derive goodput timeline for task %s", task_id, exc_info=True)
-    if backend_registered and isinstance(summary, dict) and "status_code_breakdown" not in summary:
+    if can_backfill and "status_code_breakdown" not in summary:
         try:
             summary["status_code_breakdown"] = await asyncio.to_thread(status_code_breakdown_from_artifacts, task)
             await save_task(task)
@@ -959,6 +1131,7 @@ async def get_task_telemetry(
     task = await load_task(task_id)
     if task is None:
         raise SimulationConfigurationError("Simulation task not found")
+    computing = task.id in finalizing_tasks
     if warmup_seconds is not None and (
         not math.isfinite(warmup_seconds)
         or warmup_seconds < 0
@@ -1188,6 +1361,7 @@ async def get_task_telemetry(
             isinstance(server_telemetry.get("system"), dict) and server_telemetry["system"].get("available")
         ),
         "telemetry_scope": forensics.get("telemetry_scope"),
+        "computing": computing,
         "partial": bool(forensics.get("partial") or is_partial),
         "legacy": bool(forensics.get("legacy")),
     }
@@ -1195,6 +1369,10 @@ async def get_task_telemetry(
     payload: dict[str, Any] = {
         "task_id": task.id,
         "section": section,
+        # True while the run's post-run telemetry and report are still being
+        # generated. Clients should poll again instead of treating the current
+        # client-only data as the final result.
+        "computing": computing,
         "capabilities": capabilities,
         "target_deployments": target_deployments,
     }
@@ -3852,12 +4030,47 @@ async def _ensure_model_service_gateway(task: SimulationTask) -> None:
         )
     if group is None:
         return
-    operation = await GatewayOpsService().reconcile_cluster_gateway(group.cluster_id)
-    if operation.status != "succeeded":
-        raise SimulationConfigurationError(f"Model Service Gateway is not ready: {operation.message}")
+    service = GatewayOpsService()
+    operation = await service.reconcile_cluster_gateway(group.cluster_id)
+    detail = getattr(operation, "detail_json", None) or {}
+    handoff = service.handoff_from_operation(operation) if hasattr(service, "handoff_from_operation") else None
+    blocked = (
+        operation.status != "succeeded"
+        or bool(detail.get("handoffRequired"))
+        or detail.get("mode") == "gateway_repair"
+        or detail.get("authzState") in ("stale", "unknown")
+        or handoff is not None
+    )
+    if blocked:
+        if handoff is None:
+            blocker = await service.traffic_blocker(group.cluster_id)
+            if blocker is not None:
+                handoff = blocker.get("handoff")
+        if isinstance(handoff, Mapping):
+            filename = str(handoff.get("filename") or "")
+            instructions = str(handoff.get("instructions") or "")
+            mode = str(handoff.get("mode") or detail.get("mode") or "gateway_repair")
+        else:
+            filename = str(getattr(handoff, "filename", "") or "")
+            instructions = str(getattr(handoff, "instructions", "") or "")
+            mode = str(getattr(handoff, "mode", "") or detail.get("mode") or "gateway_repair")
+        repair = f" Run the administrator {mode} script {filename} and re-check." if filename else ""
+        if instructions:
+            repair = f"{repair} {instructions}".strip()
+        reason = str(detail.get("authzState") or "")
+        if reason in ("stale", "unknown"):
+            prefix = f"Gateway ext_authz is {reason}."
+        else:
+            prefix = "Model Service Gateway needs administrator repair."
+        raise SimulationConfigurationError(f"{prefix}{repair} {operation.message}".strip())
 
 
-async def _finalize_post_run_reporting(task: SimulationTask, *, partial: bool) -> None:
+async def _finalize_post_run_reporting(
+    task: SimulationTask,
+    *,
+    partial: bool,
+    terminal_status: SimulationTaskStatus | None = None,
+) -> None:
     backend_dir = Path(task.task_dir) / "artifacts" / task.simulation.backend
     if task.result is None and not backend_dir.is_dir():
         return
@@ -3896,27 +4109,49 @@ async def _finalize_post_run_reporting(task: SimulationTask, *, partial: bool) -
             grafana_links=telemetry.get("grafana_links"),
             clock=telemetry.get("clock"),
             records=records,
+            terminal_status=terminal_status,
         )
-        if task.result is not None:
+        media_map = {
+            "forensics": "application/json",
+            "client_series": "application/json",
+            "server_telemetry": "application/json",
+            "sessions_summary": "application/json",
+            "summary_csv": "text/csv",
+            "run_manifest": "application/yaml",
+            "report_html": "text/html; charset=utf-8",
+        }
+        report_artifacts = [
+            SimulationArtifact(
+                kind=kind,
+                path=str(path),
+                media_type=media_map.get(kind, "application/octet-stream"),
+            )
+            for kind, path in written.items()
+        ]
+        if task.result is None:
+            # Failed/cancelled runs still produce the partial report on disk.
+            # Expose it through a minimal result so the UI's artifact list and
+            # report tabs work without pretending the run completed.
+            log_artifacts = [
+                SimulationArtifact(kind=kind, path=str(path), media_type="text/plain")
+                for name, kind in (("stdout.log", "stdout"), ("stderr.log", "stderr"))
+                if (path := backend_dir / name).is_file()
+            ]
+            task.result = SimulationResult(
+                run_id=task.id,
+                backend=task.simulation.backend,
+                backend_version=task.backend_version,
+                summary={},
+                artifacts=[*log_artifacts, *report_artifacts],
+                per_request=[],
+                backend_metrics={},
+                warnings=[],
+            )
+        else:
             existing_kinds = {item.kind for item in task.result.artifacts}
-            media_map = {
-                "forensics": "application/json",
-                "client_series": "application/json",
-                "server_telemetry": "application/json",
-                "sessions_summary": "application/json",
-                "summary_csv": "text/csv",
-                "run_manifest": "application/yaml",
-                "report_html": "text/html; charset=utf-8",
-            }
-            for kind, path in written.items():
-                if kind not in existing_kinds:
-                    task.result.artifacts.append(
-                        SimulationArtifact(
-                            kind=kind,
-                            path=str(path),
-                            media_type=media_map.get(kind, "application/octet-stream"),
-                        )
-                    )
+            for item in report_artifacts:
+                if item.kind not in existing_kinds:
+                    task.result.artifacts.append(item)
     except Exception:
         logger.warning("Post-run telemetry/report generation failed for task %s", task.id, exc_info=True)
 
@@ -4000,6 +4235,11 @@ async def _run_task(task: SimulationTask) -> None:
                 task.model_access_token_id,
                 ttl_seconds=ttl_seconds,
             )
+        # Deployment monitoring (PodMonitor/ServiceMonitor) is installed by the
+        # deploy worker when the deployment becomes READY; Prometheus can take
+        # a while to load and scrape those targets. Wait for the first serving
+        # samples before starting traffic so the telemetry window is not empty.
+        await _wait_for_serving_metrics_readiness(task, log, cancel_event=context.cancel_event)
         task.result = await backend.run(task, context)
         terminal_status = "completed"
         task.progress_percent = 98
@@ -4020,30 +4260,73 @@ async def _run_task(task: SimulationTask) -> None:
         task.artifacts_incomplete = context.artifacts_incomplete
         # Drain progress saves while still running so ingestion cannot replace the snapshot during verification.
         await _await_saves(task.id)
+        # Keep the task non-terminal while post-run telemetry and reports are
+        # generated. Otherwise GET /tasks/{id} reports the run as finished
+        # before server-telemetry.json exists, and clients that cache telemetry
+        # stay on a client-only view. The real outcome is passed explicitly to
+        # the report builders and only recorded once finalization is complete.
         if terminal_status == "completed":
             task.progress_percent = 98
             task.progress_message = "Collecting telemetry and building report"
-        lock = artifact_locks.setdefault(task.id, asyncio.Lock())
-        async with lock:
-            await _finalize_post_run_reporting(
-                task,
-                partial=(terminal_status != "completed" or task.artifacts_incomplete),
+        finalizing_tasks.add(task.id)
+
+        def record_post_run_warning(message: str) -> None:
+            logger.warning("Simulation task %s: %s", task.id, message)
+            log(message)
+            if task.result is not None and message not in task.result.warnings:
+                task.result.warnings.append(message)
+
+        try:
+            lock = artifact_locks.setdefault(task.id, asyncio.Lock())
+            async with lock:
+                await asyncio.wait_for(
+                    _finalize_post_run_reporting(
+                        task,
+                        partial=(terminal_status != "completed" or task.artifacts_incomplete),
+                        terminal_status=terminal_status,
+                    ),
+                    timeout=_FINALIZE_REPORT_TIMEOUT_SECONDS,
+                )
+        except TimeoutError:
+            record_post_run_warning(
+                "Post-run telemetry/report generation timed out; persisting the terminal status without full artifacts"
             )
-        task.status = terminal_status
-        if terminal_status == "completed":
-            task.progress_percent = 100
-            task.progress_message = "Simulation completed"
-        await verify_simulation_context(task)
+        except Exception:
+            logger.warning(
+                "Post-run finalization failed for task %s; persisting terminal status without full artifacts",
+                task.id,
+                exc_info=True,
+            )
+        finally:
+            finalizing_tasks.discard(task.id)
+            task.status = terminal_status
+            if terminal_status == "completed":
+                task.progress_percent = 100
+                task.progress_message = "Simulation completed"
+        try:
+            await asyncio.wait_for(
+                verify_simulation_context(task),
+                timeout=_VERIFY_CONTEXT_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            record_post_run_warning("Benchmark context verification timed out after the task completed")
+        except Exception:
+            logger.warning("Simulation context verification failed for task %s", task.id, exc_info=True)
         controllers.pop(task.id, None)
         await save_task(task)
 
 
-async def stop_task(task_id: str) -> None:
+async def stop_task(task_id: str) -> str:
     task = await load_task(task_id)
     if task is None:
         raise SimulationConfigurationError("Simulation task not found")
+    if task_id in finalizing_tasks:
+        # The workload has already finished and post-run telemetry/reporting is
+        # being generated. Cancelling now cannot change the outcome, so leave
+        # the task's status and progress message untouched.
+        return "already_finalizing"
     if task.status not in {"queued", "running"}:
-        return
+        return "cancelling"
     controller = controllers.get(task_id)
     if controller is not None:
         controller.set()
@@ -4062,6 +4345,7 @@ async def stop_task(task_id: str) -> None:
         task.completed_at = _now()
     task.progress_message = "Cancellation requested"
     await save_task(task)
+    return "cancelling"
 
 
 async def delete_task(task_id: str) -> None:
@@ -4122,6 +4406,7 @@ def reset_service_state() -> None:
     tasks.clear()
     controllers.clear()
     runners.clear()
+    finalizing_tasks.clear()
     save_locks.clear()
     save_jobs.clear()
     pending_creates = 0

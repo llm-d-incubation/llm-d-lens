@@ -17,7 +17,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronRight, FileCode, Loader2, Send, Trash2, Upload, WandSparkles, X } from 'lucide-react';
 import { loadGuideCatalog, planGuideDeployment, prepareGuideSource } from './OptimizationWorkspace/guidePlanningBackend';
 import { checkAicSupport, searchAicCandidates } from './OptimizationWorkspace/candidateBackend';
-import { loadClusterOverview, loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
+import { loadClusterOverviewWithHardware, loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
 import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from './OptimizationWorkspace/configurationBackend';
 import EstimateTools, { editorEstimateContext } from './EstimateTools';
 import { MultiSelectDropdown } from '../../../shared/ui/MultiSelectDropdown';
@@ -565,7 +565,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const [publishing, setPublishing] = useState(false);
     const [publishError, setPublishError] = useState('');
     const [estimateState, setEstimateState] = useState(() => ({
-        selection: initialArtifact?.deployable_configuration?.content?.estimateSelection || { tools: ['aisimulate'], runtime_profiles: {} },
+        selection: initialArtifact?.deployable_configuration?.content?.estimateSelection || { tools: ['blis'], runtime_profiles: {} },
         configuration: initialArtifact?.deployable_configuration?.content?.estimateConfiguration || null,
         error: '',
     }));
@@ -724,7 +724,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         setClusterHardwareLoading(true);
         setClusterError('');
         const controller = new AbortController();
-        loadClusterOverview(selectedClusterId, { signal: controller.signal })
+        loadClusterOverviewWithHardware(selectedClusterId, { signal: controller.signal })
             .then((overview) => active && setClusterHardware(overview?.kubernetes?.hardware ? { ...overview.kubernetes.hardware, nodeSummaries: overview.kubernetes.nodes || [] } : null))
             .catch(() => active && setClusterHardware(null))
             .finally(() => active && setClusterHardwareLoading(false));
@@ -1280,7 +1280,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         if (!selectedClusterId) return clusterHardware;
         setClusterHardwareLoading(true);
         try {
-            const overview = await loadClusterOverview(selectedClusterId);
+            const overview = await loadClusterOverviewWithHardware(selectedClusterId);
             const hardware = overview?.kubernetes?.hardware ? { ...overview.kubernetes.hardware, nodeSummaries: overview.kubernetes.nodes || [] } : null;
             setClusterHardware(hardware);
             return hardware;

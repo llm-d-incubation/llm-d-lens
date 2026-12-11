@@ -111,7 +111,7 @@ def test_load_plan_backfills_old_lws_version_into_the_hash(monkeypatch):
 
     state = guard.load_plan(cluster.id)
     assert state is not None
-    assert state.plan.plan_version == 5
+    assert state.plan.plan_version == 6
     assert state.plan.stack.lws_version
     assert state.plan_hash == plan_hashes(state.plan).plan_hash
 
@@ -224,6 +224,26 @@ def test_require_operation_only_accepts_user_operations():
     assert missing.value.code == "operation_not_found"
 
 
+def test_require_operation_rejects_an_awaiting_admin_user_operation():
+    report = _operation_report().model_copy(
+        update={
+            "user_operations": [
+                {
+                    "id": "cache.hf-secret",
+                    "executor": "user",
+                    "awaitingAdmin": True,
+                    "missing": [{"verb": "create", "resource": "secrets"}],
+                }
+            ]
+        }
+    )
+    with pytest.raises(guard.GuardError) as excinfo:
+        guard.require_operation(report, "cache.hf-secret")
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.code == "operation_blocked"
+    assert "administrator grant" in excinfo.value.message
+
+
 def test_begin_user_operation_acquires_then_refreshes_and_records_ledger():
     cluster = _cluster()
     state = _store_plan(cluster.id)
@@ -273,3 +293,25 @@ def test_load_plan_accepts_legacy_plan_without_monitoring_key():
     assert state is not None
     assert state.requires_resave is False
     assert state.plan.monitoring.mode == "managed"
+
+
+def test_load_plan_uses_the_draft_lens_namespace_for_a_legacy_plan():
+    cluster = registry.create_cluster(
+        "legacy-lens-namespace",
+        "",
+        "kubeconfig: {}",
+        lens_namespace="my-lens",
+        draft=True,
+    )
+    raw = _plan().model_dump(mode="json", by_alias=True)
+    raw.pop("lensNamespace", None)
+    assert ClusterDao().set_provisioning_plan(cluster.id, raw) is True
+
+    state = guard.load_plan(cluster.id)
+    assert state is not None
+    assert state.plan.lens_namespace == "my-lens"
+    assert state.plan.gateway.namespace == "my-lens"
+    assert state.plan.hf_token_secret.secret_namespace == "my-lens"  # noqa: S105 - namespace value
+    # A legacy plan stored an explicit (old default) monitoring namespace, which
+    # is now independent of the Lens namespace.
+    assert state.plan.monitoring.namespace == f"lens-system-{CLUSTER_ID}"

@@ -200,7 +200,7 @@ Install accelerator observability components for a supported accelerator family.
 
 ### Get cluster monitoring stack status
 
-Check whether the cluster-level Prometheus/Grafana monitoring stack (kube-prometheus-stack) is installed and ready.
+Check whether the cluster-level Prometheus/Grafana monitoring stack (kube-prometheus-stack) is installed and ready. A reused stack is discovered by component type rather than only the Lens `instance=llmd` label; Prometheus/Alertmanager are recognized through their CR-managed StatefulSets/Pods, and dashboards are read from the Grafana placement namespace (falling back to the Lens namespace) using the sidecar's label. Components that cannot be determined are returned as `unknown` and are not counted as failures in the aggregate status.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -408,7 +408,7 @@ List deployment monitoring status for every deployment in a cluster. Use this to
 
     Request: no request body. Required query param: `cluster_id` (`str`).
 
-    Response: returns cluster-level deployment monitoring status with one item per execution namespace.
+    Response: returns cluster-level deployment monitoring status with one item per execution namespace. Each item includes `warnings`; a reused external Prometheus whose monitor selector labels are unknown adds a warning that scraping its ServiceMonitor/PodMonitor is unconfirmed. Labels are resolved per kind from the administrator record, then live detection; the deployment worker uses the same labels. The bootstrap marker is validated with the shared deployment rule, so a completed marker in a pool namespace remains valid across Lens registrations.
 
     ```json
     {
@@ -435,6 +435,7 @@ List deployment monitoring status for every deployment in a cluster. Use this to
           "servicemonitors": ["llm-d-prism-epp-monitor"],
           "podmonitors": ["llm-d-prism-modelserver-monitor"],
           "message": "monitoring enabled",
+          "warnings": [],
           "access_mode": "admin",
           "can_manage": true,
           "rbac_restricted": false
@@ -490,6 +491,7 @@ Get monitoring status for one deployment execution, optionally scoped to a clust
       "servicemonitors": ["llm-d-prism-epp-monitor"],
       "podmonitors": ["llm-d-prism-modelserver-monitor"],
       "message": "monitoring enabled",
+      "warnings": [],
       "access_mode": "admin",
       "can_manage": true,
       "rbac_restricted": false

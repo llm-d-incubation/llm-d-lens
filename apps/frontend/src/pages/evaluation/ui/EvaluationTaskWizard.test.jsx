@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -8,7 +9,7 @@ import { EVALUATION_TRANSFER_KEYS } from '../model/transfer.js';
 import EvaluationDashboard from './EvaluationDashboard.jsx';
 import EvaluationConfigurationEditor from './EvaluationConfigurationEditor.jsx';
 import EvaluationTaskWizard, { DeploymentPlanReview } from './EvaluationTaskWizard.jsx';
-import OptimizationEvaluationDetails from './OptimizationEvaluationDetails.jsx';
+import OptimizationEvaluationDetails, { deploymentDeleteConfirmation } from './OptimizationEvaluationDetails.jsx';
 
 function renderWizard(t, intent, can = () => true) {
     const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
@@ -1199,6 +1200,53 @@ test('OptimizationEvaluationDetails handles resumed awaiting_review confirm hand
     );
 });
 
+test('deployment delete confirmation names the pool namespace return', () => {
+    assert.equal(
+        deploymentDeleteConfirmation({ id: 'dep-case-1', namespace: 'lens-deploy-07', namespace_pool: true }),
+        'Delete deployment dep-case-1? Namespace lens-deploy-07 returns to the deployment pool.',
+    );
+    assert.equal(
+        deploymentDeleteConfirmation({ id: 'dep-case-2', namespace: 'lens-deploy-08' }),
+        'Delete deployment dep-case-2 and its Kubernetes namespace? This cannot be undone.',
+    );
+    assert.equal(
+        deploymentDeleteConfirmation({ id: 'dep-case-3', namespace: 'llmd-qwen-custom', namespace_pool: false }),
+        'Delete deployment dep-case-3 and its Kubernetes namespace? This cannot be undone.',
+    );
+});
+
+test('deployment delete confirmation marks an already released pool namespace', () => {
+    assert.equal(
+        deploymentDeleteConfirmation({
+            id: 'dep-case-4',
+            namespace: 'lens-deploy-09',
+            namespace_pool: true,
+            namespace_released: true,
+        }),
+        'Delete deployment dep-case-4? Namespace lens-deploy-09 was already returned to the deployment pool; this removes only the Lens record.',
+    );
+    for (const released of [false, null]) {
+        assert.equal(
+            deploymentDeleteConfirmation({
+                id: 'dep-case-5',
+                namespace: 'lens-deploy-10',
+                namespace_pool: true,
+                namespace_released: released,
+            }),
+            'Delete deployment dep-case-5? Namespace lens-deploy-10 returns to the deployment pool.',
+        );
+    }
+    assert.equal(
+        deploymentDeleteConfirmation({
+            id: 'dep-case-6',
+            namespace: 'llmd-qwen-custom',
+            namespace_pool: false,
+            namespace_released: true,
+        }),
+        'Delete deployment dep-case-6 and its Kubernetes namespace? This cannot be undone.',
+    );
+});
+
 test('OptimizationEvaluationDetails surfaces post-verify retryEvaluationWorkflow failure in page alert', async (t) => {
     let retryAttempts = 0;
     await withWizardDom(
@@ -1396,4 +1444,12 @@ test('EvaluationDashboard opens shared Modal handoff for workflow retry (403) an
             assert.equal(deleteAttempts, 2);
         },
     );
+});
+
+test('Gateway handoff action is permission-gated and its open failure stays in the modal', () => {
+    const source = readFileSync(new URL('./EvaluationDashboard.jsx', import.meta.url), 'utf8');
+
+    assert.match(source, /can\('model-service:gateway:manage'\) \|\| can\('model-service:gateway:reconcile'\)/);
+    assert.match(source, /setGatewayHandoff\(\{\s*\n\s*handoff: null/);
+    assert.match(source, /!gatewayHandoff\?\.handoff && gatewayHandoff\?\.error/);
 });

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +41,17 @@ def service(tmp_path, monkeypatch):
     return svc
 
 
+@pytest.fixture(autouse=True)
+def _clear_model_scan_state():
+    storage_router._model_scan_states.clear()
+    storage_router._model_scan_tasks.clear()
+    yield
+    for task in list(storage_router._model_scan_tasks.values()):
+        task.cancel()
+    storage_router._model_scan_states.clear()
+    storage_router._model_scan_tasks.clear()
+
+
 def _volume(**overrides) -> StorageVolume:
     defaults = {
         "clusterId": "cluster-1",
@@ -48,7 +60,7 @@ def _volume(**overrides) -> StorageVolume:
         "status": StorageVolumeStatus.READY,
         "capacity": "100Gi",
         "readOnly": True,
-        "localDisk": LocalDiskSpec(hostPath="/data/models"),
+        "localDisk": LocalDiskSpec(hostPath="/data/models", namespace="llm-d-bench-storage"),
         "pvcName": "prism-storage-abc",
     }
     defaults.update(overrides)
@@ -97,6 +109,16 @@ async def test_get_volume_returns_payload(service):
     payload = await storage_router.get_volume(volume.id)
     assert payload["id"] == volume.id
     assert payload["inUseCount"] == 0
+
+
+@pytest.mark.asyncio
+async def test_get_volume_payload_includes_resolved_storage_namespace(service):
+    volume = _volume(localDisk=LocalDiskSpec(hostPath="/data/models"))
+    service._store.create(volume)
+
+    payload = await storage_router.get_volume(volume.id)
+
+    assert payload["namespace"] == "lens-system-cluster-1"
 
 
 @pytest.mark.asyncio
@@ -319,10 +341,14 @@ async def test_delete_volume_returns_202_and_marks_deleting_on_success(service, 
     volume = _volume()
     service._store.create(volume)
     monkeypatch.setattr(storage_service, "list_execution_refs", lambda volume_id: [])
-    monkeypatch.setattr(storage_router, "list_model_cache_refs", lambda volume_id: [])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 0, "ownedPaths": []},
+    )
     finished = asyncio.Event()
 
-    async def fake_finish_delete(volume_id, *, keep_model_files):
+    async def fake_finish_delete(volume_id, *, keep_model_files, keep_kubernetes_objects=False):
         finished.set()
 
     monkeypatch.setattr(service, "finish_delete", fake_finish_delete)
@@ -331,6 +357,62 @@ async def test_delete_volume_returns_202_and_marks_deleting_on_success(service, 
     assert payload["status"] == "deleting"
     assert service._store.get(volume.id) is not None  # still present -- finish_delete is a background task
     await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_delete_removes_the_record_when_admin_cleanup_already_removed_the_objects(service, monkeypatch):
+    volume = _volume(pvName="prism-storage-abc")
+    service._store.create(volume)
+
+    async def denied_preflight(volume_id, body=None, request=None):
+        return {
+            "allowed": False,
+            "missingPermissions": [{"verb": "delete", "resource": "persistentvolumes"}],
+            "warnings": [],
+            "script": "#!/bin/bash",
+        }
+
+    async def objects_gone(_volume):
+        return True
+
+    async def verified_delete(volume_id, request, *, service):
+        return StorageDeleteVerifyResponse(
+            verified=True,
+            deleted=True,
+            status="deleted",
+            verificationSource="prometheus",
+            canConfirmManually=False,
+            message="Verified via Prometheus metrics that PVC/PV resources are gone.",
+        )
+
+    monkeypatch.setattr(storage_router, "preflight_storage_volume_delete", denied_preflight)
+    monkeypatch.setattr(storage_router, "storage_objects_removed", objects_gone)
+    monkeypatch.setattr(storage_router, "verify_delete_volume", verified_delete)
+
+    payload = await storage_router.delete_volume(volume.id)
+
+    assert payload["deleted"] is True
+    assert payload["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_delete_still_requires_admin_when_pvc_or_pv_remain(service, monkeypatch):
+    volume = _volume(pvName="prism-storage-abc")
+    service._store.create(volume)
+
+    async def denied_preflight(volume_id, body=None, request=None):
+        return {"allowed": False, "missingPermissions": [], "warnings": [], "script": "#!/bin/bash"}
+
+    async def objects_remain(_volume):
+        return False
+
+    monkeypatch.setattr(storage_router, "preflight_storage_volume_delete", denied_preflight)
+    monkeypatch.setattr(storage_router, "storage_objects_removed", objects_remain)
+
+    response = await storage_router.delete_volume(volume.id)
+
+    assert response.status_code == 409
+    assert service._store.get(volume.id) is not None
 
 
 @pytest.mark.asyncio
@@ -546,7 +628,7 @@ async def test_day2_storage_mutations_allow_a_visible_volume_cluster(service, mo
     async def delete(_volume_id):
         return volume
 
-    async def finish_delete(_volume_id, *, keep_model_files):
+    async def finish_delete(_volume_id, *, keep_model_files, keep_kubernetes_objects=False):
         return None
 
     async def scan(_volume):
@@ -559,11 +641,146 @@ async def test_day2_storage_mutations_allow_a_visible_volume_cluster(service, mo
 
     acknowledged = await storage_router.acknowledge_volume_nodes(volume.id, request)
     scanned = await storage_router.scan_volume_models(volume.id, request)
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+    scan_status = await storage_router.scan_volume_models_status(volume.id, request)
     deleted = await storage_router.delete_volume(volume.id, request)
 
     assert acknowledged["id"] == volume.id
-    assert scanned == {"status": "scanning"}
+    assert scanned["status"] == "running"
+    assert scan_status["status"] == "skipped"
     assert deleted["id"] == volume.id
+
+
+@pytest.mark.asyncio
+async def test_scan_volume_models_returns_imported_and_per_node_outcomes(service, monkeypatch):
+    from llm_d_lens.model_cache.jobs import NodeScanOutcome
+
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+
+    async def scan(_volume):
+        return storage_service.StorageModelScanResult(
+            imported=2,
+            nodes=(
+                NodeScanOutcome(node="node-a", status="ready"),
+                NodeScanOutcome(
+                    node="node-b",
+                    status="timeout",
+                    message="timed out after 900s; pod is Pending (ImagePullBackOff)",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", scan)
+    request = _request_for_cluster("cluster-1")
+
+    started = await storage_router.scan_volume_models(volume.id, request)
+    assert started["status"] == "running"
+    assert started["startedAt"]
+    assert started["finishedAt"] is None
+
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+    result = await storage_router.scan_volume_models_status(volume.id, request)
+
+    assert result["status"] == "partial"
+    assert result["imported"] == 2
+    assert result["startedAt"] == started["startedAt"]
+    assert result["finishedAt"]
+    assert result["nodes"] == [
+        {"node": "node-a", "status": "ready", "message": None},
+        {
+            "node": "node-b",
+            "status": "timeout",
+            "message": "timed out after 900s; pod is Pending (ImagePullBackOff)",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scan_volume_models_second_request_returns_the_running_state(service, monkeypatch):
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+    request = _request_for_cluster("cluster-1")
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_scan(_volume):
+        started.set()
+        await release.wait()
+        return storage_service.StorageModelScanResult(imported=1)
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", slow_scan)
+
+    first = await storage_router.scan_volume_models(volume.id, request)
+    await started.wait()
+    second = await storage_router.scan_volume_models(volume.id, request)
+
+    assert first["status"] == "running"
+    assert second["status"] == "running"
+    assert second["startedAt"] == first["startedAt"]
+    assert len(storage_router._model_scan_tasks) == 1
+
+    release.set()
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+    final = await storage_router.scan_volume_models_status(volume.id, request)
+    assert final["status"] == "completed"
+    assert final["imported"] == 1
+
+
+@pytest.mark.asyncio
+async def test_scan_volume_models_status_expires_after_the_ttl(service, monkeypatch):
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+    request = _request_for_cluster("cluster-1")
+
+    async def quick_scan(_volume):
+        return storage_service.StorageModelScanResult(imported=1)
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", quick_scan)
+    await storage_router.scan_volume_models(volume.id, request)
+    await asyncio.gather(*storage_router._model_scan_tasks.values())
+
+    assert (await storage_router.scan_volume_models_status(volume.id, request))["status"] == "completed"
+
+    state = storage_router._model_scan_states[volume.id]
+    state.finished_at = datetime.now(UTC) - timedelta(seconds=storage_router._MODEL_SCAN_RESULT_TTL_SECONDS + 1)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await storage_router.scan_volume_models_status(volume.id, request)
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_cancels_running_scan_and_clears_status(service, monkeypatch):
+    volume = _volume(purposes=["model-cache"])
+    service._store.create(volume)
+    request = _request_for_cluster("cluster-1")
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_scan(_volume):
+        started.set()
+        await release.wait()
+        return storage_service.StorageModelScanResult(imported=1)
+
+    async def noop_finish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(storage_router, "import_existing_models_for_volume", slow_scan)
+    monkeypatch.setattr(storage_router, "_finish_delete", noop_finish)
+
+    await storage_router.scan_volume_models(volume.id, request)
+    await started.wait()
+    task = storage_router._model_scan_tasks[volume.id]
+
+    await storage_router.delete_volume(volume.id, request)
+
+    assert task.cancelled() or task.done()
+    assert volume.id not in storage_router._model_scan_tasks
+    assert volume.id not in storage_router._model_scan_states
+    with pytest.raises(HTTPException) as exc_info:
+        await storage_router.scan_volume_models_status(volume.id, request)
+    assert exc_info.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -776,7 +993,7 @@ async def test_preflight_create_checks_conflicts_and_renders_handoff_script(serv
     assert result["volumeId"] == "storage-handoff1"
     assert result["pvcName"] == "prism-storage-storage-handoff1"
     assert result["pvName"] == "prism-storage-storage-handoff1"
-    assert result["namespace"] == "llm-d-bench-storage"
+    assert result["namespace"] == "lens-system-cluster-1"
     assert result["scriptFilename"] == "lens-storage-setup-storage-handoff1.sh"
     assert "storage-handoff1" in result["script"]
     assert "Orchestration administrator" in result["instructions"]
@@ -844,9 +1061,13 @@ async def test_preflight_and_verify_delete_handoff_routes(service, monkeypatch):
     service._store.create(volume)
 
     monkeypatch.setattr(storage_router, "list_execution_refs", lambda _vid: [])
-    monkeypatch.setattr(storage_router, "list_model_cache_refs", lambda _vid: ["mc-1"])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 1, "ownedPaths": ["hub/models--org--owned"]},
+    )
 
-    async def deny_delete(cluster_id, vol, *, keep_model_files):
+    async def deny_delete(cluster_id, vol, *, keep_model_files, keep_kubernetes_objects=False):
         assert keep_model_files is False
         return (
             False,
@@ -867,6 +1088,7 @@ async def test_preflight_and_verify_delete_handoff_routes(service, monkeypatch):
     )
     assert preflight["allowed"] is False
     assert preflight["modelCacheCount"] == 1
+    assert preflight["modelCacheOwnedPaths"] == ["hub/models--org--owned"]
     assert preflight["scriptFilename"] == "lens-storage-cleanup-storage-del1.sh"
     assert "Orchestration administrator" in preflight["instructions"]
 
@@ -1098,6 +1320,53 @@ async def test_verify_create_does_not_overwrite_existing_owner_and_redacts_error
 
 
 @pytest.mark.asyncio
+async def test_preflight_create_renders_rbac_when_only_the_model_cache_secret_is_missing(service, monkeypatch):
+    async def only_secret_missing(_cid, _volume):
+        return (
+            False,
+            [
+                StoragePermissionRule(
+                    verb="create",
+                    apiGroup="",
+                    resource="secrets",
+                    scope="namespace",
+                    namespace="lens-system-cluster-1",
+                )
+            ],
+            [],
+        )
+
+    async def fake_subject(_cid):
+        return {
+            "kind": "ServiceAccount",
+            "name": "runner",
+            "namespace": "team-inference",
+            "subject": "system:serviceaccount:team-inference:runner",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    monkeypatch.setattr(storage_router, "check_create_volume_permissions", only_secret_missing)
+    monkeypatch.setattr(storage_router, "detect_kubeconfig_subject", fake_subject)
+    request = StorageVolumeCreateRequest(
+        clusterId="cluster-1",
+        volumeId="storage-secret-only",
+        name="secret-only",
+        kind=StorageVolumeKind.LOCAL_DISK,
+        capacity="100Gi",
+        readOnly=True,
+        localDisk=LocalDiskSpec(hostPath="/data/models"),
+    )
+
+    result = await storage_router.preflight_storage_volume_create(request)
+
+    assert result["allowed"] is False
+    assert "PV-only" not in result["script"]
+    assert '"kind": "Role"' in result["script"]
+    assert '"kind": "RoleBinding"' in result["script"]
+
+
+@pytest.mark.asyncio
 async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, monkeypatch):
     monkeypatch.setattr(storage_service, "cluster_kubeconfig_namespace", lambda _cid: "team-inference")
 
@@ -1165,22 +1434,31 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
 
     monkeypatch.setattr(storage_router, "detect_kubeconfig_subject", fake_detect_subject)
 
-    # 1. Omitted namespace does NOT auto-align to kubeconfigNamespace; stays legacy llm-d-bench-storage
-    legacy_req = StorageVolumeCreateRequest(
+    # 1. Omitted namespace resolves to the cluster's unified lens namespace,
+    # not the kubeconfig hint or a legacy fixed storage namespace.
+    default_req = StorageVolumeCreateRequest(
         clusterId="cluster-1",
-        volumeId="storage-legacy1",
-        name="legacy-vol",
+        volumeId="storage-default1",
+        name="default-vol",
         kind=StorageVolumeKind.LOCAL_DISK,
         capacity="100Gi",
         readOnly=True,
         localDisk=LocalDiskSpec(hostPath="/data/models"),
     )
-    legacy_resp = await storage_router.preflight_storage_volume_create(legacy_req)
+    legacy_resp = await storage_router.preflight_storage_volume_create(default_req)
     assert legacy_resp["allowed"] is False
-    assert legacy_resp["namespace"] == "llm-d-bench-storage"
+    assert legacy_resp["namespace"] == "lens-system-cluster-1"
     assert "team-inference" not in legacy_resp["namespace"]
+    assert "llm-d-bench-storage" not in legacy_resp["namespace"]
     assert '"kind": "Role"' in legacy_resp["script"]
     assert '"kind": "RoleBinding"' in legacy_resp["script"]
+    from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415 - test-only import
+        LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+        STORAGE_OPERATOR_ROLE_NAME,
+    )
+
+    assert STORAGE_OPERATOR_ROLE_NAME in legacy_resp["script"]
+    assert LENS_NAMESPACE_OPERATOR_ROLE_NAME not in legacy_resp["script"]
     assert legacy_resp["warnings"] == []
 
     # 2. Managed lens-storage-<shortUUID> namespace with ServiceAccount subject renders full script + RBAC
@@ -1204,10 +1482,14 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
     parsed = json.loads(heredoc)
     assert [item["kind"] for item in parsed["items"]] == [
         "Role",
-        "RoleBinding",
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
+    binding_heredoc = (
+        managed_resp["script"].split("<<'LENS_STORAGE_RBAC_EOF'\n", 1)[1].split("\nLENS_STORAGE_RBAC_EOF", 1)[0]
+    )
+    parsed_binding = json.loads(binding_heredoc)
+    assert [item["kind"] for item in parsed_binding["items"]] == ["RoleBinding"]
     assert managed_resp["warnings"] == []
 
     # 3. User subject renders Role + User RoleBinding; unknown subject appends warning + Role without RoleBinding
@@ -1223,7 +1505,15 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
     parsed_user = json.loads(
         user_resp["script"].split("<<'LENS_STORAGE_EOF'\n", 1)[1].split("\nLENS_STORAGE_EOF", 1)[0]
     )
-    assert parsed_user["items"][1]["subjects"] == [
+    assert [item["kind"] for item in parsed_user["items"]] == [
+        "Role",
+        "PersistentVolume",
+        "PersistentVolumeClaim",
+    ]
+    user_binding = json.loads(
+        user_resp["script"].split("<<'LENS_STORAGE_RBAC_EOF'\n", 1)[1].split("\nLENS_STORAGE_RBAC_EOF", 1)[0]
+    )
+    assert user_binding["items"][0]["subjects"] == [
         {"kind": "User", "name": "dev-user", "apiGroup": "rbac.authorization.k8s.io"}
     ]
     assert user_resp["warnings"] == []
@@ -1241,8 +1531,11 @@ async def test_preflight_create_no_auto_align_and_rbac_bootstrap_modes(service, 
         "PersistentVolume",
         "PersistentVolumeClaim",
     ]
+    from llm_d_lens.cluster.evaluator import storage_operator_role_name
+
+    cluster_role = storage_operator_role_name("cluster-1")
     assert any("lens-storage-operator" in w and "lens-storage-283db094" in w for w in unknown_resp["warnings"])
-    assert "create rolebinding lens-storage-operator" in unknown_resp["script"]
+    assert f"create rolebinding {cluster_role}" in unknown_resp["script"]
 
     # 4. Explicit namespace where user has BOTH PVC and Job/Pod permissions -> PV-only script (no RBAC, no subject lookup)
     monkeypatch.setattr(storage_router, "detect_kubeconfig_subject", fake_detect_subject)
@@ -1386,10 +1679,14 @@ async def test_preflight_delete_pv_only_vs_managed_namespace_cleanup_and_scan_40
     )
     service._store.create(volume)
     monkeypatch.setattr(storage_router, "list_execution_refs", lambda _vid: [])
-    monkeypatch.setattr(storage_router, "list_model_cache_refs", lambda _vid: ["mc-1"])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 1, "ownedPaths": []},
+    )
     monkeypatch.setattr(storage_service, "list_model_cache_refs", lambda _vid: ["mc-1"])
 
-    async def pv_only_delete_perms(_cid, _vol, *, keep_model_files):
+    async def pv_only_delete_perms(_cid, _vol, *, keep_model_files, keep_kubernetes_objects=False):
         del keep_model_files
         return (
             False,
@@ -1449,8 +1746,10 @@ async def test_preflight_delete_pv_only_vs_managed_namespace_cleanup_and_scan_40
     assert sole_resp["namespace"] == "lens-storage-283db094"
     assert any(r["resource"] == "namespaces" for r in sole_resp["missingPermissions"])
     assert "PV-only cleanup" not in sole_resp["script"]
-    assert 'kubectl delete namespace --ignore-not-found=true -- "$NAMESPACE"' in sole_resp["script"]
-    assert "delete rolebinding --ignore-not-found=true -- lens-storage-operator" in sole_resp["script"]
+    assert 'kubectl delete "namespace/$NAMESPACE" --ignore-not-found=true' in sole_resp["script"]
+    # The namespace-level storage Role is kept with the namespace; the
+    # namespace deletion (when it runs) removes it.
+    assert "delete rolebinding" not in sole_resp["script"]
 
     # Adding a sibling volume in lens-storage-283db094 -> namespaces NOT missing -> pv_only=True
     sibling_managed = _volume(
@@ -1484,3 +1783,157 @@ async def test_preflight_delete_pv_only_vs_managed_namespace_cleanup_and_scan_40
     detail = json.loads(denied.body)["detail"]
     assert "team-inference" in detail
     assert "Orchestration administrator" in detail
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_forwards_keep_kubernetes_objects(service, monkeypatch):
+    volume = _volume()
+    service._store.create(volume)
+    monkeypatch.setattr(storage_service, "list_execution_refs", lambda volume_id: [])
+    captured: dict = {}
+    finished = asyncio.Event()
+
+    async def fake_finish_delete(volume_id, *, keep_model_files, keep_kubernetes_objects=False):
+        captured.update(
+            volume_id=volume_id,
+            keep_model_files=keep_model_files,
+            keep_kubernetes_objects=keep_kubernetes_objects,
+        )
+        finished.set()
+
+    monkeypatch.setattr(service, "finish_delete", fake_finish_delete)
+    await storage_router.delete_volume(volume.id, keep_kubernetes_objects=True)
+    await asyncio.wait_for(finished.wait(), timeout=1)
+    assert captured == {
+        "volume_id": volume.id,
+        "keep_model_files": True,
+        "keep_kubernetes_objects": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_preflight_delete_keeping_objects_needs_no_script(service, monkeypatch):
+    from llm_d_lens.storage.contracts import StorageVolumeDeletePreflightRequest
+
+    volume = _volume()
+    service._store.create(volume)
+    monkeypatch.setattr(storage_router, "list_execution_refs", lambda volume_id: [])
+    monkeypatch.setattr(
+        storage_router,
+        "model_cache_cleanup_preview",
+        lambda _vid: {"entryCount": 0, "ownedPaths": []},
+    )
+    captured: dict = {}
+
+    async def fake_check(cluster_id, vol, *, keep_model_files, keep_kubernetes_objects=False, store=None):
+        captured.update(
+            keep_model_files=keep_model_files,
+            keep_kubernetes_objects=keep_kubernetes_objects,
+        )
+        return True, [], []
+
+    monkeypatch.setattr(storage_router, "check_delete_volume_permissions", fake_check)
+    payload = await storage_router.preflight_storage_volume_delete(
+        volume.id,
+        StorageVolumeDeletePreflightRequest(keepKubernetesObjects=True),
+    )
+    assert captured == {"keep_model_files": True, "keep_kubernetes_objects": True}
+    assert payload["allowed"] is True
+    assert payload["script"] is None
+    assert payload["keepKubernetesObjects"] is True
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_accepts_keep_kubernetes_object_aliases(service, monkeypatch):
+    for index, kwargs in enumerate(
+        (
+            {"keep_kubernetes_objects_camel": True},
+            {"keep_pv_and_pvc": True},
+            {"keep_kubernetes_objects": True},
+        )
+    ):
+        volume = _volume(id=f"storage-alias-{index}", name=f"alias-{index}")
+        service._store.create(volume)
+        monkeypatch.setattr(storage_service, "list_execution_refs", lambda _volume_id: [])
+        captured: dict = {}
+        finished = asyncio.Event()
+
+        async def fake_finish_delete(
+            volume_id,
+            *,
+            keep_model_files,
+            keep_kubernetes_objects=False,
+            _captured=captured,
+            _finished=finished,
+        ):
+            _captured.update(
+                volume_id=volume_id,
+                keep_model_files=keep_model_files,
+                keep_kubernetes_objects=keep_kubernetes_objects,
+            )
+            _finished.set()
+
+        monkeypatch.setattr(service, "finish_delete", fake_finish_delete)
+        await storage_router.delete_volume(volume.id, **kwargs)
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        assert captured["keep_kubernetes_objects"] is True
+        assert captured["keep_model_files"] is True
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_rejects_unknown_query_parameters(service, monkeypatch):
+    volume = _volume()
+    service._store.create(volume)
+    monkeypatch.setattr(storage_router, "_require_storage_cluster_access", lambda *_a, **_k: None)
+    monkeypatch.setattr(storage_router, "current_principal", lambda _request: None)
+    with pytest.raises(HTTPException) as exc_info:
+        await storage_router.delete_volume(
+            volume.id,
+            request=SimpleNamespace(query_params={"keepKubernetesObjects": "true", "bogus": "1"}),
+        )
+    assert exc_info.value.status_code == 422
+    assert "bogus" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_returns_the_cleanup_handoff_when_the_pv_is_unreadable(service, monkeypatch):
+    volume = _volume(pvName="prism-storage-abc")
+    service._store.create(volume)
+    preflight = {
+        "allowed": False,
+        "volumeId": volume.id,
+        "missingPermissions": [
+            {"verb": "get", "resource": "persistentvolumes", "scope": "cluster", "reason": "forbidden"}
+        ],
+        "warnings": [],
+        "script": '#!/usr/bin/env bash\nkubectl delete pv -- "$PV_NAME"\n',
+        "scriptFilename": "lens-storage-cleanup.sh",
+        "instructions": "Run the script.",
+    }
+
+    async def fake_preflight(*_args, **_kwargs):
+        return preflight
+
+    async def objects_not_proven_gone(_volume):
+        return False
+
+    monkeypatch.setattr(storage_router, "preflight_storage_volume_delete", fake_preflight)
+    monkeypatch.setattr(storage_router, "storage_objects_removed", objects_not_proven_gone)
+    response = await storage_router.delete_volume(volume.id)
+    assert response.status_code == 409
+    body = json.loads(response.body)
+    assert body["code"] == "storage_cleanup_required"
+    assert body["preflight"]["allowed"] is False
+    assert service._store.get(volume.id) is not None
+
+
+def test_storage_delete_contracts_accept_every_kind_of_alias():
+    from llm_d_lens.storage.contracts import (
+        StorageVolumeDeletePreflightRequest,
+        StorageVolumeDeleteVerifyRequest,
+    )
+
+    for request_type in (StorageVolumeDeletePreflightRequest, StorageVolumeDeleteVerifyRequest):
+        assert request_type(keepKubernetesObjects=True).keeps_kubernetes_objects is True
+        assert request_type(keepPvAndPvc=True).keeps_kubernetes_objects is True
+        assert request_type(keep_kubernetes_objects=True).keeps_kubernetes_objects is True

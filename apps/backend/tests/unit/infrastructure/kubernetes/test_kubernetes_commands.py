@@ -7,6 +7,47 @@ import pytest
 from tests.unit.infrastructure.kubernetes.test_kubernetes_reads import cluster_api as cluster_api
 
 
+def test_kubectl_output_classifiers_distinguish_api_notfound_from_local_errors():
+    from llm_d_lens.infrastructure.kubernetes import (
+        command_output_is_missing_resource_type,
+        command_output_is_object_not_found,
+        command_output_is_unauthorized,
+        command_result_is_forbidden,
+        command_result_is_not_found,
+    )
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    api_not_found = [
+        'Error from server (NotFound): namespaces "lens-sdk" not found',
+        "Kubernetes get failed (NotFound, HTTP 404)",
+        'Error from server (NotFound): serviceaccounts "default" not found',
+    ]
+    for message in api_not_found:
+        assert command_output_is_object_not_found(message)
+        assert command_result_is_not_found(CommandResult((), 1, "", message))
+
+    for message in (
+        "executable file not found",
+        'error: context "missing" not found',
+        "kubeconfig file not found",
+        "command not found",
+    ):
+        assert command_output_is_object_not_found(message) is False
+        assert command_result_is_not_found(CommandResult((), 1, "", message)) is False
+
+    missing_type = 'error: the server doesn\'t have a resource type "widgets"'
+    assert command_output_is_missing_resource_type(missing_type)
+    assert command_output_is_object_not_found(missing_type) is False
+    assert command_result_is_not_found(CommandResult((), 1, "", missing_type)) is False
+    assert command_result_is_not_found(
+        CommandResult((), 1, "", missing_type),
+        include_missing_resource_type=True,
+    )
+
+    assert command_result_is_forbidden(CommandResult((), 1, "", "Kubernetes get failed (Forbidden, HTTP 403)"))
+    assert command_output_is_unauthorized("Kubernetes get failed (Unauthorized, HTTP 401)")
+
+
 @pytest.mark.asyncio
 async def test_create_single_manifest_stdin_uses_object_namespace(cluster_api):
     from llm_d_lens.infrastructure.kubernetes.commands import execute_sdk_command
@@ -44,6 +85,7 @@ async def test_named_device_class_check_resolves_kind_and_cluster_scope(cluster_
     from llm_d_lens.infrastructure.kubernetes.commands import execute_sdk_command
 
     responses = {
+        "/api/v1": {"resources": []},
         "/apis": {"groups": [{"name": "resource.k8s.io", "preferredVersion": {"groupVersion": "resource.k8s.io/v1"}}]},
         "/apis/resource.k8s.io/v1": {
             "resources": [
@@ -63,7 +105,7 @@ async def test_named_device_class_check_resolves_kind_and_cluster_scope(cluster_
     assert result.ok, result.stderr
     assert result.stdout == "deviceclass/gpu.intel.com"
     assert cluster_api.calls[-1][0] == "/apis/resource.k8s.io/v1/deviceclasses/gpu.intel.com"
-    assert cluster_api.methods == ["GET", "GET", "GET"]
+    assert cluster_api.methods == ["GET"] * (3 if "." in kind else 4)
 
 
 @pytest.mark.asyncio
@@ -259,3 +301,59 @@ def test_backend_selection_precedence(monkeypatch, backend, legacy, reads, write
             monkeypatch.setenv(key, value)
     assert sdk_enabled() is reads
     assert sdk_writes_enabled() is writes
+
+
+@pytest.mark.asyncio
+async def test_combined_core_resource_types_resolve_like_kubectl(cluster_api):
+    from llm_d_lens.infrastructure.kubernetes.commands import execute_sdk_command
+
+    responses = {
+        "/api/v1/namespaces/ns/limitranges": {"items": [{"metadata": {"name": "limits"}}]},
+        "/api/v1/namespaces/ns/podtemplates": {"items": [{"metadata": {"name": "template"}}]},
+        "/api/v1/namespaces/ns/resourcequotas": {"items": [{"metadata": {"name": "quota"}}]},
+    }
+    cluster_api.response = lambda req: responses[req.path]
+    result = await execute_sdk_command(
+        ["kubectl", "get", "limitranges,podtemplates,resourcequotas", "-n", "ns", "-o", "json"],
+        kubeconfig=str(cluster_api.config),
+    )
+    assert result.ok, result.stderr
+    assert {item["metadata"]["name"] for item in json.loads(result.stdout)["items"]} == {
+        "limits",
+        "template",
+        "quota",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stop_port_forwards_for_cluster_stops_only_that_cluster(monkeypatch):
+    from llm_d_lens.infrastructure import kubernetes as kube
+
+    terminated: list[object] = []
+
+    async def fake_terminate(process):
+        terminated.append(process)
+
+    monkeypatch.setattr(kube, "_terminate_process", fake_terminate)
+    processes = [object(), object(), object()]
+    key_one = ("monitoring", "prometheus", 9090, None, "cluster-one")
+    key_two = ("lens-deploy-01", "svc", 8080, "127.0.0.1", "cluster-one")
+    key_other = ("monitoring", "prometheus", 9090, None, "cluster-two")
+    kube._port_forwards[key_one] = kube.PortForward(
+        "f1", "monitoring", "prometheus", 9090, None, processes[0], 18001, cluster_id="cluster-one"
+    )
+    kube._port_forwards[key_two] = kube.PortForward(
+        "f2", "lens-deploy-01", "svc", 8080, "127.0.0.1", processes[1], 18002, cluster_id="cluster-one"
+    )
+    kube._port_forwards[key_other] = kube.PortForward(
+        "f3", "monitoring", "prometheus", 9090, None, processes[2], 18003, cluster_id="cluster-two"
+    )
+    try:
+        await kube.stop_port_forwards_for_cluster("cluster-one")
+        assert terminated == processes[:2]
+        assert key_one not in kube._port_forwards
+        assert key_two not in kube._port_forwards
+        assert key_other in kube._port_forwards
+    finally:
+        for key in (key_one, key_two, key_other):
+            kube._port_forwards.pop(key, None)

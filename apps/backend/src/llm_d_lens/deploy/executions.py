@@ -16,6 +16,7 @@ import asyncio
 import copy
 import difflib
 import json
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,9 +34,11 @@ from llm_d_lens.deploy.contracts import (
 )
 from llm_d_lens.deploy.data_plane import deployment_uses_shared_gateway
 from llm_d_lens.deploy.usage import DeploymentInUseError, active_usage_reason
+from llm_d_lens.infrastructure import yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import run_kubectl
 
 _store: Any = None
+logger = logging.getLogger(__name__)
 # Serializes user-driven mutations of one deployment so a metadata edit and a
 # delete never interleave their read-modify-write cycles.
 _execution_locks: dict[str, asyncio.Lock] = {}
@@ -152,6 +155,8 @@ class DeploymentExecutionContext:
     uses_shared_gateway: bool = False
     configuration_artifact_ids: tuple[str, ...] = ()
     scale: dict[str, Any] | None = None
+    #: Recorded release of the pool namespace; ``None`` when no release was recorded.
+    namespace_released: bool | None = None
 
     @property
     def expected_model_pods(self) -> int:
@@ -164,6 +169,8 @@ class DeploymentExecutionContext:
 
     def api_payload(self) -> dict[str, Any]:
         """Project the execution for HTTP clients without leaking run/case ids."""
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace  # noqa: PLC0415
+
         created_at = self.created_at
         return {
             "execution_id": self.execution_id,
@@ -171,6 +178,10 @@ class DeploymentExecutionContext:
             "cluster_id": self.cluster_id,
             "cluster_session_id": self.cluster_session_id,
             "namespace": self.namespace,
+            # Pool namespaces are reused, never deleted; clients hide the
+            # "delete namespace" choice for them.
+            "namespace_pool": is_pool_namespace(self.namespace),
+            "namespace_released": self.namespace_released,
             "name": self.name,
             "display_name": self.display_name,
             "description": self.description,
@@ -419,6 +430,17 @@ def _scale_projection(serving: dict[str, Any], execution: Any | None) -> dict[st
     }
 
 
+def _recorded_namespace_release(execution: Any) -> bool | None:
+    """Read whether the execution record says its pool namespace was released."""
+    diagnostics = getattr(execution, "diagnostics", None)
+    diagnostics_value = getattr(diagnostics, "value", None)
+    if isinstance(diagnostics_value, dict):
+        record = diagnostics_value.get("namespace_pool")
+        if isinstance(record, dict) and isinstance(record.get("released"), bool):
+            return record["released"]
+    return None
+
+
 def _context(run, case, execution) -> DeploymentExecutionContext:
     serving = serving_metadata(case, execution)
     scale = _scale_projection(serving, execution)
@@ -455,6 +477,7 @@ def _context(run, case, execution) -> DeploymentExecutionContext:
         cluster_id=cluster_id,
         cluster_session_id=cluster_session_id,
         namespace=execution.namespace,
+        namespace_released=_recorded_namespace_release(execution),
         name=serving["name"],
         display_name=metadata.display_name,
         description=metadata.description,
@@ -601,6 +624,7 @@ def find_execution_context(execution_id: str) -> DeploymentExecutionContext | No
             cluster_id=_optional_str(execution.provenance.get("cluster_server_id")),
             cluster_session_id=_optional_str(execution.provenance.get("cluster_session_id")),
             namespace=execution.namespace,
+            namespace_released=_recorded_namespace_release(execution),
             name=serving["name"],
             display_name=metadata.display_name,
             description=metadata.description,
@@ -695,6 +719,41 @@ def list_storage_volume_usage(volume_id: str) -> list[str]:
     return matches
 
 
+def list_namespace_usage(
+    namespace: str,
+    *,
+    cluster_id: str | None = None,
+    exclude_execution_id: str | None = None,
+) -> list[str]:
+    """Return execution ids of non-terminal executions referencing ``namespace``.
+
+    A pool namespace must not be reported/allowed as available while a
+    non-deleted execution still points at it, even if the Lease was released.
+    Pool namespace names repeat across clusters, so callers must pass
+    ``cluster_id`` to avoid one cluster blocking another.
+    """
+    matches: list[str] = []
+    store = _get_store()
+    for run in store.list_runs():
+        run_provenance = getattr(run, "provenance", None) or {}
+        for case in run.cases:
+            if not case.execution_id or case.execution_id == exclude_execution_id:
+                continue
+            execution = store.get_execution(case.execution_id)
+            if execution is None or execution.status in _TERMINAL_STATUSES:
+                continue
+            if cluster_id is not None:
+                execution_provenance = getattr(execution, "provenance", None) or {}
+                owner_cluster = str(
+                    execution_provenance.get("cluster_server_id") or run_provenance.get("cluster_server_id") or ""
+                )
+                if owner_cluster != cluster_id:
+                    continue
+            if execution.namespace == namespace:
+                matches.append(case.execution_id)
+    return matches
+
+
 def _case_runtime(case) -> dict[str, Any]:
     if not case.create_request.configuration_artifacts:
         return {}
@@ -761,7 +820,7 @@ def _redact_manifest_secrets(manifest: str) -> str | None:
         redacted = _redact_secret_values(document) or redacted
     if not redacted:
         return manifest
-    return yaml.safe_dump_all([document for document in documents if document is not None], sort_keys=False)
+    return yaml_dumps_all([document for document in documents if document is not None], sort_keys=False)
 
 
 def _redact_secret_values(document: Any) -> bool:
@@ -805,12 +864,17 @@ def _is_secret_text(value: str) -> bool:
     return re.search(r"\bkind['\"]?\s*:\s*['\"]?Secret\b", value) is not None
 
 
-def _execution_cluster_id(execution) -> str | None:
-    provenance = execution.provenance or {}
+def execution_cluster_id(execution) -> str | None:
+    """Cluster an execution runs on, read from its provenance (``None`` when unrecorded)."""
+    provenance = getattr(execution, "provenance", None) or {}
     cluster_ref = provenance.get("cluster_ref")
     if isinstance(cluster_ref, dict) and cluster_ref.get("id"):
         return str(cluster_ref["id"])
     return _optional_str(provenance.get("cluster_server_id"))
+
+
+def _execution_cluster_id(execution) -> str | None:
+    return execution_cluster_id(execution)
 
 
 def _scale_role(role: str) -> str | None:
@@ -1735,23 +1799,134 @@ def _stored_cleanup_digest(execution: Any) -> str | None:
     return digest.strip() if isinstance(digest, str) and digest.strip() else None
 
 
+async def _stop_execution_port_forward(context: Any) -> None:
+    """Stop the host-side tunnel bound to an execution's endpoint, if any."""
+    from urllib.parse import urlparse
+
+    from llm_d_lens.infrastructure.kubernetes import stop_port_forward_for
+
+    endpoint = getattr(context, "endpoint", None)
+    raw = getattr(endpoint, "url", endpoint) or getattr(context, "forwarded_endpoint", None)
+    namespace = getattr(context, "namespace", None)
+    cluster_id = getattr(context, "cluster_id", None)
+    if cluster_id is None:
+        provenance = getattr(context, "provenance", None) or {}
+        if isinstance(provenance, dict):
+            cluster_id = provenance.get("cluster_server_id")
+    if not raw or not namespace:
+        return
+    parsed = urlparse(str(raw))
+    service = (parsed.hostname or "").split(".", 1)[0]
+    if not service or not parsed.port:
+        return
+    try:
+        await stop_port_forward_for(
+            str(namespace),
+            service,
+            parsed.port,
+            address=None,
+            cluster_id=str(cluster_id) if cluster_id else None,
+        )
+    except Exception:  # noqa: BLE001 - tunnel cleanup must not block record deletion
+        logger.debug(
+            "Could not stop port-forward for execution %s",
+            getattr(context, "execution_id", None),
+            exc_info=True,
+        )
+
+
+async def _pool_namespace_no_longer_owned(context: DeploymentExecutionContext, execution: Any) -> bool:
+    """True when the pool namespace positively belongs to another claim or execution.
+
+    A failed or cancelled deployment can release its Lease while its record
+    survives, and another Lens claim may then own the pool namespace. Cleaning
+    (or releasing) a namespace we no longer own would touch that claim's
+    resources, so drop only the record when ownership is clearly someone else's.
+    That includes a foreign live claim and a namespace still referenced by another
+    non-terminal execution. Any unreadable/unknown Lease state keeps the previous
+    fail-closed behaviour.
+    """
+    from llm_d_lens.db.dao.cluster import DeploymentNamespaceDao  # noqa: PLC0415
+    from llm_d_lens.deploy.namespace_pool import (  # noqa: PLC0415
+        NAMESPACE_HELD_BY_OTHER_DETAIL,
+        NAMESPACE_STILL_REFERENCED_PREFIX,
+        pool_namespace_owned_by,
+    )
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    namespace = context.namespace
+    cluster_id = context.cluster_id
+    provenance = getattr(execution, "provenance", None) or {}
+    draft_id = str(provenance.get("namespace_claim_id") or getattr(execution, "request_id", "") or "").strip()
+    if not namespace or not cluster_id or not draft_id:
+        return False
+    try:
+        entry = DeploymentNamespaceDao().get(cluster_id, namespace)
+        if entry is not None and str(entry.holder_draft_id or "") == draft_id:
+            # The local pool still records this draft as the holder: release it normally.
+            return False
+        runner = scoped_runner(cluster_id)
+        owned, detail = await pool_namespace_owned_by(
+            cluster_id,
+            namespace,
+            draft_id=draft_id,
+            execution_id=context.execution_id,
+            runner=runner,
+        )
+        if owned or not detail:
+            return False
+        # A readable foreign/other owner: never clean it; record-only delete is safe.
+        return detail in (NAMESPACE_HELD_BY_OTHER_DETAIL,) or detail.startswith(NAMESPACE_STILL_REFERENCED_PREFIX)
+    except Exception:  # noqa: BLE001 - an unreadable pool state stays fail-closed
+        logger.debug("Could not verify released pool claim for %s", namespace, exc_info=True)
+        return False
+
+
 async def _delete_execution_records(
     context: DeploymentExecutionContext,
     *,
     delete_namespace: bool,
     store: Any | None = None,
+    clean_pool_namespace: bool = True,
 ) -> None:
     from types import SimpleNamespace
 
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace
     from llm_d_lens.deploy.worker import DeploymentRunWorker
 
     target_store = store if store is not None else _get_store()
-    if not context.run_id and not delete_namespace:
+    # A pool namespace always belongs to its deployment: deleting the record
+    # must clean the workloads and release the Lease even when the caller
+    # asked to keep the namespace. The flag only controls non-pool namespaces.
+    pool_cleanup = bool(clean_pool_namespace and context.namespace and is_pool_namespace(context.namespace))
+    pool_released = False
+    if pool_cleanup:
+        get_execution = getattr(target_store, "get_execution", None)
+        execution = get_execution(context.execution_id) if callable(get_execution) else None
+        if execution is not None and _recorded_namespace_release(execution) is True:
+            # The failed deployment already returned this namespace to the pool;
+            # another claim may own it now, so drop only the record.
+            pool_released = True
+        elif execution is not None:
+            pool_released = await _pool_namespace_no_longer_owned(context, execution)
+        if pool_released:
+            # Never clean or release a namespace another Lens installation now owns.
+            logger.info(
+                "event=deployment_pool_claim_released_skip_cleanup execution_id=%s namespace=%s",
+                context.execution_id,
+                context.namespace,
+            )
+            pool_cleanup = False
+    cleanup_required = pool_cleanup or (delete_namespace and not pool_released)
+    if not context.run_id and not cleanup_required:
         target_store.delete_execution(context.execution_id)
         DeploymentRunWorker._revoke_execution_shares([context.execution_id])
+        await _stop_execution_port_forward(context)
         return
+    if not context.run_id:
+        raise ValueError("deployment pool namespace cleanup requires an active deployment run")
     manager = _get_run_manager()
-    if delete_namespace:
+    if cleanup_required:
         worker = manager.worker_for_run(context.run_id)
     else:
         local_delete = getattr(manager, "worker_for_local_delete", None)
@@ -1760,16 +1935,22 @@ async def _delete_execution_records(
             if callable(local_delete)
             else DeploymentRunWorker(target_store, SimpleNamespace())
         )
-    await worker.delete_case_execution(context.run_id, context.case_id, delete_namespace=delete_namespace)
+    await worker.delete_case_execution(context.run_id, context.case_id, delete_namespace=cleanup_required)
+    await _stop_execution_port_forward(context)
 
 
 async def delete_execution(execution_id: str, *, delete_namespace: bool = True) -> None:
     """Remove a deployment's Prism records, optionally cleaning its cluster resources first.
 
     A deployment still used by another module is never destroyed, and cleanup
-    failures keep the records so the delete can be retried. When
-    ``delete_namespace`` is false, the Kubernetes namespace and its workloads
-    are left running and only Prism's own records are dropped.
+    failures keep the records so the delete can be retried. Deleting a
+    deployment in a pool namespace always cleans its workloads and releases
+    the claim Lease while keeping the namespace, whichever value
+    ``delete_namespace`` takes. A failed deployment that already returned its
+    pool namespace (recorded at release time) is deleted record-only, without
+    touching a namespace another claim may now own. For any other namespace, a
+    false ``delete_namespace`` leaves the Kubernetes namespace and its workloads
+    running and only drops Prism's own records.
     """
     from llm_d_lens.deploy.runtime.composition import RuntimeConfigurationError
 
@@ -1815,7 +1996,9 @@ async def verify_execution_cleanup(
         if not context.namespace or not context.cluster_id:
             if delete_record_on_verify or force_delete_record:
                 try:
-                    await _delete_execution_records(context, delete_namespace=False, store=store)
+                    await _delete_execution_records(
+                        context, delete_namespace=False, store=store, clean_pool_namespace=False
+                    )
                 except auth_errors:
                     raise
                 except DeploymentInUseError as error:
@@ -1881,7 +2064,7 @@ async def verify_execution_cleanup(
             return {**verification, "deleted": False}
 
         try:
-            await _delete_execution_records(context, delete_namespace=False, store=store)
+            await _delete_execution_records(context, delete_namespace=False, store=store, clean_pool_namespace=False)
         except auth_errors:
             raise
         except DeploymentInUseError as error:

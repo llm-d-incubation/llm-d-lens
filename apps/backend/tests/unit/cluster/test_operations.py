@@ -10,10 +10,11 @@ from dataclasses import replace
 import pytest
 import yaml
 
+from llm_d_lens.cluster import images as images_module
 from llm_d_lens.cluster import operations as operations_module
 from llm_d_lens.cluster.capabilities import CheckRule
 from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS, manifest_urls
-from llm_d_lens.cluster.images import IMAGES_NAME, IMAGES_NAMESPACE, prepull_images
+from llm_d_lens.cluster.images import IMAGES_NAME, prepull_images
 from llm_d_lens.cluster.operations import (
     ApplyOptions,
     ChartCRDSource,
@@ -43,6 +44,7 @@ from llm_d_lens.versions import (
 )
 
 CLUSTER_ID = "01234567"
+LENS_NAMESPACE = f"lens-system-{CLUSTER_ID}"
 
 
 def _plan(**overrides):
@@ -111,7 +113,7 @@ def test_create_mode_adds_a_gateway_namespace_operation():
     manifest = namespace.apply.manifests[0]
     assert manifest["apiVersion"] == "v1"
     assert manifest["kind"] == "Namespace"
-    assert manifest["metadata"]["name"] == "lens-gateway"
+    assert manifest["metadata"]["name"] == LENS_NAMESPACE
     # Same labels as render_inference_gateway's Namespace.
     assert manifest["metadata"]["labels"] == {
         "app.kubernetes.io/part-of": "lens-inference-gateway",
@@ -124,7 +126,7 @@ def test_create_mode_adds_a_gateway_namespace_operation():
     }
 
 
-def test_existing_mode_does_not_add_a_gateway_namespace_operation():
+def test_explicit_existing_namespace_is_not_created_by_lens():
     plan = _plan(
         gateway={
             "provider": "istio",
@@ -134,7 +136,12 @@ def test_existing_mode_does_not_add_a_gateway_namespace_operation():
         }
     )
 
-    assert "gateway.namespace" not in _by_id(build_operations(plan))
+    operations = _by_id(build_operations(plan))
+    assert "gateway.namespace" not in operations
+    # The default plan still creates the namespace when namespaceMode is omitted.
+    default_namespace = _by_id(build_operations(_plan()))["gateway.namespace"]
+    assert default_namespace.apply.create_if_absent is True
+    assert default_namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
 
 
 def test_inotify_daemonset_depends_on_the_created_gateway_namespace():
@@ -142,14 +149,14 @@ def test_inotify_daemonset_depends_on_the_created_gateway_namespace():
 
     inotify = operations["inotify.daemonset"]
     assert inotify.step == "prepare"
-    assert inotify.namespace == "lens-gateway"
+    assert inotify.namespace == LENS_NAMESPACE
     assert inotify.depends_on == ("gateway.namespace",)
     assert inotify.apply.kind == "manifests"
-    assert inotify.apply.namespace == "lens-gateway"
+    assert inotify.apply.namespace == LENS_NAMESPACE
     assert inotify.apply.manifests[0]["kind"] == "DaemonSet"
-    assert inotify.apply.manifests[0]["metadata"]["namespace"] == "lens-gateway"
+    assert inotify.apply.manifests[0]["metadata"]["namespace"] == LENS_NAMESPACE
     assert inotify.apply.wait == (
-        OperationWait(kind="rollout", target=f"daemonset/{NODE_SYSCTL_NAME}", namespace="lens-gateway"),
+        OperationWait(kind="rollout", target=f"daemonset/{NODE_SYSCTL_NAME}", namespace=LENS_NAMESPACE),
     )
 
 
@@ -171,7 +178,7 @@ def test_inotify_daemonset_checks_cover_apply_and_rollout_without_delete():
     )
 
 
-def test_inotify_daemonset_has_no_dependency_for_an_existing_namespace():
+def test_inotify_daemonset_does_not_depend_on_a_prepared_namespace():
     plan = _plan(
         gateway={
             "provider": "istio",
@@ -259,6 +266,7 @@ def test_gke_does_not_apply_the_pinned_gateway_crds():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
+        "monitoring.dashboards",
         "monitoring.verify",
     }
 
@@ -271,12 +279,13 @@ def test_gateway_crds_is_omitted_without_a_configured_provider():
 
     assert [operation.id for operation in build_operations(plan)] == [
         "monitoring.stack",
+        "monitoring.dashboards",
         "monitoring.verify",
     ]
 
 
 def test_hf_secret_create_mode_adds_namespace_and_secret():
-    secret_name = "hf-token-9f3c2a7d"  # noqa: S105 - Kubernetes Secret name, not a credential
+    secret_name = "lens-hf-token"  # noqa: S105 - Kubernetes Secret name, not a credential
     plan = _plan(
         hfTokenSecret={
             "tokenSource": "create-secret",
@@ -297,7 +306,7 @@ def test_hf_secret_create_mode_adds_namespace_and_secret():
     namespace_manifest = namespace.apply.manifests[0]
     assert namespace_manifest["kind"] == "Namespace"
     assert namespace_manifest["metadata"] == {
-        "name": "lens-hf",
+        "name": LENS_NAMESPACE,
         "labels": {
             "app.kubernetes.io/managed-by": "llm-d-lens",
             "prism.ai/cluster-id": CLUSTER_ID,
@@ -314,7 +323,7 @@ def test_hf_secret_create_mode_adds_namespace_and_secret():
     assert secret.depends_on == ("hf-secret.namespace",)
     assert secret.apply.kind == "manifests"
     assert secret.apply.wait == ()
-    assert secret.apply.namespace == "lens-hf"
+    assert secret.apply.namespace == LENS_NAMESPACE
     assert secret.apply.secret_refs == (secret_name,)
     assert secret.user_owned_secrets == (secret_name,)
     assert secret.user_secret_fields == ("HF_TOKEN",)
@@ -323,7 +332,7 @@ def test_hf_secret_create_mode_adds_namespace_and_secret():
     assert manifest == {
         "apiVersion": "v1",
         "kind": "Secret",
-        "metadata": {"name": secret_name, "namespace": "lens-hf"},
+        "metadata": {"name": secret_name, "namespace": LENS_NAMESPACE},
         "type": "Opaque",
         "stringData": {"HF_TOKEN": "__LENS_SECRET_HF_TOKEN__"},
     }
@@ -338,7 +347,7 @@ def test_cache_hf_secret_is_never_administrator_script_material():
     plan = _plan(
         hfTokenSecret={
             "tokenSource": "create-secret",
-            "secretName": "hf-token-9f3c2a7d",
+            "secretName": "lens-hf-token",
             "secretNamespace": "lens-hf",
         }
     )
@@ -346,7 +355,7 @@ def test_cache_hf_secret_is_never_administrator_script_material():
 
     # M3's Orchestration administrator-script renderer must exclude any operation with
     # user_owned_secrets; no script exists in M1 yet.
-    assert secret.user_owned_secrets == ("hf-token-9f3c2a7d",)  # noqa: S105 - Secret name
+    assert secret.user_owned_secrets == ("lens-hf-token",)  # noqa: S105 - Secret name
     assert secret.user_secret_fields == ("HF_TOKEN",)
 
 
@@ -363,10 +372,10 @@ def test_hf_secret_namespace_has_no_ownership_labels_without_a_cluster_id():
     namespace = _by_id(build_operations(plan))["hf-secret.namespace"]
 
     assert namespace.apply.create_if_absent is True
-    assert namespace.apply.manifests[0]["metadata"] == {"name": "shared-hf"}
+    assert namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
 
 
-def test_hf_secret_existing_namespace_only_adds_the_secret():
+def test_hf_secret_create_mode_always_creates_the_lens_namespace():
     plan = _plan(
         hfTokenSecret={
             "tokenSource": "create-secret",
@@ -376,10 +385,10 @@ def test_hf_secret_existing_namespace_only_adds_the_secret():
     )
     operations = _by_id(build_operations(plan))
 
-    assert "hf-secret.namespace" not in operations
+    assert operations["hf-secret.namespace"].apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
     secret = operations["cache.hf-secret"]
-    assert secret.depends_on == ()
-    assert secret.apply.namespace == "lens-hf"
+    assert secret.depends_on == ("hf-secret.namespace",)
+    assert secret.apply.namespace == LENS_NAMESPACE
 
 
 @pytest.mark.parametrize(
@@ -418,7 +427,7 @@ def test_images_enabled_create_mode_adds_namespace_and_prepull():
     assert namespace.apply.manifests[0] == {
         "apiVersion": "v1",
         "kind": "Namespace",
-        "metadata": {"name": IMAGES_NAMESPACE},
+        "metadata": {"name": LENS_NAMESPACE},
     }
     assert _check_tuples(namespace) == {
         ("get", "", "namespaces", None, "cluster"),
@@ -429,16 +438,21 @@ def test_images_enabled_create_mode_adds_namespace_and_prepull():
     prepull = operations["images.prepull"]
     assert prepull.step == "prepull"
     assert prepull.depends_on == ("images.namespace",)
-    assert prepull.namespace == IMAGES_NAMESPACE
+    assert prepull.namespace == LENS_NAMESPACE
     assert prepull.apply.kind == "manifests"
-    assert prepull.apply.namespace == IMAGES_NAMESPACE
+    assert prepull.apply.namespace == LENS_NAMESPACE
     assert prepull.apply.wait == (
-        OperationWait(kind="rollout", target=f"daemonset/{IMAGES_NAME}", namespace=IMAGES_NAMESPACE),
+        OperationWait(
+            kind="rollout",
+            target=f"daemonset/{IMAGES_NAME}",
+            namespace=LENS_NAMESPACE,
+            timeout_seconds=images_module.IMAGE_PREPULL_TIMEOUT_SECONDS,
+        ),
     )
     manifest = prepull.apply.manifests[0]
     assert manifest["kind"] == "DaemonSet"
     assert manifest["metadata"]["name"] == IMAGES_NAME
-    assert manifest["metadata"]["namespace"] == IMAGES_NAMESPACE
+    assert manifest["metadata"]["namespace"] == LENS_NAMESPACE
 
     expected_images = prepull_images(
         [accelerator.vendor for accelerator in plan.accelerators],
@@ -511,12 +525,12 @@ def test_default_wizard_plan_creates_images_namespace_without_cluster_id():
     # labels; create_if_absent still protects an existing shared namespace.
     hf_namespace = operations["hf-secret.namespace"]
     assert hf_namespace.apply.create_if_absent is True
-    assert hf_namespace.apply.manifests[0]["metadata"] == {"name": "shared-hf"}
+    assert hf_namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
 
     # The default images namespace mode is create, so the puller depends on it.
     images_namespace = operations["images.namespace"]
     assert images_namespace.apply.create_if_absent is True
-    assert images_namespace.apply.manifests[0]["metadata"] == {"name": IMAGES_NAMESPACE}
+    assert images_namespace.apply.manifests[0]["metadata"] == {"name": LENS_NAMESPACE}
     assert operations["images.prepull"].depends_on == ("images.namespace",)
 
 
@@ -545,6 +559,7 @@ def test_all_operations_are_returned_in_dependency_order():
         "images.namespace",
         "images.prepull",
         "monitoring.stack",
+        "monitoring.dashboards",
         "monitoring.verify",
     ]
 
@@ -598,6 +613,7 @@ def test_operations_are_returned_in_dependency_order():
         "gateway.ipp",
         "gateway.exposure",
         "monitoring.stack",
+        "monitoring.dashboards",
         "monitoring.verify",
     ]
 
@@ -764,7 +780,7 @@ def test_static_storage_creates_namespace_pv_and_pvc():
     plan = _storage_kind_plan()
     operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
     volume_id = plan.storage.volume_id
-    expected_ns = f"lens-storage-{CLUSTER_ID}"
+    expected_ns = LENS_NAMESPACE
 
     namespace = operations["storage.namespace"]
     assert namespace.apply.kind == "manifests"
@@ -817,6 +833,10 @@ def test_static_storage_creates_namespace_pv_and_pvc():
         "name": f"prism-storage-{volume_id}",
         "namespace": expected_ns,
         "labels": {"prism.ai/storage-volume-id": volume_id},
+        "annotations": {
+            "prism.ai/storage-source-kind": "local-disk",
+            "prism.ai/storage-source-host-path": "/data/models",
+        },
     }
     assert pvc_manifest["spec"]["volumeName"] == f"prism-storage-{volume_id}"
     assert _check_tuples(pvc) == {
@@ -831,9 +851,61 @@ def test_static_storage_existing_namespace_keeps_pv_dependency_only():
     plan = _storage_kind_plan(namespaceMode="existing")
     operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
 
-    assert "storage.namespace" not in operations
+    assert operations["storage.namespace"].apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
     assert operations["storage.pv"].depends_on == ()
-    assert operations["storage.pvc"].depends_on == ("storage.pv",)
+    assert operations["storage.pvc"].depends_on == ("storage.namespace", "storage.pv")
+
+
+def test_static_storage_precreates_satellites_in_known_pool_namespaces(monkeypatch):
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: ["lens-deploy-01", "lens-deploy-02"],
+    )
+    plan = _storage_kind_plan(namespaceMode="existing", purposes=["model-cache"], readOnly=False)
+    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
+    volume_id = plan.storage.volume_id
+
+    satellite = operations["storage.satellites"]
+    assert satellite.component_key == f"storage-satellites:{volume_id}"
+    assert satellite.lens_fallback is True
+    assert satellite.lens_action == "storage-satellites"
+    assert satellite.depends_on == ()
+    script = satellite.apply.stdin
+    assert f"prism-storage-{volume_id}-mnt-lens-deploy-01" in script
+    assert f"prism-storage-{volume_id}-mnt-lens-deploy-02" in script
+    assert '"namespace": "lens-deploy-01"' in script
+    assert '"namespace": "lens-deploy-02"' in script
+    # Released-PV recovery is embedded, reusing the deploy bootstrap block.
+    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
+
+    check_namespaces = {
+        check.namespace for check in satellite.requirement.checks if check.resource == "persistentvolumeclaims"
+    }
+    assert {"lens-deploy-01", "lens-deploy-02"} <= check_namespaces
+    assert any(
+        check.verb == "delete" and check.resource == "persistentvolumeclaims" and check.namespace == "lens-deploy-01"
+        for check in satellite.requirement.checks
+    )
+    assert any(
+        check.verb == "delete" and check.resource == "persistentvolumes" and check.scope == "cluster"
+        for check in satellite.requirement.checks
+    )
+    assert any(
+        "Creates cluster-scoped PersistentVolumes" in check.reason
+        for check in satellite.requirement.checks
+        if check.resource == "persistentvolumes"
+    )
+    # The home PVC is annotated with the PV-verified source so a later reuse
+    # inspect does not need to read the cluster-scoped PV. The script compares
+    # the live PV against the plan source before writing anything.
+    assert '"$LENS_LIVE_HOST_PATH" != /data/models' in script
+    assert 'LENS_LIVE_HOST_PATH"' in script
+    assert "prism.ai/storage-source-host-path=$LENS_LIVE_HOST_PATH" in script
+    # The home PV operation stays a single-PV manifest; satellites moved out.
+    assert len(operations["storage.pv"].apply.manifests) == 1
 
 
 def test_nfs_storage_uses_the_same_static_pv_and_pvc():
@@ -868,10 +940,10 @@ def test_dynamic_storage_has_no_pv():
     assert "storage.pv" not in operations
     assert operations["storage.pvc"].depends_on == ("storage.namespace",)
     pvc_manifest = operations["storage.pvc"].apply.manifests[0]
-    assert pvc_manifest["metadata"]["namespace"] == "lens-storage"
+    assert pvc_manifest["metadata"]["namespace"] == LENS_NAMESPACE
     assert pvc_manifest["spec"]["storageClassName"] == "standard"
     assert "volumeName" not in pvc_manifest["spec"]
-    assert operations["storage.namespace"].apply.manifests[0]["metadata"]["name"] == "lens-storage"
+    assert operations["storage.namespace"].apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
     assert f"prism-storage-{volume_id}" not in str(pvc_manifest.get("metadata", {}).get("labels", {}))
 
 
@@ -1068,6 +1140,8 @@ def test_nvidia_plugin_uses_helm_values_and_a_daemonset_rollout():
     operation = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["accelerator.nvidia.plugin.0"]
 
     assert operation.apply.kind == "helm"
+    assert "--labels" in operation.apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in operation.apply.argv
     assert "--values" in operation.apply.argv
     assert operation.apply.argv[-1] == "-"
     assert "--set" not in operation.apply.argv
@@ -1093,7 +1167,7 @@ def test_nvidia_plugin_uses_helm_values_and_a_daemonset_rollout():
         OperationWait(
             kind="rollout",
             target="daemonset/nvidia-device-plugin",
-            namespace="kube-system",
+            namespace=LENS_NAMESPACE,
         ),
     )
     assert (
@@ -1103,7 +1177,7 @@ def test_nvidia_plugin_uses_helm_values_and_a_daemonset_rollout():
     assert operation.depends_on == ()
     assert operation.apply.nfd_coexistence is not None
     assert operation.apply.nfd_coexistence.release_name == "nvidia-device-plugin"
-    assert operation.apply.nfd_coexistence.release_namespace == "kube-system"
+    assert operation.apply.nfd_coexistence.release_namespace == LENS_NAMESPACE
     assert operation.apply.nfd_coexistence.disable_values == {"nfd": {"enabled": False}}
     assert len(operation.apply.nfd_coexistence.feature_rules) == 1
     assert operation.apply.nfd_coexistence.feature_rules[0]["metadata"]["name"] == "lens-nvidia-pci-present"
@@ -1117,6 +1191,8 @@ def test_nvidia_dra_uses_helm_values_and_the_dra_daemonset_rollout():
 
     assert operation.apply.kind == "helm"
     assert "--values" in operation.apply.argv
+    assert "--labels" in operation.apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in operation.apply.argv
     assert "--set" not in operation.apply.argv
     assert operation.apply.argv[3:5] == ("nvidia-dra-driver-gpu", "nvidia-dra-driver-gpu")
     assert yaml.safe_load(operation.apply.stdin) == {
@@ -1132,14 +1208,14 @@ def test_nvidia_dra_uses_helm_values_and_the_dra_daemonset_rollout():
     assert operation.depends_on == ()
     assert operation.apply.nfd_coexistence is not None
     assert operation.apply.nfd_coexistence.release_name == "nvidia-dra-driver-gpu"
-    assert operation.apply.nfd_coexistence.release_namespace == "nvidia-dra-driver-gpu"
+    assert operation.apply.nfd_coexistence.release_namespace == LENS_NAMESPACE
     assert operation.apply.nfd_coexistence.disable_values == {}
     assert len(operation.apply.nfd_coexistence.feature_rules) == 1
     assert operation.apply.wait == (
         OperationWait(
             kind="rollout",
             target="daemonset/nvidia-dra-driver-gpu-kubelet-plugin",
-            namespace="nvidia-dra-driver-gpu",
+            namespace=LENS_NAMESPACE,
         ),
     )
     assert _check_tuples(operation) == _NVIDIA_EXPECTED_CHECKS | _NVIDIA_DRA_ADMISSION_CHECKS
@@ -1155,23 +1231,22 @@ def test_intel_installs_nfd_once_then_waits_for_the_gpu_node_label():
     driver = operations["accelerator.intel.plugin.0"]
 
     assert nfd.apply.kind == "command"
-    assert nfd.apply.argv == (
-        "kubectl",
-        "apply",
-        "-k",
-        "https://github.com/intel/intel-device-plugins-for-kubernetes/deployments/nfd?ref=v0.36.0",
+    assert nfd.apply.argv[:2] == ("bash", "-s")
+    assert "https://github.com/intel/intel-device-plugins-for-kubernetes/deployments/nfd?ref=v0.36.0" in (
+        nfd.apply.stdin or ""
     )
-    assert rules.apply.argv == (
-        "kubectl",
-        "apply",
-        "-k",
-        "https://github.com/intel/intel-device-plugins-for-kubernetes/deployments/nfd/overlays/node-feature-rules?ref=v0.36.0",
+    assert f"namespace: {LENS_NAMESPACE}" in (nfd.apply.stdin or "")
+    assert rules.apply.argv[:2] == ("bash", "-s")
+    assert (
+        "https://github.com/intel/intel-device-plugins-for-kubernetes/deployments/nfd/overlays/node-feature-rules?ref=v0.36.0"
+        in (rules.apply.stdin or "")
     )
+    assert f"namespace: {LENS_NAMESPACE}" in (rules.apply.stdin or "")
     assert nfd.depends_on == ()
-    assert nfd.namespace == "node-feature-discovery"
+    assert nfd.namespace == LENS_NAMESPACE
     assert nfd.admin_only is False
     assert nfd.requires_cluster_wildcard is True
-    assert rules.namespace == "node-feature-discovery"
+    assert rules.namespace == LENS_NAMESPACE
     assert rules.admin_only is False
     assert rules.requires_cluster_wildcard is True
     assert nfd.apply.wait == (
@@ -1225,7 +1300,8 @@ def test_intel_installs_nfd_once_then_waits_for_the_gpu_node_label():
     assert not any(check.verb == "delete" for check in rules.requirement.checks)
 
     assert driver.apply.kind == "command"
-    assert driver.apply.argv[0:3] == ("kubectl", "apply", "-k")
+    assert driver.apply.argv[:2] == ("bash", "-s")
+    assert "namespace: " + LENS_NAMESPACE in (driver.apply.stdin or "")
     assert driver.namespace is None
     assert driver.admin_only is False
     assert driver.requires_cluster_wildcard is True
@@ -1252,7 +1328,7 @@ def test_intel_dra_installs_nfd_and_waits_for_its_daemonset():
     driver = operations["accelerator.intel.dra.0"]
 
     assert driver.apply.kind == "helm"
-    assert driver.namespace == "intel-gpu-resource-driver"
+    assert driver.namespace == LENS_NAMESPACE
     assert driver.admin_only is False
     assert driver.requires_cluster_wildcard is False
     assert driver.apply.argv == (
@@ -1262,8 +1338,10 @@ def test_intel_dra_installs_nfd_and_waits_for_its_daemonset():
         "intel-gpu-resource-driver",
         "oci://ghcr.io/intel/intel-resource-drivers-for-kubernetes/intel-gpu-resource-driver-chart",
         "--namespace",
-        "intel-gpu-resource-driver",
+        LENS_NAMESPACE,
         "--create-namespace",
+        "--labels",
+        "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens",
         "--version",
         "0.11.0",
         "--values",
@@ -1279,14 +1357,14 @@ def test_intel_dra_installs_nfd_and_waits_for_its_daemonset():
     }
     assert (
         driver.apply.skip_if_driver_ready
-        == "name_contains=intel-gpu-resource-driver;namespace=intel-gpu-resource-driver;label=app.kubernetes.io/name=intel-gpu-resource-driver"
+        == "name_contains=intel-gpu-resource-driver;namespace=intel-gpu-resource-driver;label=app.kubernetes.io/name=intel-gpu-resource-driver;template_label=app=intel-gpu-resource-driver"
     )
     assert driver.depends_on == ("accelerator.nfd", "accelerator.nfd.rules")
     assert driver.apply.wait == (
         OperationWait(
             kind="rollout",
             target="daemonset/intel-gpu-resource-driver-kubelet-plugin",
-            namespace="intel-gpu-resource-driver",
+            namespace=LENS_NAMESPACE,
         ),
     )
     checks = _check_tuples(driver)
@@ -1346,10 +1424,12 @@ def test_envoy_provider_operations_use_values_stdin_without_set():
     first = operations["gateway.provider.0"]
     assert first.apply.kind == "helm"
     assert "--values" in first.apply.argv
+    assert "--labels" in first.apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in first.apply.argv
     assert "--set" not in first.apply.argv
     assert "config:" in first.apply.stdin
     assert first.apply.wait[0].kind == "helm"
-    assert first.namespace == "envoy-gateway-system"
+    assert first.namespace == LENS_NAMESPACE
     assert operations["gateway.provider.1"].depends_on == ("gateway.provider.0",)
     assert operations["gateway.provider.2"].depends_on == ("gateway.provider.1",)
     aieg = operations["gateway.provider.2"]
@@ -1383,8 +1463,17 @@ def test_agentgateway_provider_operation_converts_set_to_values_stdin():
             ]
         },
     }
-    assert main.namespace == "agentgateway-system"
+    assert main.namespace == LENS_NAMESPACE
     assert main.depends_on == ("gateway.provider.0",)
+
+
+def test_istio_install_targets_the_lens_namespace():
+    from llm_d_lens.cluster.operations import build_operations as _build
+
+    operation = _by_id(_build(_gateway_plan("istio"), cluster_id=CLUSTER_ID))["gateway.provider.0"]
+    assert "values.global.istioNamespace=" + LENS_NAMESPACE in operation.apply.argv
+    assert operation.apply.wait[0].namespace == LENS_NAMESPACE
+    assert operation.namespace == LENS_NAMESPACE
 
 
 def test_istio_keeps_istioctl_set_and_has_a_rollout_wait():
@@ -1406,13 +1495,17 @@ def test_istio_keeps_istioctl_set_and_has_a_rollout_wait():
         "values.pilot.tolerations[1].key=node-role.kubernetes.io/master",
         "--set",
         "values.pilot.tolerations[1].operator=Exists",
+        "--set",
+        f"namespace={LENS_NAMESPACE}",
+        "--set",
+        f"values.global.istioNamespace={LENS_NAMESPACE}",
     )
     assert operation.apply.stdin is None
     assert operation.apply.wait == (
         OperationWait(
             kind="rollout",
             target="deployment/istiod",
-            namespace="istio-system",
+            namespace=LENS_NAMESPACE,
             timeout_seconds=300,
         ),
     )
@@ -1440,7 +1533,7 @@ def test_gateway_manifests_filter_namespace_and_wait_for_programmed():
         OperationWait(
             kind="gateway-programmed",
             target="gateway/lens-gateway",
-            namespace="lens-gateway",
+            namespace=LENS_NAMESPACE,
             timeout_seconds=300,
         ),
     )
@@ -1469,11 +1562,11 @@ def test_gateway_exposure_is_lens_only():
         (c.verb, c.api_group, c.resource, c.subresource, c.scope, c.namespace)
         for c in istio_exposure.requirement.checks
     } == {
-        ("get", "", "services", None, "namespace", "lens-gateway"),
-        ("list", "", "services", None, "namespace", "lens-gateway"),
-        ("get", "", "pods", None, "namespace", "lens-gateway"),
-        ("list", "", "pods", None, "namespace", "lens-gateway"),
-        ("create", "", "pods", "portforward", "namespace", "lens-gateway"),
+        ("get", "", "services", None, "namespace", LENS_NAMESPACE),
+        ("list", "", "services", None, "namespace", LENS_NAMESPACE),
+        ("get", "", "pods", None, "namespace", LENS_NAMESPACE),
+        ("list", "", "pods", None, "namespace", LENS_NAMESPACE),
+        ("create", "", "pods", "portforward", "namespace", LENS_NAMESPACE),
     }
 
     envoy_exposure = _by_id(build_operations(_gateway_plan("envoy-ai-gateway"), cluster_id=CLUSTER_ID))[
@@ -1483,11 +1576,11 @@ def test_gateway_exposure_is_lens_only():
         (c.verb, c.api_group, c.resource, c.subresource, c.scope, c.namespace)
         for c in envoy_exposure.requirement.checks
     } == {
-        ("get", "", "services", None, "namespace", "envoy-gateway-system"),
-        ("list", "", "services", None, "namespace", "envoy-gateway-system"),
-        ("get", "", "pods", None, "namespace", "envoy-gateway-system"),
-        ("list", "", "pods", None, "namespace", "envoy-gateway-system"),
-        ("create", "", "pods", "portforward", "namespace", "envoy-gateway-system"),
+        ("get", "", "services", None, "namespace", LENS_NAMESPACE),
+        ("list", "", "services", None, "namespace", LENS_NAMESPACE),
+        ("get", "", "pods", None, "namespace", LENS_NAMESPACE),
+        ("list", "", "pods", None, "namespace", LENS_NAMESPACE),
+        ("create", "", "pods", "portforward", "namespace", LENS_NAMESPACE),
     }
 
     for provider in ("agentgateway", "gke"):
@@ -1495,12 +1588,12 @@ def test_gateway_exposure_is_lens_only():
         assert {
             (c.verb, c.api_group, c.resource, c.subresource, c.scope, c.namespace) for c in exposure.requirement.checks
         } == {
-            ("get", "", "services", None, "namespace", "lens-gateway"),
-            ("list", "", "services", None, "namespace", "lens-gateway"),
-            ("get", "", "pods", None, "namespace", "lens-gateway"),
-            ("list", "", "pods", None, "namespace", "lens-gateway"),
-            ("create", "", "pods", "portforward", "namespace", "lens-gateway"),
-            ("get", "gateway.networking.k8s.io", "gateways", None, "namespace", "lens-gateway"),
+            ("get", "", "services", None, "namespace", LENS_NAMESPACE),
+            ("list", "", "services", None, "namespace", LENS_NAMESPACE),
+            ("get", "", "pods", None, "namespace", LENS_NAMESPACE),
+            ("list", "", "pods", None, "namespace", LENS_NAMESPACE),
+            ("create", "", "pods", "portforward", "namespace", LENS_NAMESPACE),
+            ("get", "gateway.networking.k8s.io", "gateways", None, "namespace", LENS_NAMESPACE),
         }
 
 
@@ -1527,7 +1620,7 @@ def test_lws_operations_use_b_prime_metadata_and_helm_values():
     namespace = operations["lws.namespace"]
     assert namespace.apply.kind == "manifests"
     assert namespace.apply.create_if_absent is True
-    assert namespace.apply.manifests[0]["metadata"]["name"] == "lws-system"
+    assert namespace.apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
 
     crds = operations["lws.crds"]
     assert crds.admin_only is False
@@ -1587,6 +1680,7 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
             (
                 "gateway.namespace",
                 "gateway.crds",
+                "gateway.manifests",
                 "gateway.provider.0",
                 "gateway.provider.1",
                 "gateway.provider.2",
@@ -1596,13 +1690,13 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
             "agentgateway",
             "agentgateway.dev",
             ("agentgatewaypolicies",),
-            ("gateway.namespace", "gateway.crds", "gateway.provider.0", "gateway.provider.1"),
+            ("gateway.namespace", "gateway.crds", "gateway.manifests", "gateway.provider.0", "gateway.provider.1"),
         ),
         (
             "istio",
             "networking.istio.io",
             ("envoyfilters", "destinationrules"),
-            ("gateway.namespace", "gateway.crds", "gateway.provider.0"),
+            ("gateway.namespace", "gateway.crds", "gateway.manifests", "gateway.provider.0"),
         ),
     ]
     for provider, extra_group, extra_resources, expected_deps in provider_expectations:
@@ -1616,16 +1710,16 @@ def test_gateway_authz_is_a_manifest_operation_with_ssar_checks(monkeypatch):
         assert authz.executor == "auto"
         assert authz.lens_action is None
         assert authz.apply.kind == "manifests"
-        assert authz.apply.namespace == "lens-gateway"
+        assert authz.apply.namespace == LENS_NAMESPACE
         assert authz.depends_on == expected_deps
         assert authz.apply.manifests == tuple(
             render_gateway_ext_auth(
                 provider=provider,
-                namespace="lens-gateway",
+                namespace=LENS_NAMESPACE,
                 gateway_name="lens-gateway",
                 authz_host="lens.example.test",
                 authz_port=8084,
-                authz_cluster_id=CLUSTER_ID,
+                authz_gateway_uid="__LENS_GATEWAY_UID__",
                 authz_tls_insecure=False,
             )
         )
@@ -1785,6 +1879,8 @@ def test_lws_version_controls_the_chart_source_and_controller():
 
     assert operations["lws.crds"].apply.manifests_source.version == "v9.9.9"
     assert "v9.9.9" in operations["lws.controller"].apply.argv
+    assert "--labels" in operations["lws.controller"].apply.argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in operations["lws.controller"].apply.argv
 
 
 def test_gateway_manifests_use_the_plan_service_type_and_env_wins(monkeypatch):
@@ -1873,7 +1969,7 @@ def test_model_cache_job_uses_the_stable_entry_and_storage_identity():
     operation = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["model-cache.job"]
     manifest = operation.apply.manifests[0]
 
-    expected_ns = f"lens-storage-{CLUSTER_ID}"
+    expected_ns = LENS_NAMESPACE
     assert operation.step == "model-cache"
     assert operation.apply.kind == "manifests"
     assert manifest["kind"] == "Job"
@@ -1913,21 +2009,23 @@ def test_model_cache_job_checks_are_namespaced_without_delete_or_secret_writes()
     operation = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["model-cache.job"]
     checks = _check_tuples(operation)
 
-    job_verbs = {"get", "list", "watch", "create", "update", "patch", "delete"}
+    job_verbs = {"get", "list", "create", "patch", "delete"}
     assert {(verb, "batch", "jobs", None, "namespace") for verb in job_verbs} <= checks
     assert {
         ("get", "", "pods", None, "namespace"),
         ("list", "", "pods", None, "namespace"),
-        ("watch", "", "pods", None, "namespace"),
+        ("get", "", "pods", "log", "namespace"),
     } <= checks
     assert not any(
         check.resource == "pods" and check.verb in {"create", "update", "patch", "delete"}
         for check in operation.requirement.checks
     )
+    assert not any(check.verb in {"watch"} for check in operation.requirement.checks)
+    assert not any(check.resource == "jobs" and check.verb == "update" for check in operation.requirement.checks)
     secret_checks = [check for check in operation.requirement.checks if check.resource == "secrets"]
     assert len(secret_checks) == 1
     assert secret_checks[0].name == "llm-d-hf-token"
-    assert secret_checks[0].namespace == f"lens-storage-{CLUSTER_ID}"
+    assert secret_checks[0].namespace == LENS_NAMESPACE
     assert "stringData" not in str(operation.apply.manifests)
     assert "hf-secret-value" not in str(operation.apply.manifests)
 
@@ -1981,7 +2079,7 @@ def test_model_cache_token_secret_copies_the_plan_secret_into_the_job_namespace(
     plan = _cache_plan(
         hfTokenSecret={
             "tokenSource": "create-secret",
-            "secretName": "hf-token-cache",
+            "secretName": "lens-hf-token",
             "secretNamespace": "lens-hf",
             "secretNamespaceMode": "create",
         }
@@ -1989,26 +2087,26 @@ def test_model_cache_token_secret_copies_the_plan_secret_into_the_job_namespace(
     operation = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["model-cache.token-secret"]
     manifest = operation.apply.manifests[0]
 
-    expected_ns = f"lens-storage-{CLUSTER_ID}"
+    expected_ns = LENS_NAMESPACE
     assert operation.apply.kind == "manifests"
     assert manifest["kind"] == "Secret"
     assert manifest["metadata"] == {"name": "llm-d-hf-token", "namespace": expected_ns}
     assert manifest["stringData"] == {"HF_TOKEN": "__LENS_SECRET_HF_TOKEN__"}
     assert operation.apply.secret_copy == SecretCopy(
-        source_namespace="lens-hf",
-        source_name="hf-token-cache",
+        source_namespace=LENS_NAMESPACE,
+        source_name="lens-hf-token",
         target_namespace=expected_ns,
         target_name="llm-d-hf-token",
         key="HF_TOKEN",
     )
-    assert operation.apply.secret_refs == ("hf-token-cache", "llm-d-hf-token")
+    assert operation.apply.secret_refs == ("lens-hf-token", "llm-d-hf-token")
     assert operation.depends_on == ("cache.hf-secret", "storage.namespace")
     assert operation.user_owned_secrets == ("llm-d-hf-token",)
     assert operation.user_secret_fields == ("HF_TOKEN",)
     checks = operation.requirement.checks
-    source = next(check for check in checks if check.name == "hf-token-cache")
+    source = next(check for check in checks if check.name == "lens-hf-token")
     target = [check for check in checks if check.name == "llm-d-hf-token"]
-    assert source.namespace == "lens-hf"
+    assert source.namespace == LENS_NAMESPACE
     assert {(check.verb, check.namespace) for check in target} == {
         ("get", expected_ns),
         ("create", expected_ns),
@@ -2040,7 +2138,7 @@ def test_local_disk_model_cache_fans_out_one_job_per_node_via_lens():
     )
     operation = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["model-cache.job"]
 
-    expected_ns = f"lens-storage-{CLUSTER_ID}"
+    expected_ns = LENS_NAMESPACE
     assert operation.executor == "lens"
     assert operation.apply.kind == "lens"
     assert operation.lens_action == "model-cache-jobs"
@@ -2121,19 +2219,19 @@ def test_local_disk_and_nfs_in_existing_custom_namespace_route_pv_and_cache_to_c
         },
     )
     local_ops = _by_id(build_operations(local_plan, cluster_id=CLUSTER_ID))
-    assert "storage.namespace" not in local_ops
+    assert local_ops["storage.namespace"].apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
     pv_manifest = local_ops["storage.pv"].apply.manifests[0]
-    assert pv_manifest["spec"]["claimRef"]["namespace"] == "lens-edit"
+    assert pv_manifest["spec"]["claimRef"]["namespace"] == LENS_NAMESPACE
     pvc_op = local_ops["storage.pvc"]
-    assert pvc_op.namespace == "lens-edit"
-    assert pvc_op.depends_on == ("storage.pv",)
-    assert pvc_op.apply.manifests[0]["metadata"]["namespace"] == "lens-edit"
-    assert pvc_op.apply.wait[0].namespace == "lens-edit"
+    assert pvc_op.namespace == LENS_NAMESPACE
+    assert pvc_op.depends_on == ("storage.namespace", "storage.pv")
+    assert pvc_op.apply.manifests[0]["metadata"]["namespace"] == LENS_NAMESPACE
+    assert pvc_op.apply.wait[0].namespace == LENS_NAMESPACE
     token_op = local_ops["model-cache.token-secret"]
-    assert token_op.namespace == "lens-edit"
+    assert token_op.namespace == LENS_NAMESPACE
     job_op = local_ops["model-cache.job"]
-    assert job_op.namespace == "lens-edit"
-    assert job_op.apply.wait[0].namespace == "lens-edit"
+    assert job_op.namespace == LENS_NAMESPACE
+    assert job_op.apply.wait[0].namespace == LENS_NAMESPACE
     assert not any(check.resource == "nodes" for check in job_op.requirement.checks)
 
     nfs_plan = _cache_plan(
@@ -2148,16 +2246,16 @@ def test_local_disk_and_nfs_in_existing_custom_namespace_route_pv_and_cache_to_c
         },
         hfTokenSecret={
             "tokenSource": "existing-secret:llm-d-hf-token",
-            "secretNamespace": "lens-edit",
+            "secretNamespace": LENS_NAMESPACE,
             "secretNamespaceMode": "existing",
         },
     )
     nfs_ops = _by_id(build_operations(nfs_plan, cluster_id=CLUSTER_ID))
-    assert "storage.namespace" not in nfs_ops
+    assert nfs_ops["storage.namespace"].apply.manifests[0]["metadata"]["name"] == LENS_NAMESPACE
     assert "model-cache.token-secret" not in nfs_ops
-    assert nfs_ops["storage.pv"].apply.manifests[0]["spec"]["claimRef"]["namespace"] == "lens-edit"
-    assert nfs_ops["storage.pvc"].namespace == "lens-edit"
-    assert nfs_ops["model-cache.job"].apply.manifests[0]["metadata"]["namespace"] == "lens-edit"
+    assert nfs_ops["storage.pv"].apply.manifests[0]["spec"]["claimRef"]["namespace"] == LENS_NAMESPACE
+    assert nfs_ops["storage.pvc"].namespace == LENS_NAMESPACE
+    assert nfs_ops["model-cache.job"].apply.manifests[0]["metadata"]["namespace"] == LENS_NAMESPACE
 
 
 def test_nfs_model_cache_remains_a_single_shared_job():
@@ -2174,7 +2272,7 @@ def test_nfs_model_cache_remains_a_single_shared_job():
 
 
 def test_token_copy_is_skipped_when_the_source_is_already_the_job_secret():
-    expected_ns = f"lens-storage-{CLUSTER_ID}"
+    expected_ns = LENS_NAMESPACE
     plan = _cache_plan(
         storage={
             "kind": "nfs",
@@ -2197,8 +2295,8 @@ def test_token_copy_is_skipped_when_the_source_is_already_the_job_secret():
     assert any(check.name == "llm-d-hf-token" and check.verb == "get" for check in checks)
 
 
-def test_create_secret_already_at_the_job_secret_still_depends_on_cache_secret():
-    expected_ns = f"lens-storage-{CLUSTER_ID}"
+def test_stable_create_secret_is_copied_to_the_model_cache_secret():
+    expected_ns = LENS_NAMESPACE
     plan = _cache_plan(
         storage={
             "kind": "nfs",
@@ -2210,15 +2308,15 @@ def test_create_secret_already_at_the_job_secret_still_depends_on_cache_secret()
         },
         hfTokenSecret={
             "tokenSource": "create-secret",
-            "secretName": "llm-d-hf-token",
+            "secretName": "lens-hf-token",
             "secretNamespace": expected_ns,
         },
     )
     operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
 
-    assert "model-cache.token-secret" not in operations
+    assert "model-cache.token-secret" in operations
     assert "cache.hf-secret" in operations
-    assert operations["model-cache.job"].depends_on == ("storage.pvc", "cache.hf-secret")
+    assert operations["model-cache.job"].depends_on == ("storage.pvc", "model-cache.token-secret")
 
 
 def test_local_disk_wait_target_selects_current_run_download_jobs_by_labels():
@@ -2245,7 +2343,7 @@ def test_local_disk_wait_target_selects_current_run_download_jobs_by_labels():
 
     assert target == expected
     assert len(current_hash) <= 63
-    assert operation.apply.wait[0].namespace == f"lens-storage-{CLUSTER_ID}"
+    assert operation.apply.wait[0].namespace == LENS_NAMESPACE
 
     def job(name: str, action: str, plan_hash_value: str, entry: str = entry_id):
         return {
@@ -2286,7 +2384,7 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
         ],
         monitoring={
             "mode": "managed",
-            "namespace": "custom-mon",
+            "namespace": LENS_NAMESPACE,
             "prometheusNodePort": 30090,
             "grafanaNodePort": 30300,
             "installAcceleratorExporters": True,
@@ -2300,13 +2398,13 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     stack = by_id["monitoring.stack"]
     assert stack.step == "monitoring"
     assert stack.scope == "cluster"
-    assert stack.namespace == "custom-mon"
+    assert stack.namespace == LENS_NAMESPACE
     assert stack.executor == "auto"
     assert stack.admin_only is False
     assert stack.depends_on == ()
     assert stack.apply.kind == "command"
     assert stack.apply.argv == ("bash", "-s")
-    assert stack.apply.namespace == "custom-mon"
+    assert stack.apply.namespace == LENS_NAMESPACE
     assert stack.apply.apply_options == ApplyOptions(timeout_seconds=900)
     assert "30090" in (stack.apply.stdin or "")
     assert "30300" in (stack.apply.stdin or "")
@@ -2317,8 +2415,8 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     assert ("create", "apiextensions.k8s.io", "customresourcedefinitions", "cluster", None) in stack_checks
     assert ("bind", "rbac.authorization.k8s.io", "clusterrolebindings", "cluster", None) in stack_checks
     assert ("escalate", "rbac.authorization.k8s.io", "clusterroles", "cluster", None) in stack_checks
-    assert ("create", "apps", "statefulsets", "namespace", "custom-mon") in stack_checks
-    assert ("patch", "monitoring.coreos.com", "servicemonitors", "namespace", "custom-mon") in stack_checks
+    assert ("create", "apps", "statefulsets", "namespace", LENS_NAMESPACE) in stack_checks
+    assert ("patch", "monitoring.coreos.com", "servicemonitors", "namespace", LENS_NAMESPACE) in stack_checks
     assert not any(c.verb == "delete" for c in stack.requirement.checks)
 
     intel_exp = by_id["monitoring.accelerator.intel_gpu"]
@@ -2331,29 +2429,199 @@ def test_monitoring_operations_managed_mode_stack_exporters_and_verify():
     assert "monitoring.accelerator.nvidia_gpu" in by_id
     assert [op.id for op in operations if op.id.startswith("monitoring.accelerator.")] == [
         "monitoring.accelerator.intel_gpu",
+        "monitoring.accelerator.intel_gpu.monitor",
         "monitoring.accelerator.nvidia_gpu",
+        "monitoring.accelerator.nvidia_gpu.monitor",
     ]
+    nvidia_monitor = by_id["monitoring.accelerator.nvidia_gpu.monitor"]
+    assert nvidia_monitor.namespace == LENS_NAMESPACE
+    assert nvidia_monitor.depends_on == ("monitoring.accelerator.nvidia_gpu",)
+    monitor_checks = {
+        (c.verb, c.api_group, c.resource, c.scope, c.namespace) for c in nvidia_monitor.requirement.checks
+    }
+    assert ("create", "monitoring.coreos.com", "servicemonitors", "namespace", LENS_NAMESPACE) in monitor_checks
+    assert ("patch", "monitoring.coreos.com", "servicemonitors", "namespace", LENS_NAMESPACE) in monitor_checks
     nvidia_checks = {(c.verb, c.api_group, c.resource, c.scope, c.namespace) for c in nvidia_exp.requirement.checks}
     assert ("patch", "", "nodes", "cluster", None) in nvidia_checks
     assert ("get", "apps", "daemonsets", "cluster", None) in nvidia_checks
     assert ("get", "apiextensions.k8s.io", "customresourcedefinitions", "cluster", None) in nvidia_checks
-    assert ("create", "", "configmaps", "namespace", "custom-mon") in nvidia_checks
+    assert ("create", "", "configmaps", "namespace", LENS_NAMESPACE) in nvidia_checks
     assert ("create", "monitoring.coreos.com", "servicemonitors", "namespace", nvidia_exp.namespace) in nvidia_checks
+
+    dashboards = by_id["monitoring.dashboards"]
+    dashboard_checks = {
+        (c.verb, c.api_group, c.resource, c.scope, c.namespace, c.name) for c in dashboards.requirement.checks
+    }
+    assert dashboards.namespace == LENS_NAMESPACE
+    assert ("create", "", "configmaps", "namespace", LENS_NAMESPACE, None) in dashboard_checks
+    assert ("patch", "", "configmaps", "namespace", LENS_NAMESPACE, "llm-d-overview") in dashboard_checks
+    assert ("delete", "", "configmaps", "namespace", LENS_NAMESPACE, "llm-d-overview") in dashboard_checks
 
     verify = by_id["monitoring.verify"]
     assert verify.step == "monitoring"
     assert verify.executor == "lens"
     assert verify.lens_action == "monitoring-verify"
-    assert verify.apply == OperationApply(kind="lens", namespace="custom-mon")
-    assert verify.requirement.checks == ()
+    assert verify.apply == OperationApply(kind="lens", namespace=LENS_NAMESPACE)
+    verify_checks = {
+        (c.verb, c.api_group, c.resource, c.subresource, c.scope, c.namespace) for c in verify.requirement.checks
+    }
+    assert ("get", "", "services", None, "namespace", LENS_NAMESPACE) in verify_checks
+    assert ("list", "", "pods", None, "namespace", LENS_NAMESPACE) in verify_checks
+    assert ("create", "", "pods", "portforward", "namespace", LENS_NAMESPACE) in verify_checks
     assert verify.depends_on == (
         "monitoring.stack",
+        "monitoring.dashboards",
         "monitoring.accelerator.intel_gpu",
+        "monitoring.accelerator.intel_gpu.monitor",
         "monitoring.accelerator.nvidia_gpu",
+        "monitoring.accelerator.nvidia_gpu.monitor",
     )
 
 
-def test_monitoring_operations_existing_mode_and_exporters_toggle():
+@pytest.mark.parametrize(
+    "monitoring",
+    [
+        {"mode": "managed", "namespace": "prometheus-a", "grafanaNamespace": "grafana-b"},
+        {
+            "mode": "existing",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+            "prometheusUrl": "http://10.0.0.5:9090",
+        },
+    ],
+)
+def test_monitoring_grafana_uses_its_own_namespace(monitoring):
+    plan = _plan(monitoring=monitoring)
+    operations = _by_id(build_operations(plan))
+
+    assert operations["monitoring.stack"].namespace == "prometheus-a"
+    grafana = operations["monitoring.grafana"]
+    assert grafana.namespace == "grafana-b"
+    assert grafana.apply.namespace == "grafana-b"
+    assert "GRAFANA_NS=grafana-b" in (grafana.apply.stdin or "")
+    assert "MONITORING_NS=prometheus-a" in (grafana.apply.stdin or "")
+    assert "  service:\n    type: NodePort" in (grafana.apply.stdin or "")
+
+    if monitoring["mode"] == "managed":
+        assert "    nodePort:" not in (grafana.apply.stdin or "")
+    assert operations["monitoring.dashboards"].depends_on == ("monitoring.grafana",)
+    assert "monitoring.grafana" in operations["monitoring.verify"].depends_on
+
+
+@pytest.mark.parametrize("prometheus_url", [None, "http://10.0.0.5:9090"])
+@pytest.mark.parametrize("grafana_url", [None, "http://10.0.0.6:3000"])
+@pytest.mark.parametrize("same_namespace", [True, False])
+def test_monitoring_verify_grants_readiness_probe_access(same_namespace, grafana_url, prometheus_url):
+    monitoring = {
+        "mode": "managed",
+        "namespace": "prometheus-a",
+        "grafanaNamespace": "prometheus-a" if same_namespace else "grafana-b",
+    }
+    if grafana_url is not None:
+        monitoring["grafanaUrl"] = grafana_url
+    if prometheus_url is not None:
+        monitoring["prometheusUrl"] = prometheus_url
+    plan = _plan(monitoring=monitoring)
+
+    verify = _by_id(build_operations(plan))["monitoring.verify"]
+    checks = {
+        (check.verb, check.api_group, check.resource, check.subresource, check.namespace)
+        for check in verify.requirement.checks
+    }
+
+    def probe_triple(namespace):
+        return {
+            ("get", "", "services", None, namespace),
+            ("list", "", "services", None, namespace),
+            ("get", "", "pods", None, namespace),
+            ("list", "", "pods", None, namespace),
+            ("create", "", "pods", "portforward", namespace),
+        }
+
+    expected = set()
+    if prometheus_url is None:
+        expected |= probe_triple("prometheus-a")
+    if not same_namespace or grafana_url is None:
+        expected |= probe_triple("grafana-b" if not same_namespace else "prometheus-a")
+    assert checks == expected
+
+
+def test_monitoring_operator_rbac_grants_grafana_port_forward():
+    import importlib
+
+    from llm_d_lens.cluster.evaluator import namespace_operator_role_manifest
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    plan = _plan(
+        monitoring={
+            "mode": "managed",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+        }
+    )
+    operations = build_operations(plan)
+    grouped = cluster_router._monitoring_operator_checks(  # noqa: SLF001 - verifies the RBAC split
+        operations,
+        LENS_NAMESPACE,
+        admin_ids=(),
+    )
+
+    role = namespace_operator_role_manifest("grafana-b", grouped["grafana-b"])
+    resources = {resource for rule in role["rules"] for resource in rule["resources"]}
+    assert {"services", "pods", "pods/portforward"} <= resources
+
+
+def test_standalone_grafana_script_applies_a_configured_node_port():
+    plan = _plan(
+        monitoring={
+            "mode": "managed",
+            "namespace": "prometheus-a",
+            "grafanaNamespace": "grafana-b",
+            "grafanaNodePort": 31300,
+        }
+    )
+    grafana = _by_id(build_operations(plan))["monitoring.grafana"]
+
+    assert "  service:\n    type: NodePort\n    nodePort: 31300" in (grafana.apply.stdin or "")
+
+
+def test_monitoring_monitor_uses_detected_exporter_namespace(monkeypatch):
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    plan = _plan(
+        accelerators=[{"vendor": "intel", "mode": "dra"}],
+        monitoring={"mode": "existing", "namespace": "monitoring", "installAcceleratorExporters": True},
+    )
+    monkeypatch.setattr(
+        ClusterDao,
+        "get_component_detections",
+        lambda _self, _cid: {
+            "authoritative": {
+                "exporter:intel_gpu": {"state": "skipped-existing", "namespace": "intel-xpumd"},
+                "monitoring": {
+                    "state": "skipped-existing",
+                    "namespace": "monitoring",
+                    "metadata": {"serviceMonitorLabels": {"release": "monitoring"}},
+                },
+            }
+        },
+    )
+
+    operations = build_operations(plan, cluster_id="abc12345")
+    by_id = _by_id(operations)
+    exporter = by_id["monitoring.accelerator.intel_gpu"]
+    monitor = by_id["monitoring.accelerator.intel_gpu.monitor"]
+
+    assert exporter.namespace == "intel-xpumd"
+    assert monitor.namespace == LENS_NAMESPACE
+    script = monitor.apply.stdin or ""
+    assert "TARGET_NS=intel-xpumd" in script
+    assert '"${TARGET_NS}"' in script
+    assert "REQUIRED_LABELS=release=monitoring" in script
+    assert "SERVICE_PATTERN='xpumd|intel-xpumanager'" in script
+
+
+def test_monitoring_reuses_the_configured_namespace_and_exporters_toggle():
     with_exporters = _plan(
         accelerators=[{"vendor": "nvidia", "mode": "plugin"}],
         monitoring={
@@ -2367,20 +2635,21 @@ def test_monitoring_operations_existing_mode_and_exporters_toggle():
     _assert_dependency_order(ops_with)
     by_id_with = _by_id(ops_with)
 
-    assert "monitoring.stack" not in by_id_with
-    rbac = by_id_with["monitoring.rbac"]
-    assert rbac.namespace == "obs-ns"
-    assert rbac.apply.apply_options == ApplyOptions(timeout_seconds=120)
-    rbac_checks = {(c.verb, c.api_group, c.resource, c.scope, c.namespace) for c in rbac.requirement.checks}
-    assert ("create", "rbac.authorization.k8s.io", "clusterroles", "cluster", None) in rbac_checks
-    assert ("bind", "rbac.authorization.k8s.io", "clusterrolebindings", "cluster", None) in rbac_checks
-    assert ("list", "monitoring.coreos.com", "prometheuses", "namespace", "obs-ns") in rbac_checks
-
+    assert "monitoring.rbac" not in by_id_with
+    stack = by_id_with["monitoring.stack"]
+    assert stack.namespace == "obs-ns"
+    assert stack.apply.namespace == "obs-ns"
+    assert by_id_with["monitoring.grafana"].namespace == "obs-ns"
     nvidia_exp = by_id_with["monitoring.accelerator.nvidia_gpu"]
-    assert nvidia_exp.depends_on == ()
+    assert nvidia_exp.namespace == LENS_NAMESPACE
+    assert nvidia_exp.depends_on == ("monitoring.stack",)
+    assert by_id_with["monitoring.accelerator.nvidia_gpu.monitor"].namespace == LENS_NAMESPACE
     assert by_id_with["monitoring.verify"].depends_on == (
-        "monitoring.rbac",
+        "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
         "monitoring.accelerator.nvidia_gpu",
+        "monitoring.accelerator.nvidia_gpu.monitor",
     )
 
     without_exporters = _plan(
@@ -2393,22 +2662,77 @@ def test_monitoring_operations_existing_mode_and_exporters_toggle():
         },
     )
     by_id_without = _by_id(build_operations(without_exporters))
-    assert "monitoring.stack" not in by_id_without
+    assert "monitoring.stack" in by_id_without
     assert "monitoring.rbac" not in by_id_without
     assert "monitoring.accelerator.nvidia_gpu" not in by_id_without
-    assert by_id_without["monitoring.verify"].depends_on == ()
-
-    managed_without_exporters = _plan(
-        accelerators=[{"vendor": "nvidia", "mode": "plugin"}],
-        monitoring={
-            "mode": "managed",
-            "installAcceleratorExporters": False,
-        },
+    assert by_id_without["monitoring.verify"].depends_on == (
+        "monitoring.stack",
+        "monitoring.grafana",
+        "monitoring.dashboards",
     )
-    by_id_managed = _by_id(build_operations(managed_without_exporters))
-    assert "monitoring.stack" in by_id_managed
-    assert "monitoring.accelerator.nvidia_gpu" not in by_id_managed
-    assert by_id_managed["monitoring.verify"].depends_on == ("monitoring.stack",)
+
+
+@pytest.mark.parametrize(
+    ("dashboard_namespace", "expected_namespace"),
+    [
+        (None, LENS_NAMESPACE),
+        ("ALL", LENS_NAMESPACE),
+        ("monitoring", "monitoring"),
+    ],
+)
+def test_grafana_sidecar_scope_controls_dashboard_namespace_and_checks(
+    monkeypatch,
+    dashboard_namespace,
+    expected_namespace,
+):
+    stored: dict = {"authoritative": {}}
+    if dashboard_namespace is not None:
+        stored["authoritative"]["monitoring.grafana"] = {
+            "state": "skipped-existing",
+            "namespace": "monitoring",
+            "metadata": {
+                "dashboardLabel": "grafana_dashboard",
+                "dashboardLabelValue": "1",
+                "dashboardNamespace": dashboard_namespace,
+            },
+        }
+    monkeypatch.setattr(
+        "llm_d_lens.db.dao.cluster.ClusterDao.get_component_detections",
+        lambda _self, _cid: stored,
+    )
+    plan = _plan(monitoring={"mode": "existing", "namespace": "monitoring"})
+    dashboards = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["monitoring.dashboards"]
+    assert dashboards.namespace == expected_namespace
+    checks = {(check.verb, check.namespace, check.name) for check in dashboards.requirement.checks}
+    assert ("create", expected_namespace, None) in checks
+    assert ("patch", expected_namespace, "llm-d-overview") in checks
+    if expected_namespace != "monitoring":
+        assert not any(namespace == "monitoring" for _verb, namespace, _name in checks)
+
+
+def test_monitoring_dashboard_checks_scope_named_configmaps_in_a_reused_namespace(monkeypatch):
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    plan = _plan(monitoring={"mode": "existing", "namespace": "monitoring"})
+    monkeypatch.setattr(
+        "llm_d_lens.monitoring.service_links.grafana_dashboard_placement",
+        lambda *_args, **_kwargs: GrafanaDashboardPlacement(
+            namespace="monitoring",
+            label="grafana_dashboard",
+            label_value="1",
+        ),
+    )
+    dashboards = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["monitoring.dashboards"]
+    checks = {
+        (check.verb, check.api_group, check.resource, check.scope, check.namespace, check.name)
+        for check in dashboards.requirement.checks
+    }
+    assert dashboards.namespace == "monitoring"
+    assert ("create", "", "configmaps", "namespace", "monitoring", None) in checks
+    assert ("get", "", "configmaps", "namespace", "monitoring", "llm-d-overview") in checks
+    assert ("patch", "", "configmaps", "namespace", "monitoring", "llm-d-overview") in checks
+    assert ("delete", "", "configmaps", "namespace", "monitoring", "llm-d-overview") in checks
+    assert not any(name is None and verb in {"get", "patch", "delete"} for verb, _g, _r, _s, _n, name in checks)
 
 
 def test_monitoring_stack_script_ignores_auto_discovered_nodeports():
@@ -2447,7 +2771,7 @@ def test_intel_driver_operation_derives_kustomize_overlay_semantics_from_profile
     driver = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))["accelerator.intel.plugin.0"]
 
     assert driver.apply.kind == "helm"
-    assert driver.namespace == "intel-gpu-resource-driver"
+    assert driver.namespace == LENS_NAMESPACE
     assert driver.admin_only is False
     assert driver.requires_cluster_wildcard is False
     assert ("get", "apps", "daemonsets", None, "namespace") in _check_tuples(driver)
@@ -2479,7 +2803,7 @@ def test_gateway_ipp_operation_provider_matrix_and_ssar_checks(monkeypatch, prov
     ipp = by_id["gateway.ipp"]
     assert ipp.step == "gateway"
     assert ipp.scope == "namespace"
-    assert ipp.namespace == "lens-gateway"
+    assert ipp.namespace == LENS_NAMESPACE
     assert ipp.depends_on == ("gateway.manifests",)
     assert ipp.executor == "auto"
     assert ipp.admin_only is False
@@ -2487,13 +2811,13 @@ def test_gateway_ipp_operation_provider_matrix_and_ssar_checks(monkeypatch, prov
 
     assert ipp.apply.kind == "command"
     assert ipp.apply.argv == ("bash", "-s")
-    assert ipp.apply.namespace == "lens-gateway"
+    assert ipp.apply.namespace == LENS_NAMESPACE
     assert ipp.apply.apply_options == ApplyOptions(timeout_seconds=900)
     assert ipp.apply.wait == (
         OperationWait(
             kind="rollout",
             target="deployment/lens-ipp",
-            namespace="lens-gateway",
+            namespace=LENS_NAMESPACE,
             timeout_seconds=180,
         ),
     )
@@ -2507,10 +2831,12 @@ def test_gateway_ipp_operation_provider_matrix_and_ssar_checks(monkeypatch, prov
     assert "--create-namespace" not in script
     assert (
         f"helm upgrade --install lens-ipp {inference_payload_processor_chart()} "
-        f"--namespace lens-gateway --version {inference_payload_processor_version()} "
+        f"--namespace {LENS_NAMESPACE} "
+        "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens "
+        f"--version {inference_payload_processor_version()} "
         '--values "$TMP_DIR/ipp-values.yaml"'
     ) in script
-    assert "kubectl patch deploy lens-ipp -n lens-gateway --type=strategic -p" in script
+    assert f"kubectl patch deploy lens-ipp -n {LENS_NAMESPACE} --type=strategic -p" in script
     assert '"name":"payload-processor"' in script
     assert '"port":9004' in script
 
@@ -2531,34 +2857,34 @@ def test_gateway_ipp_operation_provider_matrix_and_ssar_checks(monkeypatch, prov
 
     expected_checks = (
         {
-            (verb, "apps", "deployments", None, "namespace", "lens-gateway")
+            (verb, "apps", "deployments", None, "namespace", LENS_NAMESPACE)
             for verb in ("get", "list", "watch", "create", "update", "patch")
         }
         | {
-            (verb, "", resource, None, "namespace", "lens-gateway")
+            (verb, "", resource, None, "namespace", LENS_NAMESPACE)
             for resource in ("services", "serviceaccounts", "configmaps")
             for verb in ("get", "list", "watch", "create", "update", "patch")
         }
         | {
-            (verb, "", "secrets", None, "namespace", "lens-gateway")
+            (verb, "", "secrets", None, "namespace", LENS_NAMESPACE)
             for verb in ("get", "list", "watch", "create", "update", "patch", "delete")
         }
-        | {(verb, "", "pods", None, "namespace", "lens-gateway") for verb in ("get", "list", "watch")}
+        | {(verb, "", "pods", None, "namespace", LENS_NAMESPACE) for verb in ("get", "list", "watch")}
         | {
-            (verb, "rbac.authorization.k8s.io", resource, None, "namespace", "lens-gateway")
+            (verb, "rbac.authorization.k8s.io", resource, None, "namespace", LENS_NAMESPACE)
             for resource in ("roles", "rolebindings")
             for verb in ("get", "list", "watch", "create", "update", "patch", "bind", "escalate")
         }
     )
     if provider == "istio":
         expected_checks |= {
-            (verb, "networking.istio.io", resource, None, "namespace", "lens-gateway")
+            (verb, "networking.istio.io", resource, None, "namespace", LENS_NAMESPACE)
             for resource in ("envoyfilters", "destinationrules")
             for verb in ("get", "list", "create", "update", "patch")
         }
     elif provider == "gke":
         expected_checks |= {
-            (verb, "networking.gke.io", resource, None, "namespace", "lens-gateway")
+            (verb, "networking.gke.io", resource, None, "namespace", LENS_NAMESPACE)
             for resource in ("gcproutingextensions", "healthcheckpolicies")
             for verb in ("get", "list", "create", "update", "patch")
         }
@@ -2683,7 +3009,7 @@ def test_t208_gateway_manifests_ipp_and_shared_model_cache_job_tolerations():
     assert "check_cluster_schedulability() {" in script
     assert "recover_pending_helm_release() {" in script
     assert script.index("\ncheck_cluster_schedulability\n") < script.index("helm upgrade --install lens-ipp ")
-    assert script.index("recover_pending_helm_release lens-ipp lens-gateway") < script.index(
+    assert script.index("recover_pending_helm_release lens-ipp lens-system-01234567") < script.index(
         "helm upgrade --install lens-ipp "
     )
     assert json.dumps(expected_cp, separators=(",", ":")) in script
@@ -2694,3 +3020,294 @@ def test_t208_gateway_manifests_ipp_and_shared_model_cache_job_tolerations():
     job_tolerations = cache_op.apply.manifests[0]["spec"]["template"]["spec"]["tolerations"]
     assert job_tolerations == expected_cp
     assert all(not str(t.get("key", "")).startswith("node.kubernetes.io/") for t in job_tolerations)
+
+
+def test_provider_namespace_rewrite_recognizes_a_full_istioctl_path():
+    from llm_d_lens.cluster.operations import _rewrite_provider_namespace
+
+    rewritten = _rewrite_provider_namespace(("/opt/lens/bin/istioctl", "install", "-y"), LENS_NAMESPACE)
+    assert f"namespace={LENS_NAMESPACE}" in rewritten
+    assert f"values.global.istioNamespace={LENS_NAMESPACE}" in rewritten
+
+
+def test_envoy_provider_values_use_the_lens_namespace():
+    operations = _by_id(build_operations(_gateway_plan("envoy-ai-gateway"), cluster_id=CLUSTER_ID))
+    operation = operations["gateway.provider.0"]
+    assert operation.apply.stdin is not None
+    assert f"ai-gateway-controller.{LENS_NAMESPACE}.svc.cluster.local" in operation.apply.stdin
+    assert "envoy-ai-gateway-system.svc.cluster.local" not in operation.apply.stdin
+
+
+def test_lens_operator_checks_only_cover_non_admin_operations_from_the_catalog():
+    import importlib
+
+    from llm_d_lens.cluster.evaluator import namespace_operator_role_manifest
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    lens_namespace = LENS_NAMESPACE
+    plan = _plan(
+        gateway={
+            "provider": "envoy-ai-gateway",
+            "namespace": lens_namespace,
+            "name": "lens-gateway",
+            "port": 30080,
+        },
+        accelerators=[{"vendor": "intel", "mode": "dra"}],
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+        hfTokenSecret={"tokenSource": "create-secret", "secretNamespace": lens_namespace},
+        monitoring={"enabled": True, "mode": "managed"},
+    )
+    operations = list(build_operations(plan, cluster_id=CLUSTER_ID))
+    non_admin = {"cache.hf-secret", "gateway.exposure", "monitoring.verify", "cluster.pool"}
+    admin_ids = tuple(operation.id for operation in operations if operation.id not in non_admin)
+    checks = cluster_router._lens_namespace_operator_checks(operations, lens_namespace, admin_ids)
+    role = namespace_operator_role_manifest(lens_namespace, checks)
+    resources = {resource for rule in role["rules"] for resource in rule["resources"]}
+    verbs = {verb for rule in role["rules"] for verb in rule["verbs"]}
+
+    assert {"secrets", "services", "pods", "pods/portforward"} <= resources
+    assert (
+        not {
+            "roles",
+            "rolebindings",
+            "clusterroles",
+            "clusterrolebindings",
+            "serviceaccounts",
+            "deployments",
+            "daemonsets",
+            "statefulsets",
+            "prometheuses",
+            "prometheusrules",
+            "servicemonitors",
+        }
+        & resources
+    )
+    assert not {"bind", "escalate"} & verbs
+    secret_rules = [rule for rule in role["rules"] if "secrets" in rule["resources"]]
+    assert {"create", "get", "patch"} <= {verb for rule in secret_rules for verb in rule["verbs"]}
+    assert all("resourceNames" not in rule for rule in secret_rules if rule["verbs"] == ["create"])
+
+
+def test_lens_operator_role_adds_namespace_scoped_detection_reads():
+    import importlib
+
+    from llm_d_lens.cluster.evaluator import namespace_operator_role_manifest
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    plan = _plan()
+    checks = cluster_router._lens_namespace_operator_checks([], LENS_NAMESPACE, (), plan=plan)
+    role = namespace_operator_role_manifest(LENS_NAMESPACE, checks)
+    rules = {
+        (rule["apiGroups"][0], resource, verb)
+        for rule in role["rules"]
+        for resource in rule["resources"]
+        for verb in rule["verbs"]
+    }
+
+    for resource in (
+        "deployments",
+        "statefulsets",
+        "daemonsets",
+        "services",
+        "endpoints",
+        "pods",
+        "prometheuses",
+        "servicemonitors",
+        "gateways",
+        "httproutes",
+    ):
+        group = ""
+        if resource in {"deployments", "statefulsets", "daemonsets"}:
+            group = "apps"
+        elif resource in {"prometheuses", "servicemonitors"}:
+            group = "monitoring.coreos.com"
+        elif resource in {"gateways", "httproutes"}:
+            group = "gateway.networking.k8s.io"
+        assert (group, resource, "get") in rules
+        assert (group, resource, "list") in rules
+    assert not any(resource == "secrets" and verb == "list" for _group, resource, verb in rules)
+    # The shared Gateway's model-service route/model-map writes are part of the
+    # Lens namespace Role because the edit identity publishes them.
+    for verb in ("get", "list", "create", "update", "patch", "delete"):
+        assert ("gateway.networking.k8s.io", "httproutes", verb) in rules
+    for verb in ("get", "list", "create", "update", "patch", "delete"):
+        assert ("", "configmaps", verb) in rules
+
+
+def test_gateway_crds_title_explains_it_is_independent_of_stack_crds():
+    operations = _by_id(build_operations(_plan(), cluster_id=CLUSTER_ID))
+    title = operations["gateway.crds"].title
+
+    assert "Gateway API CRDs" in title
+    assert "shared Gateway" in title
+    assert "install only if missing" in title
+    assert "stack CRDs" in title
+
+
+def test_adopted_storage_emits_no_storage_writes_and_checks_the_named_pvc():
+    plan = _cache_plan(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "create",
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "storage-07754e68",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        },
+        hfTokenSecret={
+            "tokenSource": "existing-secret:shared-hf-token",
+            "secretNamespace": LENS_NAMESPACE,
+            "secretNamespaceMode": "existing",
+        },
+    )
+    operations = _by_id(build_operations(plan, cluster_id=CLUSTER_ID))
+
+    assert not any(operation_id.startswith("storage.") for operation_id in operations)
+    job = operations["model-cache.job"]
+    assert "storage.pvc" not in job.depends_on
+    assert any(
+        check.verb == "get"
+        and check.resource == "persistentvolumeclaims"
+        and check.name == "prism-storage-storage-07754e68"
+        for check in job.requirement.checks
+    )
+    assert job.apply.namespace == LENS_NAMESPACE
+
+
+def test_component_unknown_promotes_transitive_admin_dependencies(monkeypatch):
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    def _component_operation(operation_id: str, *, depends_on: tuple[str, ...] = ()) -> Operation:
+        return replace(_operation(operation_id, depends_on=depends_on), component_key=f"component.{operation_id}")
+
+    operations = [
+        _component_operation("base"),
+        _component_operation("middle", depends_on=("base",)),
+        _component_operation("leaf", depends_on=("middle",)),
+    ]
+    report = OperationReport(
+        plan_hash="h" * 64,
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime.now(UTC),
+        user_operations=[{"id": operation.id, "executor": "user"} for operation in operations],
+        admin_operations=[],
+        lens_operations=[],
+        blocked_operations=[],
+        missing=[],
+        marker={},
+    )
+    calls: list[dict] = []
+    real_validate = cluster_router.validate_operation_split
+
+    def _spy(ordered, **kwargs):
+        calls.append(kwargs)
+        real_validate(ordered, **kwargs)
+
+    monkeypatch.setattr(cluster_router, "validate_operation_split", _spy)
+
+    updated = cluster_router._apply_component_states(
+        operations,
+        report,
+        {"component.leaf": {"state": "unknown", "detail": "detection failed"}},
+    )
+
+    assert [entry["id"] for entry in updated.admin_operations] == ["base", "middle", "leaf"]
+    assert updated.user_operations == []
+    assert updated.status == "admin_required"
+    assert updated.sufficient is False
+    assert calls
+    assert set(calls[-1]["admin_ids"]) == {"base", "middle", "leaf"}
+
+
+def test_component_unknown_fails_closed_when_an_admin_depends_on_lens():
+    import importlib
+    from datetime import UTC, datetime
+
+    from llm_d_lens.cluster.evaluator import OperationReport
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    lens_operation = replace(_operation("lens.base"), executor="lens", component_key="component.lens")
+    user_operation = replace(
+        _operation("user.dependent", depends_on=("lens.base",)),
+        component_key="component.user",
+    )
+    report = OperationReport(
+        plan_hash="h" * 64,
+        plan_version=1,
+        status="ready",
+        sufficient=True,
+        checked_at=datetime.now(UTC),
+        user_operations=[{"id": "user.dependent", "executor": "user"}],
+        admin_operations=[],
+        lens_operations=[{"id": "lens.base", "executor": "lens"}],
+        blocked_operations=[],
+        missing=[],
+        marker={},
+    )
+
+    with pytest.raises(OperationDependencyError, match="depends on lens operation"):
+        cluster_router._apply_component_states(
+            [lens_operation, user_operation],
+            report,
+            {"component.user": {"state": "unknown", "detail": "detection failed"}},
+        )
+
+
+def test_every_planned_lens_operation_has_a_dispatch_entry(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "namespace": "lens-gateway",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+    operations = build_operations(plan)
+    lens_operations = [
+        operation
+        for operation in operations
+        if operation.executor == "lens" or operation.lens_fallback or operation.apply.kind == "lens"
+    ]
+
+    assert lens_operations
+    for operation in lens_operations:
+        registered = operation.lens_action in operations_module.LENS_ACTION_HANDLERS
+        generic_fallback = operation.lens_action is None and operation.lens_fallback
+        assert registered or generic_fallback, operation.id
+
+
+def test_build_operations_fails_loudly_for_an_unimplemented_lens_action(monkeypatch):
+    bad = Operation(
+        id="gateway.authz",
+        step="gateway",
+        title="Apply the Gateway ext_authz resources",
+        scope="namespace",
+        namespace=LENS_NAMESPACE,
+        apply=OperationApply(
+            kind="manifests",
+            manifests=({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "x"}},),
+        ),
+        requirement=OperationRequirement(checks=()),
+        executor="lens",
+        lens_action="missing-handler",
+    )
+    monkeypatch.setattr(operations_module, "_monitoring_operations", lambda *_args, **_kwargs: [bad])
+
+    with pytest.raises(ValueError, match="missing-handler"):
+        build_operations(_plan())

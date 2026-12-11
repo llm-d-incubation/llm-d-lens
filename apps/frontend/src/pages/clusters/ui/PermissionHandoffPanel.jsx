@@ -18,7 +18,7 @@ import {
 import { Badge, Button, Checkbox, Panel, Spinner } from '../../../shared/ui';
 import { FormError } from '../../../shared/ui/FormError';
 import { cn } from '../../../shared/lib/cn';
-import { copyText } from '../../../shared/lib/clipboard';
+import { PASTE_SAFE_SCRIPT_HINT, copyText, wrapScriptForClipboard } from '../../../shared/lib/clipboard';
 import { downloadBlob } from '../../../shared/lib/download';
 
 function ruleLabel(rule = {}) {
@@ -47,6 +47,11 @@ function MissingRules({ rules }) {
             {rules.map((rule, index) => (
                 <li key={`${rule.operationId || rule.resource || 'rule'}-${index}`} className="break-all font-mono text-[11px] text-theme-muted">
                     {ruleLabel(rule)}
+                    {rule.reason ? (
+                        <span className="mt-0.5 block font-sans text-[11px] leading-relaxed text-theme-muted">
+                            {rule.reason}
+                        </span>
+                    ) : null}
                 </li>
             ))}
         </ul>
@@ -131,8 +136,9 @@ function useScriptActions({ script, filename, defaultFilename, onDownloadScript,
     const copyScript = async () => {
         setLocalError('');
         try {
-            if (onCopyScript) await onCopyScript(script);
-            else await copyText(script);
+            const pasteSafe = wrapScriptForClipboard(script);
+            if (onCopyScript) await onCopyScript(pasteSafe);
+            else await copyText(pasteSafe);
             setCopied(true);
             setTimeout(() => setCopied(false), 1500);
         } catch {
@@ -176,6 +182,8 @@ export function PermissionHandoffPanel({
         : report?.adminOperations || [];
     const userOperations = report?.userOperations || [];
     const blockedOperations = report?.blockedOperations || [];
+    const awaitingAdminOperations = userOperations.filter((entry) => entry?.awaitingAdmin);
+    const readyUserOperations = userOperations.filter((entry) => !entry?.awaitingAdmin);
     const showAdmin = adminOperations.length > 0;
     const hasHandoff = Boolean(handoff);
     const remaining = new Set(handoff?.remainingOperations || []);
@@ -184,6 +192,11 @@ export function PermissionHandoffPanel({
     const markerUnconfirmed = !adminReady && (marker.status === 'unconfirmed' || status === 'unconfirmed');
     const markerStale = !adminReady && (marker.status === 'stale' || status === 'stale');
     const markerPartial = hasHandoff && !adminReady && !markerUnconfirmed && !markerStale && (status === 'partial' || marker.status === 'partial');
+    const markerFailed = hasHandoff && !adminReady && !markerUnconfirmed && !markerStale && !markerPartial && (status === 'failed' || marker.status === 'failed');
+    const markerRunning = hasHandoff && !adminReady && !markerUnconfirmed && !markerStale && !markerPartial && !markerFailed && (status === 'in-progress' || marker.status === 'in-progress');
+    const operationStates = !markerUnconfirmed && !markerStale && marker.operationStates && typeof marker.operationStates === 'object'
+        ? marker.operationStates
+        : {};
     const missing = Array.isArray(report?.missing) ? report.missing : [];
     const userGateOpen = adminReady && hasToken;
     const executeAllowed = canExecute === undefined ? (userGateOpen && !blocked) : Boolean(canExecute);
@@ -191,6 +204,7 @@ export function PermissionHandoffPanel({
         ? adminOperations.filter((entry) => !remaining.has(operationId(entry))).length
         : 0;
     const blockedHf = blockedOperations.find((entry) => operationId(entry) === 'cache.hf-secret');
+    const blockedHfReason = blockedHf?.blockedReason || '';
     const blockedHfMissing = Array.isArray(blockedHf?.missing) ? blockedHf.missing : [];
     const blockedHfNamespace = blockedHf?.namespace
         || blockedHfMissing.find((rule) => rule?.resource === 'secrets' && rule?.namespace)?.namespace
@@ -198,6 +212,17 @@ export function PermissionHandoffPanel({
         || missing.find((rule) => rule?.operationId === 'cache.hf-secret' && rule?.resource === 'secrets' && rule?.namespace)?.namespace
         || missing.find((rule) => rule?.operationId === 'cache.hf-secret' && rule?.namespace)?.namespace
         || 'the target namespace';
+    const awaitingHf = awaitingAdminOperations.find((entry) => operationId(entry) === 'cache.hf-secret');
+    const awaitingHfMissing = Array.isArray(awaitingHf?.missing) ? awaitingHf.missing : [];
+    const awaitingHfNamespace = awaitingHf?.namespace
+        || awaitingHfMissing.find((rule) => rule?.namespace)?.namespace
+        || missing.find((rule) => rule?.operationId === 'cache.hf-secret' && rule?.namespace)?.namespace
+        || 'the lens namespace';
+    const planLensNamespace = report?.plan?.lensNamespace || report?.plan?.lens_namespace || '';
+    const blockedHfInLensNamespace = Boolean(planLensNamespace) && blockedHfNamespace === planLensNamespace;
+    const markerRole = marker.readerRole
+        || report?.marker?.readerRole
+        || (planLensNamespace && marker.namespace === planLensNamespace ? 'lens-namespace-operator-<cluster8>' : 'the marker-reader Role');
     const nonHfBlockedCount = blockedOperations.filter((entry) => operationId(entry) !== 'cache.hf-secret').length;
     const hasBlockedLens = blockedOperations.some((entry) => entry?.executor === 'lens');
     const noOperations = !showAdmin && userOperations.length === 0 && blockedOperations.length === 0;
@@ -221,6 +246,15 @@ export function PermissionHandoffPanel({
     const monitoringPrometheusNodePort = monitoring?.prometheusNodePort ?? monitoring?.prometheus_node_port ?? null;
     const monitoringGrafanaNodePort = monitoring?.grafanaNodePort ?? monitoring?.grafana_node_port ?? null;
     const monitoringHost = monitoring?.host ?? monitoring?.monitoringHost ?? null;
+    const monitoringPrometheusService = monitoring?.prometheusService ?? monitoring?.prometheus_service ?? null;
+    const monitoringGrafanaService = monitoring?.grafanaService ?? monitoring?.grafana_service ?? null;
+    const serviceReferenceLabel = (service) => {
+        if (!service || typeof service !== 'object' || !service.namespace || !service.service) return null;
+        const port = service.port ? `:${service.port}` : '';
+        return `Service ${service.namespace}/${service.service}${port} (port-forward)`;
+    };
+    const monitoringPrometheusServiceLabel = serviceReferenceLabel(monitoringPrometheusService);
+    const monitoringGrafanaServiceLabel = serviceReferenceLabel(monitoringGrafanaService);
     const showMonitoringEndpoints = Boolean(
         monitoring
         && (
@@ -228,6 +262,8 @@ export function PermissionHandoffPanel({
             || monitoringGrafanaUrl
             || monitoringPrometheusNodePort
             || monitoringGrafanaNodePort
+            || monitoringPrometheusServiceLabel
+            || monitoringGrafanaServiceLabel
             || monitoringHost
             || monitoring.checked
             || typeof monitoring.healthy === 'boolean'
@@ -250,6 +286,9 @@ export function PermissionHandoffPanel({
     if (blockedOperations.length > 0) {
         detailParts.push(`${blockedOperations.length} blocked`);
     }
+    if (awaitingAdminOperations.length > 0 && !adminReady) {
+        detailParts.push(`${awaitingAdminOperations.length} after administrator`);
+    }
     if (userOperations.length > 0) {
         detailParts.push(
             userGateOpen || (!showAdmin && !blocked)
@@ -268,12 +307,16 @@ export function PermissionHandoffPanel({
                 ? 'Unconfirmed'
                 : markerStale
                     ? 'Stale'
-                    : 'Awaiting Orchestration administrator';
+                    : markerFailed
+                        ? 'Failed'
+                        : markerRunning
+                            ? 'Running'
+                            : 'Awaiting Orchestration administrator';
     const badgeTone = blocked
         ? 'danger'
         : adminReady
             ? 'success'
-            : markerStale
+            : markerStale || markerFailed
                 ? 'danger'
                 : 'warning';
 
@@ -321,17 +364,53 @@ export function PermissionHandoffPanel({
                 {blocked && blockedHf && (
                     <div className="space-y-2 border-l-2 border-rose-500 bg-rose-500/10 px-3 py-2.5 text-xs leading-relaxed text-rose-800 dark:text-rose-200">
                         <p>
-                            <span className="font-semibold">cache.hf-secret:</span> Lens executes this with your edit identity, not manual kubectl.
-                            Your edit ServiceAccount lacks <span className="font-mono">secrets</span> access in <span className="font-mono">{blockedHfNamespace}</span> — choose an existing namespace you can write, or ask an Orchestration administrator to grant <span className="font-mono">secrets</span> access there, then click <span className="font-semibold">Re-check</span>.
-                            This operation is never included in the Orchestration administrator script.
+                            <span className="font-semibold">cache.hf-secret:</span> Lens writes this Secret with your edit identity.
+                            Your edit ServiceAccount needs <span className="font-mono">secrets</span> access in <span className="font-mono">{blockedHfNamespace}</span>.
+                            {blockedHfReason === 'admin_grant_missing' ? (
+                                <>
+                                    {' '}The administrator script that already ran did not grant this access. Regenerate and re-run
+                                    the latest Orchestration administrator script for this plan (it grants the
+                                    <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role), then click
+                                    <span className="font-semibold"> Re-check</span>.
+                                </>
+                            ) : blockedHfInLensNamespace ? (
+                                <>
+                                    {' '}This is the plan&apos;s Lens namespace, which the Orchestration administrator script creates.
+                                    Lens could not auto-detect your Kubernetes user or ServiceAccount, so the script creates the
+                                    <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role but cannot bind it to your identity.
+                                    Ask an Orchestration administrator to bind that Role to your ServiceAccount, then click
+                                    <span className="font-semibold"> Re-check</span>.
+                                </>
+                            ) : (
+                                <>
+                                    {' '}That namespace is outside the plan&apos;s Lens namespace, so the Orchestration administrator
+                                    script does not create it or grant access there. Ask an Orchestration administrator to grant
+                                    <span className="font-mono"> secrets</span> get/create/patch on the Secret in
+                                    <span className="font-mono"> {blockedHfNamespace}</span>, or move the Secret into the Lens namespace,
+                                    then click <span className="font-semibold">Re-check</span>.
+                                </>
+                            )}
+                            {' '}The Secret value itself is never included in the script.
                         </p>
-                        {onEditSecretNamespace && (
+                        {!blockedHfInLensNamespace && onEditSecretNamespace && (
                             <div>
                                 <Button variant="outline" size="sm" onClick={onEditSecretNamespace} disabled={busy}>
                                     Change secret namespace
                                 </Button>
                             </div>
                         )}
+                    </div>
+                )}
+
+                {!blocked && awaitingHf && (
+                    <div className="border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
+                        <p>
+                            <span className="font-semibold">cache.hf-secret:</span> Lens writes this Secret with your edit identity
+                            after the Orchestration administrator script grants <span className="font-mono">secrets</span> access in
+                            <span className="font-mono"> {awaitingHfNamespace}</span> (the script creates the namespace and the
+                            <span className="font-mono"> lens-namespace-operator-&lt;cluster8&gt;</span> Role). The Secret value itself is never included
+                            in the script. Run the administrator script, then click <span className="font-semibold">Re-check</span>.
+                        </p>
                     </div>
                 )}
 
@@ -370,7 +449,14 @@ export function PermissionHandoffPanel({
                     <p className="flex items-start gap-2 border-l-2 border-amber-500 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200">
                         <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">
-                            Lens received <span className="font-mono">403 Forbidden</span> reading ConfigMap <span className="font-mono">{marker.name || 'lens-admin-handoff'}</span> in namespace <span className="font-mono">{marker.namespace || 'default'}</span> with your edit kubeconfig, so Orchestration administrator completion cannot be confirmed. Use a readable namespace or ask an Orchestration administrator to grant ConfigMap <span className="font-mono">get</span> access in <span className="font-mono">{marker.namespace || 'default'}</span>, then click <span className="font-semibold">Re-check</span>.
+                            Orchestration administrator completion cannot be confirmed yet because your edit identity cannot read
+                            ConfigMap <span className="font-mono">{marker.name || 'lens-admin-handoff'}</span> in namespace
+                            <span className="font-mono"> {marker.namespace || 'default'}</span>. The generated Orchestration
+                            administrator script creates the marker and grants your identity
+                            <span className="font-mono"> get</span> on exactly that ConfigMap (Role
+                            <span className="font-mono"> {markerRole}</span>). Run the latest script for this plan, then
+                            click <span className="font-semibold">Re-check</span>. If the plan changed, regenerate the script first:
+                            the marker name and its grant change with the plan hash.
                         </span>
                     </p>
                 )}
@@ -389,6 +475,24 @@ export function PermissionHandoffPanel({
                         <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
                         <span className="min-w-0 flex-1">
                             Orchestration administrator handoff is partial ({adminDoneCount}/{adminOperations.length} done). Re-run the Orchestration administrator script for the remaining operation(s), then click <span className="font-semibold">Re-check</span>.
+                        </span>
+                    </p>
+                )}
+
+                {showAdmin && !userGateOpen && markerFailed && (
+                    <p className="flex items-start gap-2 border-l-2 border-rose-500 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-800 dark:text-rose-200">
+                        <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+                        <span className="min-w-0 flex-1">
+                            The Orchestration administrator script stopped before completing. Review the failed operation below, rerun the script, then click <span className="font-semibold">Re-check</span>.
+                        </span>
+                    </p>
+                )}
+
+                {showAdmin && !userGateOpen && markerRunning && (
+                    <p className="flex items-start gap-2 border-l-2 border-sky-500 bg-sky-500/10 px-3 py-2 text-xs leading-relaxed text-sky-800 dark:text-sky-200">
+                        <Spinner size="xs" className="mt-0.5 shrink-0" />
+                        <span className="min-w-0 flex-1">
+                            The Orchestration administrator script is still running ({adminDoneCount}/{adminOperations.length} done). Click <span className="font-semibold">Re-check</span> when it finishes.
                         </span>
                     </p>
                 )}
@@ -418,6 +522,7 @@ export function PermissionHandoffPanel({
                                 </Button>
                             )}
                         </div>
+                        {script && <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>}
                     </div>
                 )}
 
@@ -459,12 +564,16 @@ export function PermissionHandoffPanel({
                             <dt className="text-theme-muted">Prometheus</dt>
                             <dd className="break-all font-mono text-theme-text">
                                 {monitoringPrometheusUrl
-                                    || (monitoringPrometheusNodePort ? `NodePort ${monitoringPrometheusNodePort}` : 'Not reported')}
+                                    || (monitoringPrometheusNodePort
+                                        ? `NodePort ${monitoringPrometheusNodePort}`
+                                        : monitoringPrometheusServiceLabel || 'Not reported')}
                             </dd>
                             <dt className="text-theme-muted">Grafana</dt>
                             <dd className="break-all font-mono text-theme-text">
                                 {monitoringGrafanaUrl
-                                    || (monitoringGrafanaNodePort ? `NodePort ${monitoringGrafanaNodePort}` : 'Not reported')}
+                                    || (monitoringGrafanaNodePort
+                                        ? `NodePort ${monitoringGrafanaNodePort}`
+                                        : monitoringGrafanaServiceLabel || 'Not reported')}
                             </dd>
                             {monitoringHost && (
                                 <>
@@ -538,43 +647,59 @@ export function PermissionHandoffPanel({
                                         </span>
                                     </div>
 
+                                    <p className="text-[11px] leading-relaxed text-theme-muted">
+                                        The script checks each component first and installs only what is missing; existing
+                                        installations are reused.
+                                    </p>
+
                                     <ul className="space-y-1">
                                         {adminOperations.map((entry, index) => {
                                             const id = operationId(entry);
                                             const waiting = !hasHandoff || remaining.has(id);
                                             const rowUnconfirmed = !adminReady && markerUnconfirmed;
+                                            const stepState = operationStates[id];
+                                            const stepFailed = !rowUnconfirmed && stepState?.state === 'failed';
                                             return (
                                                 <OperationRow
                                                     key={`${id || index}-admin`}
                                                     entry={entry}
-                                                    done={!rowUnconfirmed && !waiting}
-                                                    tone={rowUnconfirmed ? 'warning' : (!waiting ? 'success' : 'danger')}
+                                                    done={!rowUnconfirmed && !waiting && !stepFailed}
+                                                    tone={rowUnconfirmed ? 'warning' : (stepFailed ? 'danger' : (!waiting ? 'success' : 'danger'))}
                                                     statusLabel={
                                                         rowUnconfirmed
                                                             ? 'Unconfirmed'
-                                                            : !hasHandoff
-                                                                ? 'Not verified'
-                                                                : waiting
-                                                                    ? 'Remaining'
-                                                                    : 'Done'
+                                                            : stepFailed
+                                                                ? 'Failed'
+                                                                : !hasHandoff
+                                                                    ? 'Not verified'
+                                                                    : waiting
+                                                                        ? 'Remaining'
+                                                                        : 'Done'
                                                     }
                                                     ariaLabel={
                                                         rowUnconfirmed
                                                             ? 'Unconfirmed'
-                                                            : !hasHandoff
-                                                                ? 'Needs attention'
-                                                                : waiting
-                                                                    ? 'Remaining'
-                                                                    : 'Done'
+                                                            : stepFailed
+                                                                ? 'Failed'
+                                                                : !hasHandoff
+                                                                    ? 'Needs attention'
+                                                                    : waiting
+                                                                        ? 'Remaining'
+                                                                        : 'Done'
                                                     }
-                                                    rules={rulesFor(id)}
+                                                    rules={[
+                                                        ...(Array.isArray(entry?.missing) ? entry.missing : []),
+                                                        ...rulesFor(id),
+                                                    ]}
                                                 >
                                                     <p className="text-[11px] leading-relaxed text-theme-muted">
                                                         {rowUnconfirmed
-                                                            ? `Completion cannot be confirmed because your edit identity cannot read ConfigMaps in ${marker.namespace || 'default'}.`
-                                                            : waiting
-                                                                ? 'Run the Orchestration administrator script, then click Re-check to verify completion.'
-                                                                : 'Completed by the Orchestration administrator.'}
+                                                            ? `Completion cannot be confirmed yet because your edit identity cannot read the marker ConfigMap in ${marker.namespace || 'default'}. Run the latest administrator script (it grants that exact ConfigMap), then Re-check.`
+                                                            : stepFailed
+                                                                ? (stepState?.detail || 'The administrator script reported this step failed. Rerun the script to retry it.')
+                                                                : waiting
+                                                                    ? 'Run the Orchestration administrator script, then click Re-check to verify completion.'
+                                                                    : 'Completed by the Orchestration administrator.'}
                                                     </p>
                                                 </OperationRow>
                                             );
@@ -636,7 +761,27 @@ export function PermissionHandoffPanel({
                                                 </OperationRow>
                                             );
                                         })}
-                                        {userOperations.map((entry, index) => {
+                                        {awaitingAdminOperations.map((entry, index) => {
+                                            const id = operationId(entry);
+                                            return (
+                                                <OperationRow
+                                                    key={`${id || index}-awaiting-admin`}
+                                                    entry={entry}
+                                                    done={false}
+                                                    tone="warning"
+                                                    statusLabel={adminReady ? 'Re-check required' : 'After administrator'}
+                                                    ariaLabel="Waiting for administrator"
+                                                    rules={rulesFor(id)}
+                                                >
+                                                    <p className="text-[11px] leading-relaxed text-theme-muted">
+                                                        {adminReady
+                                                            ? 'The administrator marker is verified. Click Re-check so Lens can confirm this grant before running the operation.'
+                                                            : 'Lens runs this with your edit identity after the Orchestration administrator script grants access. Run the script, then click Re-check.'}
+                                                    </p>
+                                                </OperationRow>
+                                            );
+                                        })}
+                                        {readyUserOperations.map((entry, index) => {
                                             const id = operationId(entry);
                                             return (
                                                 <OperationRow
@@ -824,6 +969,7 @@ export function CleanupHandoffPanel({
                                 {copied ? 'Copied' : 'Copy'}
                             </Button>
                         </div>
+                        <p className="text-[11px] text-theme-muted">{PASTE_SAFE_SCRIPT_HINT}</p>
                     </div>
                 )}
 

@@ -776,6 +776,8 @@ if run is not None and run.get("status") in {"succeeded", "failed", "cancelled"}
 
 启动一个简单的“部署+基准测试”工作流：先创建一个经过优化的基线部署，然后对其进行基准测试。
 
+对于 Model Service 目标，开始流量前还会调用 Gateway traffic blocker；ext_authz 为 stale 或 unknown 时，运行会在流量前失败并返回 `gateway_repair` 交接。
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`POST /api/v1/evaluate/workflow-runs`**
@@ -1171,6 +1173,13 @@ for workflow in _records("workflow"):
 清理成功时，会同时删除评估所拥有的临时部署记录及其集群资源，取消运行时也适用。
 评估报告和已采集的证据仍然保留。借用的已有部署不会被删除；清理失败时保留部署记录，以便重试。
 
+Evaluation 为每个部署组准备一个不可变计划，并在该组的所有场景中复用。预检只保留工作流
+可能同时需要的命名空间数量（保留的部署加一个探测）；每个组在部署时自行获取并校验权限。
+声明在确认和排队期间续期，并在失败、取消和删除时释放。池耗尽或命名空间需要管理员时，
+工作流和活动用例会携带结构化的 `pool_exhausted` 或 `admin_handoff` 负载；UI 打开对应
+交接，验证后可重试。重试会在删除旧部署前校验每个重试配置，且不会删除非本工作流拥有、
+已保留或与成功兄弟用例共享的部署。
+
 获取一次评估工作流运行记录当前的顶层记录。
 
 <Tabs>
@@ -1315,6 +1324,7 @@ if workflow is not None:
               "failure": null,
               "execution_id": "00000000-0000-4000-8000-000000000001",
               "namespace": "prism-eval-1",
+              "namespace_pool": false,
               "endpoint": "http://127.0.0.1:38000/v1",
               "execution_status": "ready",
               "monitoring_setup": null,
@@ -1332,6 +1342,7 @@ if workflow is not None:
                 "execution_id": "00000000-0000-4000-8000-000000000001",
                 "guide": "optimized-baseline",
                 "namespace": "prism-eval-1",
+                "namespace_pool": false,
                 "endpoint": "http://127.0.0.1:38000/v1",
                 "status": "ready",
                 "execution_status": "ready",

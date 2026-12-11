@@ -1,24 +1,29 @@
-"""Detect and clean deployment namespaces that Lens no longer tracks.
+"""Detect and clean deployment pool namespaces whose resources Lens no longer tracks.
 
 A deployment's namespace is the only handle Lens keeps on its cluster
-resources. When the Lens record is removed without namespace cleanup (or the
-database is rebuilt), the namespace and its InferencePool/EPP/model server are
-left behind with nothing pointing at them. This module finds namespaces under
-the configured deployment prefix that no v1 execution references and that hold
-no Lens engine instance, and can delete a caller-selected subset. Uncheckable
-namespaces are never deleted.
+resources. When the Lens record is removed without cleanup (or the database is
+rebuilt), the InferencePool/EPP/model server are left behind in their
+``lens-deploy-NN`` pool namespace with nothing pointing at them. This module
+finds pool namespaces that no v1 execution references, that hold resources and
+no Lens engine instance, and whose claim Lease is absent or held by this Lens
+installation and cluster. Cleaning removes the resources and this Lens's Lease;
+pool namespaces themselves are never deleted. Uncheckable namespaces are never
+cleaned.
 """
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
-import os
 import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+import yaml
 
 from llm_d_lens.infrastructure.kubernetes import scoped_runner
 from llm_d_lens.infrastructure.process import CommandResult
@@ -26,7 +31,6 @@ from llm_d_lens.infrastructure.process import CommandResult
 if TYPE_CHECKING:
     from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 
-DEFAULT_NAMESPACE_PREFIX = "llmd-"
 # Inventory contract: apps/lens/lens/inventory.py and apps/lens/lens/model.py.
 ENGINE_INVENTORY_SELECTOR = "lens.llm-d.ai/role=inventory,app.kubernetes.io/managed-by=llm-d-lens"
 
@@ -50,18 +54,32 @@ class OrphanNamespace:
 
 
 def namespace_prefix() -> str:
-    """The configured deployment namespace prefix (mirrors LLM_D_BENCH_NAMESPACE_PREFIX)."""
-    prefix = (os.environ.get("LLM_D_BENCH_NAMESPACE_PREFIX") or DEFAULT_NAMESPACE_PREFIX).strip()
-    return prefix or DEFAULT_NAMESPACE_PREFIX
+    """The deployment namespace pool prefix (``lens-deploy-``)."""
+    from llm_d_lens.deploy.namespace_pool import POOL_PREFIX
+
+    return POOL_PREFIX
 
 
-def known_namespaces(store: JsonDeploymentRunStore | None = None) -> set[str]:
+def known_namespaces(store: JsonDeploymentRunStore | None = None, *, cluster_id: str | None = None) -> set[str]:
     """Namespaces currently referenced by a Lens deployment execution record."""
     if store is None:
         from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 
         store = JsonDeploymentRunStore()
-    return {execution.namespace for execution in store.list_executions() if getattr(execution, "namespace", None)}
+    namespaces: set[str] = set()
+    for execution in store.list_executions():
+        namespace = getattr(execution, "namespace", None)
+        if not namespace:
+            continue
+        if cluster_id:
+            provenance = getattr(execution, "provenance", None)
+            exec_cluster = (
+                str(provenance.get("cluster_server_id") or "").strip() if isinstance(provenance, Mapping) else ""
+            )
+            if exec_cluster and exec_cluster != cluster_id:
+                continue
+        namespaces.add(namespace)
+    return namespaces
 
 
 def _redact_error(text: str) -> str:
@@ -131,12 +149,134 @@ async def _engine_instance_namespaces(
     return protected, failed
 
 
+def _orphan_lease_refusal(cluster_id: str, lease: Any) -> str | None:
+    """Return a refusal reason when ``lease`` protects the namespace from orphan cleanup."""
+    from llm_d_lens.deploy import namespace_pool
+
+    if lease is None:
+        return None
+    if not lease.holder.startswith(namespace_pool._holder_prefix(cluster_id)):
+        return "namespace is claimed by another Lens installation"
+    if not lease.occupied and not lease.expired():
+        return "namespace has an active deployment claim"
+    return None
+
+
+def _orphan_reference_refusal(cluster_id: str, namespace: str) -> str | None:
+    """Return a refusal reason when pool DAO state, a model service, or a deployment references ``namespace``."""
+    from llm_d_lens.deploy import namespace_pool
+
+    pool_entry = namespace_pool._dao().get(cluster_id, namespace)
+    if pool_entry is not None and (
+        pool_entry.state in {namespace_pool.PoolNamespaceState.LOCKED, namespace_pool.PoolNamespaceState.OCCUPIED}
+        or bool(pool_entry.holder_draft_id)
+    ):
+        return "namespace has an active deployment claim"
+    model_service_ref = namespace_pool.model_service_reference(cluster_id, namespace)
+    if model_service_ref:
+        return f"namespace is still used by {model_service_ref}"
+    deployment_ref = namespace_pool.deployment_reference(cluster_id, namespace)
+    if deployment_ref:
+        return f"namespace is still referenced by {deployment_ref}"
+    return None
+
+
+async def _foreign_or_empty(cluster_id: str, names: set[str], runner: Any) -> set[str]:
+    """Pool namespaces that are not orphans: claimed by another Lens holder, empty, or unreadable."""
+    from llm_d_lens.deploy import namespace_pool
+
+    skip: set[str] = set()
+    types = await namespace_pool.namespaced_resource_types(runner)
+    for name in names:
+        if _orphan_reference_refusal(cluster_id, name) is not None:
+            skip.add(name)
+            continue
+        try:
+            lease = await namespace_pool.read_lease(runner, name)
+        except Exception:
+            skip.add(name)
+            continue
+        if _orphan_lease_refusal(cluster_id, lease) is not None:
+            skip.add(name)
+            continue
+        blockers = await namespace_pool.namespace_blockers(runner, name, types=types)
+        if not blockers:
+            skip.add(name)
+    return skip
+
+
+async def _scan_pool_namespaces_without_cluster_list(
+    cluster_id: str,
+    known: set[str],
+    runner: Any,
+) -> list[OrphanNamespace]:
+    """Find orphan pool namespaces using only namespace-scoped reads.
+
+    A non-admin kubeconfig cannot list namespaces cluster-wide, but the pool
+    names are known (``lens-deploy-NN`` plus the database cache), so reading
+    each namespace's Lease and inventory is enough to detect leftovers.
+    """
+    from llm_d_lens.deploy import namespace_pool
+
+    types, discovery_error = await namespace_pool.discover_namespaced_types(runner)
+    if not types:
+        if discovery_error and "forbidden" in discovery_error.lower():
+            raise OrphanScanPermissionDeniedError(
+                "Namespace-scoped resource discovery is forbidden; orphan namespace scanning requires "
+                "permission to list resources inside the deployment pool namespaces."
+            )
+        raise OrphanCleanupError(
+            f"could not discover namespaced resources: {_redact_error(discovery_error or 'no listable types')}"
+        )
+    orphans: list[OrphanNamespace] = []
+    forbidden: list[str] = []
+    errors: list[str] = []
+    readable = 0
+    for name in namespace_pool.known_pool_namespaces(cluster_id):
+        if name in known or not is_deletable_deployment_namespace(name, cluster_id=cluster_id):
+            continue
+        if _orphan_reference_refusal(cluster_id, name) is not None:
+            continue
+        try:
+            lease = await namespace_pool.read_lease(runner, name)
+        except namespace_pool._ForbiddenError:
+            forbidden.append(name)
+            continue
+        except namespace_pool.NamespacePoolError as error:
+            errors.append(f"{name}: {_redact_error(str(error))}")
+            continue
+        if _orphan_lease_refusal(cluster_id, lease) is not None:
+            continue
+        try:
+            blockers = await namespace_pool._checked_blockers(runner, name, types=types)
+        except namespace_pool._InventoryError as error:
+            text = str(error).lower()
+            if error.state == namespace_pool.PoolNamespaceState.PENDING_AUTHORIZATION:
+                forbidden.append(name)
+            elif "not found" in text or "notfound" in text:
+                # The pool namespace does not exist in this cluster.
+                pass
+            else:
+                errors.append(f"{name}: {_redact_error(str(error))}")
+            continue
+        readable += 1
+        if blockers:
+            orphans.append(OrphanNamespace(name=name))
+    if errors:
+        raise OrphanCleanupError(f"could not scan deployment pool namespaces: {errors[0]}")
+    if forbidden and readable == 0:
+        raise OrphanScanPermissionDeniedError(
+            "Reading deployment pool namespaces is forbidden (403); orphan namespace scanning requires "
+            "namespace-scoped access to the pool namespaces."
+        )
+    return orphans
+
+
 async def scan_orphan_namespaces(
     cluster_id: str, *, store: JsonDeploymentRunStore | None = None
 ) -> list[OrphanNamespace]:
-    """List prefixed namespaces with no v1 record or engine instance; fail if uncheckable."""
-    prefix = namespace_prefix()
-    known = known_namespaces(store)
+    """List pool namespaces holding untracked resources of this Lens installation; fail if uncheckable."""
+    known = known_namespaces(store, cluster_id=cluster_id)
     runner = scoped_runner(cluster_id)
     try:
         result = await runner.run(["kubectl", "get", "namespaces", "-o", "json"], timeout=30)
@@ -147,71 +287,67 @@ async def scan_orphan_namespaces(
 
         _raise_if_unauthorized(result)
         if _is_forbidden_output(result):
-            raise OrphanScanPermissionDeniedError(
-                "Cluster-wide namespace listing is forbidden (403); orphan namespace scanning requires "
-                "cluster-scoped list namespaces permission."
+            # Pool namespaces are known by name; do not require cluster-wide
+            # namespace listing for a non-admin kubeconfig.
+            orphans = await _scan_pool_namespaces_without_cluster_list(cluster_id, known, runner)
+        else:
+            raise OrphanCleanupError(_redact_error((result.stderr or result.stdout or "kubectl failed").strip()))
+    else:
+        try:
+            items = json.loads(result.stdout or "{}").get("items", [])
+        except json.JSONDecodeError as error:
+            raise OrphanCleanupError("invalid namespaces JSON") from error
+        orphans = []
+        for item in items:
+            metadata = item.get("metadata") or {}
+            name = metadata.get("name")
+            if not name or name in known or not is_deletable_deployment_namespace(name, cluster_id=cluster_id):
+                continue
+            orphans.append(
+                OrphanNamespace(
+                    name=name,
+                    created_at=metadata.get("creationTimestamp"),
+                    phase=(item.get("status") or {}).get("phase"),
+                )
             )
-        raise OrphanCleanupError(_redact_error((result.stderr or result.stdout or "kubectl failed").strip()))
-    try:
-        items = json.loads(result.stdout or "{}").get("items", [])
-    except json.JSONDecodeError as error:
-        raise OrphanCleanupError("invalid namespaces JSON") from error
-    orphans: list[OrphanNamespace] = []
-    for item in items:
-        metadata = item.get("metadata") or {}
-        name = metadata.get("name")
-        if (
-            not name
-            or name == prefix
-            or not name.startswith(prefix)
-            or name in known
-            or not is_deletable_deployment_namespace(name, cluster_id=cluster_id)
-        ):
-            continue
-        orphans.append(
-            OrphanNamespace(
-                name=name,
-                created_at=metadata.get("creationTimestamp"),
-                phase=(item.get("status") or {}).get("phase"),
-            )
-        )
     protected, failed = await _engine_instance_namespaces(
         cluster_id, {orphan.name for orphan in orphans}, stop_on_failure=True
     )
     if failed:
         name, error = next(iter(failed.items()))
         raise OrphanCleanupError(f"could not check for Lens engine instances in namespace {name}: {error}")
+    candidates = {orphan.name for orphan in orphans} - protected
+    skip = await _foreign_or_empty(cluster_id, candidates, runner) if candidates else set()
     return sorted(
-        (orphan for orphan in orphans if orphan.name not in protected), key=lambda orphan: orphan.created_at or ""
+        (orphan for orphan in orphans if orphan.name in candidates and orphan.name not in skip),
+        key=lambda orphan: orphan.created_at or "",
     )
 
 
 async def clean_orphan_namespaces(
     cluster_id: str, namespaces: list[str], *, store: JsonDeploymentRunStore | None = None
 ) -> tuple[list[str], list[dict]]:
-    """Delete the named orphan namespaces, returning (cleaned, failures).
+    """Clean the resources of the named orphan pool namespaces, returning (cleaned, failures).
 
-    Names outside the deployment prefix, or still referenced by a Lens record,
-    are refused rather than deleted. Names holding a Lens engine instance, or
-    whose engine inventory cannot be checked, are also refused.
+    Names outside the pool, still referenced by a Lens record, holding a Lens
+    engine instance or claimed by another Lens holder are refused. Pool
+    namespaces are kept; only their resources and this Lens's Lease are removed.
     """
-    prefix = namespace_prefix()
-    known = known_namespaces(store)
+    from llm_d_lens.deploy import namespace_pool
+
+    known = known_namespaces(store, cluster_id=cluster_id)
     runner = scoped_runner(cluster_id)
     cleaned: list[str] = []
     failed: list[dict] = []
     candidates = {
         name
         for name in namespaces
-        if name != prefix
-        and name.startswith(prefix)
-        and name not in known
-        and is_deletable_deployment_namespace(name, cluster_id=cluster_id)
+        if name not in known and is_deletable_deployment_namespace(name, cluster_id=cluster_id)
     }
     protected, check_failures = await _engine_instance_namespaces(cluster_id, candidates)
     for name in dict.fromkeys(namespaces):
-        if name == prefix or not name.startswith(prefix):
-            failed.append({"name": name, "error": "namespace is outside the deployment prefix"})
+        if not namespace_pool.is_pool_namespace(name):
+            failed.append({"name": name, "error": "namespace is outside the deployment namespace pool"})
             continue
         if not is_deletable_deployment_namespace(name, cluster_id=cluster_id):
             failed.append({"name": name, "error": "namespace is protected"})
@@ -226,15 +362,62 @@ async def clean_orphan_namespaces(
             failed.append({"name": name, "error": f"could not check for Lens engine instances: {check_failures[name]}"})
             continue
         try:
-            result = await runner.run(["kubectl", "delete", "namespace", name, "--ignore-not-found=true"], timeout=120)
-        except (FileNotFoundError, TimeoutError, OSError) as error:
-            failed.append({"name": name, "error": f"kubectl unavailable: {_redact_error(str(error))}"})
+            lease = await namespace_pool.read_lease(runner, name)
+        except Exception as error:
+            failed.append({"name": name, "error": f"could not read the namespace claim: {_redact_error(str(error))}"})
             continue
-        if result.returncode == 0:
-            cleaned.append(name)
+        lease_refusal = _orphan_lease_refusal(cluster_id, lease)
+        if lease_refusal is not None:
+            failed.append({"name": name, "error": lease_refusal})
+            continue
+        ref_refusal = _orphan_reference_refusal(cluster_id, name)
+        if ref_refusal is not None:
+            failed.append({"name": name, "error": ref_refusal})
+            continue
+        if namespace_pool.pool_managed(cluster_id):
+            prefix = namespace_pool._holder_prefix(cluster_id)
+            if lease is not None:
+                parsed_draft = lease.holder[len(prefix) :] if lease.holder.startswith(prefix) else ""
+                guard_draft: str | None = parsed_draft or None
+            else:
+                guard_draft = f"orphan-cleanup-{uuid4()}"
+            details: dict[str, Any] = {}
+            release_sig = inspect.signature(namespace_pool.release_after_cleanup)
+            if "cleanup_diagnostics" in release_sig.parameters:
+                warning = await namespace_pool.release_after_cleanup(
+                    cluster_id,
+                    name,
+                    cleaned_up=False,
+                    draft_id=guard_draft,
+                    runner=runner,
+                    cleanup_diagnostics=details,
+                )
+                was_cleaned = bool(details.get("cleaned_up"))
+                cleanup_error = details.get("cleanup_error")
+            else:
+                result = await namespace_pool.clean_namespace_resources(runner, name)
+                warning = await namespace_pool.release_after_cleanup(
+                    cluster_id,
+                    name,
+                    cleaned_up=bool(result.get("cleaned_up")),
+                    draft_id=guard_draft,
+                    runner=runner,
+                )
+                was_cleaned = bool(result.get("cleaned_up"))
+                cleanup_error = result.get("error")
         else:
-            err_detail = _redact_error((result.stderr or result.stdout or "delete failed").strip())[:300]
-            failed.append({"name": name, "error": err_detail})
+            result = await namespace_pool.clean_namespace_resources(runner, name)
+            warning = None
+            was_cleaned = bool(result.get("cleaned_up"))
+            cleanup_error = result.get("error")
+        if was_cleaned:
+            cleaned.append(name)
+            if warning:
+                failed.append({"name": name, "error": warning})
+        else:
+            failed.append(
+                {"name": name, "error": _redact_error(str(cleanup_error or warning or "cleanup failed"))[:300]}
+            )
     return cleaned, failed
 
 
@@ -261,35 +444,6 @@ PROTECTED_DEPLOYMENT_NAMESPACES = frozenset(
 _DNS1123_LABEL_RE = re.compile(r"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$")
 _K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
-_IN_NAMESPACE_RESOURCE_TYPES: tuple[str, ...] = (
-    "deployments.apps",
-    "statefulsets.apps",
-    "horizontalpodautoscalers.autoscaling",
-    "leaderworkersets.leaderworkerset.x-k8s.io",
-    "disaggregatedsets.disaggregatedset.x-k8s.io",
-    "services",
-    "configmaps",
-    "secrets",
-    "serviceaccounts",
-    "persistentvolumeclaims",
-    "jobs.batch",
-    "pods",
-    "servicemonitors.monitoring.coreos.com",
-    "podmonitors.monitoring.coreos.com",
-    "inferencepools.inference.networking.k8s.io",
-    "referencegrants.gateway.networking.k8s.io",
-    "httproutes.gateway.networking.k8s.io",
-    "inferencemodelrewrites.llm-d.ai",
-    "inferenceobjectives.llm-d.ai",
-    "leases.coordination.k8s.io",
-    "roles.rbac.authorization.k8s.io",
-    "rolebindings.rbac.authorization.k8s.io",
-)
-_PROTECTED_IN_NAMESPACE_RESOURCES: dict[str, frozenset[str]] = {
-    "roles.rbac.authorization.k8s.io": frozenset({"lens-deployment-operator"}),
-    "rolebindings.rbac.authorization.k8s.io": frozenset({"lens-deployment-operator"}),
-    "configmaps": frozenset({"lens-deployment-bootstrap", "kube-root-ca.crt"}),
-}
 
 
 def protected_deployment_namespaces(cluster_id: str | None = None) -> frozenset[str]:
@@ -322,8 +476,9 @@ def is_deletable_deployment_namespace(namespace: str | None, *, cluster_id: str 
         return False
     if namespace in protected_deployment_namespaces(cluster_id):
         return False
-    prefix = namespace_prefix()
-    return namespace != prefix and namespace.startswith(prefix)
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+    return is_pool_namespace(namespace)
 
 
 def _require_deletable_namespace(namespace: str | None, *, cluster_id: str | None = None) -> str:
@@ -355,123 +510,283 @@ def _raise_if_unauthorized(result: CommandResult) -> None:
         raise DeploymentClusterAuthError("Kubernetes cluster rejected kubeconfig credentials (401 Unauthorized).")
 
 
-async def _cleanup_non_protected_named_resources(
-    active_runner: Any,
-    resource_type: str,
-    target_ns: str,
-    protected_names: frozenset[str],
-) -> bool:
-    """List ``resource_type`` in ``target_ns`` and delete only non-protected items."""
-    try:
-        list_result = await active_runner.run(
-            ["kubectl", "get", resource_type, "--namespace", target_ns, "-o", "json"],
-            timeout=60,
-        )
-    except (FileNotFoundError, TimeoutError, OSError):
-        return False
-    if not isinstance(list_result, CommandResult):
-        return False
-    _raise_if_unauthorized(list_result)
-    if list_result.returncode != 0:
-        return False
-    try:
-        payload = json.loads(list_result.stdout or "")
-    except (ValueError, TypeError):
-        return False
-    if not isinstance(payload, Mapping):
-        return False
-    items = payload.get("items")
-    if not isinstance(items, list):
-        return False
-
-    deletable_names: list[str] = []
-    seen: set[str] = set()
-    for item in items:
-        if not isinstance(item, Mapping):
-            continue
-        metadata = item.get("metadata")
-        name = metadata.get("name") if isinstance(metadata, Mapping) else None
-        if isinstance(name, str) and name not in protected_names and name not in seen and _K8S_NAME_RE.fullmatch(name):
-            seen.add(name)
-            deletable_names.append(name)
-
-    if not deletable_names:
-        return True
-
-    try:
-        delete_result = await active_runner.run(
-            [
-                "kubectl",
-                "delete",
-                resource_type,
-                *deletable_names,
-                "--namespace",
-                target_ns,
-                "--ignore-not-found=true",
-            ],
-            timeout=60,
-        )
-    except (FileNotFoundError, TimeoutError, OSError):
-        return False
-    if not isinstance(delete_result, CommandResult):
-        return False
-    _raise_if_unauthorized(delete_result)
-    return delete_result.returncode == 0
-
-
 async def cleanup_in_namespace_resources(
     cluster_id: str,
     namespace: str,
     *,
     runner: Any = None,
 ) -> list[str]:
-    """Phase 1: delete all permitted in-namespace resources using namespace-scoped RBAC."""
+    """Phase 1: delete all permitted in-namespace resources using namespace-scoped RBAC.
+
+    Pool namespaces keep their authorization, marker and claim Lease.
+    """
+    from llm_d_lens.deploy.namespace_pool import clean_namespace_resources
+
     target_ns = _require_deletable_namespace(namespace, cluster_id=cluster_id)
     active_runner = runner if runner is not None else scoped_runner(cluster_id)
-    cleaned: list[str] = []
-    for resource_type in _IN_NAMESPACE_RESOURCE_TYPES:
-        protected_names = _PROTECTED_IN_NAMESPACE_RESOURCES.get(resource_type)
-        if protected_names is not None:
-            if await _cleanup_non_protected_named_resources(
-                active_runner,
-                resource_type,
-                target_ns,
-                protected_names,
-            ):
-                cleaned.append(resource_type)
+    result = await clean_namespace_resources(active_runner, target_ns)
+    return sorted({ref.split("/", 1)[0] for ref in result.get("deleted") or ()})
+
+
+async def delete_satellite_pv(
+    cluster_id: str,
+    namespace: str,
+    storage_volume_id: str | None,
+    *,
+    runner: Any = None,
+) -> dict[str, Any]:
+    """Best-effort delete of one deployment namespace's Lens-created satellite PV.
+
+    A non-admin kubeconfig gets a permission error; the PV then stays Released
+    and the next bootstrap (or ``ensure_mount_in_namespace``) resets it. Only a
+    PV carrying the volume's Lens label is ever named here.
+    """
+    if not storage_volume_id:
+        return {"deleted": False, "reason": "no_storage_volume"}
+    from llm_d_lens.storage.contracts import StorageVolumeKind
+    from llm_d_lens.storage.service import _satellite_pv_name
+    from llm_d_lens.storage.store import default_store
+
+    volume = default_store().get(storage_volume_id)
+    if volume is None or volume.cluster_id != cluster_id:
+        return {"deleted": False, "reason": "storage_volume_not_found"}
+    if volume.kind not in {StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS}:
+        return {"deleted": False, "reason": "satellite_not_applicable"}
+    pv_name = _satellite_pv_name(volume, namespace=namespace)
+    active = runner or scoped_runner(cluster_id)
+    try:
+        result = await active.run(
+            ["kubectl", "delete", "pv", pv_name, "--ignore-not-found=true"],
+            timeout=30,
+        )
+    except (FileNotFoundError, TimeoutError, OSError) as error:
+        return {"deleted": False, "pvName": pv_name, "reason": f"unreachable: {error}"}
+    if result.returncode == 0:
+        return {"deleted": True, "pvName": pv_name}
+    detail = (result.stderr or result.stdout or "").strip()
+    _raise_if_unauthorized(result)
+    from llm_d_lens.cluster.service import _is_forbidden_output
+
+    if _is_forbidden_output(result):
+        return {"deleted": False, "pvName": pv_name, "reason": "permission_denied", "error": detail}
+    return {"deleted": False, "pvName": pv_name, "reason": "delete_failed", "error": detail}
+
+
+def _cluster_rbac_owned_by_deployment(
+    item: Mapping[str, Any],
+    namespace: str,
+    helm_releases: set[str],
+) -> bool:
+    """Whether a cluster-scoped RBAC object carries this deployment's ownership marks."""
+    metadata = item.get("metadata") or {}
+    annotations = metadata.get("annotations") or {}
+    labels = metadata.get("labels") or {}
+    if not isinstance(annotations, Mapping) or not isinstance(labels, Mapping):
+        return False
+    helm_owned = (
+        annotations.get("meta.helm.sh/release-namespace") == namespace
+        and bool(helm_releases)
+        and annotations.get("meta.helm.sh/release-name") in helm_releases
+    )
+    lens_owned = (
+        labels.get("app.kubernetes.io/managed-by") == "llm-d-prism"
+        and labels.get("llm-d-prism.io/namespace") == namespace
+    )
+    return bool(helm_owned or lens_owned)
+
+
+def _all_binding_subjects_in_namespace(item: Mapping[str, Any], namespace: str) -> bool:
+    """True only when every binding subject is a ServiceAccount in ``namespace``.
+
+    A binding that also grants a role to another namespace, a Group or a User is
+    never treated as this deployment's object.
+    """
+    subjects = item.get("subjects")
+    return (
+        isinstance(subjects, list)
+        and bool(subjects)
+        and all(
+            isinstance(subject, Mapping)
+            and subject.get("kind") == "ServiceAccount"
+            and subject.get("namespace") == namespace
+            for subject in subjects
+        )
+    )
+
+
+async def cleanup_namespace_cluster_rbac(
+    runner: Any,
+    namespace: str,
+    *,
+    manifest: str | None = None,
+    helm_releases: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Delete cluster-scoped RBAC provably owned by a deployment namespace.
+
+    Ownership is limited to objects named in the deployment's captured Router
+    manifest, Helm objects whose release namespace/name match this deployment,
+    or Lens objects labelled for this namespace. A ClusterRoleBinding is only
+    deleted when *every* subject is a ServiceAccount in the namespace; shared,
+    admin-created and multi-namespace bindings are left alone. ClusterRoles are
+    deleted only when owned by the same rules and no remaining binding uses them.
+    """
+    target_ns = namespace if isinstance(namespace, str) else ""
+    if not target_ns or not _DNS1123_LABEL_RE.fullmatch(target_ns):
+        raise OrphanCleanupError(f"refusing to clean cluster RBAC for invalid namespace {namespace!r}")
+    release_names = {str(name) for name in helm_releases if str(name).strip()}
+    manifest_resources = cluster_scoped_rbac_from_manifest(manifest, target_ns)
+    manifest_bindings = {
+        resource["name"] for resource in manifest_resources if resource["kind"] == "clusterrolebinding"
+    }
+    manifest_roles = {resource["name"] for resource in manifest_resources if resource["kind"] == "clusterrole"}
+    deleted: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    try:
+        listed = await runner.run(["kubectl", "get", "clusterrolebindings", "-o", "json"], timeout=30)
+    except (FileNotFoundError, TimeoutError, OSError) as error:
+        return {"deleted": [], "reason": f"unreachable: {error}"}
+    if listed.returncode != 0:
+        from llm_d_lens.cluster.service import _is_forbidden_output
+
+        if _is_forbidden_output(listed):
+            return {"deleted": [], "permission_denied": True}
+        return {"deleted": [], "reason": "clusterrolebindings_unreadable"}
+
+    try:
+        items = json.loads(listed.stdout or "{}").get("items") or []
+    except (ValueError, AttributeError):
+        return {"deleted": [], "reason": "invalid_clusterrolebinding_list"}
+    if not isinstance(items, list):
+        return {"deleted": [], "reason": "invalid_clusterrolebinding_list"}
+
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+    keep_pool_authz = is_pool_namespace(target_ns)
+    pool_authz_binding = f"llm-d-prism-epp-auth-delegator-{target_ns}"
+    binding_items = [item for item in items if isinstance(item, Mapping)]
+    listed_bindings = {str((item.get("metadata") or {}).get("name") or ""): item for item in binding_items}
+    bindings_to_delete: dict[str, Mapping[str, Any]] = {}
+    for name, item in listed_bindings.items():
+        if not _K8S_NAME_RE.fullmatch(name):
             continue
+        if keep_pool_authz and name == pool_authz_binding:
+            # A pool namespace keeps its EPP auth-delegator binding for reuse.
+            continue
+        owned = name in manifest_bindings or _cluster_rbac_owned_by_deployment(item, target_ns, release_names)
+        if owned and _all_binding_subjects_in_namespace(item, target_ns):
+            bindings_to_delete[name] = item
+    # A manifest name that is already absent is a safe idempotent no-op; a live
+    # object with the same name that failed the ownership rules is left alone.
+    for name in manifest_bindings - set(listed_bindings):
+        if _K8S_NAME_RE.fullmatch(name):
+            bindings_to_delete[name] = {}
 
-        if resource_type == "secrets":
-            argv = [
-                "kubectl",
-                "delete",
-                "secrets",
-                "-l",
-                "owner=helm",
-                "--namespace",
-                target_ns,
-                "--ignore-not-found=true",
-            ]
-        else:
-            argv = [
-                "kubectl",
-                "delete",
-                resource_type,
-                "--all",
-                "--namespace",
-                target_ns,
-                "--ignore-not-found=true",
-            ]
-
+    for name in sorted(bindings_to_delete):
         try:
-            result = await active_runner.run(argv, timeout=60)
-        except (FileNotFoundError, TimeoutError, OSError):
+            result = await runner.run(
+                ["kubectl", "delete", "clusterrolebinding", name, "--ignore-not-found=true"],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            errors.append(f"clusterrolebinding/{name}: {error}")
             continue
-        if isinstance(result, CommandResult):
-            _raise_if_unauthorized(result)
-            if result.returncode == 0:
-                cleaned.append(resource_type)
-    return cleaned
+        if result.returncode == 0:
+            deleted.append({"kind": "clusterrolebinding", "name": name})
+        else:
+            from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+
+            if _is_forbidden_output(result) or _is_unauthorized_output(result):
+                return {
+                    "deleted": deleted,
+                    "permission_denied": True,
+                    "error": (result.stderr or result.stdout or "").strip(),
+                }
+            errors.append(f"clusterrolebinding/{name}: {(result.stderr or result.stdout or '').strip()}")
+
+    remaining_bindings = [item for name, item in listed_bindings.items() if name not in bindings_to_delete]
+    referenced_roles = {
+        str((item.get("roleRef") or {}).get("name") or "")
+        for item in remaining_bindings
+        if (item.get("roleRef") or {}).get("kind") == "ClusterRole"
+    }
+    owned_roles = set(manifest_roles)
+    try:
+        roles_result = await runner.run(["kubectl", "get", "clusterroles", "-o", "json"], timeout=30)
+    except (FileNotFoundError, TimeoutError, OSError):
+        roles_result = None
+    if roles_result is not None and roles_result.returncode == 0:
+        try:
+            role_items = json.loads(roles_result.stdout or "{}").get("items") or []
+        except (ValueError, AttributeError):
+            role_items = []
+        for item in role_items if isinstance(role_items, list) else []:
+            if not isinstance(item, Mapping):
+                continue
+            name = str((item.get("metadata") or {}).get("name") or "")
+            if _K8S_NAME_RE.fullmatch(name) and _cluster_rbac_owned_by_deployment(item, target_ns, release_names):
+                owned_roles.add(name)
+    for name in sorted(owned_roles):
+        if name.startswith("system:") or not _K8S_NAME_RE.fullmatch(name) or name in referenced_roles:
+            continue
+        try:
+            result = await runner.run(
+                ["kubectl", "delete", "clusterrole", name, "--ignore-not-found=true"],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            errors.append(f"clusterrole/{name}: {error}")
+            continue
+        if result.returncode == 0:
+            deleted.append({"kind": "clusterrole", "name": name})
+        else:
+            from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
+
+            if _is_forbidden_output(result) or _is_unauthorized_output(result):
+                return {
+                    "deleted": deleted,
+                    "permission_denied": True,
+                    "error": (result.stderr or result.stdout or "").strip(),
+                }
+            errors.append(f"clusterrole/{name}: {(result.stderr or result.stdout or '').strip()}")
+
+    return {"deleted": deleted, "errors": errors}
+
+
+def cluster_scoped_rbac_from_manifest(manifest: str | None, namespace: str) -> list[dict[str, str]]:
+    """ClusterRole/ClusterRoleBinding resources the deployment's Router manifest created.
+
+    Used to build the administrator cleanup script when the edit identity cannot
+    list cluster-scoped resources. A binding is returned only when every subject
+    is a ServiceAccount in the deployment namespace, and its name is tied to the
+    namespace; a role is returned only when its name is tied to the namespace.
+    """
+    if not isinstance(manifest, str) or not manifest.strip():
+        return []
+    try:
+        documents = list(yaml.safe_load_all(manifest))
+    except yaml.YAMLError:
+        return []
+    tied_name = re.compile(rf"(?:^|[-.]){re.escape(namespace)}(?:[-.]|$)")
+    resources: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for document in documents:
+        if not isinstance(document, Mapping):
+            continue
+        kind = str(document.get("kind") or "")
+        if kind not in {"ClusterRole", "ClusterRoleBinding"}:
+            continue
+        metadata = document.get("metadata") or {}
+        name = str(metadata.get("name") or "")
+        if not _K8S_NAME_RE.fullmatch(name) or not tied_name.search(name):
+            continue
+        if kind == "ClusterRoleBinding" and not _all_binding_subjects_in_namespace(document, namespace):
+            continue
+        key = (kind.lower(), name)
+        if key not in seen:
+            seen.add(key)
+            resources.append({"kind": kind.lower(), "name": name})
+    return resources
 
 
 async def detect_cluster_cleanup_targets(
@@ -479,12 +794,11 @@ async def detect_cluster_cleanup_targets(
     namespace: str,
     *,
     router_rbac: Sequence[Mapping[str, Any]] = (),
+    router_manifest: str | None = None,
     storage_volume_id: str | None = None,
     runner: Any = None,
 ) -> list[dict[str, Any]]:
     """Build ordered cluster-scoped cleanup targets for ``namespace``."""
-    from llm_d_lens.monitoring.deployment.service import _epp_auth_delegator_binding_name
-
     target_ns = _require_deletable_namespace(namespace, cluster_id=cluster_id)
     active_runner = runner if runner is not None else scoped_runner(cluster_id)
     operations: list[dict[str, Any]] = []
@@ -507,26 +821,33 @@ async def detect_cluster_cleanup_targets(
             }
         )
 
-    crb_name = _epp_auth_delegator_binding_name(target_ns)
-    add_op(
-        "cleanup.epp_auth_delegator",
-        f"Delete ClusterRoleBinding {crb_name}",
-        "clusterrolebinding",
-        crb_name,
-    )
+    # Pool namespaces keep their EPP auth-delegator binding and the Namespace itself.
 
     for entry in router_rbac:
         if not isinstance(entry, Mapping):
             continue
         raw_kind = str(entry.get("kind") or "").lower()
         raw_name = str(entry.get("name") or "")
-        if raw_kind in {"clusterrole", "clusterrolebinding"} and raw_name.startswith(f"{target_ns}-router-auth-"):
+        if raw_kind in {"clusterrole", "clusterrolebinding"} and re.fullmatch(
+            rf"{re.escape(target_ns)}-router-auth-[a-f0-9]{{12}}", raw_name
+        ):
             add_op(
                 f"cleanup.router_{raw_kind}_{raw_name}",
                 f"Delete {entry.get('kind')} {raw_name}",
                 raw_kind,
                 raw_name,
             )
+
+    # Helm Router charts also create cluster-scoped EPP RBAC named after the
+    # release and deployment namespace. It is not part of the source-composition
+    # routerRbac contract, so use the manifest captured at install time.
+    for entry in cluster_scoped_rbac_from_manifest(router_manifest, target_ns):
+        add_op(
+            f"cleanup.router_{entry['kind']}_{entry['name']}",
+            f"Delete {entry['kind']} {entry['name']}",
+            entry["kind"],
+            entry["name"],
+        )
 
     if storage_volume_id:
         try:
@@ -579,9 +900,9 @@ async def detect_cluster_cleanup_targets(
                 pass
 
     add_op(
-        "cleanup.namespace",
-        f"Delete Namespace {target_ns}",
-        "namespace",
+        "cleanup.namespace_contents",
+        f"Delete remaining deployment resources in Namespace {target_ns} (the namespace is kept)",
+        "namespace-contents",
         target_ns,
     )
     return operations
@@ -633,6 +954,8 @@ async def select_cleanup_marker_namespace(
     if isinstance(kube_ns, str) and kube_ns.strip():
         candidates.append(kube_ns.strip())
     cluster = cluster_registry.get_cluster(cluster_id)
+    if cluster is not None and getattr(cluster, "lens_namespace", None):
+        candidates.append(str(cluster.lens_namespace))
     if (
         cluster is not None
         and isinstance(cluster.hf_token_secret_namespace, str)
@@ -673,10 +996,11 @@ def render_deployment_cleanup_script(
     for item in operations:
         kind = str(item.get("kind") or "")
         name = str(item.get("name") or "")
-        if kind not in {"clusterrolebinding", "clusterrole", "persistentvolume", "namespace"}:
+        if kind not in {"clusterrolebinding", "clusterrole", "persistentvolume", "namespace-contents"}:
             raise OrphanCleanupError(f"unsupported deployment cleanup resource kind {kind!r}")
-        if kind == "namespace":
-            _require_deletable_namespace(name, cluster_id=clean_cluster_id)
+        if kind == "namespace-contents":
+            if name != _require_deletable_namespace(name, cluster_id=clean_cluster_id) or name != target_ns:
+                raise OrphanCleanupError(f"invalid cleanup namespace {name!r}")
         elif not _K8S_NAME_RE.fullmatch(name):
             raise OrphanCleanupError(f"invalid cleanup resource name {name!r}")
         op_id = _single_line_cleanup_text(item.get("id") or f"cleanup.{kind}.{name}", "operations[].id")
@@ -693,9 +1017,9 @@ def render_deployment_cleanup_script(
     if not normalized_ops:
         normalized_ops.append(
             {
-                "id": "cleanup.namespace",
-                "title": f"Delete Namespace {target_ns}",
-                "kind": "namespace",
+                "id": "cleanup.namespace_contents",
+                "title": f"Delete remaining deployment resources in Namespace {target_ns} (the namespace is kept)",
+                "kind": "namespace-contents",
                 "name": target_ns,
                 "namespace": None,
             }
@@ -746,11 +1070,30 @@ def render_deployment_cleanup_script(
     ]
     for op in normalized_ops:
         lines.append(f"# {op['title']}")
-        lines.append(
-            " ".join(
+        if op["kind"] == "namespace-contents":
+            from llm_d_lens.deploy.namespace_pool import bash_namespace_cleanup_lines
+
+            lines.extend(bash_namespace_cleanup_lines(op["name"]))
+        else:
+            delete_command = " ".join(
                 shlex.quote(part) for part in ("kubectl", "delete", op["kind"], op["name"], "--ignore-not-found=true")
             )
-        )
+            if op["kind"] == "clusterrole":
+                # A role is only removed once no remaining binding references it.
+                # If bindings cannot be listed, leave the role in place.
+                role_query = shlex.quote('{range .items[*]}{.roleRef.name}{"\\n"}{end}')
+                lines.extend(
+                    [
+                        "if kubectl get clusterrolebindings >/dev/null 2>&1; then",
+                        f"  if ! kubectl get clusterrolebindings -o {role_query} 2>/dev/null "
+                        f"| grep -qxF {shlex.quote(op['name'])}; then",
+                        f"    {delete_command}",
+                        "  fi",
+                        "fi",
+                    ]
+                )
+            else:
+                lines.append(delete_command)
         lines.append("")
 
     if can_verify and marker_namespace is not None:
@@ -795,8 +1138,8 @@ def render_deployment_cleanup_script(
         "then use Confirm & Delete Record in Lens."
     )
     detail = (
-        f"In-namespace resources in {target_ns} were cleaned, but deleting cluster-scoped "
-        f"Namespace/{target_ns} and/or ClusterRoleBinding requires Orchestration administrator privileges."
+        f"Some deployment resources in pool namespace {target_ns} or its cluster-scoped resources require "
+        "Orchestration administrator privileges to delete. The namespace itself is kept for reuse."
     )
     from llm_d_lens.deploy.capabilities import _assert_no_secret_leak
 
@@ -831,6 +1174,7 @@ async def prepare_deployment_cleanup_handoff(
     cluster_id: str,
     namespace: str,
     router_rbac: Sequence[Mapping[str, Any]] = (),
+    router_manifest: str | None = None,
     storage_volume_id: str | None = None,
     runner: Any = None,
 ) -> dict[str, Any]:
@@ -851,6 +1195,7 @@ async def prepare_deployment_cleanup_handoff(
         cluster_id,
         namespace,
         router_rbac=router_rbac,
+        router_manifest=router_manifest,
         storage_volume_id=storage_volume_id,
         runner=active_runner,
     )
@@ -906,51 +1251,42 @@ async def verify_deployment_cleanup(
     }
     warnings: list[str] = []
 
-    try:
-        ns_res = await active_runner.run(["kubectl", "get", "namespace", target_ns, "-o", "json"], timeout=15)
-    except (FileNotFoundError, TimeoutError, OSError) as error:
-        raise OrphanCleanupError(f"kubectl unavailable: {_redact_error(str(error))}") from error
-    if isinstance(ns_res, CommandResult):
-        _raise_if_unauthorized(ns_res)
+    from llm_d_lens.deploy.namespace_pool import namespace_blockers, release_after_cleanup
 
-    if isinstance(ns_res, CommandResult) and ns_res.returncode != 0 and _is_not_found_output(ns_res):
+    remaining_op = {
+        "id": "cleanup.namespace_contents",
+        "title": f"Delete remaining deployment resources in Namespace {target_ns} (the namespace is kept)",
+        "kind": "namespace-contents",
+        "name": target_ns,
+        "namespace": None,
+    }
+    blockers = await namespace_blockers(active_runner, target_ns)
+    # A pending administrator handoff also covers cluster-scoped resources (Router RBAC, retained PVs)
+    # that this namespace inventory cannot see; content emptiness alone must not verify it.
+    pending_handoff = can_verify_marker or cleaned_digest is not None
+    if blockers == [] and not pending_handoff:
+        await release_after_cleanup(clean_cluster_id, target_ns, cleaned_up=True, runner=active_runner)
         return {
             "verified": True,
             "status": "verified",
-            "message": f"Namespace {target_ns} no longer exists.",
+            "message": f"Deployment resources in namespace {target_ns} are gone; the namespace returned to the pool.",
             "remainingOperations": [],
             "marker": {**marker_info, "status": "completed", "verified": True},
             "canVerifyMarker": can_verify_marker,
             "warnings": warnings,
         }
+    if blockers:
+        return {
+            "verified": False,
+            "status": "pending_admin_cleanup",
+            "message": f"Namespace {target_ns} still holds deployment resources: {', '.join(blockers[:5])}.",
+            "remainingOperations": [remaining_op],
+            "marker": {**marker_info, "status": "still_present", "verified": False},
+            "canVerifyMarker": can_verify_marker,
+            "warnings": warnings,
+        }
 
-    ns_phase: str | None = None
-    if isinstance(ns_res, CommandResult) and ns_res.returncode == 0 and ns_res.stdout:
-        try:
-            ns_doc = json.loads(ns_res.stdout)
-            ns_phase = (ns_doc.get("status") or {}).get("phase")
-        except (ValueError, AttributeError):
-            ns_phase = "Active"
-        if ns_phase != "Terminating":
-            return {
-                "verified": False,
-                "status": "pending_admin_cleanup",
-                "message": f"Namespace {target_ns} is still present on the cluster.",
-                "remainingOperations": [
-                    {
-                        "id": "cleanup.namespace",
-                        "title": f"Delete Namespace {target_ns}",
-                        "kind": "namespace",
-                        "name": target_ns,
-                        "namespace": None,
-                    }
-                ],
-                "marker": {**marker_info, "status": "still_present", "verified": False},
-                "canVerifyMarker": can_verify_marker,
-                "warnings": warnings,
-            }
-
-    # Either get namespace returned 403 Forbidden or Namespace is Terminating.
+    # Namespace contents cannot be listed with this kubeconfig: rely on the marker.
     marker_verified = False
     if can_verify_marker and marker_ns is not None:
         try:
@@ -1027,6 +1363,7 @@ async def verify_deployment_cleanup(
                 pods_gone = False
 
     if marker_verified and pods_gone:
+        await release_after_cleanup(clean_cluster_id, target_ns, cleaned_up=True, runner=active_runner)
         return {
             "verified": True,
             "status": "verified",
@@ -1043,18 +1380,10 @@ async def verify_deployment_cleanup(
         "message": (
             f"Waiting for Orchestration administrator cleanup script completion for namespace {target_ns}."
             if can_verify_marker
-            else f"Cannot verify namespace {target_ns} deletion automatically; "
+            else f"Cannot verify the cleanup of namespace {target_ns} automatically; "
             "confirm after running the cleanup script."
         ),
-        "remainingOperations": [
-            {
-                "id": "cleanup.namespace",
-                "title": f"Delete Namespace {target_ns}",
-                "kind": "namespace",
-                "name": target_ns,
-                "namespace": None,
-            }
-        ],
+        "remainingOperations": [remaining_op],
         "marker": marker_info,
         "canVerifyMarker": can_verify_marker,
         "warnings": warnings,

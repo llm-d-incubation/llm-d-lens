@@ -16,7 +16,16 @@ const REPORT = {
     userOperations: [{ id: 'storage.pvc', title: 'Create the storage claim' }],
     adminOperations: [
         { id: 'gateway.namespace', title: 'Create the gateway namespace' },
-        { id: 'gateway.manifests', title: 'Apply the shared inference Gateway' },
+        {
+            id: 'gateway.manifests',
+            title: 'Apply the shared inference Gateway',
+            missing: [
+                {
+                    reason: "Your kubeconfig can't see cluster-wide components.",
+                    scope: 'namespace',
+                },
+            ],
+        },
     ],
     lensOperations: [{ id: 'gateway.exposure', title: 'Expose the gateway' }],
     blockedOperations: [],
@@ -37,6 +46,8 @@ test('handoff panel renders admin operations, script, marker and verify actions'
         />,
     );
     assert.match(html, /Orchestration administrator operations/);
+    assert.match(html, /checks each component first and installs only what is missing/);
+    assert.match(html, /Your kubeconfig can&#x27;t see cluster-wide components\./);
     assert.match(html, /Create the gateway namespace/);
     assert.match(html, /Apply the shared inference Gateway/);
     assert.match(html, /Remaining/);
@@ -135,9 +146,10 @@ test('blocked reports with admin operations still show the script and verify act
     assert.match(html, /Download/);
     assert.doesNotMatch(html, /Verify completion/);
     assert.equal((html.match(RECHECK_BUTTON_RE) || []).length, 1);
-    assert.match(html, /cache\.hf-secret.*edit identity/s);
+    assert.match(html, /cache\.hf-secret.*writes this Secret with your edit identity/s);
     assert.match(html, /team-a/);
-    assert.match(html, /never included in the Orchestration administrator script/);
+    assert.match(html, /outside the plan/);
+    assert.match(html, /Secret value itself is never included in the script/);
 });
 
 test('blocked HF access explains the edit ServiceAccount without offering a token script', () => {
@@ -154,12 +166,93 @@ test('blocked HF access explains the edit ServiceAccount without offering a toke
             onRecheck={() => {}}
         />,
     );
-    assert.match(html, /Lens executes this with your edit identity/);
+    assert.match(html, /Lens writes this Secret with your edit identity/);
     assert.match(html, /team-b/);
+    assert.doesNotMatch(html, /choose an existing namespace/);
     assert.doesNotMatch(html, /SHOULD NOT RENDER/);
     assert.doesNotMatch(html, />Orchestration administrator script</);
 });
 
+
+test('a lens-namespace Secret waiting for the administrator grant is a post-admin user step, not a blocker', () => {
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{
+                ...REPORT,
+                status: 'admin_required',
+                plan: { lensNamespace: 'lens-system-josh1' },
+                adminOperations: [{ id: 'gateway.namespace', title: 'Create the gateway namespace' }],
+                userOperations: [
+                    { id: 'storage.pvc', title: 'Create the storage claim' },
+                    {
+                        id: 'cache.hf-secret',
+                        title: 'Write the HF token Secret',
+                        awaitingAdmin: true,
+                        userOwnedSecrets: ['hf-token-1234'],
+                        missing: [{ operationId: 'cache.hf-secret', verb: 'create', resource: 'secrets', namespace: 'lens-system-josh1' }],
+                    },
+                ],
+                blockedOperations: [],
+            }}
+            script="script"
+            onRecheck={() => {}}
+        />,
+    );
+    assert.doesNotMatch(html, /Your access needs attention/);
+    assert.match(html, /after the Orchestration administrator script grants/);
+    assert.match(html, /lens-system-josh1/);
+    assert.match(html, /lens-namespace-operator/);
+    assert.match(html, /After administrator/);
+    assert.match(html, /Secret value itself is never included in the script/);
+    assert.doesNotMatch(html, /choose an existing namespace/);
+    assert.doesNotMatch(html, /aria-label="Blocked"/);
+});
+
+test('a lens-namespace Secret that cannot be auto-bound stays blocked with binding advice', () => {
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{
+                ...REPORT,
+                status: 'blocked',
+                plan: { lensNamespace: 'lens-system-josh1' },
+                adminOperations: [],
+                blockedOperations: [{ id: 'cache.hf-secret', title: 'Write the HF token Secret', namespace: 'lens-system-josh1' }],
+                missing: [{ operationId: 'cache.hf-secret', verb: 'create', resource: 'secrets', namespace: 'lens-system-josh1' }],
+            }}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(html, /Your access needs attention/);
+    assert.match(html, /could not auto-detect your Kubernetes user or ServiceAccount/);
+    assert.match(html, /bind that Role to your ServiceAccount/);
+    assert.doesNotMatch(html, /choose an existing namespace/);
+    assert.doesNotMatch(html, /Change secret namespace/);
+});
+
+test('a verified marker without the grant blocks the Secret and asks for the latest script', () => {
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{
+                ...REPORT,
+                status: 'blocked',
+                plan: { lensNamespace: 'lens-system-josh1' },
+                adminOperations: [],
+                blockedOperations: [{
+                    id: 'cache.hf-secret',
+                    title: 'Write the HF token Secret',
+                    namespace: 'lens-system-josh1',
+                    blockedReason: 'admin_grant_missing',
+                }],
+                missing: [{ operationId: 'cache.hf-secret', verb: 'create', resource: 'secrets', namespace: 'lens-system-josh1' }],
+            }}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(html, /administrator script that already ran did not grant/);
+    assert.match(html, /Regenerate and re-run/);
+    assert.match(html, /lens-namespace-operator/);
+    assert.doesNotMatch(html, /could not auto-detect/);
+});
 
 test('admin section comes first, script precedes admin rows, and user section follows', () => {
     const html = renderToStaticMarkup(
@@ -277,7 +370,7 @@ test('progressive disclosure outer details auto-expands when not passed with iso
     assert.match(html, /1\/2 Orchestration administrator done · 1 user/);
 });
 
-test('unconfirmed marker renders amber Unconfirmed state and 403 Forbidden namespace guidance', () => {
+test('unconfirmed marker renders amber Unconfirmed state and pending administrator guidance', () => {
     const html = renderToStaticMarkup(
         <PermissionHandoffPanel
             report={REPORT}
@@ -285,7 +378,7 @@ test('unconfirmed marker renders amber Unconfirmed state and 403 Forbidden names
                 status: 'unconfirmed',
                 adminOperations: ['gateway.namespace', 'gateway.manifests'],
                 remainingOperations: ['gateway.namespace', 'gateway.manifests'],
-                marker: { namespace: 'default', name: 'lens-admin-handoff-abc', status: 'unconfirmed', verified: false, operations: [] },
+                marker: { namespace: 'default', name: 'lens-admin-handoff-abc', status: 'unconfirmed', verified: false, operations: [], readerRole: 'lens-marker-reader-1234abcd' },
             }}
             script="script"
             onRecheck={() => {}}
@@ -294,9 +387,12 @@ test('unconfirmed marker renders amber Unconfirmed state and 403 Forbidden names
     assert.match(html, /Unconfirmed/);
     assert.match(html, /aria-label="Unconfirmed"/);
     assert.doesNotMatch(html, /aria-label="Remaining"/);
-    assert.match(html, /403 Forbidden/);
     assert.match(html, /lens-admin-handoff-abc/);
     assert.match(html, /default/);
+    assert.match(html, /lens-marker-reader-1234abcd/);
+    assert.match(html, /Run the latest script/);
+    assert.doesNotMatch(html, /403 Forbidden/);
+    assert.doesNotMatch(html, /Use a readable namespace/);
     assert.match(html, /2 unconfirmed · 1 user/);
     assert.doesNotMatch(html, /Completion marker/);
 });
@@ -870,7 +966,7 @@ test('PermissionHandoffPanel renders monitoring endpoints badge, URLs, and hando
                     healthy: false,
                 },
                 warnings: [
-                    'No Prometheus NodePort was reported in the completion marker; verify Prometheus exposure or configure monitoring endpoints.',
+                    "No usable Prometheus endpoint was reported in the completion marker. Lens could not discover a Prometheus Service in 'monitoring' and no NodePort was reported; grant Lens access to that namespace or configure monitoring endpoints.",
                 ],
             }}
             hasToken
@@ -880,7 +976,33 @@ test('PermissionHandoffPanel renders monitoring endpoints badge, URLs, and hando
     assert.match(uncheckedUnhealthyHtml, /Monitoring endpoints/);
     assert.match(uncheckedUnhealthyHtml, />Unreachable</);
     assert.match(uncheckedUnhealthyHtml, /Not reported/);
-    assert.match(uncheckedUnhealthyHtml, /No Prometheus NodePort was reported/);
+    assert.match(uncheckedUnhealthyHtml, /No usable Prometheus endpoint was reported/);
+
+    const clusterIpHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={REPORT}
+            handoff={{
+                status: 'complete',
+                adminOperations: ['gateway.namespace', 'gateway.manifests'],
+                remainingOperations: [],
+                marker: { ...REPORT.marker, status: 'complete', verified: true },
+                monitoring: {
+                    prometheusService: {
+                        namespace: 'monitoring',
+                        service: 'monitoring-kube-prometheus-prometheus',
+                        port: 9090,
+                    },
+                    grafanaUrl: 'http://10.0.0.5:30300',
+                    checked: true,
+                    healthy: true,
+                },
+                warnings: [],
+            }}
+            hasToken
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(clusterIpHtml, /Service monitoring\/monitoring-kube-prometheus-prometheus:9090 \(port-forward\)/);
 
     for (const nonCompleteStatus of ['missing', 'partial']) {
         const suppressedWarningsHtml = renderToStaticMarkup(
@@ -1179,4 +1301,30 @@ test('OptimizationClusterOverview wires ModulePage loading, silent polling, and 
     assert.ok(editModalUse > modulePageClose);
     assert.ok(deleteModalUse > modulePageClose);
     assert.ok(maintenanceModalUse > modulePageClose);
+});
+
+test('a failed administrator step is reported per operation', () => {
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{ ...REPORT, status: 'admin_required' }}
+            handoff={{
+                status: 'failed',
+                adminOperations: ['gateway.namespace', 'gateway.manifests'],
+                remainingOperations: ['gateway.manifests'],
+                marker: {
+                    ...REPORT.marker,
+                    status: 'failed',
+                    operations: ['gateway.namespace'],
+                    operationStates: {
+                        'gateway.namespace': { state: 'done' },
+                        'gateway.manifests': { state: 'failed', detail: 'command failed: kubectl apply' },
+                    },
+                },
+            }}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(html, /The Orchestration administrator script stopped before completing/);
+    assert.match(html, /aria-label="Failed"/);
+    assert.match(html, /command failed: kubectl apply/);
 });

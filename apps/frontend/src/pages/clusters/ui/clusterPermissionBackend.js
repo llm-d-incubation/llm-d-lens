@@ -58,6 +58,27 @@ export function getPlan(clusterId) {
     return requestJson(clusterUrl(clusterId, '/plan'));
 }
 
+/**
+ * GET /api/cluster/clusters/{id}/component-detection — read-only detection of
+ * existing components across namespaces plus the deployment namespace pool.
+ */
+export function componentDetection(clusterId, { signal } = {}) {
+    return requestJson(clusterUrl(clusterId, '/component-detection'), { signal });
+}
+
+/**
+ * POST /api/cluster/clusters/{id}/inspect-lens-namespace — read-only discovery
+ * of an existing Lens namespace the wizard wants to reuse.
+ */
+export function inspectLensNamespace(clusterId, lensNamespace, { signal } = {}) {
+    return requestJson(clusterUrl(clusterId, '/inspect-lens-namespace'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lensNamespace }),
+        signal,
+    });
+}
+
 /** PUT /api/cluster/clusters/{id}/plan — validate, normalize and store a plan. */
 export function putPlan(clusterId, plan, { ifMatch } = {}) {
     const headers = new Headers({ 'Content-Type': 'application/json' });
@@ -122,38 +143,169 @@ async function executionRequest(url, options) {
  * POST /api/cluster/clusters/{id}/operations/{operationId}/execute — run one
  * user operation. The first user operation acquires the token; later operations
  * reuse it. `secretValues` is only sent for user-owned secret operations.
+ * With `background`, the backend returns a 202 progress record immediately and
+ * the caller polls :func:`executionCompletionProgress`.
  */
-export function executeOperation(clusterId, operationId, { planHash, token, secretValues } = {}) {
+export function executeOperation(
+    clusterId,
+    operationId,
+    { planHash, token, secretValues, background = false } = {},
+) {
     const body = {};
     if (secretValues !== undefined) body.secretValues = secretValues;
+    const headers = executionHeaders(
+        { planHash, token },
+        Object.keys(body).length ? { 'Content-Type': 'application/json' } : undefined,
+    );
+    if (background) headers.set('X-Lens-Async-Completion', '1');
     return executionRequest(
         clusterUrl(clusterId, `/operations/${encodeURIComponent(operationId)}/execute`),
         {
             method: 'POST',
-            headers: executionHeaders(
-                { planHash, token },
-                Object.keys(body).length ? { 'Content-Type': 'application/json' } : undefined,
-            ),
+            headers,
             body: Object.keys(body).length ? JSON.stringify(body) : undefined,
         },
     );
 }
 
-/** POST /api/cluster/clusters/{id}/execution/complete — lens operations + finalize. */
-export function completeExecution(clusterId, { planHash, token } = {}) {
+/** POST /api/cluster/clusters/{id}/execution/complete — lens operations + finalize.
+ *
+ * With ``background`` the backend returns a 202 progress record immediately and
+ * the wizard polls :func:`executionCompletionProgress`.
+ */
+export function completeExecution(clusterId, { planHash, token, background = false } = {}) {
+    const headers = executionHeaders({ planHash, token });
+    if (background) headers.set('X-Lens-Async-Completion', '1');
     return requestJson(clusterUrl(clusterId, '/execution/complete'), {
         method: 'POST',
-        headers: executionHeaders({ planHash, token }),
+        headers,
     });
 }
 
+/** GET /api/cluster/clusters/{id}/execution/complete/progress — polled completion record. */
+export function executionCompletionProgress(clusterId) {
+    return requestJson(clusterUrl(clusterId, '/execution/complete/progress'));
+}
+
+export const OPERATION_PROGRESS_POLL_MS = 1000;
+export const OPERATION_PROGRESS_MAX_FAILURES = 5;
+
 /**
- * DELETE /api/cluster/clusters/{id} — delete a cluster registration, optionally
- * confirming removal when admin cleanup cannot be verified or the cluster is unreachable.
+ * Recover a live async operation run after a lost wait: reload the backend
+ * ledger and adopt the live token from the progress record when it is exposed.
  */
-export function deleteCluster(clusterId, { confirmAdminCleanup = false } = {}) {
-    const query = confirmAdminCleanup ? '?confirmAdminCleanup=true' : '';
-    return requestJson(clusterUrl(clusterId, query), { method: 'DELETE' });
+export async function recoverExecutionRun(clusterId) {
+    const detail = await getCluster(clusterId).catch(() => null);
+    let progress = null;
+    try {
+        progress = await executionCompletionProgress(clusterId);
+    } catch {
+        // Progress is best effort; the caller falls back to a forced cancel.
+    }
+    return {
+        detail,
+        ledger: detail?.executionOperations || {},
+        token: progress?.result?.token || progress?.error?.executionToken || null,
+        progress,
+    };
+}
+
+/**
+ * Poll an async operation's progress record until it is terminal. Network and
+ * 5xx failures are retried with backoff; 4xx failures (expired access, missing
+ * run) fail immediately. Returns null when ``isActive`` turns false so an
+ * unmounted page cannot apply late state.
+ */
+export async function waitForOperationProgress(
+    clusterId,
+    initialProgress,
+    {
+        poll = () => executionCompletionProgress(clusterId),
+        sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        isActive = () => true,
+        onProgress = () => {},
+    } = {},
+) {
+    let progress = initialProgress;
+    let failures = 0;
+    while (isActive() && progress?.status === 'running') {
+        await sleep(OPERATION_PROGRESS_POLL_MS);
+        if (!isActive()) return null;
+        try {
+            progress = await poll();
+            failures = 0;
+        } catch (error) {
+            const status = Number(error?.status);
+            if (Number.isFinite(status) && status >= 400 && status < 500) throw error;
+            failures += 1;
+            if (failures >= OPERATION_PROGRESS_MAX_FAILURES) {
+                const failure = new Error('Lost contact while waiting for the operation. Re-check the cluster state.');
+                failure.cause = error;
+                throw failure;
+            }
+            // Back off between consecutive transient failures.
+            await sleep(OPERATION_PROGRESS_POLL_MS * failures);
+            if (!isActive()) return null;
+            continue;
+        }
+        if (!isActive()) return null;
+        onProgress(progress);
+    }
+    return progress;
+}
+
+/**
+ * GET /api/cluster/clusters/{id}/deletion-preview — deployments, lens namespace,
+ * CRDs Lens can prove it installed, and warnings for the selected delete options.
+ */
+export function previewClusterDeletion(
+    clusterId,
+    {
+        cleanDeployments = false,
+        deleteLensNamespace = false,
+        deleteCrds = false,
+    } = {},
+) {
+    const query = new URLSearchParams();
+    if (cleanDeployments) query.set('cleanDeployments', 'true');
+    if (deleteLensNamespace) query.set('deleteLensNamespace', 'true');
+    if (deleteCrds) query.set('deleteCrds', 'true');
+    const params = query.toString();
+    const suffix = `/deletion-preview${params ? `?${params}` : ''}`;
+    return requestJson(clusterUrl(clusterId, suffix)).then((body) => ({
+        ...body,
+        deployments: Array.isArray(body.deployments) ? body.deployments : [],
+        crds: Array.isArray(body.crds) ? body.crds : [],
+        crdsNotDeleted: Array.isArray(body.crdsNotDeleted) ? body.crdsNotDeleted : [],
+        operations: Array.isArray(body.operations) ? body.operations : [],
+        notDeleted: Array.isArray(body.notDeleted) ? body.notDeleted : [],
+        warnings: Array.isArray(body.warnings) ? body.warnings : [],
+    }));
+}
+
+/**
+ * DELETE /api/cluster/clusters/{id} — delete a cluster registration. The three
+ * cleanup options are independent and default to false (unchecked in the UI).
+ */
+export function deleteCluster(
+    clusterId,
+    {
+        confirmAdminCleanup = false,
+        cleanDeployments = false,
+        deleteLensNamespace = false,
+        deleteCrds = false,
+        discard = false,
+    } = {},
+) {
+    const query = new URLSearchParams();
+    if (confirmAdminCleanup) query.set('confirmAdminCleanup', 'true');
+    if (cleanDeployments) query.set('cleanDeployments', 'true');
+    if (deleteLensNamespace) query.set('deleteLensNamespace', 'true');
+    if (deleteCrds) query.set('deleteCrds', 'true');
+    if (discard) query.set('discard', 'true');
+    const params = query.toString();
+    const suffix = params ? `?${params}` : '';
+    return requestJson(clusterUrl(clusterId, suffix), { method: 'DELETE' });
 }
 
 /**

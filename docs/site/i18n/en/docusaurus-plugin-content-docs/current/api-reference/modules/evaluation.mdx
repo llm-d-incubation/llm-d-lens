@@ -381,7 +381,9 @@ require serving monitoring readiness before starting traffic. Preparation uses
 the resolved `wait_timeout_seconds` budget (600 seconds for legacy records with
 no budget); this is separate from each benchmark invocation's execution limit.
 Every discovered serving Pod needs `up=1` and two inference gauge samples, and a
-discovered EPP service needs a healthy target. Setup errors or timeout fail the
+discovered EPP service needs a healthy target. A Model Service target also runs
+the Gateway traffic blocker first; stale/unknown ext_authz fails the run before
+traffic with the `gateway_repair` handoff. Setup errors or timeout fail the
 queued run before traffic. Poll run details for `phase=preparing-monitoring`,
 `heartbeat_at` and `monitoring.message`; HTTP submission still returns 202.
 
@@ -1295,6 +1297,17 @@ Deployments as well as their cluster resources, including on cancellation.
 Evaluation reports and captured evidence remain available. Borrowed deployments
 are not deleted; failed cleanup retains deployment records for retry.
 
+Evaluation prepares one immutable plan per deployment group and reuses it for
+that group's scenarios. Preflight reserves only the simultaneous namespace
+requirement (preserved groups plus one probe); each group acquires and
+permission-checks its namespace at deploy time. Claims are renewed through
+confirmation and queueing and released on failure, cancellation, and deletion.
+When the pool is exhausted or a namespace needs an administrator, the workflow
+and active case carry structured `pool_exhausted` or `admin_handoff` payloads;
+the UI opens the matching handoff and can retry after verification. Retry
+validates every retried configuration before deleting a previous deployment and
+never deletes a non-owned, preserved, or sibling-shared deployment.
+
 <Tabs>
   <TabItem value="rest-api" label="REST API">
     **`GET /api/v1/evaluate/workflow-runs/{workflow_id}`**
@@ -1439,6 +1452,7 @@ Ratios are guide divided by baseline. A valid zero numerator is retained, includ
               "failure": null,
               "execution_id": "00000000-0000-4000-8000-000000000001",
               "namespace": "prism-eval-1",
+              "namespace_pool": false,
               "endpoint": "http://127.0.0.1:38000/v1",
               "execution_status": "ready",
               "monitoring_setup": null,
@@ -1456,6 +1470,7 @@ Ratios are guide divided by baseline. A valid zero numerator is retained, includ
                 "execution_id": "00000000-0000-4000-8000-000000000001",
                 "guide": "optimized-baseline",
                 "namespace": "prism-eval-1",
+                "namespace_pool": false,
                 "endpoint": "http://127.0.0.1:38000/v1",
                 "status": "ready",
                 "execution_status": "ready",

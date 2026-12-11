@@ -31,6 +31,10 @@ Observability automatically detects your cluster permissions via Kubernetes `Sel
 6. If components are missing or degraded in `non_admin` mode, click **Install** or **Reinstall** to open the **Orchestration administrator install / repair script** modal dialog (no script panel is rendered inline on page load, and healthy clusters show no **Install**/**Reinstall** button). Use **Copy**, **Download `.sh`**, and the auto-expanded operation details to hand off the script to an orchestration administrator, then click **Re-check** after it runs (or **Close** to dismiss).
 7. Use **Refresh**, **Retry**, or **Recheck** when those buttons are shown for the current state.
 
+**Copy** wraps an administrator script in a child bash here-document, so `exit` or a `set -e` failure cannot close the terminal that pasted it; the downloaded `.sh` runs directly.
+
+A reused `kube-prometheus-stack` is discovered by component type, not only the Lens `instance=llmd` label. Prometheus and Alertmanager are recognized through their CR-managed StatefulSets/Pods, companion workloads are not mistaken for the server, and Grafana dashboards are read from the sidecar's placement namespace (falling back to the Lens namespace) with the sidecar's label. Components that cannot be determined show as **Unknown** and are not counted as failures.
+
 ## Install the cluster observability stack
 
 1. In the **Cluster** tab, choose the target cluster.
@@ -89,6 +93,8 @@ a fresh form and requires a new preflight; reinstall consent is not retained.
    ready, because monitoring scrapes that deployment's Pods.
 5. If **Install**, **Enable**, **Disable**, or **Uninstall** returns an RBAC `403` error (for example, creating `epp-auth-delegator` `ClusterRoleBinding`, `ServiceMonitor`, or `PodMonitor`), the **Orchestration administrator install / repair script** modal dialog opens with **Copy**, **Download `.sh`**, auto-expanded operation details, **Re-check**, and **Close** so you can hand off the script to an orchestration administrator and click **Re-check** after it is applied.
 6. Wait for the **Monitoring** status to update before opening a dashboard.
+
+Re-check uses the same bootstrap-marker rule as deployment: a completed marker in a pool namespace remains valid across Lens registrations, and EPP coverage prefers live ClusterRoleBindings before the marker's account list or namespace-wide scope. ServiceMonitor and PodMonitor selector labels come from the administrator record, then live detection. When a reused external Prometheus's labels are unknown, the deployment observability row shows a warning that scraping its monitors is not confirmed; Lens still applies the monitors, but they may not be scraped until the labels are known.
 
 ## Open deployment dashboards
 

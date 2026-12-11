@@ -21,6 +21,16 @@ inventory, atomically creates the Run with plan consumption, and execution mater
 the stored inputs instead of rendering a new candidate. Helm hooks and automatic CRD
 installation are disabled for this path. Cleanup requires the prepared namespace marker.
 
+Evaluation groups its cases by `deployment_group_id`, prepares one plan per
+group, and consumes that plan for every scenario in the group. Preflight reserves
+only the simultaneous namespace requirement; each group acquires and
+permission-checks its namespace at deploy time, and claims are renewed and
+released on failure, cancellation, and deletion. Pool exhaustion and
+administrator handoff are persisted on the workflow as structured
+`pool_exhausted` / `admin_handoff` for the UI handoff and retry. Retry preserves
+non-owned, preserved, and shared deployments and validates every retried
+configuration before deleting a previous deployment.
+
 `configuration.disaggregated_set` preserves legal Slice counts and interprets role
 replicas per Slice. Demand expands leader/worker groups using Kubernetes resource
 requests, native init-sidecar peaks and overhead, not TP. `placement_preflight` models
@@ -58,6 +68,16 @@ Pinned contracts were checked against `kubernetes-sigs/lws` v1.0.0
 `pkg/epp/framework/plugins/{datalayer/extractor/topology,scheduling/scorer/topologyaffinity}`.
 The routing preference is a weighted soft scorer on the prefill profile. Slice labels
 are logical identity, not proof of fabric locality or revision-safe P/D pairing.
+
+Agentic planning does not choose a namespace. Every execution entry point,
+including agentic planning, evaluation "deploy then test", MCP/assistant tools,
+and manual deployments, receives a namespace from the cluster's deployment
+namespace pool (`lens-deploy-NN`). The configuration page claims one namespace
+when it opens and renews the claim while it is open; approval carries
+`namespace_claim_id`, and submission turns the claim `occupied`. A lost claim
+reallocates the namespace and invalidates the reviewed plan, so the plan shown to
+the user always names the namespace that will be used. See the
+[cluster design](cluster-design.md#deployment-namespace-pool).
 
 <!-- design-part: architecture -->
 

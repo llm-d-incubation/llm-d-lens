@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
@@ -46,11 +48,14 @@ from llm_d_lens.storage.service import (
     discover_storage_classes,
     import_existing_models_for_volume,
     list_execution_refs,
-    list_model_cache_refs,
+    model_cache_cleanup_preview,
     pvc_namespace,
     render_storage_cleanup_script,
     render_storage_create_script,
+    resolve_create_request_namespace,
     reusable_volume,
+    satellite_readiness,
+    storage_objects_removed,
     storage_resource_statuses,
     verify_create_volume,
     verify_delete_volume,
@@ -61,6 +66,114 @@ router = APIRouter(prefix="/api/v1/storage", tags=["storage"])
 logger = logging.getLogger(__name__)
 _service = default_service()
 _DEFAULT_IMPORT_EXISTING_MODELS_FOR_VOLUME = import_existing_models_for_volume
+
+#: How long a finished scan result stays available on the status endpoint.
+_MODEL_SCAN_RESULT_TTL_SECONDS = 300
+
+
+@dataclass
+class _ModelScanState:
+    volume_id: str
+    status: str
+    imported: int = 0
+    nodes: list[dict] = field(default_factory=list)
+    reason: str | None = None
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    finished_at: datetime | None = None
+
+
+_model_scan_states: dict[str, _ModelScanState] = {}
+_model_scan_tasks: dict[str, asyncio.Task[None]] = {}
+
+
+def _scan_timestamp(value: datetime | None) -> str | None:
+    return value.isoformat().replace("+00:00", "Z") if value is not None else None
+
+
+def _scan_state_payload(state: _ModelScanState) -> dict:
+    return {
+        "volumeId": state.volume_id,
+        "status": state.status,
+        "imported": state.imported,
+        "nodes": state.nodes,
+        "reason": state.reason,
+        "startedAt": _scan_timestamp(state.started_at),
+        "finishedAt": _scan_timestamp(state.finished_at),
+    }
+
+
+def _expire_model_scan_states() -> None:
+    now = datetime.now(UTC)
+    for volume_id, state in list(_model_scan_states.items()):
+        finished = state.finished_at
+        if finished is not None and (now - finished).total_seconds() >= _MODEL_SCAN_RESULT_TTL_SECONDS:
+            _model_scan_states.pop(volume_id, None)
+
+
+def _record_model_scan_result(state: _ModelScanState, result: object) -> None:
+    if result is None:
+        state.status = "skipped"
+        state.reason = "unsupported"
+        return
+    if getattr(result, "skipped", False):
+        state.status = "skipped"
+        state.reason = getattr(result, "reason", None)
+        return
+    nodes = [
+        {
+            "node": str(getattr(node, "node", "")),
+            "status": str(getattr(node, "status", "failed")),
+            "message": getattr(node, "message", None),
+        }
+        for node in (getattr(result, "nodes", None) or ())
+    ]
+    state.imported = int(getattr(result, "imported", 0) or 0)
+    state.nodes = nodes
+    if not nodes or all(node["status"] == "ready" for node in nodes):
+        state.status = "completed"
+    elif any(node["status"] == "ready" for node in nodes):
+        state.status = "partial"
+    else:
+        state.status = "failed"
+
+
+async def _run_model_scan(volume: StorageVolume, state: _ModelScanState) -> None:
+    try:
+        result = await import_existing_models_for_volume(volume)
+        _record_model_scan_result(state, result)
+    except asyncio.CancelledError:
+        state.status = "failed"
+        state.reason = "cancelled"
+        raise
+    except Exception:
+        logger.exception("event=storage_volume_model_scan_failed volume_id=%s", volume.id)
+        state.status = "failed"
+        state.reason = "scan_failed"
+    finally:
+        state.finished_at = datetime.now(UTC)
+
+
+def _start_model_scan(volume: StorageVolume) -> _ModelScanState:
+    state = _ModelScanState(volume_id=volume.id, status="running")
+    _model_scan_states[volume.id] = state
+    task = asyncio.create_task(_run_model_scan(volume, state))
+    _model_scan_tasks[volume.id] = task
+
+    def completed(finished: asyncio.Task[None]) -> None:
+        if _model_scan_tasks.get(volume.id) is finished:
+            _model_scan_tasks.pop(volume.id, None)
+
+    task.add_done_callback(completed)
+    return state
+
+
+async def _cancel_model_scan(volume_id: str) -> None:
+    """Stop an in-flight scan and drop its state when the volume is deleted."""
+    task = _model_scan_tasks.pop(volume_id, None)
+    _model_scan_states.pop(volume_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _visible_storage_cluster_ids(principal: Principal | None) -> set[str] | None:
@@ -115,8 +228,14 @@ def _in_use_problem(execution_ids: list[str]):
 
 def _payload(volume: StorageVolume, *, nodes_added: list[str] | None = None) -> dict:
     payload = volume.api_payload(in_use_count=len(list_execution_refs(volume.id)))
+    # Resolved storage namespace: plan-based rows store it explicitly, while
+    # legacy rows (and requests without a namespace) resolve to the cluster's
+    # unified lens namespace.
+    payload["namespace"] = pvc_namespace(volume)
     payload["nodesAdded"] = nodes_added or []
-    payload["modelCacheCount"] = len(list_model_cache_refs(volume.id))
+    preview = model_cache_cleanup_preview(volume.id)
+    payload["modelCacheCount"] = preview["entryCount"]
+    payload["modelCacheOwnedPaths"] = preview["ownedPaths"]
     return payload
 
 
@@ -126,7 +245,16 @@ _reusable_volume = reusable_volume
 
 async def _payloads(volumes: list[StorageVolume]) -> list[dict]:
     drift = await compute_node_drift(volumes)
-    return [_payload(volume, nodes_added=drift.get(volume.id)) for volume in volumes]
+    payloads = [_payload(volume, nodes_added=drift.get(volume.id)) for volume in volumes]
+    try:
+        readiness = await satellite_readiness(volumes)
+    except Exception:  # noqa: BLE001 - the list must render without satellite counts
+        readiness = {}
+    for payload in payloads:
+        count = readiness.get(str(payload.get("id") or ""))
+        if count is not None:
+            payload["satelliteReadiness"] = count
+    return payloads
 
 
 @router.get(
@@ -217,6 +345,7 @@ async def get_volume_resource_status(
 def _resolve_create_volume(
     request: StorageVolumeCreateRequest,
 ) -> tuple[StorageVolume | None, StorageVolume | None, object | None]:
+    request = resolve_create_request_namespace(request)
     requested_name = request.name.strip()
     name = requested_name or f"storage-{request.kind.value}"
     if request.volume_id:
@@ -331,7 +460,16 @@ async def preflight_storage_volume_create(
     warnings = list(warnings)
     can_manage_pvc = not any(rule.resource in ("persistentvolumeclaims", "namespaces") for rule in missing_permissions)
     can_run_jobs = not any(rule.resource in ("jobs", "pods") for rule in missing_permissions)
-    pv_only = volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS) and can_manage_pvc and can_run_jobs
+    # If any namespaced storage-operator permission is missing (for example the
+    # model-cache token Secret), the full Role/RoleBinding script is required;
+    # a PV-only script would leave the user unable to run cache jobs.
+    can_manage_storage_rbac = not any(rule.scope == "namespace" for rule in missing_permissions)
+    pv_only = (
+        volume.kind in (StorageVolumeKind.LOCAL_DISK, StorageVolumeKind.NFS)
+        and can_manage_pvc
+        and can_run_jobs
+        and can_manage_storage_rbac
+    )
     if allowed:
         script = None
     else:
@@ -349,12 +487,13 @@ async def preflight_storage_volume_create(
                     "overrideRequired": True,
                 }
             if not isinstance(subject, dict) or subject.get("kind") == "unknown":
-                from llm_d_lens.cluster.evaluator import STORAGE_OPERATOR_ROLE_NAME  # noqa: PLC0415
+                from llm_d_lens.cluster.evaluator import storage_operator_role_name  # noqa: PLC0415
 
                 target_ns = pvc_namespace(volume)
+                role_name = storage_operator_role_name(volume.cluster_id)
                 warnings.append(
                     f"Could not auto-detect the Kubernetes subject for namespace '{target_ns}'. "
-                    f"The script creates Role '{STORAGE_OPERATOR_ROLE_NAME}' without a RoleBinding; "
+                    f"The script creates Role '{role_name}' without a RoleBinding; "
                     "ask the Orchestration administrator to bind it to your kubeconfig's ServiceAccount or User "
                     "before clicking Re-check."
                 )
@@ -543,12 +682,13 @@ async def acknowledge_volume_nodes(volume_id: str, request: Request = None) -> d
     "/volumes/{volume_id}/scan-models",
     status_code=202,
     summary=(
-        "Re-scan a Lens storage volume for model files already present on disk and auto-register Model Cache entries "
-        "for any that are found."
+        "Start a scan of a Lens storage volume for model files already present on disk and auto-register Model Cache "
+        "entries for any that are found."
     ),
     description=(
-        "Re-scan a Lens storage volume for model files already present on disk and auto-register Model Cache entries "
-        "for any that are found. Use this after copying model files onto the volume outside of Lens."
+        "Start a scan of a Lens storage volume for model files already present on disk and auto-register Model Cache "
+        "entries for any that are found. Returns the current scan state; poll "
+        "GET /volumes/{volume_id}/scan-models/status for progress and per-node outcomes."
     ),
     operation_id="scan_storage_volume_models",
 )
@@ -582,9 +722,34 @@ async def scan_volume_models(volume_id: str, request: Request = None) -> dict:
                     ),
                     "storage_scan_permission_denied",
                 )
+    _expire_model_scan_states()
+    existing = _model_scan_states.get(volume_id)
+    if existing is not None and existing.status == "running":
+        # A scan is already in flight for this volume; do not start a duplicate.
+        return _scan_state_payload(existing)
     logger.info("event=storage_volume_model_scan_requested volume_id=%s", volume_id)
-    asyncio.create_task(import_existing_models_for_volume(volume))
-    return {"status": "scanning"}
+    return _scan_state_payload(_start_model_scan(volume))
+
+
+@router.get(
+    "/volumes/{volume_id}/scan-models/status",
+    summary="Get the state and per-node outcomes of a storage volume model scan.",
+    description=(
+        "Get the state and per-node outcomes of a storage volume model scan. Finished results expire after a short "
+        "time; the endpoint returns 404 once the result is gone."
+    ),
+    operation_id="get_storage_volume_model_scan_status",
+)
+async def scan_volume_models_status(volume_id: str, request: Request = None) -> dict:
+    volume = _service.get(volume_id)
+    if volume is None:
+        raise HTTPException(status_code=404, detail=f"storage volume not found: {volume_id}")
+    _require_storage_cluster_access(current_principal(request), volume.cluster_id, "storage:volume:scan")
+    _expire_model_scan_states()
+    state = _model_scan_states.get(volume_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="no model scan result for this storage volume")
+    return _scan_state_payload(state)
 
 
 @router.post(
@@ -606,10 +771,17 @@ async def preflight_storage_volume_delete(
     if refs:
         return _in_use_problem(refs)
     payload = body or StorageVolumeDeletePreflightRequest()
-    model_cache_count = len(list_model_cache_refs(volume.id))
+    if volume.adopted_foreign:
+        # Administrator-owned PVC/PV and their files are always kept.
+        payload = StorageVolumeDeletePreflightRequest(keepModelFiles=True, keepKubernetesObjects=True)
+    preview = model_cache_cleanup_preview(volume.id)
+    model_cache_count = preview["entryCount"]
     try:
         del_perm_params = inspect.signature(check_delete_volume_permissions).parameters
-        del_perm_kwargs: dict[str, object] = {"keep_model_files": payload.keep_model_files}
+        del_perm_kwargs: dict[str, object] = {
+            "keep_model_files": payload.keep_model_files,
+            "keep_kubernetes_objects": payload.keeps_kubernetes_objects,
+        }
         if "store" in del_perm_params or any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in del_perm_params.values()
         ):
@@ -628,15 +800,24 @@ async def preflight_storage_volume_delete(
     pv_only = bool(volume.pv_name) and can_manage_namespaced_cleanup
     if allowed:
         script = None
-    elif "pv_only" in inspect.signature(render_storage_cleanup_script).parameters:
+    elif "keep_kubernetes_objects" in inspect.signature(render_storage_cleanup_script).parameters:
         script = render_storage_cleanup_script(
             volume,
             keep_model_files=payload.keep_model_files,
+            keep_kubernetes_objects=payload.keeps_kubernetes_objects,
             pv_only=pv_only,
         )
     else:
         script = render_storage_cleanup_script(volume, keep_model_files=payload.keep_model_files)
     script_filename = None if allowed else f"lens-storage-cleanup-{volume.id}.sh"
+    if volume.adopted_foreign:
+        warnings = [
+            *warnings,
+            (
+                f"Storage volume {volume.id} reuses administrator-owned "
+                f"{pvc_namespace(volume)}/{volume.pvc_name or volume.id}; Lens keeps that PVC/PV and its files."
+            ),
+        ]
     if allowed:
         instructions = None
     elif pv_only:
@@ -658,7 +839,10 @@ async def preflight_storage_volume_delete(
         pv_name=volume.pv_name,
         namespace=pvc_namespace(volume),
         keep_model_files=payload.keep_model_files,
+        keep_kubernetes_objects=payload.keeps_kubernetes_objects,
+        adopted_foreign=volume.adopted_foreign,
         model_cache_count=model_cache_count,
+        model_cache_owned_paths=preview["ownedPaths"],
         missing_permissions=missing_permissions,
         script=script,
         script_filename=script_filename,
@@ -694,6 +878,16 @@ async def verify_storage_volume_delete(
     return result.model_dump(mode="json", by_alias=True) if hasattr(result, "model_dump") else result
 
 
+_DELETE_QUERY_PARAMS = frozenset(
+    {
+        "keep_model_files",
+        "keep_kubernetes_objects",
+        "keepKubernetesObjects",
+        "keepPvAndPvc",
+    }
+)
+
+
 @router.delete(
     "/volumes/{volume_id}",
     status_code=202,
@@ -702,29 +896,127 @@ async def verify_storage_volume_delete(
         "Delete a Lens storage volume registration and, where relevant, its Kubernetes resources. Any Model Cache "
         "entries on the volume are deleted too -- pass keep_model_files=true to remove only their records and leave "
         "the model files on the underlying NFS/hostPath storage untouched, or omit it (false) to actually delete "
-        "those files first. Use this only when the volume is no longer needed."
+        "those files first. Pass keep_kubernetes_objects=true to keep the PersistentVolume and "
+        "PersistentVolumeClaim for later adoption and remove only the Lens record. Use this only when the volume is "
+        "no longer needed."
     ),
     operation_id="delete_storage_volume",
 )
-async def delete_volume(volume_id: str, request: Request = None, keep_model_files: bool = False) -> dict:
+async def delete_volume(
+    volume_id: str,
+    request: Request = None,
+    keep_model_files: bool = False,
+    keep_kubernetes_objects: bool = False,
+    keep_kubernetes_objects_camel: bool | None = Query(default=None, alias="keepKubernetesObjects"),
+    keep_pv_and_pvc: bool | None = Query(default=None, alias="keepPvAndPvc"),
+) -> dict:
     current = _service.get(volume_id)
     if current is None:
         raise HTTPException(status_code=404, detail=f"storage volume not found: {volume_id}")
     _require_storage_cluster_access(current_principal(request), current.cluster_id, "storage:volume:delete")
+    await _cancel_model_scan(volume_id)
+    query_params = getattr(request, "query_params", None)
+    if query_params is not None:
+        unknown = sorted(set(query_params.keys()) - _DELETE_QUERY_PARAMS)
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unknown query parameter(s): {', '.join(unknown)}",
+            )
+    keep_kubernetes_objects = (
+        keep_kubernetes_objects or keep_kubernetes_objects_camel is True or keep_pv_and_pvc is True
+    )
+    if current.adopted_foreign:
+        # Never delete the administrator-owned PVC/PV or their files.
+        keep_kubernetes_objects = True
+        keep_model_files = True
+    # Keeping the PV/PVC means the data files must stay too; a records-only
+    # delete never deletes files through a retained claim.
+    keep_model_files = keep_model_files or keep_kubernetes_objects
+    if current.pv_name and not keep_kubernetes_objects:
+        # DELETE must not mark the record FAILED just because the edit identity
+        # cannot inspect/delete the PV: return the same administrator cleanup
+        # handoff as the preflight route instead.
+        preflight = await preflight_storage_volume_delete(
+            volume_id,
+            StorageVolumeDeletePreflightRequest(
+                keepModelFiles=keep_model_files,
+                keepKubernetesObjects=keep_kubernetes_objects,
+            ),
+            request,
+        )
+        if not isinstance(preflight, dict):
+            return preflight
+        if not preflight.get("allowed"):
+            # An administrator cleanup script may already have removed the
+            # PVC/PV. Re-check with the same sources verify-delete uses before
+            # keeping the record behind a 409; when the objects are gone only
+            # the Lens record remains, so remove it.
+            try:
+                removed = await storage_objects_removed(current)
+                if removed:
+                    verified = await verify_delete_volume(
+                        volume_id,
+                        StorageVolumeDeleteVerifyRequest(
+                            keepModelFiles=True,
+                            keepKubernetesObjects=keep_kubernetes_objects,
+                        ),
+                        service=_service,
+                    )
+                    if verified.deleted:
+                        logger.info("event=storage_volume_deleted_after_admin_cleanup volume_id=%s", volume_id)
+                        return verified.model_dump(mode="json", by_alias=True)
+            except StorageUnauthorizedError as error:
+                return _kubeconfig_unauthorized_problem(error)
+            return problem(
+                409,
+                "Administrator cleanup required",
+                "Kubernetes storage cleanup needs an administrator before the Lens record can be removed.",
+                "storage_cleanup_required",
+                extra={
+                    "volumeId": volume_id,
+                    "preflight": preflight,
+                    "missingPermissions": preflight.get("missingPermissions") or [],
+                    "warnings": preflight.get("warnings") or [],
+                    "script": preflight.get("script"),
+                    "scriptFilename": preflight.get("scriptFilename"),
+                    "instructions": preflight.get("instructions"),
+                },
+            )
     try:
         volume = await _service.delete(volume_id)
     except StorageVolumeStoreError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except StorageVolumeInUseError as error:
         return _in_use_problem(error.execution_ids)
-    logger.info("event=storage_volume_delete_requested volume_id=%s keep_model_files=%s", volume_id, keep_model_files)
-    asyncio.create_task(_finish_delete(volume_id, keep_model_files=keep_model_files))
+    logger.info(
+        "event=storage_volume_delete_requested volume_id=%s keep_model_files=%s keep_kubernetes_objects=%s",
+        volume_id,
+        keep_model_files,
+        keep_kubernetes_objects,
+    )
+    asyncio.create_task(
+        _finish_delete(
+            volume_id,
+            keep_model_files=keep_model_files,
+            keep_kubernetes_objects=keep_kubernetes_objects,
+        )
+    )
     return _payload(volume)
 
 
-async def _finish_delete(volume_id: str, *, keep_model_files: bool) -> None:
+async def _finish_delete(
+    volume_id: str,
+    *,
+    keep_model_files: bool,
+    keep_kubernetes_objects: bool = False,
+) -> None:
     try:
-        await _service.finish_delete(volume_id, keep_model_files=keep_model_files)
+        await _service.finish_delete(
+            volume_id,
+            keep_model_files=keep_model_files,
+            keep_kubernetes_objects=keep_kubernetes_objects,
+        )
         logger.info("event=storage_volume_deleted volume_id=%s", volume_id)
     except Exception:
         logger.exception("event=storage_volume_delete_failed volume_id=%s", volume_id)

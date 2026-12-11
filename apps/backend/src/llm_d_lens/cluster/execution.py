@@ -12,10 +12,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
@@ -31,8 +32,14 @@ from llm_d_lens.hardware.service import (
     detect_nfd_state,
     merge_helm_values,
 )
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     ClusterUnschedulableError,
+    command_output_is_forbidden,
+    command_output_is_not_found,
+    command_output_is_unauthorized,
+    command_result_is_forbidden,
+    command_result_is_unauthorized,
     ensure_cluster_schedulable,
     extract_helm_upgrade_target,
     recover_pending_helm_release,
@@ -87,6 +94,7 @@ __all__ = [
 
 #: A run whose heartbeat is older than this can be taken over.
 EXECUTION_STALE_SECONDS = 300
+logger = logging.getLogger(__name__)
 #: Long-running steps refresh the heartbeat at this interval.
 HEARTBEAT_SECONDS = 30
 
@@ -207,7 +215,22 @@ def finalize(cluster_id: str, token: str | None, *, plan_hash: str, now: datetim
 
     if not token:
         return False
-    return _dao().finalize_execution(cluster_id, token, now=now, plan_hash=plan_hash)
+    from llm_d_lens.cluster import registry  # noqa: PLC0415 - avoid an import cycle
+
+    # A draft may have persisted a live Gateway UID or a legacy authz alias
+    # during execution. Reject completion when another finalized record won
+    # the race, before the draft becomes resolvable and makes the index
+    # ambiguous.
+    registry._require_unclaimed_gateway_uid(cluster_id)  # noqa: SLF001 - same package invariant
+    registry._require_unclaimed_legacy_authz_ids(cluster_id)  # noqa: SLF001 - same package invariant
+    finalized = _dao().finalize_execution(cluster_id, token, now=now, plan_hash=plan_hash)
+    if finalized:
+        # The guards above built both indexes while the row was still a draft.
+        # Rebuild them so the new finalized record resolves /authorize
+        # immediately, without waiting for an unrelated registry update.
+        registry.invalidate_gateway_uid_index()
+        registry.invalidate_legacy_authz_index()
+    return finalized
 
 
 def completed_plan_hash(cluster_id: str) -> str | None:
@@ -308,9 +331,12 @@ class OperationUnauthorizedError(OperationExecutionError):
 class OperationWaitFailedError(OperationExecutionError):
     """An operation applied but did not become ready."""
 
-    def __init__(self, operation_id: str, wait_kind: str) -> None:
+    def __init__(self, operation_id: str, wait_kind: str, *, detail: str | None = None) -> None:
+        message = f"Operation {operation_id!r} did not pass its {wait_kind} wait"
+        if detail:
+            message = f"{message}: {detail}"
         super().__init__(
-            f"Operation {operation_id!r} did not pass its {wait_kind} wait",
+            message,
             status_code=504,
             code="operation_wait_failed",
             operation_id=operation_id,
@@ -348,10 +374,9 @@ async def _run_operation_command(
             operation_id=operation_id,
         )
     if result.returncode != 0:
-        message = f"{result.stderr or ''} {result.stdout or ''}".lower()
-        if "forbidden" in message:
+        if command_result_is_forbidden(result):
             raise OperationPermissionError(operation_id)
-        if "unauthorized" in message or "must be logged in" in message:
+        if command_result_is_unauthorized(result):
             raise OperationUnauthorizedError(operation_id)
         raise OperationExecutionError(
             f"operation {operation_id!r} failed",
@@ -527,10 +552,9 @@ async def _run_wait_command(
             code="operation_failed",
             operation_id=operation_id,
         )
-    message = f"{result.stderr or ''} {result.stdout or ''}".lower()
-    if result.returncode != 0 and "forbidden" in message:
+    if result.returncode != 0 and command_result_is_forbidden(result):
         raise OperationPermissionError(operation_id)
-    if result.returncode != 0 and ("unauthorized" in message or "must be logged in" in message):
+    if result.returncode != 0 and command_result_is_unauthorized(result):
         raise OperationUnauthorizedError(operation_id)
     return result
 
@@ -774,7 +798,6 @@ async def _maybe_fallback_gateway_to_nodeport(
             return False
     if time.monotonic() >= deadline:
         return False
-    import yaml  # noqa: PLC0415
 
     try:
         resource_doc, patch_dict = _remediation.gateway_nodeport_fallback_spec(
@@ -789,7 +812,7 @@ async def _maybe_fallback_gateway_to_nodeport(
         runner,
         ["kubectl", "apply", "--namespace", gateway_namespace, "-f", "-"],
         operation_id=operation.id,
-        input=yaml.safe_dump(resource_doc, sort_keys=False),
+        input=yaml_dumps(resource_doc, sort_keys=False),
         timeout=60,
     )
     patch_payload = json.dumps(patch_dict, separators=(",", ":"))
@@ -865,6 +888,101 @@ async def _wait_for_operation(runner: Any, operation: Any, wait: Any) -> None:
                     continue
         if time.monotonic() >= deadline:
             raise OperationWaitFailedError(operation.id, wait.kind)
+        await asyncio.sleep(1)
+
+
+async def _wait_for_image_prepull(
+    cluster_id: str,
+    operation: Any,
+    wait: Any,
+    runner: Any,
+    on_progress: Callable[[str], Awaitable[None]] | None,
+    on_progress_items: Callable[[list[dict[str, str]]], Awaitable[None]] | None = None,
+) -> None:
+    """Wait for the prepull rollout in slices, reporting per-image progress.
+
+    Large model-server images can take many minutes on a slow registry, so a
+    single long ``kubectl rollout status`` would hide progress. Each slice stays
+    bounded (``_WAIT_SLICE_SECONDS``) like every other wait; between slices the
+    per-image readiness is read and published to the execution view.
+
+    ``on_progress`` keeps receiving the short text detail. The optional
+    ``on_progress_items`` receives the structured per-image list
+    (``[{"label": ..., "state": ...}, ...]``) for the record's ``progressItems``.
+    """
+    from llm_d_lens.cluster.images import (  # noqa: PLC0415
+        image_prepull_progress_items,
+        image_prepull_progress_message,
+        image_prepull_status,
+    )
+
+    deadline = time.monotonic() + max(1, int(wait.timeout_seconds))
+    last_message: str | None = None
+    last_items: list[dict[str, str]] | None = None
+
+    async def _publish() -> dict[str, Any]:
+        nonlocal last_message, last_items
+        status = await image_prepull_status(cluster_id, runner=runner)
+        message = image_prepull_progress_message(status)
+        if on_progress is not None and message != last_message:
+            await on_progress(message)
+            last_message = message
+        if on_progress_items is not None:
+            items = image_prepull_progress_items(status)
+            if items != last_items:
+                await on_progress_items(items)
+                last_items = items
+        return status
+
+    def _failed_detail(status: dict[str, Any]) -> str:
+        images = status.get("images") or []
+        failed: list[str] = []
+        for entry in images:
+            if entry.get("state") != "failed":
+                continue
+            name = str(entry.get("name") or "")
+            message = str(entry.get("message") or "").strip()
+            if name and message:
+                failed.append(f"{name}: {message}")
+            elif name:
+                failed.append(name)
+        detail = ", ".join(failed)
+        return "pull failed for: " + (detail or "unknown images")
+
+    # Publish immediately so the view shows the images before the first wait
+    # slice (the pull can be long and the first slice hides the list).
+    status = await _publish()
+    if status.get("state") == "ready":
+        return
+    if status.get("state") == "failed":
+        raise OperationWaitFailedError(operation.id, wait.kind, detail=_failed_detail(status))
+
+    while True:
+        remaining = max(1, int(deadline - time.monotonic()))
+        slice_seconds = min(remaining, _WAIT_SLICE_SECONDS)
+        result = await _run_wait_command(
+            runner,
+            _wait_command(wait, slice_seconds),
+            operation_id=operation.id,
+            timeout=slice_seconds + _WAIT_SUBPROCESS_GRACE_SECONDS,
+        )
+        status = await _publish()
+        if result.returncode == 0 or status.get("state") == "ready":
+            return
+        images = status.get("images") or []
+        if status.get("state") == "failed":
+            raise OperationWaitFailedError(operation.id, wait.kind, detail=_failed_detail(status))
+        if time.monotonic() >= deadline:
+            if not images:
+                detail = "Image pre-pull DaemonSet did not become ready. Retry; images already pulled are cached."
+            else:
+                waiting = [str(entry.get("name") or "") for entry in images if entry.get("state") != "ready"]
+                detail = (
+                    "still pulling: "
+                    + ", ".join(name for name in waiting if name)
+                    + ". Retry; images already pulled are cached."
+                )
+            raise OperationWaitFailedError(operation.id, wait.kind, detail=detail)
         await asyncio.sleep(1)
 
 
@@ -1023,6 +1141,68 @@ async def _ensure_cluster_schedulable_for_op(runner: Any, operation_id: str) -> 
         ) from error
 
 
+async def _ensure_gatewayclass_ownership(
+    runner: Any,
+    operation_id: str,
+    document: Mapping[str, Any],
+) -> None:
+    """Reuse an existing matching GatewayClass; create it only when absent.
+
+    A different controller on the same name is a blocking conflict: Lens must
+    never modify an administrator-owned GatewayClass.
+    """
+
+    metadata = document.get("metadata") or {}
+    name = str(metadata.get("name") or "")
+    expected = str((document.get("spec") or {}).get("controllerName") or "")
+    if not name or not expected:
+        raise OperationExecutionError(
+            f"operation {operation_id!r} has an invalid GatewayClass manifest",
+            status_code=400,
+            code="operation_invalid",
+            operation_id=operation_id,
+        )
+    existing = await _run_wait_command(
+        runner,
+        ["kubectl", "get", "gatewayclass", name, "-o", "json"],
+        operation_id=operation_id,
+        timeout=30,
+    )
+    if existing.returncode == 0:
+        try:
+            payload = json.loads(existing.stdout or "{}")
+        except json.JSONDecodeError as error:
+            raise OperationExecutionError(
+                f"could not read GatewayClass {name!r}: {error}",
+                status_code=502,
+                code="operation_failed",
+                operation_id=operation_id,
+            ) from error
+        actual = str((payload.get("spec") or {}).get("controllerName") or "")
+        if actual != expected:
+            raise OperationExecutionError(
+                f"GatewayClass {name!r} already exists with controller {actual!r}; Lens requires {expected!r}",
+                status_code=409,
+                code="gatewayclass_conflict",
+                operation_id=operation_id,
+            )
+        return
+    if not command_output_is_not_found(f"{existing.stderr or ''} {existing.stdout or ''}"):
+        raise OperationExecutionError(
+            f"could not read GatewayClass {name!r}: {existing.stderr or existing.stdout}",
+            status_code=502,
+            code="operation_failed",
+            operation_id=operation_id,
+        )
+    await _run_operation_command(
+        runner,
+        ["kubectl", "apply", "-f", "-"],
+        operation_id=operation_id,
+        input=yaml_dumps(document, sort_keys=False),
+        timeout=60,
+    )
+
+
 async def _execute_operation_apply(
     cluster_id: str,
     operation: Any,
@@ -1032,8 +1212,6 @@ async def _execute_operation_apply(
     nfd_state: NfdState | None = None,
 ) -> None:
     import copy  # noqa: PLC0415
-
-    import yaml  # noqa: PLC0415
 
     apply = operation.apply
     if apply.kind == "command":
@@ -1152,6 +1330,7 @@ async def _execute_operation_apply(
             if apply.apply_options is not None and apply.apply_options.timeout_seconds > 0
             else None
         )
+        crds_before = await _list_crd_names(runner)
         await _run_operation_command(
             runner,
             _apply_args(apply, namespace=apply.namespace, field_manager=field_manager),
@@ -1159,6 +1338,13 @@ async def _execute_operation_apply(
             input=resolved.yaml,
             timeout=configured_timeout or 300,
         )
+        crds_after = await _list_crd_names(runner)
+        if crds_before is not None and crds_after is not None:
+            created = crds_after - crds_before
+            declared = _declared_crd_names(operation, resolved_yaml=resolved.yaml)
+            if declared:
+                created &= declared
+            _record_created_crds(cluster_id, operation, created)
         return
     if apply.kind != "manifests":
         raise OperationExecutionError(
@@ -1176,6 +1362,67 @@ async def _execute_operation_apply(
             code="operation_invalid",
             operation_id=operation.id,
         )
+    if operation.id == "gateway.manifests":
+        gatewayclass = next(
+            (document for document in documents if document.get("kind") == "GatewayClass"),
+            None,
+        )
+        if gatewayclass is not None:
+            await _ensure_gatewayclass_ownership(runner, operation.id, gatewayclass)
+            documents = [document for document in documents if document.get("kind") != "GatewayClass"]
+        if not documents:
+            return
+    gateway_uid_substitution: str | None = None
+    if operation.id == "gateway.authz" and any("__LENS_GATEWAY_UID__" in str(document) for document in documents):
+        from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+        policy_kinds = {"EnvoyFilter", "SecurityPolicy", "AgentgatewayPolicy"}
+        gateway_name = ""
+        for document in documents:
+            if document.get("kind") not in policy_kinds:
+                continue
+            policy_name = str((document.get("metadata") or {}).get("name") or "")
+            if policy_name.endswith("-authz"):
+                gateway_name = policy_name[: -len("-authz")]
+                break
+        namespace = apply.namespace or operation.namespace
+        if not gateway_name or not namespace:
+            raise OperationExecutionError(
+                "gateway.authz cannot resolve its shared Gateway name/namespace",
+                status_code=409,
+                code="operation_invalid",
+                operation_id=operation.id,
+            )
+        try:
+            uid_result = await runner.run(
+                [
+                    "kubectl",
+                    "get",
+                    "gateway",
+                    gateway_name,
+                    "-n",
+                    namespace,
+                    "-o",
+                    "jsonpath={.metadata.uid}",
+                ],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            raise OperationExecutionError(
+                f"gateway.authz could not read the shared Gateway UID: {error}",
+                status_code=409,
+                code="operation_invalid",
+                operation_id=operation.id,
+            ) from error
+        gateway_uid_substitution = (getattr(uid_result, "stdout", "") or "").strip()
+        if getattr(uid_result, "returncode", 1) != 0 or not gateway_uid_substitution:
+            raise OperationExecutionError(
+                "gateway.authz requires the shared Gateway to exist and expose its UID",
+                status_code=409,
+                code="operation_invalid",
+                operation_id=operation.id,
+            )
+        registry.record_gateway_uid(cluster_id, gateway_uid_substitution)
     if apply.inject_proxy_env:
         _inject_proxy_env(documents, cluster_id)
     copy_data = None
@@ -1204,7 +1451,9 @@ async def _execute_operation_apply(
         copy_data=copy_data,
         copy_key=copy_key,
     )
-    yaml_text = yaml.safe_dump_all(documents, sort_keys=False)
+    yaml_text = yaml_dumps_all(documents, sort_keys=False)
+    if gateway_uid_substitution:
+        yaml_text = yaml_text.replace("__LENS_GATEWAY_UID__", gateway_uid_substitution)
     check_namespace = apply.namespace
     if apply.create_if_absent:
         if not check_namespace:
@@ -1220,6 +1469,7 @@ async def _execute_operation_apply(
                 timeout=30,
             )
             if existing.returncode == 0:
+                _record_namespace_ownership(cluster_id, check_namespace, created_by_lens=False)
                 return
     apply_namespace = None if all(document.get("kind") == "Namespace" for document in documents) else apply.namespace
     if apply.apply_options is not None and apply.apply_options.delete_before_apply:
@@ -1237,6 +1487,171 @@ async def _execute_operation_apply(
         input=yaml_text,
         timeout=300,
     )
+    if apply.create_if_absent and check_namespace:
+        _record_namespace_ownership(cluster_id, check_namespace, created_by_lens=True)
+
+
+def _record_namespace_ownership(cluster_id: str, namespace: str, *, created_by_lens: bool) -> None:
+    """Persist whether Lens created a namespace, for deletion ownership proof."""
+    try:
+        from llm_d_lens.cluster.component_detection import merge_namespace_ownership  # noqa: PLC0415
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        entry = {
+            "createdByLens": bool(created_by_lens),
+            "source": "lens",
+            "updatedAt": datetime.now(UTC).isoformat(),
+        }
+        ClusterDao().mutate_component_detections(
+            cluster_id, lambda stored: merge_namespace_ownership(stored, {namespace: entry})
+        )
+    except Exception:  # noqa: BLE001 - ownership evidence is best effort
+        logger.warning("Could not record namespace ownership for %s", namespace, exc_info=True)
+
+
+def _record_component_installed(cluster_id: str, operation: Any, detected: Mapping[str, Any]) -> None:
+    """Persist the installed component location separately from the short-lived cache."""
+    key = getattr(operation, "component_key", None)
+    if not key:
+        return
+    try:
+        entry = {
+            "namespace": getattr(operation, "namespace", None) or detected.get("namespace"),
+            "version": detected.get("requiredVersion") or detected.get("version"),
+            "requiredVersion": detected.get("requiredVersion"),
+            "state": "installed",
+            "source": "lens",
+            "updatedAt": datetime.now(UTC).isoformat(),
+        }
+
+        def _record(stored: dict[str, Any]) -> dict[str, Any]:
+            authoritative = stored.get("authoritative")
+            authoritative = dict(authoritative) if isinstance(authoritative, Mapping) else {}
+            previous = authoritative.get(key) if isinstance(authoritative.get(key), Mapping) else {}
+            merged = {**previous, **entry}
+            if previous.get("crdsCreated"):
+                merged["crdsCreated"] = previous["crdsCreated"]
+            authoritative[key] = merged
+            updated = dict(stored)
+            updated["authoritative"] = authoritative
+            return updated
+
+        ClusterDao().mutate_component_detections(cluster_id, _record)
+    except Exception:  # noqa: BLE001 - recording a location must not fail the install
+        logger.warning("Could not record installed component %s", key, exc_info=True)
+
+
+async def _list_crd_names(runner: Any) -> set[str] | None:
+    """Current CRD names, or None when they cannot be read (never assume absence)."""
+    try:
+        result = await runner.run(["kubectl", "get", "crd", "-o", "name"], timeout=30)
+    except (FileNotFoundError, TimeoutError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return {
+        line.strip().removeprefix("customresourcedefinition.apiextensions.k8s.io/")
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+    }
+
+
+def _declared_crd_names(operation: Any, *, resolved_yaml: str | None = None) -> set[str]:
+    """CRD names an operation declares it will install, when the source is known."""
+    import yaml  # noqa: PLC0415
+
+    from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS  # noqa: PLC0415
+    from llm_d_lens.cluster.operations import LWS_CRDS  # noqa: PLC0415
+
+    operation_id = str(getattr(operation, "id", "") or "")
+    if operation_id in {"gateway.crds", "stack.crds"}:
+        return {name for names in REQUIRED_CRDS.values() for name in names}
+    if operation_id == "lws.crds":
+        return set(LWS_CRDS)
+    documents: list[Any] = []
+    if resolved_yaml is not None:
+        try:
+            documents = list(yaml.safe_load_all(resolved_yaml))
+        except yaml.YAMLError:
+            return set()
+    apply = getattr(operation, "apply", None)
+    if apply is not None and getattr(apply, "kind", None) == "manifests":
+        documents = list(getattr(apply, "manifests", ()) or ())
+    return {
+        str((document.get("metadata") or {}).get("name") or "")
+        for document in documents
+        if isinstance(document, Mapping) and document.get("kind") == "CustomResourceDefinition"
+    } - {""}
+
+
+def _record_created_crds(cluster_id: str, operation: Any, created: set[str]) -> None:
+    """Persist CRDs this Lens operation created without claiming the component is installed."""
+    if not created:
+        return
+    key = str(getattr(operation, "component_key", "") or f"crd.{operation.id}")
+    from llm_d_lens.cluster.component_detection import merge_created_crds  # noqa: PLC0415
+
+    def _record(stored: dict[str, Any]) -> dict[str, Any]:
+        return merge_created_crds(stored, {key: sorted(created)})
+
+    try:
+        ClusterDao().mutate_component_detections(cluster_id, _record)
+    except Exception:  # noqa: BLE001 - recording CRD ownership must not fail the install
+        logger.warning("Could not record created CRDs for %s", key, exc_info=True)
+
+
+_DONE_OPERATION_LEDGER_STATUSES = frozenset(
+    {"user_done", "admin_done", "lens_done", "lens_warning", "succeeded", "satisfied_detection"}
+)
+_DONE_COMPONENT_STATES = frozenset({"skipped-existing", "running", "installed"})
+
+
+def _missing_operation_dependencies(cluster_id: str, operation: Any) -> list[str]:
+    """Prerequisite operation ids that are neither done in the ledger nor detected.
+
+    ``depends_on`` is the plan's dependency graph. The execution endpoint has
+    already refreshed component detection for this plan, so a prerequisite whose
+    component is ``skipped-existing``/``running``/``installed`` is satisfied even
+    without its own ledger entry. Everything else must be executed first; running
+    two dependent operations out of order used to surface the second one as a
+    generic 502 (for example a Secret into a namespace that does not exist yet).
+    """
+    dependencies = tuple(getattr(operation, "depends_on", ()) or ())
+    if not dependencies:
+        return []
+    ledger = ClusterDao().get_execution_operations(cluster_id) or {}
+    detections = ClusterDao().get_component_detections(cluster_id) or {}
+    by_id: dict[str, Any] = {}
+    try:
+        from llm_d_lens.cluster import guard as guard_module  # noqa: PLC0415
+
+        state = guard_module.load_plan(cluster_id)
+    except Exception:  # noqa: BLE001 - dependency enforcement must not block a valid execute
+        state = None
+    if state is not None:
+        from llm_d_lens.cluster.operations import build_operations  # noqa: PLC0415
+
+        try:
+            operations = build_operations(state.plan, cluster_id=cluster_id, storage_volume=None)
+        except Exception:  # noqa: BLE001 - the caller already built this plan successfully
+            operations = ()
+        by_id = {item.id: item for item in operations}
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+
+    missing: list[str] = []
+    for dependency in dependencies:
+        if ledger.get(dependency) in _DONE_OPERATION_LEDGER_STATUSES:
+            continue
+        dependency_operation = by_id.get(dependency)
+        component_key = getattr(dependency_operation, "component_key", None)
+        if component_key is None and dependency_operation is not None:
+            component_key = component_detection.operation_component_key(dependency_operation)
+        component = detections.get(component_key) if isinstance(component_key, str) and component_key else None
+        state_value = str((component or {}).get("state") or "") if isinstance(component, dict) else ""
+        if state_value in _DONE_COMPONENT_STATES:
+            continue
+        missing.append(dependency)
+    return missing
 
 
 async def execute_user_operation(
@@ -1245,9 +1660,40 @@ async def execute_user_operation(
     *,
     secret_values: dict[str, str] | None = None,
     runner: Any | None = None,
+    detections: Mapping[str, Mapping[str, Any]] | None = None,
+    record_component_installed: bool = True,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_progress_items: Callable[[list[dict[str, str]]], Awaitable[None]] | None = None,
 ) -> None:
-    """Apply one user operation and wait for its readiness checks."""
+    """Apply one user operation and wait for its readiness checks.
+
+    A component detected before install (see ``component_detection``) is skipped
+    when it is healthy, and a version mismatch or unhealthy component is an
+    error. An absent component installs normally; an undeterminable component
+    requires a verified administrator marker instead of a blind install.
+    """
     active_runner = runner or _operation_runner(cluster_id)
+    component_key = getattr(operation, "component_key", None)
+    detected: Mapping[str, Any] = {}
+    if component_key and detections is not None:
+        detected = detections.get(component_key) or {}
+        state = str(detected.get("state") or "")
+        if state in {"running", "skipped-existing", "installed"}:
+            return
+        if state in {"", "unknown"}:
+            # Undeterminable components must never fall through to a blind install.
+            ledger = ClusterDao().get_execution_operations(cluster_id) or {}
+            if ledger.get(operation.id) == "admin_done":
+                return
+            raise OperationPermissionError(operation.id)
+        if state in {"version-mismatch", "version-unknown", "unhealthy"}:
+            detail = detected.get("detail") or state
+            raise OperationExecutionError(
+                str(detail),
+                status_code=409,
+                code="component_detection_failed",
+                operation_id=operation.id,
+            )
     nfd_coexistence = getattr(operation.apply, "nfd_coexistence", None)
     cached_nfd_state: NfdState | None = None
     skip_target = getattr(operation.apply, "skip_if_driver_ready", None)
@@ -1272,17 +1718,51 @@ async def execute_user_operation(
     should_invalidate_discovery = operation.apply.kind == "manifests_from_chart" or any(
         getattr(wait, "kind", None) == "crd-established" for wait in (operation.apply.wait or ())
     )
+    from llm_d_lens.cluster.component_detection import operation_installs_crds  # noqa: PLC0415
+
+    # manifests_from_chart snapshots only after the chart source resolved, so an
+    # unavailable source never causes a Kubernetes read before it fails.
+    installs_crds = operation_installs_crds(operation) and operation.apply.kind != "manifests_from_chart"
+    crds_before = await _list_crd_names(active_runner) if installs_crds else None
+    declared_crds = _declared_crd_names(operation) if installs_crds else set()
     values = dict(secret_values or {})
     try:
-        await _execute_operation_apply(
-            cluster_id,
-            operation,
-            runner=active_runner,
-            secret_values=values,
-            nfd_state=cached_nfd_state,
-        )
+        try:
+            await _execute_operation_apply(
+                cluster_id,
+                operation,
+                runner=active_runner,
+                secret_values=values,
+                nfd_state=cached_nfd_state,
+            )
+        except OperationExecutionError as error:
+            if error.code == "operation_failed":
+                missing = _missing_operation_dependencies(cluster_id, operation)
+                if missing:
+                    raise OperationExecutionError(
+                        f"Operation {getattr(operation, 'id', '')!r} requires prerequisite operation(s) first: "
+                        + ", ".join(missing),
+                        status_code=409,
+                        code="operation_dependency_missing",
+                        operation_id=getattr(operation, "id", None),
+                    ) from error
+            raise
+        if installs_crds:
+            crds_after = await _list_crd_names(active_runner)
+            if crds_before is not None and crds_after is not None:
+                created = crds_after - crds_before
+                if declared_crds:
+                    created &= declared_crds
+                _record_created_crds(cluster_id, operation, created)
         for wait in operation.apply.wait:
-            await _wait_for_operation(active_runner, operation, wait)
+            if operation.id == "images.prepull" and wait.kind == "rollout":
+                await _wait_for_image_prepull(
+                    cluster_id, operation, wait, active_runner, on_progress, on_progress_items
+                )
+            else:
+                await _wait_for_operation(active_runner, operation, wait)
+        if component_key and record_component_installed:
+            _record_component_installed(cluster_id, operation, detected)
     finally:
         if should_invalidate_discovery:
             invalidator = (
@@ -1295,10 +1775,10 @@ async def execute_user_operation(
 
 
 def _raise_lens_error(operation_id: str, error: Exception, *, fallback_message: str) -> NoReturn:
-    message = str(error).lower()
-    if "forbidden" in message:
+    message = str(error)
+    if command_output_is_forbidden(message):
         raise OperationPermissionError(operation_id) from error
-    if "unauthorized" in message or "must be logged in" in message:
+    if command_output_is_unauthorized(message):
         raise OperationUnauthorizedError(operation_id) from error
     raise OperationExecutionError(
         fallback_message,
@@ -1306,6 +1786,152 @@ def _raise_lens_error(operation_id: str, error: Exception, *, fallback_message: 
         code="operation_failed",
         operation_id=operation_id,
     ) from error
+
+
+#: Bounded wait for the asynchronously created Gateway data-plane Service.
+GATEWAY_SERVICE_DISCOVERY_ATTEMPTS = 8
+GATEWAY_SERVICE_DISCOVERY_INTERVAL_SECONDS = 3.0
+#: Bounded wait for a data-plane node that can serve the NodePort.
+GATEWAY_NODE_DISCOVERY_ATTEMPTS = 2
+GATEWAY_NODE_DISCOVERY_INTERVAL_SECONDS = 1.0
+
+
+async def _wait_for_gateway_port(
+    service: Any,
+    cluster_id: str,
+    plan: Any,
+) -> int | None:
+    """The data-plane NodePort, waiting bounded for the async Envoy Service."""
+    for attempt in range(GATEWAY_SERVICE_DISCOVERY_ATTEMPTS):
+        try:
+            discovered = await service._gateway_node_port(  # noqa: SLF001 - same module's gateway helper
+                cluster_id,
+                plan.gateway.namespace,
+                plan.gateway.name,
+                plan.gateway.provider,
+            )
+        except Exception:  # noqa: BLE001 - discovery is best effort
+            discovered = None
+        if discovered is not None:
+            return int(discovered)
+        if attempt + 1 < GATEWAY_SERVICE_DISCOVERY_ATTEMPTS:
+            await asyncio.sleep(GATEWAY_SERVICE_DISCOVERY_INTERVAL_SECONDS)
+    return None
+
+
+async def _wait_for_gateway_node_address(
+    service: Any,
+    cluster_id: str,
+    plan: Any,
+) -> str | None:
+    """A node that serves the Gateway NodePort, waiting bounded for endpoints."""
+    for attempt in range(GATEWAY_NODE_DISCOVERY_ATTEMPTS):
+        try:
+            node_address = await service._preferred_node_address(  # noqa: SLF001 - same module's gateway helper
+                cluster_id,
+                plan.gateway.namespace,
+                plan.gateway.name,
+                plan.gateway.provider,
+            )
+        except Exception:  # noqa: BLE001 - URL derivation is best effort
+            node_address = None
+        if node_address:
+            return str(node_address)
+        if attempt + 1 < GATEWAY_NODE_DISCOVERY_ATTEMPTS:
+            await asyncio.sleep(GATEWAY_NODE_DISCOVERY_INTERVAL_SECONDS)
+    return None
+
+
+def _persist_gateway_endpoint(cluster_id: str, port: int, node_address: str | None) -> str | None:
+    """Store a gateway NodePort and derive its public URL without overwriting user config.
+
+    A URL Lens derived earlier is replaceable when the node address moves; a
+    user-configured URL is never overwritten. Mirrors the marker persistence
+    semantics so the reuse path and the completion path agree.
+    """
+    from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+    cluster = registry.get_cluster(cluster_id)
+    if cluster is None:
+        return None
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    try:
+        stored = ClusterDao().get_component_detections(cluster_id) or {}
+    except Exception:  # noqa: BLE001 - marker/derived URL tracking is best effort
+        stored = {}
+    if not isinstance(stored, Mapping):
+        stored = {}
+    updates: dict[str, Any] = {}
+    if cluster.gateway_port != port:
+        updates["gateway_port"] = port
+    derived_public_url: str | None = None
+    if isinstance(node_address, str) and node_address.strip():
+        public_url = registry.format_host_port_url(node_address.strip(), port)
+        existing_public_url = cluster.gateway_public_url
+        marker_derived_url = str(stored.get("gatewayPublicUrlDerived") or "")
+        replace_public_url = not existing_public_url or bool(
+            marker_derived_url and existing_public_url == marker_derived_url
+        )
+        if existing_public_url and public_url and not replace_public_url:
+            try:
+                existing_host = registry.extract_url_host(existing_public_url)
+                api_host = registry.kubeconfig_server_host(registry.read_kubeconfig(cluster_id))
+            except Exception:  # noqa: BLE001 - host comparison is best effort
+                existing_host = api_host = None
+            replace_public_url = bool(existing_host and api_host and existing_host == api_host)
+        if public_url and replace_public_url:
+            updates["gateway_public_url"] = public_url
+            derived_public_url = public_url
+    if updates:
+        try:
+            registry.update_cluster(cluster_id, **updates)
+        except Exception:  # noqa: BLE001 - endpoint persistence must not fail completion
+            logger.debug("Could not persist gateway endpoint for %s", cluster_id, exc_info=True)
+    if isinstance(node_address, str) and node_address.strip():
+        recorded: dict[str, Any] = {"gatewayNodeAddress": node_address.strip()}
+        if derived_public_url:
+            recorded["gatewayPublicUrlDerived"] = derived_public_url
+        try:
+            ClusterDao().mutate_component_detections(
+                cluster_id,
+                lambda current: {**current, **recorded},
+            )
+        except Exception:  # noqa: BLE001 - endpoint tracking must not fail completion
+            logger.debug("Could not record gateway node address for %s", cluster_id, exc_info=True)
+    return derived_public_url
+
+
+async def persist_marker_gateway_port(cluster_id: str, plan: Any, plan_hash: str | None) -> int | None:
+    """Persist the gateway NodePort an administrator script recorded in its marker.
+
+    The Envoy data-plane Service can live in the controller namespace a non-admin
+    identity cannot read, so the script discovers it and records ``gatewayPort``.
+    Completion reads that marker and stores the value on the cluster record.
+    """
+    if not plan_hash:
+        return None
+    from llm_d_lens.cluster import evaluator  # noqa: PLC0415
+    from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+    handoff_namespace = getattr(getattr(plan, "handoff", None), "namespace", None)
+    if not handoff_namespace:
+        return None
+    marker = await evaluator._read_marker(  # noqa: SLF001 - same package's marker reader
+        runner=scoped_runner(cluster_id),
+        cluster_id=cluster_id,
+        handoff_namespace=handoff_namespace,
+        plan_hash=plan_hash,
+        kubeconfig_path=None,
+    )
+    if str(marker.get("status") or "") not in {"complete", "partial"}:
+        return None
+    port = marker.get("gatewayPort")
+    if isinstance(port, bool) or not isinstance(port, int) or not (30000 <= port <= 32767):
+        return None
+    node_address = marker.get("gatewayNodeAddress")
+    _persist_gateway_endpoint(cluster_id, port, node_address if isinstance(node_address, str) else None)
+    return port
 
 
 def _service_node_port(service: dict[str, Any], preferred_port: int) -> int | None:
@@ -1330,16 +1956,16 @@ def _extract_monitoring_service_ports(payload: Any) -> tuple[int | None, int | N
     items = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         return None, None
-    prom_port: int | None = None
-    graf_port: int | None = None
-    for svc in items:
-        if not isinstance(svc, dict):
-            continue
-        name = str((svc.get("metadata") or {}).get("name") or "")
-        if prom_port is None and name.endswith("-prometheus"):
-            prom_port = _service_node_port(svc, 9090)
-        elif graf_port is None and name.endswith("-grafana"):
-            graf_port = _service_node_port(svc, 80)
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        find_grafana_service,
+        find_prometheus_service,
+    )
+
+    services = [svc for svc in items if isinstance(svc, dict)]
+    prom_svc = find_prometheus_service(services)
+    graf_svc = find_grafana_service(services)
+    prom_port = _service_node_port(prom_svc, 9090) if prom_svc is not None else None
+    graf_port = _service_node_port(graf_svc, 80) if graf_svc is not None else None
     if prom_port is not None and graf_port == prom_port:
         graf_port = None
     return prom_port, graf_port
@@ -1376,8 +2002,15 @@ async def execute_lens_operation(
     operation: Any,
     *,
     runner: Any | None = None,
-) -> None:
-    """Run one Lens-local operation and its readiness waits."""
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    on_progress_items: Callable[[list[dict[str, str]]], Awaitable[None]] | None = None,
+) -> str | None:
+    """Run one Lens-local operation and its readiness waits.
+
+    Returns a short warning when a non-blocking Lens step (currently reused
+    Grafana dashboard apply) failed; the completion records ``lens_warning``
+    instead of silently reporting success.
+    """
     active_runner = runner or _operation_runner(cluster_id)
     action = operation.lens_action
     if action == "gateway-exposure":
@@ -1386,7 +2019,36 @@ async def execute_lens_operation(
 
         cluster = get_cluster(cluster_id)
         port = plan.gateway.port or (getattr(cluster, "gateway_port", None) if cluster else None)
+        if not port:
+            # The data-plane Service may live in the provider's controller
+            # namespace; the model-service helper is controller-namespace-aware
+            # and falls back to the EnvoyProxy-pinned NodePort. Envoy Gateway
+            # creates the Service asynchronously, so wait a bounded time instead
+            # of completing the run without an endpoint.
+            discovered = await _wait_for_gateway_port(GatewayOpsService(), cluster_id, plan)
+            if discovered is not None:
+                try:
+                    port = int(discovered)
+                    from llm_d_lens.cluster import registry  # noqa: PLC0415
+
+                    registry.update_cluster(cluster_id, gateway_port=port)
+                    cluster = registry.get_cluster(cluster_id)
+                except Exception:  # noqa: BLE001 - exposure can still proceed with the local value
+                    logger.debug("Could not persist discovered gateway port for %s", cluster_id, exc_info=True)
         if port:
+            cluster = get_cluster(cluster_id)
+            if (
+                cluster is not None
+                and not cluster.gateway_public_url
+                and not getattr(plan.gateway, "public_url", None)
+                and plan.gateway.namespace
+                and plan.gateway.name
+            ):
+                # The administrator marker may not carry a node address when the
+                # Gateway was reused, so derive the public URL from live discovery.
+                node_address = await _wait_for_gateway_node_address(GatewayOpsService(), cluster_id, plan)
+                if node_address:
+                    _persist_gateway_endpoint(cluster_id, int(port), node_address)
             try:
                 await GatewayOpsService().ensure_cluster_exposure(
                     cluster_id,
@@ -1399,7 +2061,7 @@ async def execute_lens_operation(
                 _raise_lens_error(
                     operation.id,
                     error,
-                    fallback_message=f"gateway exposure failed for cluster {cluster_id}",
+                    fallback_message=str(error) or f"gateway exposure failed for cluster {cluster_id}",
                 )
     elif action == "model-cache-jobs":
         from llm_d_lens.cluster.plan import plan_hash16  # noqa: PLC0415
@@ -1485,11 +2147,21 @@ async def execute_lens_operation(
         from llm_d_lens.monitoring.prometheus import check_prometheus_health  # noqa: PLC0415
 
         settings = registry.get_cluster_monitoring_settings(cluster_id)
-        if plan.monitoring.mode == "managed" and not (settings or {}).get("prometheus_url"):
+        prometheus_endpoint = None
+        if plan.monitoring.enabled and not (settings or {}).get("prometheus_url"):
+            from llm_d_lens.monitoring.prometheus import resolve_prometheus_endpoint  # noqa: PLC0415
+            from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+                find_grafana_service,
+                find_prometheus_service,
+                service_port,
+            )
+
             monitoring_ns = plan.monitoring.namespace
             prom_port: int | None = None
             graf_port: int | None = None
             node_ip: str | None = None
+            prom_service_ref: dict[str, Any] | None = None
+            grafana_service_ref: dict[str, Any] | None = None
 
             svc_result = await _run_wait_command(
                 active_runner,
@@ -1497,25 +2169,68 @@ async def execute_lens_operation(
                 operation_id=operation.id,
                 timeout=30,
             )
+            services: list[dict[str, Any]] = []
             if svc_result.returncode == 0:
                 try:
                     svc_payload = json.loads(svc_result.stdout or "{}")
                 except json.JSONDecodeError:
                     svc_payload = {}
+                items = svc_payload.get("items") if isinstance(svc_payload, Mapping) else None
+                services = [item for item in (items or []) if isinstance(item, Mapping)]
                 prom_port, graf_port = _extract_monitoring_service_ports(svc_payload)
+            prom_svc = find_prometheus_service(services)
+            if prom_svc is not None:
+                service_name = str((prom_svc.get("metadata") or {}).get("name") or "")
+                if service_name:
+                    prom_service_ref = {
+                        "namespace": monitoring_ns,
+                        "service": service_name,
+                        "port": service_port(prom_svc, 9090),
+                    }
 
-            nodes_result = await _run_wait_command(
-                active_runner,
-                ["kubectl", "get", "nodes", "-o", "json"],
-                operation_id=operation.id,
-                timeout=30,
-            )
-            if nodes_result.returncode == 0:
+            grafana_ns = plan.monitoring.grafana_namespace or monitoring_ns
+            if grafana_ns != monitoring_ns:
+                try:
+                    graf_result = await active_runner.run(
+                        ["kubectl", "get", "services", "-n", grafana_ns, "-o", "json"], timeout=15
+                    )
+                except (FileNotFoundError, TimeoutError, OSError):
+                    graf_result = None
+                if isinstance(graf_result, CommandResult) and graf_result.returncode == 0:
+                    try:
+                        graf_payload = json.loads(graf_result.stdout or "{}")
+                    except json.JSONDecodeError:
+                        graf_payload = {}
+                    graf_svc = find_grafana_service(
+                        list((graf_payload.get("items") if isinstance(graf_payload, Mapping) else None) or [])
+                    )
+                    graf_port = _service_node_port(graf_svc, 80) if graf_svc is not None else None
+                    if graf_svc is not None:
+                        service_name = str((graf_svc.get("metadata") or {}).get("name") or "")
+                        if service_name:
+                            grafana_service_ref = {
+                                "namespace": grafana_ns,
+                                "service": service_name,
+                                "port": service_port(graf_svc, 80),
+                            }
+
+            # Reading nodes is best effort: with the script-granted namespaced
+            # Role the edit identity may not have cluster-scoped node access.
+            try:
+                nodes_result = await active_runner.run(["kubectl", "get", "nodes", "-o", "json"], timeout=30)
+            except (FileNotFoundError, TimeoutError, OSError):
+                nodes_result = None
+            if isinstance(nodes_result, CommandResult) and nodes_result.returncode == 0:
                 try:
                     nodes_payload = json.loads(nodes_result.stdout or "{}")
                 except json.JSONDecodeError:
                     nodes_payload = {}
                 node_ip = registry.extract_url_host(_extract_node_ip(nodes_payload))
+            if node_ip is None:
+                try:
+                    node_ip = registry.kubeconfig_server_host(registry.read_kubeconfig(cluster_id))
+                except Exception:  # noqa: BLE001 - discovery host is best effort
+                    node_ip = None
 
             cluster = registry.get_cluster(cluster_id)
             if cluster is not None and (prom_port is not None or graf_port is not None or node_ip is not None):
@@ -1527,27 +2242,60 @@ async def execute_lens_operation(
                     host=node_ip,
                 )
                 settings = registry.get_cluster_monitoring_settings(cluster_id)
+            if prom_service_ref is not None or grafana_service_ref is not None:
+                # Persist the Service reference, never a loopback port-forward URL.
+                registry.persist_monitoring_service_references(
+                    cluster_id,
+                    prometheus=prom_service_ref,
+                    grafana=grafana_service_ref,
+                )
+
+            if prom_port is None and not (settings or {}).get("prometheus_url"):
+                # A reused stack commonly exposes Prometheus as a ClusterIP
+                # Service. Resolve it through the same port-forward path used by
+                # every other monitoring caller instead of converting it.
+                async def _kubectl(argv: list[str], **_kwargs: Any) -> Any:
+                    return await active_runner.run(argv, timeout=_kwargs.get("timeout", 10))
+
+                try:
+                    prometheus_endpoint = await resolve_prometheus_endpoint(
+                        cluster_id,
+                        namespace=monitoring_ns,
+                        allow_port_forward=True,
+                        use_cache=False,
+                        kubectl_fn=_kubectl,
+                        skip_direct_url=True,
+                    )
+                except Exception:  # noqa: BLE001 - fall through to the actionable error
+                    prometheus_endpoint = None
 
         prometheus_url = (settings or {}).get("prometheus_url")
         if not prometheus_url:
-            if plan.monitoring.mode == "existing":
+            if prometheus_endpoint is not None:
+                prometheus_url = prometheus_endpoint.base_url
+            elif plan.monitoring.mode == "existing":
                 raise OperationExecutionError(
-                    "Prometheus URL is required for existing monitoring mode",
+                    f"No Prometheus Service was found in namespace {plan.monitoring.namespace}, "
+                    "and no Prometheus URL is configured for existing monitoring mode",
                     status_code=400,
                     code="monitoring_prometheus_url_missing",
                     operation_id=operation.id,
                 )
-            raise OperationExecutionError(
-                "Could not discover a Prometheus endpoint for managed monitoring",
-                status_code=502,
-                code="monitoring_discovery_failed",
-                operation_id=operation.id,
-            )
+            else:
+                raise OperationExecutionError(
+                    "Could not discover a Prometheus endpoint for managed monitoring",
+                    status_code=502,
+                    code="monitoring_discovery_failed",
+                    operation_id=operation.id,
+                )
 
         attempts = 3 if plan.monitoring.mode == "managed" else 1
         healthy = False
         for attempt in range(attempts):
-            healthy = await check_prometheus_health(prometheus_url, timeout=5.0)
+            healthy = await check_prometheus_health(
+                prometheus_endpoint or prometheus_url,
+                timeout=5.0,
+            )
             if healthy:
                 break
             if attempt + 1 < attempts:
@@ -1559,12 +2307,95 @@ async def execute_lens_operation(
                 code="monitoring_unhealthy",
                 operation_id=operation.id,
             )
+    elif action == "monitoring-dashboards":
+        from llm_d_lens.monitoring.cluster_stack.service import apply_cluster_dashboards  # noqa: PLC0415
+
+        try:
+            await apply_cluster_dashboards(
+                cluster_id,
+                monitoring_namespace=plan.monitoring.namespace,
+                grafana_namespace=plan.monitoring.grafana_namespace,
+                lens_namespace=plan.lens_namespace,
+                runner=active_runner,
+            )
+        except Exception as error:  # noqa: BLE001 - dashboard provisioning is non-blocking
+            from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+                is_auth_error,
+                is_forbidden_error,
+            )
+
+            message = str(error)
+            if is_forbidden_error(message) or is_auth_error(message):
+                # A 403 must not be recorded as lens_done: it means the RBAC
+                # preflight missed a namespace grant and needs the administrator.
+                _raise_lens_error(
+                    operation.id,
+                    error,
+                    fallback_message=f"Lens Grafana dashboard provisioning failed for {cluster_id}: {message}",
+                )
+            logger.warning("Lens Grafana dashboard provisioning failed for %s: %s", cluster_id, error)
+            return f"Grafana dashboards were not applied: {message}"
+    elif action == "deployment-pool":
+        from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
+
+        try:
+            status = await namespace_pool.ensure_pool(cluster_id, runner=active_runner, include_script=True)
+        except namespace_pool.NamespacePoolError as error:
+            _raise_lens_error(
+                operation.id,
+                error,
+                fallback_message=f"deployment namespace pool initialization failed for cluster {cluster_id}",
+            )
+        except Exception as error:  # noqa: BLE001 - pool init is best effort; lazy allocation remains
+            logger.warning("Deployment namespace pool initialization for %s failed: %s", cluster_id, error)
+            return None
+        if status.get("adminRequired") and status.get("adminScript"):
+            # The dedicated pool administrator script stays available from the
+            # pool status; creation does not fail because an administrator still
+            # has to authorize some namespaces.
+            logger.info("Deployment namespace pool for %s needs an administrator script", cluster_id)
+    elif action == "storage-satellites":
+        # Permission-driven operation: Lens applies it directly when the
+        # kubeconfig may; otherwise the same operation is rendered into the
+        # Orchestration administrator script.
+        await _execute_operation_apply(
+            cluster_id,
+            operation,
+            runner=active_runner,
+            secret_values={},
+        )
+        from llm_d_lens.storage.service import invalidate_satellite_readiness_cache  # noqa: PLC0415
+
+        invalidate_satellite_readiness_cache(cluster_id)
+    elif action is None and getattr(operation, "lens_fallback", False):
+        # Permission-driven fallback without a dedicated handler, for example
+        # gateway.authz: apply the operation's own manifests through the shared
+        # path, which also substitutes the runtime Gateway UID. It has no secret
+        # values to inject, so it must never receive an operation that needs
+        # them; such an operation requires a dedicated handler.
+        if operation.user_owned_secrets or operation.apply.secret_refs:
+            raise OperationExecutionError(
+                f"Lens fallback operation {operation.id!r} requires secret values and has no dedicated handler",
+                status_code=400,
+                code="operation_invalid",
+                operation_id=operation.id,
+            )
+        await _execute_operation_apply(
+            cluster_id,
+            operation,
+            runner=active_runner,
+            secret_values={},
+        )
     else:
         raise OperationExecutionError(
-            f"unsupported Lens operation {action!r}",
+            f"Lens operation {operation.id!r} has no implementation for lens_action {action!r}",
             status_code=400,
             code="operation_invalid",
             operation_id=operation.id,
         )
     for wait in operation.apply.wait:
-        await _wait_for_operation(active_runner, operation, wait)
+        if operation.id == "images.prepull" and wait.kind == "rollout":
+            await _wait_for_image_prepull(cluster_id, operation, wait, active_runner, on_progress, on_progress_items)
+        else:
+            await _wait_for_operation(active_runner, operation, wait)
+    return None

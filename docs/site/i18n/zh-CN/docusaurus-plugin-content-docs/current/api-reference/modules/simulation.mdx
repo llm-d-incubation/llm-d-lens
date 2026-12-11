@@ -538,7 +538,9 @@ asyncio.run(main())
     - `backend_options`（`object`，可选）：支持 `random_seed`（`>= 0` 的整数，默认 `666`，通过 `--random-seed` 传递给 AIPerf）、`concurrency`（正整数 `>= 1`，当 `fixed_schedule: false` 且未指定时默认为 `1`，在所有 AIPerf 轨迹格式中均通过 `--concurrency` 传递）、`trajectory_start_min_ratio` 和 `trajectory_start_max_ratio`（`[0.0, 1.0]` 范围内的可选浮点数，需满足 `min <= max`，仅对兼容 `inferencex-agentx-mvp` 的负载生效，未设置或清空时会被省略），以及可选的 `warmup_seconds >= 0`、`e2e_slo >= 0` 与布尔值 `collect_server_telemetry`。
     - `grace_period_seconds`（`number`，可选，默认 `30.0`，范围 `0.0`–`3600.0` 秒）— 发送窗口 `duration_seconds` 结束后，等待在途请求完成排空的宽限期。
 
-    AIPerf 始终传递 `--use-server-token-count`、`--slice-duration 1.0` 和 `--streaming`。在兼容 `inferencex-agentx-mvp` 的负载（兼容的 Weka subagent 公开数据集以及 Concurrency Slots 模式下的 `mooncake_trace`）上，还会传递 `--scenario inferencex-agentx-mvp`，并在 `duration_seconds < 900` 或使用本地 `mooncake_trace` 时附加 `--unsafe-override`。
+    AIPerf 始终传递 `--use-server-token-count`、`--slice-duration 1.0` 和 `--streaming`。在兼容 `inferencex-agentx-mvp` 的负载（兼容的 Weka subagent 公开数据集以及 Concurrency Slots 模式下的 `mooncake_trace`）上，还会传递 `--scenario inferencex-agentx-mvp`，并在 `duration_seconds < 900` 或使用本地 `mooncake_trace` 时附加 `--unsafe-override`。对于 `endpoint_mode: deployment`，还会传递 `--no-server-metrics`，因为其集群内 Kubernetes 发现无法信任 API server CA，且 Lens 忽略该导出。
+
+    在发送流量前，启用 server telemetry 的集群内部署运行最多等待 `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS`（默认 90 秒），直到 Prometheus 已抓取每个服务 Pod：`up == 1`，并且 `vllm:num_requests_running` 或 `sglang:num_running_reqs` 在 30 秒内至少有两个样本。超时会记录警告并继续；等待可取消。命令失败时，错误信息报告首个逐请求错误（HTTP 状态/标题/详情）或工具最后一条 `ERROR`，而不是原始 Pod 尾部日志。实时 tail 为 AIPerf 的 `profile_export.jsonl`。Model Service 目标在发送流量前经过 Gateway traffic blocker；stale/unknown `authzState` 会停止运行并显示 `gateway_repair` 交接。测试后遥测窗口在最后一个成功请求完成处结束（最少 5 秒）；全部失败的运行会延伸到阶段结束后 10 秒。失败或取消但已有部分报告的运行保留报告产物，生成的 `run-manifest.yaml` 记录终态。
 
     ```json
     {
@@ -880,7 +882,7 @@ asyncio.run(main())
       - `warmup_seconds`（`float`，可选）：覆盖预热窗口秒数，用于即时重算 Steady-State 与 Full Run 对比
     - 权限：`simulation:task:read` + `require_cluster_access`
 
-    响应：`200 OK`，返回持久化的 `forensics`、`summary`、`client_series`（含用于槽位紧凑型 **Sessions over Time** 泳道图的 schema v5 `client_series.slot_lanes`）、`server_telemetry`（在采集硬件遥测时包含 `accelerator_summary` 以及 `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators`）与 `sessions_summary`（按 `section` 裁剪）。对于路由到多个 InferencePool 的 Model Service，`forensics.pools[]` 包含每个 Pool 的分析结果，`forensics.service_summary` 包含请求分流与瓶颈 Pool，`server_telemetry.pools[]` 包含按 Pool 划分的遥测。
+    响应：`200 OK`，返回持久化的 `forensics`、`summary`、`client_series`（含用于槽位紧凑型 **Sessions over Time** 泳道图的 schema v5 `client_series.slot_lanes`）、`server_telemetry`（在采集硬件遥测时包含 `accelerator_summary` 以及 `hardware_profiles[].models` / `hardware_profiles[].allocated_accelerators`）与 `sessions_summary`（按 `section` 裁剪）。当运行的测试后遥测与报告仍在生成时，响应会设置 `computing: true`（同时镜像为 `capabilities.computing`）以及 `capabilities.partial: true`；客户端应再次轮询，而不是将当前的纯客户端数据视为最终结果。对于路由到多个 InferencePool 的 Model Service，`forensics.pools[]` 包含每个 Pool 的分析结果，`forensics.service_summary` 包含请求分流与瓶颈 Pool，`server_telemetry.pools[]` 包含按 Pool 划分的遥测。
   </TabItem>
   <TabItem value="python-api" label="Python API">
 
@@ -1007,6 +1009,8 @@ asyncio.run(main())
       "status": "cancelling"
     }
     ```
+
+    运行仍在进行时，`status` 为 `cancelling`；如果工作负载已经结束且测试后遥测/报告仍在生成，则为 `already_finalizing`，此时任务结果与进度消息保持不变。
   </TabItem>
   <TabItem value="python-api" label="Python API">
 

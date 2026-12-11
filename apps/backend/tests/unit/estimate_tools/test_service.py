@@ -1,6 +1,8 @@
 """Selection must be validated before any native tool is called."""
 
 import asyncio
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -396,7 +398,7 @@ async def test_deadline_preserves_completed_tool_result(monkeypatch):
         configuration_fingerprint=EffectiveConfiguration.from_request(request).fingerprint,
     )
 
-    async def blocked(_request):
+    async def blocked(_request, _profile=None):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(estimator, "_blis", blocked)
@@ -430,6 +432,104 @@ async def test_admission_and_cancellation_release_capacity(monkeypatch):
         await task
     assert cleaned.is_set()
     assert estimator._active == 0
+
+
+@pytest.mark.asyncio
+async def test_locked_runtime_through_shared_service(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis.service import baseline_profile
+
+    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get("LENS_TEST_BLIS_INPUTS")
+    if not binary or not inputs:
+        pytest.skip("Set locked BLIS test inputs for integrated execution")
+    profile = baseline_profile(binary=Path(binary), inputs=Path(inputs))
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path))
+    native = AsyncMock(side_effect=AssertionError("BLIS-only must not call AISimulate"))
+    monkeypatch.setattr(adapter, "estimate", native)
+    estimator = service.EstimateService(blis_profiles=(profile,))
+    batch = await estimator.estimate(profile.verified_request)
+    native.assert_not_awaited()
+    assert batch.outcome == "succeeded", batch
+    assert batch.evaluations[0].constraint_assessment == "satisfied"
+    assert batch.evaluations[0].request_accounting["completed"] == 8
+    assert not list((tmp_path / "estimate-tools").iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model,device,tp,replicas,load,prefix,complete_catalog",
+    [
+        ("Qwen/Qwen3-14B", "h100", 1, 1, {"request_rate": 2.0}, 0, False),
+        ("Qwen/Qwen3-14B", "h100 sxm", 1, 1, {"request_rate": 2.0}, 0, True),
+        ("meta-llama/Llama-3.1-8B-Instruct", "h200", 2, 2, {"concurrency": 2}, 0, False),
+        ("Qwen/Qwen3-30B-A3B", "a100_sxm", 2, 1, {"request_rate": 1.0}, 32, False),
+        ("deepseek-ai/DeepSeek-V3", "h200", 8, 1, {"request_rate": 1.0}, 0, False),
+        ("qwen3-14b", "b200", 2, 1, {"request_rate": 1.0}, 0, False),
+        ("qwen3-14b", "l40s", 2, 1, {"request_rate": 1.0}, 0, False),
+        ("codellama-34b-instruct-hf", "h200", 2, 1, {"request_rate": 1.0}, 0, True),
+        ("meta-llama/Llama-2-70b-hf", "h200", 2, 1, {"request_rate": 1.0}, 0, True),
+        ("deepseek-ai/DeepSeek-R1-0528", "h200", 8, 1, {"request_rate": 1.0}, 0, True),
+    ],
+)
+async def test_catalog_runtime_through_shared_service(
+    monkeypatch, tmp_path, model, device, tp, replicas, load, prefix, complete_catalog
+):
+    from llm_d_lens.estimate_tools.blis.service import provisioned_profile
+
+    inputs_variable = "LENS_TEST_BLIS_COMPLETE_INPUTS" if complete_catalog else "LENS_TEST_BLIS_INPUTS"
+    binary, inputs = os.environ.get("LENS_TEST_BLIS_BINARY"), os.environ.get(inputs_variable)
+    if not binary or not inputs:
+        pytest.skip("Set locked BLIS test inputs for catalog execution")
+    profile = provisioned_profile(binary=Path(binary), inputs=Path(inputs))
+    request = profile.verified_request.model_dump(mode="json")
+    request["model"] = {"name": model}
+    request["hardware"].update(model=device, nodes=1, devices_per_node=tp * replicas, fabric=None)
+    request["configuration"]["roles"] = [{"role": "colocated", "tp": tp, "replicas": replicas}]
+    request["configuration"]["engine_settings"] = {
+        "block_size": 16,
+        "max_num_seqs": 16,
+        "max_num_batched_tokens": 1024,
+        "max_model_len": 4096,
+        "enable_prefix_caching": True,
+        "gpu_memory_utilization": 0.9,
+    }
+    request["workload"] = {
+        "distribution": "constant",
+        "input_tokens": 128,
+        "output_tokens": 16,
+        "prefix_tokens": prefix,
+        **load,
+    }
+    request["run"].update(seed=7, num_requests=4)
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path))
+    native = AsyncMock(side_effect=AssertionError("BLIS-only must not call AISimulate"))
+    monkeypatch.setattr(adapter, "estimate", native)
+    estimator = service.EstimateService(blis_profiles=(profile,))
+    (supported,) = await estimator.support(request)
+    assert supported.status == "supported", supported.reason
+    assert not supported.execution_confirmed
+    batch = await estimator.estimate(request)
+    native.assert_not_awaited()
+    assert batch.outcome == "succeeded", batch
+    (evaluation,) = batch.evaluations
+    assert evaluation.constraint_assessment == "satisfied", evaluation.warnings
+    assert evaluation.request_accounting["completed"] == 4
+    assert (
+        evaluation.configuration_fingerprint
+        == EffectiveConfiguration.from_request(EstimateRequest.model_validate(request)).fingerprint
+    )
+    assert evaluation.coefficient_provenance["kernel"]
+    expected_device = "h100" if device == "h100 sxm" else device.replace("_", "-")
+    assert evaluation.coefficient_provenance["catalog_hardware"] == expected_device
+    assert evaluation.coefficient_provenance["catalog_model"] in {
+        "qwen3-14b",
+        "llama-3.1-8b-instruct",
+        "qwen3-30b-a3b",
+        "deepseek-v3",
+        "codellama-34b-instruct-hf",
+        "llama-2-70b-hf",
+        "deepseek-r1-0528",
+    }
+    assert not list((tmp_path / "estimate-tools").iterdir())
 
 
 @pytest.mark.asyncio
@@ -506,3 +606,35 @@ async def test_support_uses_same_admission_as_estimate(monkeypatch):
     estimator._active = 1
     result = await estimator.support(payload(tools=["blis", "aisimulate"]))
     assert [item.reason.code for item in result] == ["estimate_busy", "estimate_busy"]
+
+
+@pytest.mark.asyncio
+async def test_blis_defaults_missing_engine_version_from_unique_profile(tmp_path, monkeypatch):
+    from llm_d_lens.estimate_tools.blis import service as blis
+    from llm_d_lens.estimate_tools.models import ToolSupport
+
+    binary = tmp_path / "blis"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    profile = blis.baseline_profile(binary=binary, inputs=inputs)
+    profile.catalog_execution = False
+    monkeypatch.setattr(
+        blis,
+        "availability",
+        lambda _p: ToolSupport(tool="blis", available=True, status="supported", runtime_profile=profile.id),
+    )
+
+    request = profile.verified_request.model_dump(mode="json")
+    request["configuration"]["engine_version"] = None
+    estimator = service.EstimateService(blis_profiles=(profile,))
+
+    (supported,) = await estimator.support(request)
+    assert supported.status == "supported", supported.reason
+
+    mismatched = profile.verified_request.model_dump(mode="json")
+    mismatched["configuration"]["engine_version"] = "0.99.0"
+    (rejected,) = await estimator.support(mismatched)
+    assert rejected.status == "unsupported"
+    assert rejected.reason.code == "configuration_not_verified"

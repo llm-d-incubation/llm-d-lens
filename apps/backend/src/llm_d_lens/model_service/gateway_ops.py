@@ -24,7 +24,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -32,20 +32,27 @@ import yaml
 
 from llm_d_lens.auth.service import default_service as default_auth_service
 from llm_d_lens.cluster.gateway_crds import apply_gateway_crds, invalidate_cluster_discovery_cache
+from llm_d_lens.cluster.models import LENS_HELM_RELEASE_LABELS
 from llm_d_lens.cluster.registry import (
+    cluster_ids_for_gateway_uid,
     cluster_kubeconfig_namespace,
     format_host_port_url,
     gateway_lock,
     gateway_namespace_for,
+    gateway_uid_for_cluster,
     get_cluster,
     kubeconfig_server_host,
+    kubeconfig_server_identity,
+    legacy_authz_cluster_ids,
     read_kubeconfig,
+    record_gateway_uid,
     update_cluster,
     validate_monitoring_http_url,
 )
 from llm_d_lens.db.dao.model_service_gateway_operation import GatewayOperationDao
 from llm_d_lens.db.dao.model_service_group import ModelServiceGroupDao
 from llm_d_lens.db.dao.model_service_member import ModelServiceMemberDao
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.infrastructure.kubernetes import (
     BASELINE_CONTROL_PLANE_TOLERATIONS,
     ClusterUnschedulableError,
@@ -57,6 +64,7 @@ from llm_d_lens.infrastructure.kubernetes import (
     merge_tolerations,
     recover_pending_helm_release,
     render_helm_pending_recovery_function,
+    render_istio_webhook_preflight_function,
     render_node_schedulability_preflight_function,
     scoped_runner,
     stop_port_forward_for,
@@ -77,9 +85,12 @@ from llm_d_lens.model_service.gateway_contracts import (
     PendingOperationItem,
 )
 from llm_d_lens.model_service.gateway_providers import (
+    AUTHZ_DOC_ANNOTATION,
     AUTHZ_TLS_DR_NAME,
     CLUSTER_LABEL,
+    CONTENT_HASH_ANNOTATION,
     DEFAULT_PROVIDER,
+    ENVOY_AI_GATEWAY_VALUES,
     GATEWAY_API_GROUP,
     INFERENCE_MODEL_REWRITE_API,
     INFERENCE_MODEL_REWRITE_CRD,
@@ -88,12 +99,15 @@ from llm_d_lens.model_service.gateway_providers import (
     MODEL_SERVICE_LABEL,
     REWRITE_MANAGED_LABEL,
     PoolBinding,
+    authz_policy_matches_cluster,
     authz_tls_insecure_enabled,
     default_pool_name,
+    document_content_hash,
     ensure_istioctl,
     epp_secure_serving,
     model_rewrite_name,
     provider_spec,
+    render_gateway_ext_auth,
     render_inference_gateway,
     render_model_rewrites,
     render_model_route,
@@ -120,12 +134,41 @@ OnLog = Callable[[str], Awaitable[None]]
 
 DEFAULT_GATEWAY_NAMESPACE = "lens-gateway"
 DEFAULT_GATEWAY_NAME = "lens-inference-gateway"
+#: Pre-unified-Lens identity namespaces. Handoff markers must never be written
+#: there again (they are leftovers of the old per-cluster identity layout and
+#: are expected to be removed); every Lens component now lives in the cluster's
+#: unified ``lens_namespace``, which is also where the marker is written.
+DEPRECATED_HANDOFF_NAMESPACES = frozenset({"lens-edit", "lens-access"})
 #: IPP Deployment/Service name installed per Gateway.
 DEFAULT_IPP_NAME = "lens-ipp"
 #: IPP gRPC (ext_proc) port the gateway connects to.
 IPP_GRPC_PORT = 9004
 #: Pod-template annotation recording the InferenceModelRewrite CRD an EPP started with.
 REWRITE_CRD_ANNOTATION = "lens.llm-d.ai/rewrite-crd"
+
+#: Header markers on Lens's own Gateway health probes. The probes deliberately
+#: call without a credential and expect a 401 from ext_authz; these markers let
+#: the access log filter drop that expected 401 and let repeated UI polls reuse
+#: one probe result. ``Authorization`` is a fixed non-credential sentinel so the
+#: marker survives older ext_authz policies that forward only ``authorization``.
+GATEWAY_PROBE_MARKER_HEADER = "x-lens-probe"
+GATEWAY_PROBE_MARKER_VALUE = "1"
+GATEWAY_PROBE_USER_AGENT = "lens-gateway-probe"
+GATEWAY_PROBE_AUTHORIZATION = "Bearer lens-gateway-probe"
+GATEWAY_PROBE_HEADERS = {
+    "User-Agent": GATEWAY_PROBE_USER_AGENT,
+    GATEWAY_PROBE_MARKER_HEADER: GATEWAY_PROBE_MARKER_VALUE,
+    "Authorization": GATEWAY_PROBE_AUTHORIZATION,
+}
+GATEWAY_PROBE_CACHE_TTL_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class _GatewayProbeResult:
+    """One Gateway HTTP probe outcome, cached for a short UI-poll window."""
+
+    status_code: int | None
+    has_content: bool
 
 
 def resolve_authz_endpoint(value: str | None) -> tuple[str | None, int | None]:
@@ -190,6 +233,12 @@ _GLOBAL_CAPABILITY_EPOCH = 0
 _CLUSTER_CAPABILITY_EPOCH: dict[str, int] = {}
 _INFERENCE_MODEL_REWRITE_GROUP = INFERENCE_MODEL_REWRITE_API.partition("/")[0]
 _REFERENCE_GRANT_CRD = f"referencegrants.{GATEWAY_API_GROUP}"
+#: Provider ext_authz policy resource and API group (mirrors cluster detection).
+_AUTHZ_POLICY_RESOURCES = {
+    "istio": ("networking.istio.io", "envoyfilters"),
+    "envoy-ai-gateway": ("gateway.envoyproxy.io", "securitypolicies"),
+    "agentgateway": ("agentgateway.dev", "agentgatewaypolicies"),
+}
 
 
 def invalidate_gateway_capability_cache(cluster_id: str | None = None) -> None:
@@ -494,6 +543,7 @@ class ClusterGatewayCapabilities:
     can_reconcile_routes: bool = True
     access_mode: GatewayAccessMode = "admin"
     can_read_gateway_namespace: bool = True
+    can_read_authz_policy: bool = True
     can_port_forward_gateway: bool = True
     permitted_member_namespaces: frozenset[str] = frozenset()
     auth_error: str | None = None
@@ -536,6 +586,31 @@ async def _cluster_gateway_lock(cluster_id: str):
 def _should_handoff_on_forbidden(cluster_id: str, caps: ClusterGatewayCapabilities) -> bool:
     """Return True when a dynamic 403 should produce a Non-Admin handoff instead of a failed op."""
     return caps.probe_conclusive or read_kubeconfig(cluster_id) is not None
+
+
+def gateway_route_ssar_checks(namespace: str) -> list[tuple[str, str, str, str, str]]:
+    """Writes the model-service data plane needs in its shared Gateway namespace.
+
+    Shared with the cluster Lens-namespace operator checks so a non-admin edit
+    identity can publish and remove model-service routes without a per-route
+    administrator handoff. ConfigMap grants stay namespace-wide: model-map
+    names derive from model-service groups that do not exist when the cluster
+    Role is rendered, and RBAC cannot select ConfigMaps by label.
+    """
+    return [
+        ("get", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("list", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("create", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("update", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("patch", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("delete", GATEWAY_API_GROUP, "httproutes", "", namespace),
+        ("get", "", "configmaps", "", namespace),
+        ("list", "", "configmaps", "", namespace),
+        ("create", "", "configmaps", "", namespace),
+        ("update", "", "configmaps", "", namespace),
+        ("patch", "", "configmaps", "", namespace),
+        ("delete", "", "configmaps", "", namespace),
+    ]
 
 
 def _ssar_item(verb: str, group: str, resource: str, subresource: str = "", namespace: str = "") -> dict[str, Any]:
@@ -749,6 +824,66 @@ def gateway_base_url(cluster: object, public_host: str, global_url: str | None) 
     return (_normalize_gateway_url(address) or "") if address else ""
 
 
+def gateway_base_url_candidates(
+    cluster: object,
+    public_host: str,
+    global_url: str | None,
+    *,
+    node_address: str | None = None,
+    api_host: str | None = None,
+) -> list[str]:
+    """All externally reachable base URLs for a Gateway, in preference order.
+
+    ``gateway_public_url`` stays first when it is a hostname (an operator/global
+    endpoint), but an IP-literal public URL can be a stale auto-recorded node
+    address; the selected data-plane node is still tried so a caller can verify
+    actual reachability instead of trusting the first candidate. When a port is
+    known, the kubeconfig API-server host is appended as a last-resort candidate:
+    on clusters where only the API host's firewall opens the NodePort it is the
+    only reachable address.
+    """
+    candidates: list[str] = []
+
+    def add(url: str | None) -> None:
+        if url and url not in candidates:
+            candidates.append(url)
+
+    if global_url:
+        add(_normalize_gateway_url(global_url))
+    port = _valid_gateway_port(getattr(cluster, "gateway_port", None))
+    public_raw = (getattr(cluster, "gateway_public_url", None) or "").strip()
+    node = node_address or getattr(cluster, "gateway_node_address", None)
+    node_host = node.strip() if isinstance(node, str) and node.strip() else None
+    if node_host and _is_container_network(node_host):
+        node_host = None
+    if public_raw:
+        normalized_public = _normalize_gateway_url(public_raw, default_port=port)
+        if normalized_public is None:
+            # An explicitly configured but malformed public URL must not silently
+            # turn into some other host on the connection page.
+            return candidates
+        add(normalized_public)
+    if port and node_host:
+        formatted = format_host_port_url(node_host, port)
+        add(f"{formatted}/v1" if formatted else None)
+    if (
+        port
+        and not node_host
+        and public_host
+        and getattr(cluster, "access_mode", None) != "non_admin"
+        and not _is_container_network(public_host)
+    ):
+        formatted = format_host_port_url(public_host, port)
+        add(f"{formatted}/v1" if formatted else None)
+    if port and api_host and not _is_container_network(api_host):
+        formatted = format_host_port_url(api_host.strip(), port)
+        add(f"{formatted}/v1" if formatted else None)
+    address = getattr(cluster, "gateway_address", None)
+    if address:
+        add(_normalize_gateway_url(address))
+    return candidates
+
+
 #: Minimum seconds between automatic data-plane re-reconciles for one cluster.
 HEAL_COOLDOWN_SECONDS = 300.0
 
@@ -779,6 +914,28 @@ def _kubectl_object(stdout: str) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _first_list_item(result: Any) -> Mapping[str, Any] | None:
+    """The first object of a ``kubectl get -o json`` list, or ``None``.
+
+    Label queries must not use ``jsonpath={.items[0]...}``: kubectl exits 1 with
+    an index-out-of-bounds error when the selector matches nothing, which looks
+    like a command failure and prevents callers from trying the next lookup.
+    """
+    if result is None or getattr(result, "returncode", 1) != 0:
+        return None
+    raw = getattr(result, "stdout", "") or ""
+    if not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    items = payload.get("items") if isinstance(payload, Mapping) else None
+    if isinstance(items, list) and items and isinstance(items[0], Mapping):
+        return items[0]
+    return None
+
+
 def _stale_discovery_failure(result) -> bool:
     """True when kubectl refused to map a kind from its stale discovery cache."""
     output = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
@@ -791,6 +948,46 @@ def _is_missing_crd_or_kind_error(result: Any) -> bool:
         return True
     lowered = _result_text(result).lower()
     return "doesn't have a resource type" in lowered or "the server could not find the requested resource" in lowered
+
+
+def _is_missing_namespace_error(result: Any) -> bool:
+    """True when a namespaced read failed because the namespace does not exist."""
+    if getattr(result, "returncode", 0) == 0:
+        return False
+    lowered = _result_text(result).lower()
+    return "namespace" in lowered and ("not found" in lowered or "notfound" in lowered)
+
+
+def _known_pool_namespaces(cluster_id: str) -> set[str]:
+    """The deployment pool names Lens knows for a cluster."""
+    try:
+        from llm_d_lens.deploy.namespace_pool import known_pool_namespaces  # noqa: PLC0415
+
+        return set(known_pool_namespaces(cluster_id))
+    except Exception:  # noqa: BLE001 - best-effort namespace discovery
+        logger.debug("could not read known deployment pool namespaces", exc_info=True)
+        return set()
+
+
+def _recorded_execution_namespaces(cluster_id: str) -> set[str]:
+    """Namespaces of this cluster's recorded deployments (non-terminal executions)."""
+    namespaces: set[str] = set()
+    try:
+        from llm_d_lens.deploy.contracts import DeploymentStatus  # noqa: PLC0415
+        from llm_d_lens.deploy.executions import _get_store  # noqa: PLC0415
+
+        terminal = {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+        for execution in _get_store().list_executions():
+            if not execution.namespace or execution.status in terminal:
+                continue
+            provenance = getattr(execution, "provenance", None) or {}
+            owner_cluster = str(provenance.get("cluster_server_id") or provenance.get("cluster_id") or "")
+            if owner_cluster and owner_cluster != cluster_id:
+                continue
+            namespaces.add(str(execution.namespace))
+    except Exception:  # noqa: BLE001 - best-effort namespace discovery
+        logger.debug("could not read recorded execution namespaces", exc_info=True)
+    return namespaces
 
 
 class GatewayOpsService:
@@ -821,6 +1018,36 @@ class GatewayOpsService:
         self._capability_cache: dict[
             tuple[str, str, str, tuple[str, ...], int, int], tuple[float, ClusterGatewayCapabilities]
         ] = {}
+        self._gateway_probe_cache: dict[tuple[str, str, str], tuple[float, _GatewayProbeResult | None]] = {}
+
+    def _cached_gateway_probe(
+        self, cluster_id: str, group_id: str, probe_url: str
+    ) -> tuple[_GatewayProbeResult | None, bool]:
+        key = (cluster_id, group_id, probe_url)
+        cached = self._gateway_probe_cache.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1], True
+        return None, False
+
+    def _remember_gateway_probe(
+        self, cluster_id: str, group_id: str, probe_url: str, result: _GatewayProbeResult | None
+    ) -> None:
+        now = time.monotonic()
+        for key, (expires, _value) in list(self._gateway_probe_cache.items()):
+            if expires <= now:
+                self._gateway_probe_cache.pop(key, None)
+        self._gateway_probe_cache[(cluster_id, group_id, probe_url)] = (
+            now + GATEWAY_PROBE_CACHE_TTL_SECONDS,
+            result,
+        )
+
+    def _invalidate_gateway_probe_cache(self, cluster_id: str | None = None) -> None:
+        """Drop cached Gateway probes after a repair/reconcile or a capability change."""
+        if cluster_id is None:
+            self._gateway_probe_cache.clear()
+            return
+        for key in [item for item in self._gateway_probe_cache if item[0] == cluster_id]:
+            self._gateway_probe_cache.pop(key, None)
 
     def _record_auth_error(self, cluster_id: str, result: Any) -> None:
         self._last_auth_error[cluster_id] = _sanitized_kubectl_error(result, "kubectl authentication error")
@@ -828,6 +1055,7 @@ class GatewayOpsService:
 
     def _invalidate_capability_cache(self, cluster_id: str | None = None) -> None:
         invalidate_gateway_capability_cache(cluster_id)
+        self._invalidate_gateway_probe_cache(cluster_id)
         if cluster_id is None:
             self._capability_cache.clear()
             return
@@ -884,11 +1112,13 @@ class GatewayOpsService:
         refresh: bool = False,
     ) -> ClusterGatewayCapabilities:
         """Probe K8s RBAC permissions for ``cluster_id`` via batched SSAR."""
+        cluster = get_cluster(cluster_id)
         if namespace is not None:
             gw_ns = gateway_namespace_for(cluster_id, namespace)
         else:
-            cluster = get_cluster(cluster_id)
             gw_ns = gateway_namespace_for(cluster_id, getattr(cluster, "gateway_namespace", None) if cluster else None)
+        provider = getattr(cluster, "gateway_provider", None) if cluster else None
+        authz_target = _AUTHZ_POLICY_RESOURCES.get(provider or DEFAULT_PROVIDER)
         if member_namespaces is not None:
             target_member_namespaces = sorted({ns for ns in member_namespaces if ns})
         else:
@@ -950,17 +1180,11 @@ class GatewayOpsService:
             ("create", "", "configmaps", "", gw_ns),
             ("get", "", "pods", "log", gw_ns),
         ]
-        route_keys: list[tuple[str, str, str, str, str]] = [
-            ("get", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("list", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("create", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("patch", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("delete", GATEWAY_API_GROUP, "httproutes", "", gw_ns),
-            ("get", "", "configmaps", "", gw_ns),
-            ("create", "", "configmaps", "", gw_ns),
-            ("patch", "", "configmaps", "", gw_ns),
-            ("delete", "", "configmaps", "", gw_ns),
-        ]
+        route_keys: list[tuple[str, str, str, str, str]] = gateway_route_ssar_checks(gw_ns)
+        authz_keys: list[tuple[str, str, str, str, str]] = []
+        if authz_target is not None:
+            authz_group, authz_resource = authz_target
+            authz_keys.append(("get", authz_group, authz_resource, "", gw_ns))
         member_keys_by_ns: dict[str, list[tuple[str, str, str, str, str]]] = {}
         for ns in target_member_namespaces:
             ns_keys: list[tuple[str, str, str, str, str]] = []
@@ -987,7 +1211,7 @@ class GatewayOpsService:
         pf_gw_key = ("create", "", "pods", "portforward", gw_ns)
         all_checks: list[tuple[str, str, str, str, str]] = []
         seen_checks: set[tuple[str, str, str, str, str]] = set()
-        for key in [*infra_keys, *config_keys, *route_keys, read_gw_key, pf_gw_key]:
+        for key in [*infra_keys, *config_keys, *route_keys, *authz_keys, read_gw_key, pf_gw_key]:
             if key not in seen_checks:
                 seen_checks.add(key)
                 all_checks.append(key)
@@ -999,6 +1223,7 @@ class GatewayOpsService:
                 can_reconcile_routes=False,
                 access_mode="non_admin",
                 can_read_gateway_namespace=False,
+                can_read_authz_policy=False,
                 can_port_forward_gateway=False,
                 permitted_member_namespaces=frozenset(),
                 auth_error=auth_error,
@@ -1072,6 +1297,7 @@ class GatewayOpsService:
         can_config = all(answers.get(key, False) for key in config_keys)
         can_routes = all(answers.get(key, False) for key in route_keys)
         can_read_gw = answers.get(read_gw_key, False)
+        can_read_authz = all(answers.get(key, False) for key in authz_keys) if authz_keys else True
         can_pf_gw = answers.get(pf_gw_key, False)
         permitted_ns = frozenset(
             ns for ns in target_member_namespaces if all(answers.get(key, False) for key in member_keys_by_ns[ns])
@@ -1083,6 +1309,7 @@ class GatewayOpsService:
             can_reconcile_routes=can_routes,
             access_mode=access_mode,
             can_read_gateway_namespace=can_read_gw,
+            can_read_authz_policy=can_read_authz,
             can_port_forward_gateway=can_pf_gw,
             permitted_member_namespaces=permitted_ns,
             auth_error=None,
@@ -1153,12 +1380,29 @@ class GatewayOpsService:
     def _prepare_provider_helm_argv(
         argv: list[str],
         cluster_static_tolerations: Sequence[Mapping[str, Any]],
+        *,
+        namespace: str,
     ) -> tuple[list[str], str | None]:
         """Inject controller tolerations via a temp ``-f`` values file for ``aieg`` and ``agentgateway``."""
         helm_target = extract_helm_upgrade_target(argv)
         if helm_target is None:
             return argv, None
+        if "--labels" not in argv:
+            argv = [*argv, "--labels", LENS_HELM_RELEASE_LABELS]
         release, _namespace = helm_target
+        if release == "eg":
+            values_text = ENVOY_AI_GATEWAY_VALUES.read_text(encoding="utf-8")
+            values_text = values_text.replace("__LENS_NAMESPACE__", namespace)
+            handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - kept for helm -f
+                mode="w", suffix="-eg-values.yaml", delete=False, prefix="lens-"
+            )
+            values_path = handle.name
+            try:
+                handle.write(values_text)
+            finally:
+                handle.close()
+            rewritten = [values_path if token == str(ENVOY_AI_GATEWAY_VALUES) else token for token in argv]
+            return rewritten, values_path
         if release not in {"aieg", "agentgateway"}:
             return argv, None
         controller_tolerations = merge_tolerations(
@@ -1188,7 +1432,7 @@ class GatewayOpsService:
         )
         values_path = handle.name
         try:
-            yaml.safe_dump(values_doc, handle, sort_keys=False)
+            yaml_dumps(values_doc, handle, sort_keys=False)
         finally:
             handle.close()
         rewritten.extend(["-f", values_path])
@@ -1360,7 +1604,86 @@ class GatewayOpsService:
             await (self._sleep or asyncio.sleep)(self._gateway_poll_interval)
             elapsed += self._gateway_poll_interval
 
-    async def _gateway_state(self, cluster_id: str, namespace: str, name: str) -> tuple[str, bool | None]:
+    async def _live_gateway_uid(self, cluster_id: str, namespace: str, name: str) -> str | None:
+        """Read and persist the live shared-Gateway UID for this cluster record."""
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                ["get", "gateway", name, "-n", namespace, "-o", "jsonpath={.metadata.uid}"],
+                timeout=20,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return None
+        if result.returncode != 0:
+            if _is_unauthenticated_error(result):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+            return None
+        uid = (result.stdout or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uid):
+            return None
+        record_gateway_uid(cluster_id, uid)
+        return uid
+
+    async def _live_gateway_record(
+        self, cluster_id: str, namespace: str, name: str
+    ) -> tuple[bool, str | None, bool | None]:
+        """Read the Gateway once: ``(exists, uid, lens_managed)``.
+
+        An unreadable get is reported as ``(True, None, None)`` so callers fail
+        closed instead of applying a manifest over a Gateway they cannot inspect.
+        """
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                [
+                    "get",
+                    "gateway",
+                    name,
+                    "-n",
+                    namespace,
+                    "--ignore-not-found=true",
+                    "-o",
+                    "json",
+                ],
+                timeout=20,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return True, None, None
+        if result.returncode != 0:
+            if _is_unauthenticated_error(result):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+            return True, None, None
+        if not (result.stdout or "").strip():
+            return False, None, None
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            return True, None, None
+        metadata = payload.get("metadata") if isinstance(payload, dict) else None
+        if not isinstance(metadata, dict):
+            return True, None, None
+        uid = str(metadata.get("uid") or "").strip() or None
+        if uid and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uid):
+            record_gateway_uid(cluster_id, uid)
+        else:
+            uid = None
+        managed = (metadata.get("labels") or {}).get(MANAGED_LABEL) == MANAGED_VALUE
+        return True, uid, managed
+
+    async def _gateway_state(
+        self,
+        cluster_id: str,
+        namespace: str,
+        name: str,
+        *,
+        accepted_fallback: bool = False,
+    ) -> tuple[str, bool | None]:
+        """Read the Gateway's Programmed/Accepted conditions.
+
+        ``Programmed`` is the authoritative readiness signal. Some controllers
+        briefly (or permanently, see envoyproxy/gateway#9536) omit it while still
+        accepting the Gateway, so status display may fall back to ``Accepted``.
+        """
         try:
             result = await self._kubectl(
                 cluster_id,
@@ -1371,7 +1694,8 @@ class GatewayOpsService:
                     "-n",
                     namespace,
                     "-o",
-                    "jsonpath={.status.conditions[?(@.type=='Programmed')].status}",
+                    'jsonpath={.status.conditions[?(@.type=="Programmed")].status}'
+                    '{"|"}{.status.conditions[?(@.type=="Accepted")].status}',
                 ],
                 timeout=20,
             )
@@ -1383,7 +1707,18 @@ class GatewayOpsService:
             if _is_forbidden_error(result):
                 return "unknown", None
             return "missing", None
-        return "installed", (result.stdout or "").strip() == "True"
+        text = (result.stdout or "").strip()
+        if "|" in text:
+            programmed_raw, accepted_raw = text.split("|", 1)
+        else:
+            # Compatibility with simple jsonpath stubs returning one condition.
+            programmed_raw, accepted_raw = text, ""
+        programmed = programmed_raw.strip().lower() == "true"
+        has_programmed = programmed_raw.strip().lower() in {"true", "false"}
+        accepted = accepted_raw.strip().lower() == "true"
+        if has_programmed:
+            return "installed", programmed
+        return "installed", (accepted if accepted_fallback else False)
 
     async def _gateway_address(self, cluster_id: str, namespace: str, name: str) -> str | None:
         """The Gateway's published address (node IP / LB hostname), or None."""
@@ -1409,20 +1744,430 @@ class GatewayOpsService:
             return None
         return (result.stdout or "").strip() or None if result.returncode == 0 else None
 
+    @staticmethod
+    def _node_address_value(node: Mapping[str, Any], *, prefer_external: bool = True) -> str | None:
+        addresses = (node.get("status") or {}).get("addresses") or []
+        by_type = {address.get("type"): address.get("address") for address in addresses if isinstance(address, Mapping)}
+        order = ("ExternalIP", "InternalIP") if prefer_external else ("InternalIP", "ExternalIP")
+        for address_type in order:
+            value = by_type.get(address_type)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    async def _nodes_snapshot(self, cluster_id: str, *, timeout: float = 10) -> dict[str, dict[str, Any]]:
+        try:
+            result = await self._kubectl(cluster_id, ["get", "nodes", "-o", "json"], timeout=timeout)
+        except (FileNotFoundError, TimeoutError, OSError):
+            return {}
+        if result.returncode != 0:
+            return {}
+        try:
+            items = json.loads(result.stdout or "{}").get("items") or []
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        nodes: dict[str, dict[str, Any]] = {}
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            name = (item.get("metadata") or {}).get("name")
+            if isinstance(name, str) and name:
+                nodes[name] = dict(item)
+        return nodes
+
+    async def _service_endpoint_node_names(
+        self, cluster_id: str, service: str, namespace: str, *, timeout: float = 10
+    ) -> list[str]:
+        """Nodes hosting a ready endpoint of ``service`` (Endpoints, then EndpointSlices)."""
+        names: list[str] = []
+        try:
+            result = await self._kubectl(
+                cluster_id, ["get", "endpoints", service, "-n", namespace, "-o", "json"], timeout=timeout
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            result = None
+        if result is not None and result.returncode == 0:
+            try:
+                payload = json.loads(result.stdout or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            for subset in payload.get("subsets") or []:
+                for address in subset.get("addresses") or []:
+                    if isinstance(address, Mapping):
+                        node_name = address.get("nodeName")
+                        if isinstance(node_name, str) and node_name and node_name not in names:
+                            names.append(node_name)
+            if names:
+                return names
+        if result is not None and result.returncode != 0 and not _is_forbidden_error(result):
+            return []
+        try:
+            slices = await self._kubectl(
+                cluster_id,
+                [
+                    "get",
+                    "endpointslices",
+                    "-n",
+                    namespace,
+                    "-l",
+                    f"kubernetes.io/service-name={service}",
+                    "-o",
+                    "json",
+                ],
+                timeout=timeout,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return names
+        if slices.returncode != 0:
+            return names
+        try:
+            payload = json.loads(slices.stdout or "{}")
+        except json.JSONDecodeError:
+            return names
+        for item in payload.get("items") or []:
+            for endpoint in item.get("endpoints") or []:
+                if not isinstance(endpoint, Mapping):
+                    continue
+                if (endpoint.get("conditions") or {}).get("ready") is False:
+                    continue
+                node_name = endpoint.get("nodeName")
+                if isinstance(node_name, str) and node_name and node_name not in names:
+                    names.append(node_name)
+        return names
+
+    async def _preferred_node_address(
+        self, cluster_id: str, namespace: str, name: str, provider: str, *, timeout: float = 10
+    ) -> str | None:
+        """A node that can serve the Gateway's NodePort.
+
+        Envoy Gateway defaults its data-plane Service to
+        ``externalTrafficPolicy=Local``; then only nodes with a local Envoy
+        endpoint accept traffic. Prefer an endpoint node, else a schedulable
+        Ready worker's InternalIP, before falling back to the first Ready node.
+        """
+        target = await self._gateway_service(cluster_id, namespace, name, provider, timeout=timeout)
+        nodes: dict[str, dict[str, Any]] | None = None
+        if target is not None:
+            service_namespace, service_name = target
+            external_traffic_policy = ""
+            try:
+                service_result = await self._kubectl(
+                    cluster_id,
+                    ["get", "svc", service_name, "-n", service_namespace, "-o", "json"],
+                    timeout=timeout,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                service_result = None
+            if service_result is not None and service_result.returncode == 0:
+                try:
+                    external_traffic_policy = (json.loads(service_result.stdout or "{}").get("spec") or {}).get(
+                        "externalTrafficPolicy"
+                    ) or ""
+                except json.JSONDecodeError:
+                    external_traffic_policy = ""
+            if external_traffic_policy == "Local":
+                endpoint_nodes = await self._service_endpoint_node_names(
+                    cluster_id, service_name, service_namespace, timeout=timeout
+                )
+                if endpoint_nodes:
+                    nodes = await self._nodes_snapshot(cluster_id, timeout=timeout)
+                    for node_name in endpoint_nodes:
+                        host = self._node_address_value(nodes.get(node_name, {}))
+                        if host:
+                            return host
+            nodes = nodes or await self._nodes_snapshot(cluster_id, timeout=timeout)
+            for node in nodes.values():
+                metadata = node.get("metadata") or {}
+                labels = metadata.get("labels") or {}
+                if "node-role.kubernetes.io/control-plane" in labels or "node-role.kubernetes.io/master" in labels:
+                    continue
+                if (node.get("spec") or {}).get("unschedulable") is True:
+                    continue
+                if not any(
+                    condition.get("type") == "Ready" and condition.get("status") == "True"
+                    for condition in ((node.get("status") or {}).get("conditions") or [])
+                ):
+                    continue
+                host = self._node_address_value(node, prefer_external=False)
+                if host:
+                    return host
+        return await self._node_address(cluster_id)
+
+    async def _validated_gateway_node_host(self, raw_host: str | None, *, port_hint: int | None) -> str | None:
+        """Validate a node host for a Gateway URL without accepting metadata endpoints."""
+        if not isinstance(raw_host, str) or not raw_host.strip():
+            return None
+        candidate = raw_host.strip()
+        node_url = format_host_port_url(candidate, port_hint or 80)
+        if not node_url:
+            return None
+        try:
+            await _ensure_safe_gateway_url(node_url, allow_query=False, block_loopback=True)
+        except ValueError:
+            return None
+        return candidate
+
+    async def _read_admin_record_data(self, cluster_id: str) -> Mapping[str, Any] | None:
+        """The shared administrator verification record's data, when readable."""
+        from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
+
+        try:
+            namespace = gateway_namespace_for(cluster_id)
+        except ValueError:
+            return None
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                ["get", "configmap", ADMIN_VERIFICATION_CONFIGMAP, "-n", namespace, "-o", "json"],
+                timeout=15,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            return None
+        if result.returncode != 0:
+            return None
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except (TypeError, ValueError):
+            return None
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        return data if isinstance(data, Mapping) else None
+
+    def _record_proves_gateway_authz(
+        self,
+        data: Mapping[str, Any],
+        cluster_id: str,
+        gateway_uid: str | None = None,
+    ) -> bool:
+        """Whether this cluster's administrator record verified the authz policy."""
+        from llm_d_lens.cluster.component_detection import (  # noqa: PLC0415
+            read_marker_components,
+            read_record_operation_states,
+        )
+
+        entry = read_marker_components(data).get("gateway.authz")
+        if isinstance(entry, Mapping):
+            state = str(entry.get("state") or "").strip()
+            entry_cluster = str(entry.get("clusterId") or "").strip()
+            entry_gateway = str(entry.get("gatewayUid") or "").strip()
+            same_gateway = bool(gateway_uid and entry_gateway and entry_gateway == gateway_uid)
+            if (entry_cluster == cluster_id or same_gateway) and state in {
+                "running",
+                "skipped-existing",
+                "installed",
+            }:
+                return True
+        operation_states = read_record_operation_states(
+            data,
+            cluster_id=cluster_id,
+            gateway_uid=gateway_uid,
+        )
+        return operation_states.get("gateway.authz") in {
+            "done",
+            "skipped-existing",
+            "running",
+            "installed",
+        }
+
+    async def _admin_record_proves_gateway_crds(self, cluster_id: str) -> bool:
+        """Cluster-wide administrator evidence that the Gateway CRD bundle is installed."""
+        data = await self._read_admin_record_data(cluster_id)
+        if data is None:
+            return False
+        state = str(data.get("component.gateway.crds.state") or "").strip()
+        return state in {"running", "skipped-existing", "installed"}
+
     async def _model_rewrite_available(self, cluster_id: str) -> bool:
+        """Whether the InferenceModelRewrite CRD is served for this identity.
+
+        The edit identity usually cannot read cluster-scoped CRDs, so a denied
+        ``kubectl get crd`` must not mean "missing". API discovery is readable by
+        authenticated identities; a cluster-wide administrator-record entry is
+        the final fallback.
+        """
         try:
             result = await self._kubectl(
                 cluster_id, ["get", "crd", INFERENCE_MODEL_REWRITE_CRD, "-o", "name"], timeout=15
             )
         except (FileNotFoundError, TimeoutError, OSError):
-            return False
-        if result.returncode != 0:
+            result = None
+        if result is not None and result.returncode == 0:
+            return INFERENCE_MODEL_REWRITE_CRD in (result.stdout or "")
+        if result is not None:
             if _is_unauthenticated_error(result):
                 raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
-            return False
-        return INFERENCE_MODEL_REWRITE_CRD in (result.stdout or "")
+            if _is_missing_crd_or_kind_error(result):
+                return False
+        try:
+            discovery = await self._kubectl(
+                cluster_id,
+                ["get", "--raw", f"/apis/{INFERENCE_MODEL_REWRITE_API}"],
+                timeout=15,
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
+            discovery = None
+        if discovery is not None and discovery.returncode == 0:
+            try:
+                payload = json.loads(discovery.stdout or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            resources = payload.get("resources") if isinstance(payload, Mapping) else None
+            return any(
+                isinstance(item, Mapping)
+                and item.get("name") == "inferencemodelrewrites"
+                and item.get("kind") == "InferenceModelRewrite"
+                for item in (resources or ())
+            )
+        if discovery is not None:
+            if _is_unauthenticated_error(discovery):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(discovery, "kubectl authentication error"))
+            if _is_missing_crd_or_kind_error(discovery):
+                # Discovery answered authoritatively: the API is not served.
+                # Never override that with a stale administrator record.
+                return False
+        return await self._admin_record_proves_gateway_crds(cluster_id)
 
-    async def _managed_model_rewrites(self, cluster_id: str) -> set[tuple[str, str]]:
+    def _rewrite_namespaces(
+        self,
+        cluster_id: str,
+        gateway_namespace: str,
+        *,
+        caps: ClusterGatewayCapabilities | None = None,
+        group_id: str | None = None,
+        extra_namespaces: Sequence[str] = (),
+    ) -> list[str]:
+        """Namespaces that can hold this cluster's model rewrites (deduplicated).
+
+        A scoped identity cannot list rewrites cluster-wide, and member records
+        are deleted before the final group cleanup. Include every namespace
+        Lens knows can hold a rewrite: the Gateway namespace, caller hints,
+        live member pool/target namespaces, the deployment pool names and the
+        namespaces of recorded executions.
+        """
+        namespaces: set[str] = {gateway_namespace} if gateway_namespace else set()
+        extra = {str(namespace) for namespace in extra_namespaces if namespace}
+        namespaces.update(extra)
+        try:
+            members = self.members.list_by_cluster(cluster_id)
+        except Exception:  # noqa: BLE001 - member state is best-effort here
+            members = []
+        group_members = [
+            member for member in members if group_id is None or getattr(member, "group_id", None) == group_id
+        ]
+        if group_id is not None and not group_members:
+            # ``remove_model_route`` runs after the group already has zero
+            # members; fall back to every member namespace instead of none.
+            group_members = list(members)
+        member_namespaces: set[str] = set()
+        for member in group_members:
+            pool_namespace = split_pool_name(getattr(member, "pool_name", None))[0]
+            for namespace in (pool_namespace, getattr(member, "target_namespace", None)):
+                if namespace:
+                    member_namespaces.add(str(namespace))
+        namespaces.update(member_namespaces)
+        pool_namespaces = _known_pool_namespaces(cluster_id)
+        recorded = _recorded_execution_namespaces(cluster_id)
+        namespaces.update(pool_namespaces)
+        namespaces.update(recorded)
+        if caps is not None:
+            namespaces.update(caps.permitted_member_namespaces)
+            if caps.probe_conclusive and not caps.can_manage_gateway_infra:
+                # A namespace-scoped identity cannot read arbitrary pool
+                # namespaces. Probe only namespaces where it holds route
+                # permissions plus the ones Lens recorded for this cluster's
+                # own deployments; probing the rest just produces 403 noise.
+                scoped = (
+                    set(caps.permitted_member_namespaces)
+                    | member_namespaces
+                    | recorded
+                    | extra
+                    | ({gateway_namespace} if gateway_namespace else set())
+                )
+                namespaces &= scoped
+        return sorted(namespaces)
+
+    async def _list_model_rewrites(
+        self,
+        cluster_id: str,
+        *,
+        selector: str,
+        namespaces: Sequence[str],
+    ) -> tuple[list[Mapping[str, Any]], list[str]]:
+        """List rewrites cluster-wide if allowed, else per allowed namespace.
+
+        Returns the readable items plus a warning for every read that was not
+        permitted. A ``403`` here is post-apply cleanup and must never turn a
+        successful route apply into an administrator handoff. A cluster-wide
+        ``403`` is only reported when a scoped read also fails (or there is no
+        scoped namespace to try); a clean scoped pass is not a warning.
+        """
+        warnings: list[str] = []
+        cluster_wide_forbidden = ""
+        try:
+            result = await self._kubectl(
+                cluster_id,
+                ["get", "inferencemodelrewrite", "-A", "-l", selector, "-o", "json"],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            warnings.append(f"Could not list InferenceModelRewrite cluster-wide: {error}")
+            result = None
+        if result is not None:
+            if result.returncode == 0:
+                try:
+                    payload = json.loads(result.stdout or "{}")
+                except json.JSONDecodeError:
+                    return [], []
+                return [item for item in payload.get("items") or [] if isinstance(item, Mapping)], []
+            if _is_unauthenticated_error(result):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+            detail = (result.stderr or result.stdout or "forbidden").strip()
+            if _is_forbidden_error(result):
+                cluster_wide_forbidden = detail
+            else:
+                warnings.append(f"Could not list InferenceModelRewrite cluster-wide: {detail}")
+        items: list[Mapping[str, Any]] = []
+        scope_failed = False
+        for namespace in namespaces:
+            try:
+                result = await self._kubectl(
+                    cluster_id,
+                    ["get", "inferencemodelrewrite", "-n", namespace, "-l", selector, "-o", "json"],
+                    timeout=30,
+                )
+            except (FileNotFoundError, TimeoutError, OSError) as error:
+                scope_failed = True
+                warnings.append(f"Could not list InferenceModelRewrite in namespace '{namespace}': {error}")
+                continue
+            if result.returncode != 0:
+                if _is_unauthenticated_error(result):
+                    raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
+                if _is_missing_namespace_error(result):
+                    # A known pool namespace that does not exist yet is not a
+                    # cleanup failure.
+                    continue
+                scope_failed = True
+                detail = (result.stderr or result.stdout or "forbidden").strip()
+                warnings.append(f"Could not list InferenceModelRewrite in namespace '{namespace}': {detail}")
+                continue
+            try:
+                payload = json.loads(result.stdout or "{}")
+            except json.JSONDecodeError:
+                continue
+            items.extend(item for item in payload.get("items") or [] if isinstance(item, Mapping))
+        if cluster_wide_forbidden and (scope_failed or not namespaces):
+            warnings.insert(
+                0,
+                "Could not list InferenceModelRewrite cluster-wide "
+                f"({cluster_wide_forbidden}); checked namespaces: {', '.join(namespaces) or '<none>'}",
+            )
+        return items, warnings
+
+    async def _managed_model_rewrites(
+        self,
+        cluster_id: str,
+        *,
+        namespaces: Sequence[str],
+    ) -> tuple[set[tuple[str, str]], list[str]]:
         """Managed rewrites owned by *this* Lens cluster only.
 
         Rewrites use a dedicated label instead of the shared Gateway label. Older
@@ -1430,65 +2175,44 @@ class GatewayOpsService:
         delete) rewrites written by this version. The cluster label keeps cleanup
         scoped even between current instances sharing one Kubernetes cluster.
         """
-        try:
-            result = await self._kubectl(
-                cluster_id,
-                [
-                    "get",
-                    "inferencemodelrewrite",
-                    "-A",
-                    "-l",
-                    f"{REWRITE_MANAGED_LABEL}=true",
-                    "-o",
-                    "json",
-                ],
-                timeout=30,
-            )
-        except (FileNotFoundError, TimeoutError, OSError) as error:
-            raise GatewayOpsError("could not list managed model rewrites") from error
-        if result.returncode != 0:
-            raise GatewayOpsError((result.stderr or "could not list managed model rewrites").strip())
-        try:
-            payload = json.loads(result.stdout or "{}")
-        except json.JSONDecodeError:
-            return set()
+        items, warnings = await self._list_model_rewrites(
+            cluster_id,
+            selector=f"{REWRITE_MANAGED_LABEL}=true",
+            namespaces=namespaces,
+        )
         owned: set[tuple[str, str]] = set()
-        for item in payload.get("items") or []:
+        for item in items:
             metadata = item.get("metadata") or {}
             name = metadata.get("name")
             labels = metadata.get("labels") or {}
             if name and labels.get(CLUSTER_LABEL) == cluster_id:
                 owned.add((metadata.get("namespace", ""), name))
-        return owned
+        return owned, warnings
 
-    async def _delete_model_rewrites_for_group(self, cluster_id: str, group_id: str) -> None:
+    async def _delete_model_rewrites_for_group(
+        self,
+        cluster_id: str,
+        group_id: str,
+        *,
+        namespace: str | None = None,
+        caps: ClusterGatewayCapabilities | None = None,
+    ) -> list[str]:
+        """Best-effort rewrite cleanup for a removed model; never blocks removal."""
         if not await self._model_rewrite_available(cluster_id):
-            return
-        try:
-            result = await self._kubectl(
-                cluster_id,
-                [
-                    "get",
-                    "inferencemodelrewrite",
-                    "-A",
-                    "-l",
-                    f"{MODEL_SERVICE_LABEL}={group_id}",
-                    "-o",
-                    "json",
-                ],
-                timeout=30,
-            )
-        except (FileNotFoundError, TimeoutError, OSError) as error:
-            raise GatewayOpsError("could not list model rewrites for removal") from error
-        if result.returncode != 0:
-            if _is_unauthenticated_error(result):
-                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(result, "kubectl authentication error"))
-            raise GatewayOpsError((result.stderr or "could not list model rewrites for removal").strip())
-        try:
-            payload = json.loads(result.stdout or "{}")
-        except json.JSONDecodeError:
-            return
-        for item in payload.get("items") or []:
+            return []
+        namespaces = self._rewrite_namespaces(
+            cluster_id,
+            gateway_namespace_for(cluster_id),
+            caps=caps,
+            group_id=group_id,
+            extra_namespaces=(namespace,) if namespace else (),
+        )
+        items, warnings = await self._list_model_rewrites(
+            cluster_id,
+            selector=f"{MODEL_SERVICE_LABEL}={group_id}",
+            namespaces=namespaces,
+        )
+        for item in items:
             metadata = item.get("metadata") or {}
             name = metadata.get("name")
             rewrite_namespace = metadata.get("namespace")
@@ -1508,10 +2232,15 @@ class GatewayOpsService:
                 ],
                 timeout=70,
             )
-            if deleted.returncode != 0:
-                if _is_unauthenticated_error(deleted):
-                    raise GatewayUnauthenticatedError(_sanitized_kubectl_error(deleted, "kubectl authentication error"))
-                raise GatewayOpsError(deleted.stderr or f"cannot remove model rewrite {name}")
+            if deleted.returncode == 0:
+                continue
+            if _is_unauthenticated_error(deleted):
+                raise GatewayUnauthenticatedError(_sanitized_kubectl_error(deleted, "kubectl authentication error"))
+            warnings.append(
+                f"Could not remove InferenceModelRewrite {rewrite_namespace}/{name}: "
+                f"{(deleted.stderr or deleted.stdout or 'forbidden').strip()}"
+            )
+        return warnings
 
     async def _router_workload(
         self, cluster_id: str, namespace: str, name: str
@@ -1632,6 +2361,7 @@ class GatewayOpsService:
         provider: str,
         *,
         raise_auth_errors: bool = False,
+        timeout: float = 20,
     ) -> tuple[str, str] | None:
         """The (namespace, name) of the Gateway's data-plane Service.
 
@@ -1645,6 +2375,7 @@ class GatewayOpsService:
             name,
             provider,
             raise_auth_errors=raise_auth_errors,
+            timeout=timeout,
         )
         if target is not None:
             return target
@@ -1653,33 +2384,145 @@ class GatewayOpsService:
             namespace,
             name,
             raise_auth_errors=raise_auth_errors,
+            timeout=timeout,
         )
 
-    async def _gateway_node_port(self, cluster_id: str, namespace: str, name: str, provider: str) -> int | None:
+    async def _gateway_node_port(
+        self,
+        cluster_id: str,
+        namespace: str,
+        name: str,
+        provider: str,
+        *,
+        timeout: float = 20,
+        target: tuple[str, str] | None = None,
+    ) -> int | None:
         """The NodePort the data-plane Service exposes for its http (port 80) listener."""
-        target = await self._gateway_service(cluster_id, namespace, name, provider)
         if target is None:
+            target = await self._gateway_service(cluster_id, namespace, name, provider, timeout=timeout)
+        if target is not None:
+            service_namespace, service_name = target
+            try:
+                result = await self._kubectl(
+                    cluster_id, ["get", "svc", service_name, "-n", service_namespace, "-o", "json"], timeout=timeout
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                result = None
+            if result is not None and result.returncode == 0:
+                try:
+                    spec = json.loads(result.stdout).get("spec") or {}
+                    ports = spec.get("ports") or []
+                except (ValueError, TypeError):
+                    ports = []
+                for port in ports if isinstance(ports, list) else []:
+                    if not isinstance(port, Mapping):
+                        continue
+                    if port.get("port") == 80 or port.get("name") == "http":
+                        node_port = port.get("nodePort")
+                        if isinstance(node_port, int) and not isinstance(node_port, bool):
+                            # A Service that drifted to LoadBalancer keeps an
+                            # assigned nodePort; the data plane is still reachable
+                            # through it, and it may be the only working path when
+                            # the load-balancer address is not routable.
+                            return _valid_gateway_port(node_port)
+        if provider == "envoy-ai-gateway":
+            # The data-plane Service can live in the controller's namespace,
+            # which a non-admin identity cannot read even when the Gateway is in
+            # the Lens namespace. The EnvoyProxy Lens applied pins the NodePort,
+            # so read the requested value back from it instead.
+            return await self._envoy_proxy_node_port(cluster_id, namespace, name, timeout=timeout)
+        return None
+
+    async def _wait_gateway_node_port(
+        self,
+        cluster_id: str,
+        namespace: str,
+        name: str,
+        provider: str,
+        *,
+        attempts: int = 8,
+        interval: float = 3.0,
+        timeout: float = 20,
+    ) -> int | None:
+        """Read the data-plane NodePort, bounded-waiting for the async Service.
+
+        Envoy Gateway creates the per-Gateway data-plane Service after the
+        Gateway is accepted. Completion or a reconcile can run before that
+        Service is listable; polling a few times avoids persisting an empty
+        gateway endpoint that leaves ``/connection`` unready.
+        """
+        for attempt in range(max(attempts, 1)):
+            try:
+                target = await self._gateway_service(cluster_id, namespace, name, provider, timeout=timeout)
+            except GatewayUnauthenticatedError:
+                raise
+            except Exception:  # noqa: BLE001 - discovery is best effort
+                target = None
+            try:
+                port = await self._gateway_node_port(
+                    cluster_id, namespace, name, provider, timeout=timeout, target=target
+                )
+            except GatewayUnauthenticatedError:
+                raise
+            except Exception:  # noqa: BLE001 - discovery is best effort
+                port = None
+            valid = _valid_gateway_port(port) if port is not None else None
+            if valid is not None:
+                return valid
+            if target is not None:
+                # The Service is readable but has no NodePort yet; polling does
+                # not help and only slows status/install.
+                return None
+            if attempt + 1 < attempts:
+                await asyncio.sleep(interval)
+        return None
+
+    async def _envoy_proxy_node_port(
+        self, cluster_id: str, namespace: str, name: str, *, timeout: float = 20
+    ) -> int | None:
+        """The NodePort pinned on the Gateway's EnvoyProxy (or its default proxy)."""
+        try:
+            gateway = await self._kubectl(
+                cluster_id, ["get", "gateway", name, "-n", namespace, "-o", "json"], timeout=timeout
+            )
+        except (FileNotFoundError, TimeoutError, OSError):
             return None
-        service_namespace, service_name = target
+        if gateway.returncode != 0:
+            return None
+        try:
+            payload = json.loads(gateway.stdout or "{}")
+        except json.JSONDecodeError:
+            return None
+        ref = ((payload.get("spec") or {}).get("infrastructure") or {}).get("parametersRef") or {}
+        if ref.get("kind") not in (None, "EnvoyProxy"):
+            return None
+        target = ref.get("name") or f"{name}-proxy"
+        if not isinstance(target, str) or not target:
+            return None
         try:
             result = await self._kubectl(
-                cluster_id, ["get", "svc", service_name, "-n", service_namespace, "-o", "json"], timeout=20
+                cluster_id, ["get", "envoyproxy", target, "-n", namespace, "-o", "json"], timeout=timeout
             )
         except (FileNotFoundError, TimeoutError, OSError):
             return None
         if result.returncode != 0:
             return None
         try:
-            spec = json.loads(result.stdout).get("spec") or {}
-            if spec.get("type") not in (None, "NodePort"):
-                return None
-            ports = spec.get("ports") or []
-        except (ValueError, TypeError):
+            service = (
+                ((json.loads(result.stdout or "{}").get("spec") or {}).get("provider") or {}).get("kubernetes") or {}
+            ).get("envoyService") or {}
+            patch = service.get("patch") or {}
+            value = patch.get("value") if isinstance(patch, Mapping) else None
+            ports = ((value or {}).get("spec") or {}).get("ports") or []
+        except (json.JSONDecodeError, AttributeError, TypeError):
             return None
-        for port in ports:
+        for port in ports if isinstance(ports, list) else []:
+            if not isinstance(port, Mapping):
+                continue
             if port.get("port") == 80 or port.get("name") == "http":
                 node_port = port.get("nodePort")
-                return int(node_port) if node_port else None
+                if isinstance(node_port, int) and not isinstance(node_port, bool):
+                    return _valid_gateway_port(node_port)
         return None
 
     async def _provider_gateway_service(
@@ -1690,12 +2533,13 @@ class GatewayOpsService:
         provider: str,
         *,
         raise_auth_errors: bool = False,
+        timeout: float = 20,
     ) -> tuple[str, str] | None:
         if provider == "istio":
             service = f"{name}-istio"
             try:
                 result = await self._kubectl(
-                    cluster_id, ["get", "svc", service, "-n", namespace, "-o", "name"], timeout=20
+                    cluster_id, ["get", "svc", service, "-n", namespace, "-o", "name"], timeout=timeout
                 )
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
@@ -1703,27 +2547,56 @@ class GatewayOpsService:
                 _raise_if_auth_error(result)
             return (namespace, service) if result.returncode == 0 else None
         if provider == "envoy-ai-gateway":
+            owning = f"gateway.envoyproxy.io/owning-gateway-name={name}"
+            owning_ns = f"gateway.envoyproxy.io/owning-gateway-namespace={namespace}"
             try:
                 result = await self._kubectl(
                     cluster_id,
-                    [
-                        "get",
-                        "svc",
-                        "-n",
-                        "envoy-gateway-system",
-                        "-l",
-                        f"gateway.envoyproxy.io/owning-gateway-name={name}",
-                        "-o",
-                        "jsonpath={.items[0].metadata.name}",
-                    ],
-                    timeout=20,
+                    ["get", "svc", "-n", namespace, "-l", f"{owning},{owning_ns}", "-o", "json"],
+                    timeout=timeout,
                 )
+                if raise_auth_errors:
+                    _raise_if_auth_error(result)
+                item = _first_list_item(result)
+                if item is None:
+                    result = await self._kubectl(
+                        cluster_id,
+                        ["get", "svc", "-n", namespace, "-l", owning, "-o", "json"],
+                        timeout=timeout,
+                    )
+                    if raise_auth_errors:
+                        _raise_if_auth_error(result)
+                    item = _first_list_item(result)
+                if item is None:
+                    # Envoy Gateway may create the data-plane Service in its own
+                    # controller namespace rather than the Gateway namespace. The
+                    # owning-namespace label still identifies it, so resolve it
+                    # cluster-wide when the caller is allowed to list Services.
+                    all_namespaces = await self._kubectl(
+                        cluster_id,
+                        ["get", "svc", "-A", "-l", f"{owning},{owning_ns}", "-o", "json"],
+                        timeout=timeout,
+                    )
+                    if all_namespaces.returncode == 0:
+                        item = _first_list_item(all_namespaces)
+                    else:
+                        # A namespace-scoped identity may read its Gateway
+                        # namespace but not list Services cluster-wide. Treat that
+                        # fallback as best-effort and let Service discovery try
+                        # the Gateway status/namespace lookups instead; a 401 is
+                        # still surfaced for callers that request it.
+                        if raise_auth_errors:
+                            _raise_if_auth_error(all_namespaces, allow_forbidden=True)
+                    result = all_namespaces
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
-            if raise_auth_errors:
-                _raise_if_auth_error(result)
-            service = (result.stdout or "").strip() if result.returncode == 0 else ""
-            return ("envoy-gateway-system", service) if service else None
+            if item is None:
+                return None
+            service_namespace = str((item.get("metadata") or {}).get("namespace") or namespace)
+            service_name = str((item.get("metadata") or {}).get("name") or "")
+            if not service_name:
+                return None
+            return (service_namespace, service_name)
         return None
 
     async def _discover_gateway_service(
@@ -1733,13 +2606,14 @@ class GatewayOpsService:
         name: str,
         *,
         raise_auth_errors: bool = False,
+        timeout: float = 20,
     ) -> tuple[str, str] | None:
         """Provider-agnostic Service lookup for the Gateway (status address, then label)."""
         try:
             result = await self._kubectl(
                 cluster_id,
                 ["get", "gateway", name, "-n", namespace, "-o", "jsonpath={.status.addresses[0].value}"],
-                timeout=20,
+                timeout=timeout,
             )
         except (FileNotFoundError, TimeoutError, OSError):
             result = None
@@ -1747,8 +2621,13 @@ class GatewayOpsService:
             _raise_if_auth_error(result)
         address = (result.stdout or "").strip() if result is not None and result.returncode == 0 else ""
         host = address.split(":")[0]
+        try:
+            ipaddress.ip_address(host)
+            host_is_ip = True
+        except ValueError:
+            host_is_ip = False
         parts = host.split(".")
-        if len(parts) >= 2 and parts[0] and parts[1]:
+        if not host_is_ip and len(parts) >= 2 and parts[0] and parts[1]:
             return parts[1], parts[0]
         try:
             result = await self._kubectl(
@@ -1761,16 +2640,20 @@ class GatewayOpsService:
                     "-l",
                     f"gateway.networking.k8s.io/gateway-name={name}",
                     "-o",
-                    "jsonpath={.items[0].metadata.name}",
+                    "json",
                 ],
-                timeout=20,
+                timeout=timeout,
             )
         except (FileNotFoundError, TimeoutError, OSError):
             return None
         if raise_auth_errors:
             _raise_if_auth_error(result)
-        service = (result.stdout or "").strip() if result.returncode == 0 else ""
-        return (namespace, service) if service else None
+        item = _first_list_item(result)
+        if item is None:
+            return None
+        service = str((item.get("metadata") or {}).get("name") or "")
+        service_namespace = str((item.get("metadata") or {}).get("namespace") or namespace)
+        return (service_namespace, service) if service else None
 
     async def _actual_gateway_provider(self, cluster_id: str, namespace: str, name: str) -> str | None:
         """Map the installed Gateway's class to a Lens provider key."""
@@ -1853,7 +2736,14 @@ class GatewayOpsService:
         name: str,
         port: int,
     ) -> None:
-        """Ensure the public tunnel for one Gateway, raising on failure."""
+        """Ensure the public tunnel for one Gateway, raising only on proven failure.
+
+        A non-admin edit identity cannot read the data-plane Service when it
+        lives in the provider's controller namespace. In that case the Gateway
+        is already exposed through its NodePort (often recorded in the admin
+        handoff marker), so verify HTTP reachability instead of requiring the
+        Service. Only a probe that definitively fails raises.
+        """
         try:
             target = await self._gateway_service(
                 cluster_id,
@@ -1864,20 +2754,11 @@ class GatewayOpsService:
             )
         except GatewayUnauthenticatedError:
             raise
-        except GatewayOpsError:
-            cluster = get_cluster(cluster_id)
-            probe_url = (
-                _external_gateway_probe_url(cluster, cluster_id=cluster_id, default_port=port)
-                if cluster is not None
-                else None
-            )
-            if probe_url:
-                reachable, _ = await self._probe_gateway_http(probe_url)
-                if reachable is True:
-                    return
-            raise
+        # Other GatewayOpsError values are genuine namespace-scoped failures the
+        # edit identity should not hit (401 is covered above); propagate them.
         if target is None:
-            raise GatewayOpsError(f"Gateway service not found for {namespace}/{name}")
+            await self._accept_gateway_nodeport_when_unreadable(cluster_id, namespace, name, port)
+            return
         service_namespace, service = target
         try:
             await ensure_port_forward(
@@ -1897,9 +2778,37 @@ class GatewayOpsService:
             )
             if probe_url:
                 reachable, _ = await self._probe_gateway_http(probe_url)
-                if reachable is True:
+                if reachable is not False:
                     return
             raise GatewayOpsError(f"Gateway exposure failed: {error}") from error
+
+    async def _accept_gateway_nodeport_when_unreadable(
+        self, cluster_id: str, namespace: str, name: str, port: int
+    ) -> None:
+        """Treat a NodePort-exposed Gateway as exposed when its Service is unreadable."""
+        cluster = get_cluster(cluster_id)
+        recorded_port = _valid_gateway_port(getattr(cluster, "gateway_port", None))
+        probe_url = (
+            _external_gateway_probe_url(cluster, cluster_id=cluster_id, default_port=port)
+            if cluster is not None
+            else None
+        )
+        if probe_url:
+            reachable, _ = await self._probe_gateway_http(probe_url)
+            if reachable is False:
+                raise GatewayOpsError(
+                    f"Gateway {namespace}/{name} is not reachable on port {port}; "
+                    "its data-plane Service is not readable with this kubeconfig"
+                )
+            if reachable is True:
+                return
+        if recorded_port is None:
+            raise GatewayOpsError(
+                f"Gateway service not found for {namespace}/{name}; "
+                "no administrator-recorded NodePort is available to verify exposure"
+            )
+        # Probe inconclusive (None) and an administrator-recorded NodePort exists:
+        # the Gateway is exposed, the backend host just cannot reach it directly.
 
     async def _stop_gateway_exposure(
         self, cluster_id: str, provider: str, namespace: str, name: str, port: int | None
@@ -1925,25 +2834,38 @@ class GatewayOpsService:
         if provider == "istio":
             return namespace, f"{name}-istio"
         if provider == "envoy-ai-gateway":
+            owning = f"gateway.envoyproxy.io/owning-gateway-name={name}"
+            owning_ns = f"gateway.envoyproxy.io/owning-gateway-namespace={namespace}"
             try:
                 result = await self._kubectl(
                     cluster_id,
-                    [
-                        "get",
-                        "deploy",
-                        "-n",
-                        "envoy-gateway-system",
-                        "-l",
-                        f"gateway.envoyproxy.io/owning-gateway-name={name}",
-                        "-o",
-                        "jsonpath={.items[0].metadata.name}",
-                    ],
+                    ["get", "deploy", "-n", namespace, "-l", f"{owning},{owning_ns}", "-o", "json"],
                     timeout=20,
                 )
+                item = _first_list_item(result)
+                if item is None:
+                    result = await self._kubectl(
+                        cluster_id,
+                        ["get", "deploy", "-n", namespace, "-l", owning, "-o", "json"],
+                        timeout=20,
+                    )
+                    item = _first_list_item(result)
+                if item is None:
+                    # Envoy Gateway owns the Deployment; it may live in the
+                    # controller namespace instead of the Gateway namespace.
+                    result = await self._kubectl(
+                        cluster_id,
+                        ["get", "deploy", "-A", "-l", f"{owning},{owning_ns}", "-o", "json"],
+                        timeout=20,
+                    )
+                    item = _first_list_item(result)
             except (FileNotFoundError, TimeoutError, OSError):
                 return None
-            deploy = (result.stdout or "").strip() if result.returncode == 0 else ""
-            return ("envoy-gateway-system", deploy) if deploy else None
+            if item is None:
+                return None
+            deployment_namespace = str((item.get("metadata") or {}).get("namespace") or namespace)
+            deploy = str((item.get("metadata") or {}).get("name") or "")
+            return (deployment_namespace, deploy) if deploy else None
         return None
 
     def _finish_non_admin_auth_error(self, operation: GatewayOperation, auth_error: str) -> GatewayOperation:
@@ -2268,10 +3190,15 @@ class GatewayOpsService:
                 except Exception as error:  # noqa: BLE001 - report download failures
                     return self._finish(operation, ok=False, message=f"could not obtain istioctl {version}: {error}")
                 install_commands = [(istioctl, *command[1:]) for command in install_commands]
+            from llm_d_lens.cluster.operations import _rewrite_provider_namespace  # noqa: PLC0415
+
+            install_commands = [_rewrite_provider_namespace(tuple(command), namespace) for command in install_commands]
             for raw_argv in install_commands:
                 base_argv = list(raw_argv)
                 helm_target = extract_helm_upgrade_target(base_argv)
-                argv, temp_values_path = self._prepare_provider_helm_argv(base_argv, cluster_static_tolerations)
+                argv, temp_values_path = self._prepare_provider_helm_argv(
+                    base_argv, cluster_static_tolerations, namespace=namespace
+                )
                 try:
                     if helm_target is not None:
                         await recover_pending_helm_release(
@@ -2336,19 +3263,43 @@ class GatewayOpsService:
                 service_type=st,
                 service_port=service_port,
                 tolerations=cluster_static_tolerations or None,
-                authz_host=authz_host,
-                authz_port=authz_port,
-                authz_cluster_id=cluster_id,
+                authz_host=None,
+                authz_port=None,
+                authz_cluster_id=None,
                 authz_tls_insecure=authz_tls_insecure,
             )
             return await self._kubectl(cluster_id, ["apply", "-f", "-"], input=manifest, timeout=120)
 
         await self._log(on_log, f"Applying shared Gateway ({provider}) in {namespace}...")
-        try:
-            applied = await apply_gateway(service_type)
-        except (FileNotFoundError, TimeoutError, OSError) as error:
-            return self._finish(operation, ok=False, message=f"kubectl unavailable: {error}")
-        if applied.returncode != 0:
+        gateway_exists, existing_gateway_uid, gateway_managed = await self._live_gateway_record(
+            cluster_id, namespace, name
+        )
+        if gateway_exists and gateway_managed is None and _should_handoff_on_forbidden(cluster_id, caps):
+            # The Gateway may exist but its ownership is unreadable. Never apply
+            # over it; hand the repair to an administrator instead.
+            self._invalidate_capability_cache(cluster_id)
+            return await self._finish_remediation_handoff(
+                operation,
+                cluster_id,
+                mode="gateway_repair",
+                message="Orchestration administrator gateway repair required",
+                provider=provider,
+                actor=actor,
+            )
+        foreign_gateway = gateway_exists and gateway_managed is not True
+        applied = None
+        if not foreign_gateway:
+            try:
+                applied = await apply_gateway(service_type)
+            except (FileNotFoundError, TimeoutError, OSError) as error:
+                return self._finish(operation, ok=False, message=f"kubectl unavailable: {error}")
+        else:
+            await self._log(
+                on_log,
+                f"Shared Gateway {namespace}/{name} is not proven Lens-owned; leaving it untouched and "
+                "applying only Lens-owned resources.",
+            )
+        if applied is not None and applied.returncode != 0:
             if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(applied):
                 self._invalidate_capability_cache(cluster_id)
                 return await self._finish_remediation_handoff(
@@ -2360,6 +3311,44 @@ class GatewayOpsService:
                     actor=actor,
                 )
             return self._finish(operation, ok=False, message=(applied.stderr or "apply failed").strip())
+        if authz_host and provider != "gke":
+            gateway_uid = existing_gateway_uid or await self._live_gateway_uid(cluster_id, namespace, name)
+            if not gateway_uid:
+                return self._finish(
+                    operation,
+                    ok=False,
+                    message=f"shared Gateway {namespace}/{name} has no readable UID; retry once it exists",
+                )
+            authz_documents = render_gateway_ext_auth(
+                provider=provider,
+                namespace=namespace,
+                gateway_name=name,
+                authz_host=authz_host,
+                authz_port=authz_port,
+                authz_gateway_uid=gateway_uid,
+                authz_tls_insecure=authz_tls_insecure,
+            )
+            authz_yaml = yaml_dumps_all(authz_documents, sort_keys=False)
+            try:
+                authz_applied = await self._kubectl(cluster_id, ["apply", "-f", "-"], input=authz_yaml, timeout=120)
+            except (FileNotFoundError, TimeoutError, OSError) as error:
+                return self._finish(operation, ok=False, message=f"kubectl unavailable: {error}")
+            if authz_applied.returncode != 0:
+                if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(authz_applied):
+                    self._invalidate_capability_cache(cluster_id)
+                    return await self._finish_remediation_handoff(
+                        operation,
+                        cluster_id,
+                        mode="gateway_repair",
+                        message="Orchestration administrator gateway repair required",
+                        provider=provider,
+                        actor=actor,
+                    )
+                return self._finish(
+                    operation,
+                    ok=False,
+                    message=(authz_applied.stderr or "ext_authz apply failed").strip(),
+                )
         if provider == "istio" and not authz_host:
             # Do not leave a stale DestinationRule behind when ext_authz is disabled.
             with suppress(Exception):
@@ -2370,7 +3359,8 @@ class GatewayOpsService:
                 )
         programmed = await self._wait_gateway_programmed(cluster_id, namespace, name, on_log=on_log)
         if (
-            not programmed
+            not foreign_gateway
+            and not programmed
             and service_type is None
             and await self._gateway_address_unassigned(cluster_id, namespace, name)
         ):
@@ -2401,13 +3391,20 @@ class GatewayOpsService:
         # A NodePort data-plane Service with no pinned port gets a random one from
         # the provider; read it back and persist it, so the Gateway stays
         # reachable at a known external port (the wizard's "30080" is only a
-        # placeholder) and later reconciles keep the same port.
-        node_port = None
-        if service_type == "NodePort":
-            node_port = await self._gateway_node_port(cluster_id, namespace, name, provider)
-            if node_port is not None and not service_port:
-                with suppress(Exception):
-                    update_cluster(cluster.id, gateway_port=node_port)
+        # placeholder) and later reconciles keep the same port. The Service is
+        # created asynchronously and its type can drift from what was requested,
+        # so wait a bounded time and read the live port back regardless of the
+        # stored service type. A missing Service at install time must not leave
+        # the cluster without a connection URL.
+        node_port = await self._wait_gateway_node_port(
+            cluster_id,
+            namespace,
+            name,
+            provider,
+        )
+        if node_port is not None and not service_port:
+            with suppress(Exception):
+                update_cluster(cluster.id, gateway_port=node_port)
         detail: dict[str, Any] = {
             "provider": provider,
             "namespace": namespace,
@@ -2668,7 +3665,7 @@ class GatewayOpsService:
         )
         values_path = values.name
         try:
-            yaml.safe_dump(values_dict, values, sort_keys=False)
+            yaml_dumps(values_dict, values, sort_keys=False)
         finally:
             values.close()
         argv = [
@@ -2680,6 +3677,8 @@ class GatewayOpsService:
             "--namespace",
             namespace,
             "--create-namespace",
+            "--labels",
+            LENS_HELM_RELEASE_LABELS,
         ]
         if version:
             argv += ["--version", version]
@@ -3122,7 +4121,7 @@ class GatewayOpsService:
                         else:
                             check.pop("tls_options", None)
                 if config != original:
-                    data[key] = yaml.safe_dump(config, sort_keys=False)
+                    data[key] = yaml_dumps(config, sort_keys=False)
                     changed = True
             if not changed:
                 continue
@@ -3145,7 +4144,7 @@ class GatewayOpsService:
                     }
                 ]
             prepared = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata, "data": data}
-            applied = await self._apply_documents(cluster_id, [yaml.safe_dump(prepared, sort_keys=False)])
+            applied = await self._apply_documents(cluster_id, [yaml_dumps(prepared, sort_keys=False)])
             if applied.returncode:
                 raise GatewayOpsError(applied.stderr or "Cannot prepare standalone proxy transport")
             patch.append(
@@ -3199,8 +4198,11 @@ class GatewayOpsService:
         extra_candidates: Sequence[str | None] = (),
     ) -> str:
         if explicit is not None:
-            return _validate_dns1123_label(explicit.strip(), "markerNamespace")
+            validated = _validate_dns1123_label(explicit.strip(), "markerNamespace")
+            if validated not in DEPRECATED_HANDOFF_NAMESPACES:
+                return validated
         candidates: list[str | None] = [
+            getattr(cluster, "lens_namespace", None),
             cluster_kubeconfig_namespace(cluster_id),
             getattr(cluster, "hf_token_secret_namespace", None),
         ]
@@ -3212,7 +4214,12 @@ class GatewayOpsService:
             if not isinstance(candidate, str):
                 continue
             cleaned = candidate.strip()
-            if cleaned and len(cleaned) <= 63 and _DNS1123_LABEL_RE.fullmatch(cleaned):
+            if (
+                cleaned
+                and len(cleaned) <= 63
+                and _DNS1123_LABEL_RE.fullmatch(cleaned)
+                and cleaned not in DEPRECATED_HANDOFF_NAMESPACES
+            ):
                 return cleaned
         return "default"
 
@@ -3305,6 +4312,27 @@ class GatewayOpsService:
     @classmethod
     def _discovered_gateway_candidates(cls, cluster_id: str, discovered: Mapping[str, Any] | None) -> list[str]:
         return [url for url, _ in cls._discovered_gateway_candidate_specs(cluster_id, discovered)]
+
+    def _saved_discovered_gateway(self, cluster_id: str) -> dict[str, Any] | None:
+        """The gateway endpoint the Non-Admin handoff most recently discovered."""
+        operation = self.operations.latest_for_kind("route-handoff", cluster_id=cluster_id)
+        raw = (operation.detail_json or {}).get("discoveredGateway") if operation else None
+        return self._parse_discovered_gateway(raw) if isinstance(raw, Mapping) else None
+
+    def _persist_gateway_port(self, cluster_id: str, cluster: Any, port: int | None) -> None:
+        """Store a newly discovered NodePort on the cluster record.
+
+        Non-Admin flows learn the port only after the Orchestration
+        administrator's handoff script observes the data-plane Service, so a
+        later status probe has to write it back for the connection URL to use it.
+        """
+        if port is None or cluster is None:
+            return
+        current = _valid_gateway_port(getattr(cluster, "gateway_port", None))
+        if current == port:
+            return
+        with suppress(Exception):
+            update_cluster(cluster_id, gateway_port=port)
 
     async def _probe_gateway_candidate_specs(
         self, candidates: Sequence[str | tuple[str, bool]]
@@ -3550,7 +4578,7 @@ class GatewayOpsService:
                     )
                     for doc in yaml.safe_load_all(route_yaml):
                         if isinstance(doc, dict) and doc.get("kind") == "ReferenceGrant":
-                            permitted_docs.append(yaml.safe_dump(doc, sort_keys=False))
+                            permitted_docs.append(yaml_dumps(doc, sort_keys=False))
                     rw_yaml = render_model_rewrites(
                         namespace=namespace,
                         model_service_id=group.id,
@@ -3748,10 +4776,27 @@ class GatewayOpsService:
         ipp_release: dict[str, Any] | None,
         gw_name: str = DEFAULT_GATEWAY_NAME,
         gw_provider: str = DEFAULT_PROVIDER,
+        rbac_lines: Sequence[str] = (),
+        lens_namespace: str = "",
+        expected_api_server: str | None = None,
+        cluster_name: str = "",
     ) -> str:
         """Render a self-contained, idempotent pure bash+kubectl+helm Orchestration administrator script."""
         cluster_label = _sanitize_k8s_label_value(cluster_id)
         desired_hash16 = desired_hash[:16]
+        authz_docs = [
+            dict(doc)
+            for doc in apply_docs
+            if str(((doc.get("metadata") or {}).get("annotations") or {}).get(AUTHZ_DOC_ANNOTATION) or "") == "true"
+        ]
+        manifest_docs = [doc for doc in apply_docs if doc not in authz_docs]
+        expected_api_host = ""
+        if expected_api_server:
+            parsed_server = urlsplit(expected_api_server)
+            candidate_host = (parsed_server.hostname or "").lower()
+            # IPv6 literals are skipped: the portable bash comparison below is IPv4/hostname only.
+            if candidate_host and ":" not in candidate_host:
+                expected_api_host = candidate_host
         lines: list[str] = [
             "#!/usr/bin/env bash",
             "set -euo pipefail",
@@ -3760,12 +4805,15 @@ class GatewayOpsService:
             'TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lens-ms-admin.XXXXXX")"',
             'chmod 700 "$TMP_DIR"',
             f"CLUSTER_ID={shlex.quote(cluster_id)}",
+            f"CLUSTER_NAME={shlex.quote(cluster_name or cluster_id)}",
             f"CLUSTER_LABEL={shlex.quote(cluster_label)}",
             f"GATEWAY_NAMESPACE={shlex.quote(gw_ns)}",
             f"GATEWAY_NAME={shlex.quote(gw_name)}",
             f"GATEWAY_PROVIDER={shlex.quote(gw_provider)}",
             f"MARKER_NAMESPACE={shlex.quote(marker_namespace)}",
             f"MARKER_NAME={shlex.quote(marker_name)}",
+            f"LENS_INSTALL_NAMESPACE={shlex.quote(lens_namespace)}",
+            "LENS_ISTIOD_SERVICE='istiod'",
             f"DESIRED_HASH={shlex.quote(desired_hash)}",
             f"DESIRED_HASH16={shlex.quote(desired_hash16)}",
             f"MODE={shlex.quote(mode)}",
@@ -3776,6 +4824,36 @@ class GatewayOpsService:
             "MARKER_WRITTEN=0",
             "MARKER_WRITING=0",
             "",
+            *(
+                [
+                    "# Refuse to touch a different Kubernetes API server: this script carries",
+                    "# destructive route/configmap cleanup for one Lens cluster only.",
+                    f"EXPECTED_API_SERVER={shlex.quote(expected_api_server)}",
+                    f"EXPECTED_API_HOST={shlex.quote(expected_api_host)}",
+                    'CURRENT_API_SERVER="$(kubectl config view --minify -o jsonpath='
+                    "'{.clusters[0].cluster.server}' 2>/dev/null || true)\"",
+                    'CURRENT_API_HOST="${CURRENT_API_SERVER#*://}"',
+                    'CURRENT_API_HOST="${CURRENT_API_HOST%%/*}"',
+                    'CURRENT_API_HOST="${CURRENT_API_HOST%%:*}"',
+                    "CURRENT_API_HOST=\"$(printf '%s' \"$CURRENT_API_HOST\" | tr '[:upper:]' '[:lower:]')\"",
+                    'if [[ -n "$CURRENT_API_HOST" && "$CURRENT_API_HOST" != "$EXPECTED_API_HOST" ]]; then',
+                    '  echo "error: this script belongs to Lens cluster $CLUSTER_NAME '
+                    '($CLUSTER_ID, $EXPECTED_API_SERVER), but kubectl points at $CURRENT_API_SERVER." >&2',
+                    '  echo "       Switch KUBECONFIG/current context to the target cluster and rerun; '
+                    'nothing was changed." >&2',
+                    "  exit 1",
+                    "fi",
+                    'if ! MARKER_NS_ERROR="$(kubectl get namespace "$MARKER_NAMESPACE" -o name 2>&1 >/dev/null)"; then',
+                    '  echo "error: marker namespace $MARKER_NAMESPACE is unusable on $CURRENT_API_SERVER: '
+                    '$MARKER_NS_ERROR" >&2',
+                    '  echo "       Lens verifies this handoff by reading a ConfigMap there; nothing was changed." >&2',
+                    "  exit 1",
+                    "fi",
+                    "",
+                ]
+                if expected_api_host
+                else []
+            ),
             "append_done() {",
             '  if [[ -n "$DONE_OPS" ]]; then DONE_OPS="$DONE_OPS,$1"; else DONE_OPS="$1"; fi',
             "}",
@@ -3788,22 +4866,43 @@ class GatewayOpsService:
             '      svc_name="${GATEWAY_NAME}-istio"',
             "    fi",
             '  elif [[ "$GATEWAY_PROVIDER" == "envoy-ai-gateway" ]]; then',
-            '    svc_name="$(kubectl get service -n envoy-gateway-system'
+            '    local pair=""',
+            '    pair="$(kubectl get service -n "$GATEWAY_NAMESPACE"'
             ' -l "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME,'
             'gateway.envoyproxy.io/owning-gateway-namespace=$GATEWAY_NAMESPACE"'
-            " -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)\"",
-            '    if [[ -n "$svc_name" ]]; then',
-            '      svc_ns="envoy-gateway-system"',
-            "    else",
-            '      svc_name="$(kubectl get service -n envoy-gateway-system'
+            " -o jsonpath='{.items[0].metadata.namespace}{\"/\"}{.items[0].metadata.name}'"
+            ' 2>/dev/null || true)"',
+            '    if [[ -n "$pair" ]]; then',
+            '      svc_ns="${pair%%/*}"',
+            '      svc_name="${pair#*/}"',
+            "    fi",
+            '    if [[ -z "$svc_name" ]]; then',
+            '      svc_name="$(kubectl get service -n "$GATEWAY_NAMESPACE"'
             ' -l "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME"'
             " -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)\"",
             '      if [[ -n "$svc_name" ]]; then',
-            '        svc_ns="envoy-gateway-system"',
-            "      else",
-            '        svc_name="$(kubectl get service -n "$GATEWAY_NAMESPACE"'
+            '        svc_ns="$GATEWAY_NAMESPACE"',
+            "      fi",
+            "    fi",
+            '    if [[ -z "$svc_name" ]]; then',
+            "      # Envoy Gateway can create the data-plane Service in its controller",
+            "      # namespace; the owning-namespace label still identifies it.",
+            '      pair="$(kubectl get service -A'
+            ' -l "gateway.envoyproxy.io/owning-gateway-name=$GATEWAY_NAME,'
+            'gateway.envoyproxy.io/owning-gateway-namespace=$GATEWAY_NAMESPACE"'
+            " -o jsonpath='{.items[0].metadata.namespace}{\"/\"}{.items[0].metadata.name}'"
+            ' 2>/dev/null || true)"',
+            '      if [[ -n "$pair" ]]; then',
+            '        svc_ns="${pair%%/*}"',
+            '        svc_name="${pair#*/}"',
+            "      fi",
+            "    fi",
+            '    if [[ -z "$svc_name" ]]; then',
+            '      svc_name="$(kubectl get service -n "$GATEWAY_NAMESPACE"'
             ' -l "gateway.networking.k8s.io/gateway-name=$GATEWAY_NAME"'
             " -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)\"",
+            '      if [[ -n "$svc_name" ]]; then',
+            '        svc_ns="$GATEWAY_NAMESPACE"',
             "      fi",
             "    fi",
             "  fi",
@@ -3828,6 +4927,16 @@ class GatewayOpsService:
             '    GATEWAY_ADDRESS="${GATEWAY_ADDRESS#"${GATEWAY_ADDRESS%%[![:space:]]*}"}"',
             '    GATEWAY_ADDRESS="${GATEWAY_ADDRESS%% *}"',
             "  fi",
+            '  if [[ -z "$GATEWAY_PORT" && "$GATEWAY_PROVIDER" == "envoy-ai-gateway" ]]; then',
+            '    local proxy_name=""',
+            '    proxy_name="$(kubectl get gateway "$GATEWAY_NAME" -n "$GATEWAY_NAMESPACE"'
+            " -o jsonpath='{.spec.infrastructure.parametersRef.name}' 2>/dev/null || true)\"",
+            '    if [[ -z "$proxy_name" ]]; then proxy_name="${GATEWAY_NAME}-proxy"; fi',
+            '    GATEWAY_PORT="$(kubectl get envoyproxy "$proxy_name" -n "$GATEWAY_NAMESPACE"'
+            " -o jsonpath='{.spec.provider.kubernetes.envoyService.patch.value.spec.ports[0].nodePort}'"
+            ' 2>/dev/null || true)"',
+            '    [[ "$GATEWAY_PORT" =~ ^[0-9]+$ ]] || GATEWAY_PORT=""',
+            "  fi",
             '  if [[ -z "$GATEWAY_ADDRESS" ]]; then',
             '    GATEWAY_ADDRESS="$(kubectl get gateway "$GATEWAY_NAME" -n "$GATEWAY_NAMESPACE"'
             " -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)\"",
@@ -3840,25 +4949,63 @@ class GatewayOpsService:
             '      GATEWAY_ADDRESS=""',
             "      ;;",
             "  esac",
-            '  local n_ready n_ext n_int first_int=""',
-            "  while IFS='|' read -r n_ready n_ext n_int; do",
-            '    n_ext="${n_ext%% *}"',
-            '    n_int="${n_int%% *}"',
-            '    if [[ "$n_ready" == "True" ]]; then',
-            '      if [[ -n "$n_ext" ]]; then',
-            '        GATEWAY_NODE_ADDRESS="$n_ext"',
-            "        break",
-            '      elif [[ -n "$n_int" && -z "$first_int" ]]; then',
-            '        first_int="$n_int"',
-            "      fi",
+            '  local endpoint_nodes=""',
+            '  if [[ -n "$svc_name" ]]; then',
+            '    local etp=""',
+            '    etp="$(kubectl get service "$svc_name" -n "$svc_ns"'
+            " -o jsonpath='{.spec.externalTrafficPolicy}' 2>/dev/null || true)\"",
+            '    if [[ "$etp" == "Local" ]]; then',
+            '      endpoint_nodes="$(kubectl get endpoints "$svc_name" -n "$svc_ns"'
+            " -o jsonpath='{range .subsets[*].addresses[*]}{.nodeName}{\"\\n\"}{end}'"
+            ' 2>/dev/null || true)"',
             "    fi",
-            "  done < <(kubectl get nodes -o jsonpath="
-            '\'{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"|"}'
+            "  fi",
+            '  local n_name n_ready n_int n_ext n_unsched worker_int=""',
+            '  if [[ -n "$endpoint_nodes" ]]; then',
+            "    while IFS='|' read -r n_name n_ready n_int n_ext n_unsched; do",
+            '      n_ext="${n_ext%% *}"',
+            '      n_int="${n_int%% *}"',
+            '      if [[ "$n_ready" != "True" ]]; then continue; fi',
+            '      if [[ "$n_unsched" == "true" || "$n_unsched" == "True" ]]; then continue; fi',
+            '      if grep -qxF -- "$n_name" <<< "$endpoint_nodes"; then',
+            '        GATEWAY_NODE_ADDRESS="${n_int:-$n_ext}"',
+            "        break",
+            "      fi",
+            "    done < <(kubectl get nodes -o jsonpath="
+            '\'{range .items[*]}{.metadata.name}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}'
+            '{.status.addresses[?(@.type=="InternalIP")].address}{"|"}'
             '{.status.addresses[?(@.type=="ExternalIP")].address}{"|"}'
+            '{.spec.unschedulable}{"\\n"}{end}\''
+            " 2>/dev/null || true)",
+            "  fi",
+            '  if [[ -z "$GATEWAY_NODE_ADDRESS" ]]; then',
+            "    while IFS='|' read -r n_name n_ready n_int n_ext n_unsched; do",
+            '      n_ext="${n_ext%% *}"',
+            '      n_int="${n_int%% *}"',
+            '      if [[ "$n_ready" != "True" ]]; then continue; fi',
+            '      if [[ "$n_unsched" == "true" || "$n_unsched" == "True" ]]; then continue; fi',
+            '      if [[ -z "$worker_int" ]]; then worker_int="${n_int:-$n_ext}"; fi',
+            "    done < <(kubectl get nodes -l '!node-role.kubernetes.io/control-plane' -o jsonpath="
+            '\'{range .items[*]}{.metadata.name}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}'
+            '{.status.addresses[?(@.type=="InternalIP")].address}{"|"}'
+            '{.status.addresses[?(@.type=="ExternalIP")].address}{"|"}'
+            '{.spec.unschedulable}{"\\n"}{end}\''
+            " 2>/dev/null || true)",
+            "  fi",
+            '  if [[ -z "$GATEWAY_NODE_ADDRESS" && -n "$worker_int" ]]; then',
+            '    GATEWAY_NODE_ADDRESS="$worker_int"',
+            "  fi",
+            '  if [[ -z "$GATEWAY_NODE_ADDRESS" ]]; then',
+            '    local ready_int=""',
+            "    while IFS='|' read -r n_ready n_int; do",
+            '      if [[ "$n_ready" != "True" ]]; then continue; fi',
+            '      ready_int="${n_int%% *}"',
+            '      if [[ -n "$ready_int" ]]; then break; fi',
+            "    done < <(kubectl get nodes -o jsonpath="
+            '\'{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"|"}'
             '{.status.addresses[?(@.type=="InternalIP")].address}{"\\n"}{end}\''
             " 2>/dev/null || true)",
-            '  if [[ -z "$GATEWAY_NODE_ADDRESS" && -n "$first_int" ]]; then',
-            '    GATEWAY_NODE_ADDRESS="$first_int"',
+            '    GATEWAY_NODE_ADDRESS="$ready_int"',
             "  fi",
             "}",
             "",
@@ -3947,6 +5094,10 @@ class GatewayOpsService:
             *render_helm_pending_recovery_function(),
             "",
         ]
+        needs_istio_webhook_preflight = mode in ("gateway_repair", "all") and gw_provider == "istio"
+        if needs_istio_webhook_preflight:
+            lines.extend(render_istio_webhook_preflight_function())
+            lines.append("")
         if epp_targets:
             jsonpath_args = "'{.spec.template.spec.containers[*].args}'"
             jsonpath_rows = '\'{range .spec.template.spec.containers[*]}{.name}{"\\t"}{.args[*]}{"\\n"}{end}\''
@@ -4018,6 +5169,10 @@ class GatewayOpsService:
                 ]
             )
 
+        if needs_istio_webhook_preflight:
+            lines.append("lens_check_stale_istio_webhooks")
+            lines.append("")
+
         # 1. Stale/deleted resources cleanup (idempotent)
         for item in delete_items:
             kind = str(item["kind"]).lower()
@@ -4063,10 +5218,15 @@ class GatewayOpsService:
             lines.append("check_cluster_schedulability")
             lines.append("")
 
+        # Grant future model-service route writes to the edit identity before
+        # publishing the routes that need them now.
+        if rbac_lines:
+            lines.extend(rbac_lines)
+
         # 2. Apply Gateway / Route / ConfigMap / ReferenceGrant / InferenceModelRewrite manifests
-        if apply_docs:
+        if manifest_docs:
             rendered_yaml = _validate_multiline_yaml(
-                yaml.safe_dump_all(apply_docs, sort_keys=False, default_flow_style=False),
+                yaml_dumps_all(manifest_docs, sort_keys=False, default_flow_style=False),
                 "manifestYaml",
             )
             delim = _heredoc_delimiter(rendered_yaml, "LENS_MS_YAML")
@@ -4075,6 +5235,28 @@ class GatewayOpsService:
             lines.append(delim)
             lines.append("append_done 'apply-manifests'")
             lines.append("")
+
+        if authz_docs:
+            authz_yaml = _validate_multiline_yaml(
+                yaml_dumps_all(authz_docs, sort_keys=False, default_flow_style=False),
+                "authzManifestYaml",
+            )
+            delim = _heredoc_delimiter(authz_yaml, "LENS_MS_AUTHZ")
+            lines.extend(
+                [
+                    'GATEWAY_UID="$(kubectl get gateway "$GATEWAY_NAME" -n "$GATEWAY_NAMESPACE" '
+                    "-o jsonpath='{.metadata.uid}' 2>/dev/null || true)\"",
+                    'if [[ -z "$GATEWAY_UID" ]]; then',
+                    '  echo "error: shared Gateway $GATEWAY_NAMESPACE/$GATEWAY_NAME has no UID" >&2',
+                    "  exit 1",
+                    "fi",
+                    f"sed \"s/__LENS_GATEWAY_UID__/$GATEWAY_UID/g\" <<'{delim}' | kubectl apply -f -",
+                    *authz_yaml.rstrip("\n").splitlines(),
+                    delim,
+                    "append_done 'apply-authz'",
+                    "",
+                ]
+            )
 
         # 3. IPP install / config update (zero --set flags)
         if ipp_release is not None:
@@ -4093,6 +5275,8 @@ class GatewayOpsService:
                 "--namespace",
                 shlex.quote(gw_ns),
                 "--create-namespace",
+                "--labels",
+                shlex.quote(LENS_HELM_RELEASE_LABELS),
             ]
             if ipp_release.get("version"):
                 helm_parts.extend(["--version", shlex.quote(ipp_release["version"])])
@@ -4143,11 +5327,144 @@ class GatewayOpsService:
             lines.append("append_done 'install-ipp'")
             lines.append("")
 
+        if authz_docs:
+            from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
+
+            record_name = shlex.quote(ADMIN_VERIFICATION_CONFIGMAP)
+            record_patch = json.dumps(
+                {
+                    "data": {
+                        "clusterId": cluster_id,
+                        "status": "complete",
+                        "component.gateway.authz.key": "gateway.authz",
+                        "component.gateway.authz.state": "installed",
+                        "component.gateway.authz.clusterId": cluster_id,
+                        "component.gateway.authz.gatewayUid": "__LENS_GATEWAY_UID__",
+                        "component.gateway.authz.namespace": gw_ns,
+                        "op.gateway.authz.state": "done",
+                        "op.gateway.authz.clusterId": cluster_id,
+                        "op.gateway.authz.gatewayUid": "__LENS_GATEWAY_UID__",
+                    }
+                },
+                separators=(",", ":"),
+            )
+            lines.extend(
+                [
+                    f"LENS_RECORD_PATCH={shlex.quote(record_patch)}",
+                    'LENS_RECORD_PATCH="${LENS_RECORD_PATCH//__LENS_GATEWAY_UID__/$GATEWAY_UID}"',
+                    f'if kubectl get configmap {record_name} -n "$GATEWAY_NAMESPACE" >/dev/null 2>&1; then',
+                    f'  kubectl patch configmap {record_name} -n "$GATEWAY_NAMESPACE" '
+                    '--type merge -p "$LENS_RECORD_PATCH" >/dev/null',
+                    "else",
+                    f'  kubectl create configmap {record_name} -n "$GATEWAY_NAMESPACE" \\',
+                    '    --from-literal=clusterId="$CLUSTER_ID" \\',
+                    "    --from-literal=status=complete \\",
+                    "    --from-literal=component.gateway.authz.key=gateway.authz \\",
+                    "    --from-literal=component.gateway.authz.state=installed \\",
+                    '    --from-literal=component.gateway.authz.clusterId="$CLUSTER_ID" \\',
+                    '    --from-literal=component.gateway.authz.gatewayUid="$GATEWAY_UID" \\',
+                    '    --from-literal=component.gateway.authz.namespace="$GATEWAY_NAMESPACE" \\',
+                    "    --from-literal=op.gateway.authz.state=done \\",
+                    '    --from-literal=op.gateway.authz.clusterId="$CLUSTER_ID" \\',
+                    '    --from-literal=op.gateway.authz.gatewayUid="$GATEWAY_UID" >/dev/null',
+                    "fi",
+                    "",
+                ]
+            )
         lines.append("discover_gateway_endpoint || true")
         lines.append("write_marker complete")
         lines.append("prune_old_markers || true")
         lines.append('printf "Lens model-service handoff complete (desiredHash=%s)\\n" "$DESIRED_HASH"')
         return "\n".join(lines) + "\n"
+
+    async def _model_service_route_rbac_lines(
+        self,
+        cluster_id: str,
+        namespace: str,
+        *,
+        caps: ClusterGatewayCapabilities,
+        warnings: list[str],
+        provider: str = DEFAULT_PROVIDER,
+    ) -> list[str]:
+        """Additive Role/RoleBinding update for route writes and authz policy reads.
+
+        ``kubectl auth reconcile`` adds missing rules without dropping permissions
+        the cluster's Lens-namespace Role already carries.
+        """
+        if (caps.can_reconcile_routes and caps.can_read_authz_policy) or not namespace:
+            return []
+        from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
+        from llm_d_lens.cluster.evaluator import (  # noqa: PLC0415
+            LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+            detect_kubeconfig_subject,
+            namespace_operator_role_binding_manifest,
+            namespace_operator_role_manifest,
+        )
+
+        checks: list[CheckRule] = []
+        if not caps.can_reconcile_routes:
+            checks.extend(
+                CheckRule(
+                    verb=verb,
+                    api_group=api_group,
+                    resource=resource,
+                    scope="namespace",
+                    subresource=subresource or None,
+                    namespace=namespace,
+                )
+                for verb, api_group, resource, subresource, _ns in gateway_route_ssar_checks(namespace)
+            )
+        authz_target = _AUTHZ_POLICY_RESOURCES.get(provider)
+        if authz_target is not None and not caps.can_read_authz_policy:
+            authz_group, authz_resource = authz_target
+            checks.extend(
+                CheckRule(
+                    verb=verb,
+                    api_group=authz_group,
+                    resource=authz_resource,
+                    scope="namespace",
+                    namespace=namespace,
+                )
+                for verb in ("get", "list")
+            )
+        role_manifest = namespace_operator_role_manifest(
+            namespace,
+            checks,
+            role_name=LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+        )
+        try:
+            subject = await detect_kubeconfig_subject(cluster_id, runner=self._runner_factory(cluster_id))
+        except Exception:  # noqa: BLE001 - keep the Role; warn about the missing binding
+            subject = None
+        binding_manifest = namespace_operator_role_binding_manifest(
+            namespace,
+            subject,
+            role_name=LENS_NAMESPACE_OPERATOR_ROLE_NAME,
+        )
+        manifests: list[dict[str, Any]] = [role_manifest]
+        if binding_manifest is None:
+            warnings.append(
+                f"Could not auto-detect the Kubernetes subject for namespace '{namespace}'. "
+                f"The script adds route permissions to Role '{LENS_NAMESPACE_OPERATOR_ROLE_NAME}' "
+                "without a RoleBinding; bind it to your kubeconfig's ServiceAccount or User before "
+                "publishing routes."
+            )
+        else:
+            manifests.append(binding_manifest)
+        rendered = _validate_multiline_yaml(
+            yaml_dumps_all(manifests, sort_keys=False, default_flow_style=False),
+            "lensNamespaceRbacYaml",
+        )
+        delimiter = _heredoc_delimiter(rendered, "LENS_NS_RBAC")
+        return [
+            f"# Add model-service route permissions to {LENS_NAMESPACE_OPERATOR_ROLE_NAME} in {namespace}",
+            f"kubectl get namespace {shlex.quote(namespace)} >/dev/null 2>&1 "
+            f"|| kubectl create namespace {shlex.quote(namespace)}",
+            f"kubectl auth reconcile -f - <<'{delimiter}'",
+            *rendered.rstrip("\n").splitlines(),
+            delimiter,
+            "",
+        ]
 
     async def _build_remediation_plan(
         self,
@@ -4168,6 +5485,7 @@ class GatewayOpsService:
         excluding_member_ids: frozenset[str] = frozenset(),
         superset_context_out: dict[str, Any] | None = None,
         routable_group_ids_out: list[str] | None = None,
+        include_route_rbac: bool = False,
     ) -> tuple[GatewayHandoffPayload, dict[str, Any], set[str], list[dict[str, Any]]]:
         if mode not in ("routes", "gateway_repair", "ipp_config", "all"):
             raise GatewayValidationError(f"unsupported remediation mode: {mode!r}")
@@ -4220,18 +5538,43 @@ class GatewayOpsService:
             if service_type is None and service_port:
                 service_type = "NodePort"
             resolved_service_type = service_type
-            gw_yaml = render_inference_gateway(
-                namespace=gw_ns,
-                gateway_name=gw_name,
-                provider=gw_provider,
-                service_type=service_type,
-                service_port=int(service_port) if service_port is not None else None,
-                tolerations=BASELINE_CONTROL_PLANE_TOLERATIONS if service_type else None,
-                authz_host=authz_host,
-                authz_port=authz_port,
-                authz_cluster_id=safe_cluster_id,
-                authz_tls_insecure=authz_tls_insecure_enabled(),
-            )
+            live_gateway_uid = await self._live_gateway_uid(safe_cluster_id, gw_ns, gw_name)
+            if live_gateway_uid:
+                # A Gateway already exists (Lens- or administrator-owned). Never
+                # reapply the Namespace/GatewayClass/Gateway over it; repair only
+                # the authz resources that target it.
+                warnings.append(
+                    f"Shared Gateway {gw_ns}/{gw_name} already exists; the repair script leaves it untouched "
+                    "and only applies ext_authz resources."
+                )
+                gw_yaml = yaml_dumps_all(
+                    render_gateway_ext_auth(
+                        provider=gw_provider,
+                        namespace=gw_ns,
+                        gateway_name=gw_name,
+                        authz_host=authz_host,
+                        authz_port=authz_port,
+                        authz_gateway_uid="__LENS_GATEWAY_UID__",
+                        authz_tls_insecure=authz_tls_insecure_enabled(),
+                    )
+                    if authz_host and authz_port is not None
+                    else [],
+                    sort_keys=False,
+                )
+            else:
+                gw_yaml = render_inference_gateway(
+                    namespace=gw_ns,
+                    gateway_name=gw_name,
+                    provider=gw_provider,
+                    service_type=service_type,
+                    service_port=int(service_port) if service_port is not None else None,
+                    tolerations=BASELINE_CONTROL_PLANE_TOLERATIONS if service_type else None,
+                    authz_host=authz_host,
+                    authz_port=authz_port,
+                    authz_cluster_id=safe_cluster_id,
+                    authz_gateway_uid="__LENS_GATEWAY_UID__" if authz_host else None,
+                    authz_tls_insecure=authz_tls_insecure_enabled(),
+                )
             for doc in yaml.safe_load_all(gw_yaml):
                 if not isinstance(doc, dict):
                     continue
@@ -4250,6 +5593,7 @@ class GatewayOpsService:
                         namespace=doc_ns,
                         name=doc_name,
                         summary=f"Apply shared {doc_kind} {doc_name}" + (f" in {doc_ns}" if doc_ns else ""),
+                        content_hash=document_content_hash(doc),
                     )
                 )
 
@@ -4323,6 +5667,14 @@ class GatewayOpsService:
                             doc_name = str(meta["name"])
                             apply_docs.append(doc)
                             desired_keys.add((doc_kind.lower(), doc_ns, doc_name))
+                            # Member-scoped grants and rewrites are applied online by
+                            # the edit identity (_sync_permitted_member_namespaces), so
+                            # they are not administrator handoff work even though they
+                            # stay in the manifest set for stable hashing.
+                            if doc_kind in ("ReferenceGrant", "InferenceModelRewrite") and (
+                                doc_ns in effective_caps.permitted_member_namespaces
+                            ):
+                                continue
                             pending_ops.append(
                                 PendingOperationItem(
                                     id=f"apply-{doc_kind.lower()}-{doc_ns}-{doc_name}",
@@ -4331,6 +5683,7 @@ class GatewayOpsService:
                                     namespace=doc_ns,
                                     name=doc_name,
                                     summary=f"Apply {doc_kind} {doc_ns}/{doc_name} for {group.name}",
+                                    content_hash=document_content_hash(doc),
                                 )
                             )
                     epp_transport = "TLS" if epp_secure_serving(provider=gw_provider) else "plaintext"
@@ -4574,7 +5927,7 @@ class GatewayOpsService:
             }
             if body is not None:
                 values_dict["payloadProcessor"]["customConfig"] = body
-            values_yaml = yaml.safe_dump(values_dict, sort_keys=False)
+            values_yaml = yaml_dumps(values_dict, sort_keys=False)
             ipp_release = {
                 "name": DEFAULT_IPP_NAME,
                 "chart": chart,
@@ -4629,6 +5982,17 @@ class GatewayOpsService:
             routable_group_ids_out.extend(sorted_routable_group_ids)
 
         marker_name = f"lens-ms-handoff-{desired_hash[:16]}"
+        rbac_lines = (
+            await self._model_service_route_rbac_lines(
+                safe_cluster_id,
+                gw_ns,
+                caps=effective_caps,
+                warnings=warnings,
+                provider=gw_provider,
+            )
+            if include_route_rbac and mode in ("routes", "gateway_repair", "all")
+            else []
+        )
         script = self._build_handoff_script(
             cluster_id=safe_cluster_id,
             gw_ns=gw_ns,
@@ -4642,6 +6006,10 @@ class GatewayOpsService:
             ipp_release=ipp_release,
             gw_name=gw_name,
             gw_provider=gw_provider,
+            rbac_lines=rbac_lines,
+            lens_namespace=str(getattr(cluster, "lens_namespace", None) or ""),
+            expected_api_server=kubeconfig_server_identity(read_kubeconfig(safe_cluster_id)),
+            cluster_name=str(getattr(cluster, "name", "") or ""),
         )
         raw_state = saved_state or {}
         verified_hash = raw_state.get("verifiedHash")
@@ -4955,6 +6323,18 @@ class GatewayOpsService:
         mode: GatewayRemediationMode = "routes",
         marker_namespace: str | None = None,
     ) -> GatewayHandoffPayload:
+        try:
+            return await self._get_remediation(cluster_id, mode=mode, marker_namespace=marker_namespace)
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
+
+    async def _get_remediation(
+        self,
+        cluster_id: str,
+        *,
+        mode: GatewayRemediationMode = "routes",
+        marker_namespace: str | None = None,
+    ) -> GatewayHandoffPayload:
         """Render the current Orchestration administrator remediation script without mutating DB."""
         cluster = get_cluster(cluster_id)
         if cluster is None:
@@ -4980,10 +6360,33 @@ class GatewayOpsService:
             marker_namespace=marker_namespace or saved_state.get("markerNamespace"),
             saved_state=saved_state,
             caps=caps,
+            include_route_rbac=True,
         )
         return payload
 
     async def create_remediation(
+        self,
+        cluster_id: str,
+        *,
+        mode: GatewayRemediationMode = "routes",
+        ipp_config: str | None = None,
+        provider: str | None = None,
+        marker_namespace: str | None = None,
+        actor: str | None = None,
+    ) -> GatewayHandoffPayload:
+        try:
+            return await self._create_remediation(
+                cluster_id,
+                mode=mode,
+                ipp_config=ipp_config,
+                provider=provider,
+                marker_namespace=marker_namespace,
+                actor=actor,
+            )
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
+
+    async def _create_remediation(
         self,
         cluster_id: str,
         *,
@@ -5029,6 +6432,7 @@ class GatewayOpsService:
                 marker_namespace=effective_marker_ns,
                 saved_state=saved_state,
                 caps=caps,
+                include_route_rbac=True,
             )
             if self._is_non_mutating_preview(
                 mode=mode,
@@ -5084,6 +6488,26 @@ class GatewayOpsService:
         marker_namespace: str | None = None,
         actor: str | None = None,
     ) -> GatewayRemediationVerifyResult:
+        try:
+            return await self._verify_remediation(
+                cluster_id,
+                mode=mode,
+                expected_hash=expected_hash,
+                marker_namespace=marker_namespace,
+                actor=actor,
+            )
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
+
+    async def _verify_remediation(
+        self,
+        cluster_id: str,
+        *,
+        mode: GatewayRemediationMode | None = None,
+        expected_hash: str | None = None,
+        marker_namespace: str | None = None,
+        actor: str | None = None,
+    ) -> GatewayRemediationVerifyResult:
         """Verify whether the Orchestration administrator handoff script has been applied."""
         if mode is not None and mode not in ("routes", "gateway_repair", "ipp_config", "all"):
             raise GatewayValidationError(f"unsupported remediation mode: {mode!r}")
@@ -5109,6 +6533,16 @@ class GatewayOpsService:
                 active_mode_raw if active_mode_raw in ("routes", "gateway_repair", "ipp_config", "all") else "routes"
             )
             effective_mode: GatewayRemediationMode = mode if mode is not None else active_mode
+            authz_state: Literal["matches", "stale", "unknown"] = "matches"
+            if effective_mode in ("routes", "gateway_repair", "all"):
+                authz_state = await self._gateway_authz_state_for_cluster(
+                    cluster_id,
+                    cluster,
+                    namespace=gateway_namespace_for(cluster_id, getattr(cluster, "gateway_namespace", None)),
+                    gateway_name=getattr(cluster, "gateway_name", None) or DEFAULT_GATEWAY_NAME,
+                    provider=getattr(cluster, "gateway_provider", None) or DEFAULT_PROVIDER,
+                    caps=caps,
+                )
             if (
                 effective_mode in ("routes", "gateway_repair", "all")
                 and caps.probe_conclusive
@@ -5283,7 +6717,10 @@ class GatewayOpsService:
                             if not rewrite_avail:
                                 continue
                         if dsel:
-                            check_args = ["get", dkind, "-A", "-l", str(dsel), "-o", "json"]
+                            if dns:
+                                check_args = ["get", dkind, "-n", dns, "-l", str(dsel), "-o", "json"]
+                            else:
+                                check_args = ["get", dkind, "-A", "-l", str(dsel), "-o", "json"]
                         else:
                             check_args = ["get", dkind, dname, "-n", dns, "-o", "json", "--ignore-not-found=true"]
                         try:
@@ -5303,6 +6740,14 @@ class GatewayOpsService:
                                     break
                             except ValueError:
                                 pass
+
+            live_docs_ok = False
+            if caps.can_read_gateway_namespace:
+                live_docs_ok = await self._live_manifest_state_verified(
+                    cluster_id,
+                    gw_ns,
+                    payload.pending_operations,
+                )
 
             # 3. External HTTP Gateway route probe (SSRF-safe, zero port-forward)
             gateway_reachable: bool | None = None
@@ -5361,7 +6806,7 @@ class GatewayOpsService:
                             try:
                                 resp = await client.post(
                                     f"{probe_url.rstrip('/')}/chat/completions",
-                                    headers={"X-Gateway-Base-Model-Name": public_model},
+                                    headers={**GATEWAY_PROBE_HEADERS, "X-Gateway-Base-Model-Name": public_model},
                                     json={
                                         "model": group.name,
                                         "messages": [{"role": "user", "content": "ping"}],
@@ -5434,9 +6879,13 @@ class GatewayOpsService:
                 verified = (
                     marker_ok
                     or no_work_ok
+                    or (caps.can_read_gateway_namespace and not delete_items and live_docs_ok)
                     or (caps.can_read_gateway_namespace and k8s_routes_ok and bool(desired_route_names or delete_items))
                 ) and not has_blocking_http
 
+            authz_blocked = effective_mode in ("routes", "gateway_repair", "all") and authz_state != "matches"
+            if authz_blocked:
+                verified = False
             reconcile_status: GatewayReconcileStatus = "synced" if verified else "admin_handoff_required"
             if verified:
                 remaining_snapshots = self._extract_mode_snapshots(state_dict)
@@ -5572,7 +7021,12 @@ class GatewayOpsService:
                 else:
                     msg = "Gateway handoff verified and synced."
             else:
-                if has_blocking_http:
+                if authz_blocked:
+                    msg = (
+                        f"Gateway ext_authz is {authz_state}; run the Orchestration administrator "
+                        "gateway repair script and re-check."
+                    )
+                elif has_blocking_http:
                     msg = "Gateway route probe reported pending (404) routes."
                 elif marker_status in ("missing", "partial", "stale", "forbidden"):
                     msg = (
@@ -5678,6 +7132,7 @@ class GatewayOpsService:
             caps=caps,
             extra_deletes=extra_deletes,
             excluding_group_ids=frozenset({group.id}),
+            include_route_rbac=True,
         )
         if payload.pending_operations:
             payload = await self._restore_synced_if_reverted(
@@ -5879,6 +7334,7 @@ class GatewayOpsService:
                 caps=caps,
                 extra_deletes=extra_deletes,
                 excluding_member_ids=frozenset({member.id}),
+                include_route_rbac=True,
             )
             if payload.pending_operations:
                 payload = await self._restore_synced_if_reverted(
@@ -5905,6 +7361,80 @@ class GatewayOpsService:
             )
             return payload
 
+    async def _gateway_authz_state_for_cluster(
+        self,
+        cluster_id: str,
+        cluster: Any,
+        *,
+        namespace: str,
+        gateway_name: str,
+        provider: str,
+        caps: ClusterGatewayCapabilities | None = None,
+    ) -> Literal["matches", "stale", "unknown"]:
+        """Whether the ext_authz policy targets this cluster, is stale, or is unknown.
+
+        A reused Lens namespace may still carry an earlier cluster record's
+        EnvoyFilter/SecurityPolicy. Unreadable policies are allowed only when this
+        cluster's administrator record proves the authz policy was verified.
+        """
+        if provider == "gke":
+            return "matches"
+        authz_host, _ = resolve_authz_endpoint(getattr(cluster, "gateway_authz_host", None))
+        if not authz_host:
+            return "matches"
+        target = _AUTHZ_POLICY_RESOURCES.get(provider)
+        if target is None:
+            return "matches"
+        gateway_uid = await self._live_gateway_uid(cluster_id, namespace, gateway_name)
+        if gateway_uid is None:
+            gateway_uid = gateway_uid_for_cluster(cluster_id)
+        if gateway_uid and set(cluster_ids_for_gateway_uid(gateway_uid)) - {cluster_id}:
+            # Another finalized record owns this live Gateway; reusing its
+            # authz policy here would be a real conflict.
+            return "stale"
+        if caps is not None and not caps.can_read_authz_policy:
+            state: Literal["matches", "stale", "unknown"] = "unknown"
+        else:
+            group, resource = target
+            policy_name = f"{gateway_name}-authz"
+            try:
+                result = await self._kubectl(
+                    cluster_id,
+                    ["get", f"{resource}.{group}", policy_name, "-n", namespace, "-o", "json"],
+                    timeout=20,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                result = None
+            if result is None:
+                state = "unknown"
+            elif result.returncode == 0:
+                try:
+                    document = json.loads(getattr(result, "stdout", "") or "{}")
+                except (TypeError, ValueError):
+                    return "unknown"
+                payload = document if isinstance(document, Mapping) else {}
+                legacy_ids = legacy_authz_cluster_ids(cluster_id)
+                return (
+                    "matches"
+                    if authz_policy_matches_cluster(
+                        payload,
+                        provider,
+                        cluster_id,
+                        gateway_uid,
+                        legacy_cluster_ids=legacy_ids,
+                    )
+                    else "stale"
+                )
+            elif _is_missing_crd_or_kind_error(result):
+                return "stale"
+            else:
+                state = "unknown"
+        if state == "unknown":
+            record = await self._read_admin_record_data(cluster_id)
+            if record is not None and self._record_proves_gateway_authz(record, cluster_id, gateway_uid):
+                return "matches"
+        return state
+
     async def reconcile_cluster_gateway(
         self, cluster_id: str, *, actor: str | None = None, on_log: OnLog | None = None
     ) -> GatewayOperation:
@@ -5914,8 +7444,11 @@ class GatewayOpsService:
         InferencePool. Zero-weight members remain associated but are omitted from
         backendRefs. Successful submission does not prove the traffic split.
         """
-        async with _cluster_gateway_lock(cluster_id):
-            return await self._reconcile_cluster_gateway(cluster_id, actor=actor, on_log=on_log)
+        try:
+            async with _cluster_gateway_lock(cluster_id):
+                return await self._reconcile_cluster_gateway(cluster_id, actor=actor, on_log=on_log)
+        finally:
+            self._invalidate_gateway_probe_cache(cluster_id)
 
     async def _reconcile_cluster_gateway(
         self, cluster_id: str, *, actor: str | None = None, on_log: OnLog | None = None
@@ -5940,6 +7473,7 @@ class GatewayOpsService:
             )
 
         synced_member_ns: set[str] = set()
+        authz_state: Literal["matches", "stale", "unknown"] = "matches"
 
         async def _handoff_locked(reason_message: str, *, mode: GatewayRemediationMode = "routes") -> GatewayOperation:
             _, saved_state = self._load_handoff_locked(cluster_id)
@@ -5970,6 +7504,7 @@ class GatewayOpsService:
                     marker_namespace=saved_state.get("markerNamespace"),
                     saved_state=effective_saved_state,
                     caps=refreshed_caps,
+                    include_route_rbac=True,
                 )
             except GatewayValidationError as error:
                 return self._finish(operation, ok=False, message=str(error))
@@ -5993,7 +7528,28 @@ class GatewayOpsService:
                     "accessMode": refreshed_caps.access_mode,
                     "handoff": payload.api_payload(),
                     "desiredHash": payload.desired_hash,
+                    "handoffRequired": True,
+                    "mode": mode,
+                    "authzState": authz_state,
                 },
+            )
+
+        authz_state = await self._gateway_authz_state_for_cluster(
+            cluster_id,
+            cluster,
+            namespace=namespace,
+            gateway_name=name,
+            provider=provider,
+            caps=caps,
+        )
+        if authz_state in ("stale", "unknown") and not (caps.can_manage_gateway_infra and caps.can_reconcile_routes):
+            # Only an administrator can re-render the provider policy; never
+            # publish routes that route every request to a missing/another
+            # cluster record's authz.
+            return await _handoff_locked(
+                "Orchestration administrator gateway repair required: "
+                "Gateway ext_authz does not match this Lens cluster record",
+                mode="gateway_repair",
             )
 
         if caps.probe_conclusive and not caps.can_reconcile_routes:
@@ -6029,11 +7585,16 @@ class GatewayOpsService:
                 on_log=on_log,
             )
             if self.handoff_from_operation(install) is not None:
+                install_handoff = self.handoff_from_operation(install) or {}
+                install_detail = dict(install.detail_json or {})
+                install_detail.setdefault("handoffRequired", True)
+                install_detail.setdefault("mode", install_handoff.get("mode") or "gateway_repair")
+                install_detail.setdefault("authzState", authz_state)
                 return self._finish(
                     operation,
                     ok=True,
                     message=install.message,
-                    detail=dict(install.detail_json or {}),
+                    detail=install_detail,
                 )
             if install.status != "succeeded":
                 if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_message(install.message):
@@ -6148,14 +7709,14 @@ class GatewayOpsService:
                 return self._finish(
                     operation, ok=False, message=(applied.stderr or "model rewrite apply failed").strip()
                 )
+        rewrite_warnings: list[str] = []
         if rewrite_available:
-            try:
-                stale_rewrites = await self._managed_model_rewrites(cluster_id) - applied_rewrites
-            except GatewayOpsError as error:
-                if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_message(str(error)):
-                    self._invalidate_capability_cache(cluster_id)
-                    return await _handoff_locked("Orchestration administrator route sync required")
-                return self._finish(operation, ok=False, message=str(error))
+            rewrite_namespaces = self._rewrite_namespaces(cluster_id, namespace, caps=caps)
+            managed_rewrites, rewrite_warnings = await self._managed_model_rewrites(
+                cluster_id,
+                namespaces=rewrite_namespaces,
+            )
+            stale_rewrites = managed_rewrites - applied_rewrites
             for rewrite_namespace, rewrite_name in sorted(stale_rewrites):
                 deleted = await self._kubectl(
                     cluster_id,
@@ -6170,11 +7731,14 @@ class GatewayOpsService:
                     timeout=60,
                 )
                 if deleted.returncode != 0:
-                    if _should_handoff_on_forbidden(cluster_id, caps) and _is_forbidden_error(deleted):
-                        self._invalidate_capability_cache(cluster_id)
-                        return await _handoff_locked("Orchestration administrator route sync required")
-                    return self._finish(
-                        operation, ok=False, message=(deleted.stderr or "stale model rewrite removal failed").strip()
+                    if _is_unauthenticated_error(deleted):
+                        raise GatewayUnauthenticatedError(
+                            _sanitized_kubectl_error(deleted, "kubectl authentication error")
+                        )
+                    rewrite_warnings.append(
+                        f"Could not remove stale InferenceModelRewrite "
+                        f"{rewrite_namespace}/{rewrite_name}: "
+                        f"{(deleted.stderr or deleted.stdout or 'forbidden').strip()}"
                     )
         # Remove routes this cluster no longer serves (member deleted/moved away).
         try:
@@ -6218,6 +7782,20 @@ class GatewayOpsService:
                     f"and {len(documents)} other model route(s) were reconciled"
                 ),
             )
+        authz_state = await self._gateway_authz_state_for_cluster(
+            cluster_id,
+            cluster,
+            namespace=namespace,
+            gateway_name=name,
+            provider=provider,
+            caps=caps,
+        )
+        if authz_state in ("stale", "unknown"):
+            return await _handoff_locked(
+                "Orchestration administrator gateway repair required: "
+                "Gateway ext_authz does not match this Lens cluster record",
+                mode="gateway_repair",
+            )
         _, existing_handoff = self._load_handoff_locked(cluster_id)
         if existing_handoff.get("reconcileStatus") == "admin_handoff_required":
             self._save_handoff_locked(
@@ -6230,15 +7808,23 @@ class GatewayOpsService:
                 },
                 message="gateway reconciled",
             )
+        message = f"gateway reconciled ({provider}); {len(documents)} model route(s)"
+        if rewrite_warnings:
+            await self._log(on_log, "; ".join(rewrite_warnings))
+            message = f"{message}; rewrite cleanup warned: {'; '.join(rewrite_warnings)}"
         return self._finish(
             operation,
             ok=True,
-            message=f"gateway reconciled ({provider}); {len(documents)} model route(s)",
+            message=message,
             detail={
                 "provider": provider,
                 "namespace": namespace,
                 "routes": len(documents),
                 "removed": len(stale),
+                "handoffRequired": False,
+                "mode": "routes",
+                "authzState": authz_state,
+                **({"warnings": rewrite_warnings} if rewrite_warnings else {}),
             },
         )
 
@@ -6348,18 +7934,19 @@ class GatewayOpsService:
                         raise GatewayAdminHandoffRequired(handoff)
                     return
                 raise GatewayOpsError(f"cannot confirm removal of {kind}/{name}; retry model removal")
-        try:
-            await self._delete_model_rewrites_for_group(group.cluster_id, group.id)
-        except GatewayUnauthenticatedError:
-            raise
-        except GatewayOpsError as error:
-            if _should_handoff_on_forbidden(group.cluster_id, caps) and _is_forbidden_message(str(error)):
-                self._invalidate_capability_cache(group.cluster_id)
-                handoff = await self._record_deleted_group_handoff_locked(group)
-                if handoff.reconcile_status == "admin_handoff_required":
-                    raise GatewayAdminHandoffRequired(handoff) from error
-                return
-            raise
+        cleanup_warnings = await self._delete_model_rewrites_for_group(
+            group.cluster_id,
+            group.id,
+            namespace=namespace,
+            caps=caps,
+        )
+        if cleanup_warnings:
+            logger.warning(
+                "event=model_rewrite_cleanup_warned cluster_id=%s group_id=%s %s",
+                group.cluster_id,
+                group.id,
+                "; ".join(cleanup_warnings),
+            )
 
     async def scale_component(
         self,
@@ -6719,6 +8306,28 @@ class GatewayOpsService:
             components["modelServer"] = components["epp"]
             components["serving"] = "n/a"
 
+        # A routed pool with no parent status is not necessarily broken: Envoy
+        # Gateway can leave status.parents empty while traffic flows
+        # (envoyproxy/gateway#9536). Only treat it as ready when another signal
+        # proves the path works -- the end-to-end serving probe, or a ready
+        # route + model server on the Envoy AI Gateway provider.
+        if components.get("inferencePool") == "unreported":
+            provider_key = getattr(cluster, "gateway_provider", None) if cluster else None
+            epp_failed = components.get("epp") in ("degraded", "missing")
+            serving_failed = components.get("serving") in ("degraded", "unreachable")
+            model_ready = components.get("modelServer") == "ready"
+            route_ready = components.get("httpRoute") == "ready"
+            serving_ready = components.get("serving") == "ready"
+            if (
+                not epp_failed
+                and not serving_failed
+                and model_ready
+                and (serving_ready or (provider_key == "envoy-ai-gateway" and route_ready))
+            ):
+                components["inferencePool"] = "ready"
+            else:
+                components["inferencePool"] = "degraded"
+
         if caps.probe_conclusive and not caps.can_read_gateway_namespace:
             http_route_pending = components.get("httpRoute") == "pending"
             backend_ready = any(
@@ -6775,6 +8384,12 @@ class GatewayOpsService:
         has_trusted_host = bool(global_url or public_raw)
         needs_port_discovery = bool(public_raw and cluster_port is None and _gateway_public_url_needs_port(public_raw))
 
+        _, saved_state = self._load_handoff_locked(member.cluster_id)
+        discovered_raw = saved_state.get("discoveredGateway") if isinstance(saved_state, Mapping) else None
+        discovered_gw = self._parse_discovered_gateway(discovered_raw) if isinstance(discovered_raw, Mapping) else None
+        discovered_port = _valid_gateway_port(discovered_gw.get("gatewayPort")) if discovered_gw else None
+        discovered_node = discovered_gw.get("gatewayNodeAddress") if discovered_gw else None
+
         base = ""
         from_discovered = False
         if global_url or not needs_port_discovery:
@@ -6795,12 +8410,6 @@ class GatewayOpsService:
                     gw_cache[member.cluster_id] = base
             from_discovered = bool(base)
         if not base and needs_port_discovery:
-            _, saved_state = self._load_handoff_locked(member.cluster_id)
-            discovered_raw = saved_state.get("discoveredGateway") if isinstance(saved_state, Mapping) else None
-            discovered_gw = (
-                self._parse_discovered_gateway(discovered_raw) if isinstance(discovered_raw, Mapping) else None
-            )
-            discovered_port = _valid_gateway_port(discovered_gw.get("gatewayPort")) if discovered_gw else None
             if discovered_port is None:
                 namespace = gateway_namespace_for(member.cluster_id, getattr(cluster, "gateway_namespace", None))
                 try:
@@ -6819,13 +8428,35 @@ class GatewayOpsService:
             base = (
                 _external_gateway_probe_url(cluster, cluster_id=member.cluster_id, default_port=discovered_port) or ""
             )
+        if not base and isinstance(discovered_node, str) and discovered_node.strip():
+            node_port = discovered_port or cluster_port
+            if node_port:
+                formatted = format_host_port_url(discovered_node.strip(), node_port)
+                if formatted:
+                    base = f"{formatted}/v1"
+                    from_discovered = True
         if not base:
             return "n/a"
-        block_loopback = from_discovered and not has_trusted_host
-        try:
-            await _ensure_safe_gateway_url(base, allow_query=False, block_loopback=block_loopback)
-        except ValueError:
-            return "unreachable"
+
+        # Try the configured URL first, then the node the handoff actually
+        # selected. An auto-recorded public URL can name a node without a local
+        # Envoy endpoint (externalTrafficPolicy=Local), so a transport failure
+        # must fall through to the node candidate instead of declaring the data
+        # plane unreachable.
+        candidates: list[tuple[str, bool]] = []
+
+        def add_candidate(url: str, discovered: bool) -> None:
+            if url and all(existing != url for existing, _ in candidates):
+                candidates.append((url, discovered))
+
+        add_candidate(base, from_discovered)
+        if isinstance(discovered_node, str) and discovered_node.strip():
+            node_port = discovered_port or cluster_port
+            if node_port:
+                formatted = format_host_port_url(discovered_node.strip(), node_port)
+                if formatted:
+                    add_candidate(f"{formatted}/v1", True)
+
         # The shared route matches X-Gateway-Base-Model-Name against the public
         # service name, which may differ from model_ref for duplicate services.
         model = (group.name if group else None) or (group.model_ref if group else None)
@@ -6837,25 +8468,36 @@ class GatewayOpsService:
                 "max_tokens": 1,
             },
         }
+        post_kwargs["headers"] = {**GATEWAY_PROBE_HEADERS}
         if header_model:
-            post_kwargs["headers"] = {"X-Gateway-Base-Model-Name": header_model}
-        request_hook = _ssrf_discovered_gateway_request_hook if block_loopback else _ssrf_gateway_request_hook
-        try:
-            async with httpx.AsyncClient(
-                timeout=5.0,
-                trust_env=False,
-                follow_redirects=False,
-                event_hooks={"request": [request_hook]},
-            ) as client:
-                response = await client.post(
-                    f"{base.rstrip('/')}/chat/completions",
-                    **post_kwargs,
-                )
-        except Exception:  # noqa: BLE001 - any transport error means unreachable
-            return "unreachable"
-        if response.status_code == 404:
-            return "pending"
-        return "ready" if response.status_code < 500 else "degraded"
+            post_kwargs["headers"]["X-Gateway-Base-Model-Name"] = header_model
+        degraded = False
+        for candidate, discovered in candidates:
+            block_loopback = discovered and not has_trusted_host
+            try:
+                await _ensure_safe_gateway_url(candidate, allow_query=False, block_loopback=block_loopback)
+            except ValueError:
+                continue
+            request_hook = _ssrf_discovered_gateway_request_hook if block_loopback else _ssrf_gateway_request_hook
+            try:
+                async with httpx.AsyncClient(
+                    timeout=5.0,
+                    trust_env=False,
+                    follow_redirects=False,
+                    event_hooks={"request": [request_hook]},
+                ) as client:
+                    response = await client.post(
+                        f"{candidate.rstrip('/')}/chat/completions",
+                        **post_kwargs,
+                    )
+            except Exception:  # noqa: BLE001, S112 - any transport error means try the next candidate
+                continue
+            if response.status_code == 404:
+                return "pending"
+            if response.status_code < 500:
+                return "ready"
+            degraded = True
+        return "degraded" if degraded else "unreachable"
 
     async def _service_state(self, cluster_id: str, service: str, namespace: str) -> tuple[str, int]:
         """Return ``('ready' | 'missing' | 'unknown', address_count)`` for a Service's Endpoints/EndpointSlices."""
@@ -6985,15 +8627,44 @@ class GatewayOpsService:
         labels = ((payload.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
         selector = ",".join(f"{key}={value}" for key, value in labels.items()) or None
         parents = (payload.get("status") or {}).get("parents") or []
-        # Gateway parent status need not exist when no route references this pool.
-        state = "standby" if not routed and not parents else "degraded"
+        # Gateway implementations write Accepted and/or ResolvedRefs under
+        # status.parents[].conditions. Some (notably Envoy Gateway) can leave the
+        # parent list empty while the pool is actually serving (envoyproxy/gateway#9536),
+        # so "no parent status" is reported as unreported and corroborated later
+        # from the HTTPRoute/serving probe instead of being treated as a failure.
+        if not parents:
+            # ``unreported`` is internal: the pool object was read successfully
+            # but the controller has not published parent status yet. Callers
+            # corroborate it with route/serving checks instead of failing.
+            return ("standby" if not routed else "unreported"), selector
+        ready_parent = failed_parent = False
         for parent in parents:
-            if any(
-                condition.get("type") == "Accepted" and condition.get("status") == "True"
-                for condition in parent.get("conditions") or []
-            ):
-                state = "ready"
-        return state, selector
+            if not isinstance(parent, Mapping):
+                continue
+            accepted_true = accepted_false = resolved_true = resolved_false = False
+            for condition in parent.get("conditions") or []:
+                if not isinstance(condition, Mapping):
+                    continue
+                condition_type = condition.get("type")
+                is_true = str(condition.get("status") or "").lower() == "true"
+                is_false = str(condition.get("status") or "").lower() == "false"
+                if condition_type == "Accepted":
+                    accepted_true = accepted_true or is_true
+                    accepted_false = accepted_false or is_false
+                elif condition_type == "ResolvedRefs":
+                    resolved_true = resolved_true or is_true
+                    resolved_false = resolved_false or is_false
+            if accepted_false or resolved_false:
+                # A parent that rejects the pool or cannot resolve its
+                # EndpointPicker must not be masked by another Accepted=True.
+                failed_parent = True
+            elif accepted_true or resolved_true:
+                ready_parent = True
+        if failed_parent:
+            return "degraded", selector
+        if ready_parent:
+            return "ready", selector
+        return "degraded", selector
 
     async def _model_server_state(self, cluster_id: str, namespace: str, selector: str | None) -> str:
         """``ready`` when the InferencePool's selector has a ready Pod.
@@ -7064,7 +8735,7 @@ class GatewayOpsService:
         )
 
         async def _run() -> _PrometheusGatewayProbeResult:
-            endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=False)
+            endpoint = await resolve_prometheus_endpoint(cluster_id, allow_port_forward=True)
             if endpoint is None:
                 return _PrometheusGatewayProbeResult()
             async with create_prometheus_client(endpoint, timeout=2.5) as client:
@@ -7099,29 +8770,54 @@ class GatewayOpsService:
                 }
                 if provider == "envoy-ai-gateway":
                     primary_promqls["ns_phase_envoy"] = (
-                        'kube_namespace_status_phase{namespace="envoy-gateway-system",phase="Active"}'
+                        f'kube_namespace_status_phase{{namespace="{gateway_ns}",phase="Active"}}'
                     )
                     primary_promqls["gw_spec_envoy"] = (
-                        'kube_deployment_spec_replicas{namespace="envoy-gateway-system",'
+                        f'kube_deployment_spec_replicas{{namespace="{gateway_ns}",'
                         f'deployment=~"envoy-.*{gw_re}.*",{dep_exclusion}}}'
                     )
                     primary_promqls["gw_avail_envoy"] = (
-                        'kube_deployment_status_replicas_available{namespace="envoy-gateway-system",'
+                        f'kube_deployment_status_replicas_available{{namespace="{gateway_ns}",'
                         f'deployment=~"envoy-.*{gw_re}.*",{dep_exclusion}}}'
                     )
                     primary_promqls["gw_pod_info_envoy"] = (
-                        f'kube_pod_info{{namespace="envoy-gateway-system",pod=~"envoy-.*{gw_re}.*",{pod_exclusion}}}'
+                        f'kube_pod_info{{namespace="{gateway_ns}",pod=~"envoy-.*{gw_re}.*",{pod_exclusion}}}'
                     )
 
                 keys = list(primary_promqls)
                 wave_results = await asyncio.gather(*(query_vector(client, primary_promqls[k]) for k in keys))
                 wave = dict(zip(keys, wave_results, strict=True))
 
-                gw_spec = wave["gw_spec_ns"] + wave.get("gw_spec_envoy", [])
-                gw_avail = wave["gw_avail_ns"] + wave.get("gw_avail_envoy", [])
+                if provider == "envoy-ai-gateway" and not wave.get("gw_spec_envoy"):
+                    # Envoy Gateway may create its data plane in the controller
+                    # namespace (envoy-gateway-system) rather than the Gateway's
+                    # namespace. The generated name embeds the owning Gateway
+                    # namespace, so a namespace-agnostic query stays scoped.
+                    gw_ns_re = re.sub(r"([.\\+*?()|\[\]{}^$])", lambda m: "\\\\" + m.group(1), gateway_ns)
+                    envoy_all_ns = {
+                        "gw_spec_envoy_all": (
+                            f'kube_deployment_spec_replicas{{deployment=~"envoy-.*{gw_ns_re}.*{gw_re}.*",'
+                            f"{dep_exclusion}}}"
+                        ),
+                        "gw_avail_envoy_all": (
+                            f'kube_deployment_status_replicas_available{{deployment=~"envoy-.*{gw_ns_re}.*{gw_re}.*",'
+                            f"{dep_exclusion}}}"
+                        ),
+                        "gw_pod_info_envoy_all": (
+                            f'kube_pod_info{{pod=~"envoy-.*{gw_ns_re}.*{gw_re}.*",{pod_exclusion}}}'
+                        ),
+                    }
+                    extra_keys = list(envoy_all_ns)
+                    extra_results = await asyncio.gather(*(query_vector(client, envoy_all_ns[k]) for k in extra_keys))
+                    wave.update(dict(zip(extra_keys, extra_results, strict=True)))
+
+                gw_spec = wave["gw_spec_ns"] + wave.get("gw_spec_envoy", []) + wave.get("gw_spec_envoy_all", [])
+                gw_avail = wave["gw_avail_ns"] + wave.get("gw_avail_envoy", []) + wave.get("gw_avail_envoy_all", [])
                 ipp_spec = wave["ipp_spec"]
                 ipp_avail = wave["ipp_avail"]
-                pod_info = wave["gw_pod_info_ns"] + wave.get("gw_pod_info_envoy", [])
+                pod_info = (
+                    wave["gw_pod_info_ns"] + wave.get("gw_pod_info_envoy", []) + wave.get("gw_pod_info_envoy_all", [])
+                )
                 ksm_observed = bool(
                     wave["ns_phase_gw"]
                     or wave.get("ns_phase_envoy")
@@ -7157,8 +8853,12 @@ class GatewayOpsService:
                     ]
                     if provider == "envoy-ai-gateway":
                         gw_fallbacks.append(
-                            'kube_deployment_status_replicas_ready{namespace="envoy-gateway-system",'
+                            f'kube_deployment_status_replicas_ready{{namespace="{gateway_ns}",'
                             f'deployment=~"envoy-.*{gw_re}.*",{dep_exclusion}}}'
+                        )
+                        gw_fallbacks.append(
+                            f'kube_deployment_status_replicas_ready{{deployment=~"envoy-.*{gateway_ns}.*{gw_re}.*",'
+                            f"{dep_exclusion}}}"
                         )
                     gw_fallbacks.extend(
                         [
@@ -7275,12 +8975,72 @@ class GatewayOpsService:
         )
         return res.gateway_ready, res.ipp_state, res.ipp_ready
 
+    async def _live_manifest_state_verified(
+        self,
+        cluster_id: str,
+        gateway_namespace: str,
+        pending_operations: Sequence[Any],
+    ) -> bool:
+        """Whether every pending operation matches its desired live manifest.
+
+        Only gateway-namespace applies are accepted. Each live object must carry
+        the rendered document's content-hash annotation; HTTPRoutes must also be
+        Accepted. Legacy objects without the annotation, stale hashes, any
+        member-namespace operation or any patch operation need an administrator.
+        """
+        resource_by_kind = {
+            "ConfigMap": "configmap",
+            "ReferenceGrant": "referencegrant",
+            "InferenceModelRewrite": "inferencemodelrewrite",
+        }
+        for item in pending_operations:
+            if str(getattr(item, "action", "") or "") != "apply":
+                return False
+            namespace = str(getattr(item, "namespace", "") or "") or gateway_namespace
+            if namespace != gateway_namespace:
+                return False
+            kind = str(getattr(item, "kind", "") or "")
+            name = str(getattr(item, "name", "") or "")
+            desired_hash = str(getattr(item, "content_hash", "") or "")
+            if not name or not desired_hash:
+                return False
+            resource = "httproute" if kind == "HTTPRoute" else resource_by_kind.get(kind)
+            if resource is None:
+                return False
+            try:
+                result = await self._kubectl(
+                    cluster_id,
+                    ["get", resource, name, "-n", namespace, "-o", "json"],
+                    timeout=15,
+                )
+            except (FileNotFoundError, TimeoutError, OSError):
+                return False
+            if result.returncode != 0:
+                if _is_unauthenticated_error(result):
+                    self._record_auth_error(cluster_id, result)
+                return False
+            try:
+                payload = json.loads(result.stdout or "{}")
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(payload, Mapping):
+                return False
+            annotations = (payload.get("metadata") or {}).get("annotations") or {}
+            if not isinstance(annotations, Mapping):
+                return False
+            if str(annotations.get(CONTENT_HASH_ANNOTATION) or "") != desired_hash:
+                return False
+            if kind == "HTTPRoute" and await self._route_state(cluster_id, namespace, name) != "ready":
+                return False
+        return True
+
     async def _handoff_summary_for_status(
         self,
         cluster_id: str,
         cluster: Any,
         *,
         caps: ClusterGatewayCapabilities,
+        authz_state: Literal["matches", "stale", "unknown"] | None = None,
     ) -> tuple[GatewayReconcileStatus, int, str | None, str | None, GatewayRemediationMode | None]:
         saved_op = self.operations.latest_for_kind("route-handoff", cluster_id=cluster_id)
         saved_state = dict(saved_op.detail_json or {}) if saved_op else {}
@@ -7378,7 +9138,7 @@ class GatewayOpsService:
                         }
                 superset_context: dict[str, Any] = {}
                 routable_group_ids: list[str] = []
-                payload, state_dict, desired_route_names, _ = await self._build_remediation_plan(
+                payload, state_dict, desired_route_names, delete_items = await self._build_remediation_plan(
                     cluster_id,
                     cluster,
                     mode=mode,
@@ -7395,6 +9155,67 @@ class GatewayOpsService:
                     superset_context_out=superset_context,
                     routable_group_ids_out=routable_group_ids,
                 )
+                other_pending_modes = [key for key in self._extract_mode_snapshots(saved_state) if key != "routes"]
+                if (
+                    payload.reconcile_status == "admin_handoff_required"
+                    and mode == "routes"
+                    and not delete_items
+                    and caps.can_read_gateway_namespace
+                    and not other_pending_modes
+                ):
+                    # Lens may have applied the routes with the edit identity
+                    # without writing an administrator handoff marker. Reflect
+                    # the live manifests rather than requiring that marker.
+                    gw_ns = gateway_namespace_for(cluster_id, getattr(cluster, "gateway_namespace", None))
+                    provider = getattr(cluster, "gateway_provider", None) or DEFAULT_PROVIDER
+                    live_manifests = await self._live_manifest_state_verified(
+                        cluster_id,
+                        gw_ns,
+                        payload.pending_operations,
+                    )
+                    resolved_authz_state = authz_state
+                    if resolved_authz_state is None:
+                        resolved_authz_state = await self._gateway_authz_state_for_cluster(
+                            cluster_id,
+                            cluster,
+                            namespace=gw_ns,
+                            gateway_name=getattr(cluster, "gateway_name", None) or DEFAULT_GATEWAY_NAME,
+                            provider=provider,
+                            caps=caps,
+                        )
+                    if live_manifests and resolved_authz_state == "matches":
+                        promoted = False
+                        async with _cluster_gateway_lock(cluster_id):
+                            _latest_op, latest_state = self._load_handoff_locked(cluster_id)
+                            latest_modes = [
+                                key for key in self._extract_mode_snapshots(latest_state) if key != "routes"
+                            ]
+                            if (
+                                latest_state.get("reconcileStatus") == "admin_handoff_required"
+                                and latest_state.get("desiredHash") == saved_state.get("desiredHash")
+                                and (latest_state.get("mode") or "routes") == "routes"
+                                and not latest_modes
+                            ):
+                                synced_state: dict[str, Any] = {
+                                    **latest_state,
+                                    "reconcileStatus": "synced",
+                                    "mode": "routes",
+                                    "desiredHash": payload.desired_hash,
+                                    "verifiedHash": payload.desired_hash,
+                                    "pendingMarkerNames": [],
+                                    "updatedAt": utcnow().isoformat(),
+                                }
+                                remaining = self._extract_mode_snapshots(synced_state)
+                                remaining.pop("routes", None)
+                                synced_state["modeSnapshots"] = remaining
+                                self._save_handoff_locked(
+                                    cluster_id,
+                                    synced_state,
+                                    message="live model routes verified; cluster is synced",
+                                )
+                                promoted = True
+                        if promoted:
+                            return ("synced", 0, payload.desired_hash, payload.marker_namespace, None)
                 if (
                     saved_op is not None
                     and not caps.auth_error
@@ -7481,29 +9302,39 @@ class GatewayOpsService:
                                             if probe_block_loopback
                                             else _ssrf_gateway_request_hook
                                         )
-                                        async with httpx.AsyncClient(
-                                            timeout=3.0,
-                                            trust_env=False,
-                                            follow_redirects=False,
-                                            event_hooks={"request": [probe_hook]},
-                                        ) as client:
-                                            for group in active_groups:
+                                        for group in active_groups:
+                                            probe, cached = self._cached_gateway_probe(cluster_id, group.id, probe_url)
+                                            if not cached:
                                                 public_model = group.base_model or group.model_ref or group.name
                                                 try:
-                                                    resp = await client.post(
-                                                        f"{probe_url.rstrip('/')}/chat/completions",
-                                                        headers={"X-Gateway-Base-Model-Name": public_model},
-                                                        json={
-                                                            "model": group.name,
-                                                            "messages": [{"role": "user", "content": "ping"}],
-                                                            "max_tokens": 1,
-                                                        },
+                                                    async with httpx.AsyncClient(
+                                                        timeout=3.0,
+                                                        trust_env=False,
+                                                        follow_redirects=False,
+                                                        event_hooks={"request": [probe_hook]},
+                                                    ) as client:
+                                                        resp = await client.post(
+                                                            f"{probe_url.rstrip('/')}/chat/completions",
+                                                            headers={
+                                                                **GATEWAY_PROBE_HEADERS,
+                                                                "X-Gateway-Base-Model-Name": public_model,
+                                                            },
+                                                            json={
+                                                                "model": group.name,
+                                                                "messages": [{"role": "user", "content": "ping"}],
+                                                                "max_tokens": 1,
+                                                            },
+                                                        )
+                                                    probe = _GatewayProbeResult(
+                                                        resp.status_code, bool(resp.content.strip())
                                                     )
-                                                    if resp.status_code == 404:
-                                                        has_blocking_http = True
-                                                        break
                                                 except Exception as err:  # noqa: BLE001 - network errors are advisory
                                                     logger.debug("advisory status route probe skipped: %s", err)
+                                                    probe = None
+                                                self._remember_gateway_probe(cluster_id, group.id, probe_url, probe)
+                                            if probe is not None and probe.status_code == 404:
+                                                has_blocking_http = True
+                                                break
                             if not has_blocking_http:
                                 if caps.permitted_member_namespaces and desired_route_names:
                                     await self._sync_permitted_member_namespaces(
@@ -7665,13 +9496,33 @@ class GatewayOpsService:
             name = (getattr(cluster, "gateway_name", None) if cluster else None) or DEFAULT_GATEWAY_NAME
             provider = getattr(cluster, "gateway_provider", None) if cluster else None
             caps = await self.probe_capabilities(target_cluster_id, namespace=namespace)
+            authz_state: Literal["matches", "stale", "unknown"] = "unknown"
+            if not caps.auth_error:
+                authz_state = await self._gateway_authz_state_for_cluster(
+                    target_cluster_id,
+                    cluster,
+                    namespace=namespace,
+                    gateway_name=name,
+                    provider=provider or DEFAULT_PROVIDER,
+                    caps=caps,
+                )
             (
                 reconcile_status,
                 pending_count,
                 desired_hash,
                 handoff_ns,
                 handoff_mode,
-            ) = await self._handoff_summary_for_status(target_cluster_id, cluster, caps=caps)
+            ) = await self._handoff_summary_for_status(
+                target_cluster_id,
+                cluster,
+                caps=caps,
+                authz_state=authz_state,
+            )
+            gateway_repair_required = not caps.auth_error and authz_state in ("stale", "unknown")
+            if gateway_repair_required:
+                reconcile_status = "admin_handoff_required"
+                if handoff_mode not in ("gateway_repair", "all"):
+                    handoff_mode = "gateway_repair"
             last = self.operations.latest_for_kind("reconcile-gateway", cluster_id=target_cluster_id)
             if (
                 caps.access_mode == "non_admin"
@@ -7706,8 +9557,11 @@ class GatewayOpsService:
                         can_manage_gateway_infra=False,
                         can_manage_gateway_config=False,
                         can_reconcile_routes=False,
+                        can_read_authz_policy=caps.can_read_authz_policy,
                         access_mode="non_admin",
                         auth_error=caps.auth_error,
+                        authz_state=authz_state,
+                        gateway_repair_required=gateway_repair_required,
                         reconcile_status=reconcile_status,
                         handoff_mode=handoff_mode,
                         pending_operations_count=pending_count,
@@ -7719,47 +9573,29 @@ class GatewayOpsService:
                 continue
 
             effective_port = _valid_gateway_port(getattr(cluster, "gateway_port", None)) if cluster else None
-            if caps.can_read_gateway_namespace:
+            # The shared Gateway lives in the unified lens namespace, which the
+            # cluster identity is expected to read even when its RBAC is
+            # namespace-scoped. Try that read first; an absent permission simply
+            # falls through to the read-only Non-Admin probes below.
+            lens_namespace = getattr(cluster, "lens_namespace", None) if cluster else None
+            admin_read = caps.can_read_gateway_namespace
+            try_gateway_read = admin_read or bool(lens_namespace and namespace == lens_namespace)
+            direct_state: str | None = None
+            direct_ready: bool | None = None
+            direct_address: str | None = None
+            if try_gateway_read:
                 try:
-                    state, ready = await self._gateway_state(target_cluster_id, namespace, name)
-                    # Only fill in an unset provider. Never overwrite the operator's
-                    # explicit choice with whatever Gateway happens to be installed: that
-                    # silently reverted a pending provider switch (e.g. envoy -> istio)
-                    # back to the old provider before the new install ran.
-                    if state == "installed" and not provider:
-                        actual = await self._actual_gateway_provider(target_cluster_id, namespace, name)
-                        if actual:
-                            provider = actual
-                            if cluster is not None:
-                                with suppress(Exception):
-                                    update_cluster(target_cluster_id, gateway_provider=actual)
-                    address = await self._gateway_address(target_cluster_id, namespace, name) if ready else None
-                    if effective_port is None and state == "installed":
-                        try:
-                            effective_port = _valid_gateway_port(
-                                await self._gateway_node_port(
-                                    target_cluster_id, namespace, name, provider or DEFAULT_PROVIDER
-                                )
-                            )
-                        except GatewayUnauthenticatedError:
-                            raise
-                        except Exception:  # noqa: BLE001 - best-effort NodePort discovery in status
-                            effective_port = None
-                    node_address = (
-                        await self._node_address(target_cluster_id) if cluster is not None and effective_port else None
+                    direct_state, direct_ready = await self._gateway_state(
+                        target_cluster_id, namespace, name, accepted_fallback=True
                     )
-                    ipp_state, ipp_ready = await self._deployment_state(target_cluster_id, namespace, DEFAULT_IPP_NAME)
-                    # "Stop" scales the Gateway's data-plane Deployment to zero without
-                    # removing the Gateway, so neither `state` nor the `Programmed`
-                    # condition changes. Read the Deployment to tell stopped from running.
-                    gateway_running: bool | None = None
-                    if state == "installed":
-                        target = await self._gateway_deployment(
-                            target_cluster_id, namespace, name, provider or DEFAULT_PROVIDER
+                    if direct_state in ("installed", "missing"):
+                        direct_address = (
+                            await self._gateway_address(target_cluster_id, namespace, name)
+                            if direct_state == "installed" and direct_ready
+                            else None
                         )
-                        if target is not None:
-                            _, gateway_running = await self._deployment_state(target_cluster_id, target[0], target[1])
-                    probe_source: str = "k8s"
+                    else:
+                        direct_state = None
                 except GatewayUnauthenticatedError as error:
                     clusters.append(
                         GatewayStatusCluster(
@@ -7784,8 +9620,11 @@ class GatewayOpsService:
                             can_manage_gateway_infra=False,
                             can_manage_gateway_config=False,
                             can_reconcile_routes=False,
+                            can_read_authz_policy=caps.can_read_authz_policy,
                             access_mode="non_admin",
                             auth_error=str(error),
+                            authz_state=authz_state,
+                            gateway_repair_required=gateway_repair_required,
                             reconcile_status=reconcile_status,
                             handoff_mode=handoff_mode,
                             pending_operations_count=pending_count,
@@ -7795,8 +9634,110 @@ class GatewayOpsService:
                         )
                     )
                     continue
+
+            discovered_gw = self._saved_discovered_gateway(target_cluster_id)
+            if direct_state is not None or admin_read:
+                state = direct_state or "unknown"
+                ready = direct_ready
+                address = direct_address
+                # Only fill in an unset provider. Never overwrite the operator's
+                # explicit choice with whatever Gateway happens to be installed: that
+                # silently reverted a pending provider switch (e.g. envoy -> istio)
+                # back to the old provider before the new install ran.
+                if state == "installed" and not provider:
+                    actual = await self._actual_gateway_provider(target_cluster_id, namespace, name)
+                    if actual:
+                        provider = actual
+                        if cluster is not None:
+                            with suppress(Exception):
+                                update_cluster(target_cluster_id, gateway_provider=actual)
+                if effective_port is None and state == "installed":
+                    try:
+                        effective_port = await self._wait_gateway_node_port(
+                            target_cluster_id,
+                            namespace,
+                            name,
+                            provider or DEFAULT_PROVIDER,
+                            attempts=2,
+                            interval=1.0,
+                            timeout=6,
+                        )
+                    except GatewayUnauthenticatedError:
+                        raise
+                    except Exception:  # noqa: BLE001 - best-effort NodePort discovery in status
+                        effective_port = None
+                if effective_port is None and discovered_gw:
+                    effective_port = _valid_gateway_port(discovered_gw.get("gatewayPort"))
+                self._persist_gateway_port(target_cluster_id, cluster, effective_port)
+                # The handoff marker's node was chosen by an identity that can
+                # read the data-plane Service; prefer it over a blind first-node
+                # pick, then fall back to an endpoint/worker-aware node lookup.
+                node_address = None
+                if discovered_gw:
+                    cand_node = discovered_gw.get("gatewayNodeAddress")
+                    node_address = await self._validated_gateway_node_host(
+                        cand_node if isinstance(cand_node, str) else None,
+                        port_hint=effective_port,
+                    )
+                if not node_address and cluster is not None and effective_port:
+                    try:
+                        preferred_node = await self._preferred_node_address(
+                            target_cluster_id,
+                            namespace,
+                            name,
+                            provider or DEFAULT_PROVIDER,
+                            timeout=6,
+                        )
+                    except Exception:  # noqa: BLE001 - node preference is best-effort in status
+                        preferred_node = None
+                    node_address = await self._validated_gateway_node_host(
+                        preferred_node,
+                        port_hint=effective_port,
+                    )
+                if not address and discovered_gw:
+                    cand_addr = discovered_gw.get("gatewayAddress")
+                    if isinstance(cand_addr, str) and cand_addr.strip():
+                        addr_url = _normalize_gateway_url(cand_addr.strip())
+                        if addr_url:
+                            try:
+                                await _ensure_safe_gateway_url(addr_url, allow_query=False, block_loopback=True)
+                                address = cand_addr.strip()
+                            except ValueError:
+                                address = None
+                gateway_running: bool | None = None
+                if admin_read:
+                    ipp_state, ipp_ready = await self._deployment_state(target_cluster_id, namespace, DEFAULT_IPP_NAME)
+                    # "Stop" scales the Gateway's data-plane Deployment to zero without
+                    # removing the Gateway, so neither `state` nor the `Programmed`
+                    # condition changes. Read the Deployment to tell stopped from running.
+                    if state == "installed":
+                        target = await self._gateway_deployment(
+                            target_cluster_id, namespace, name, provider or DEFAULT_PROVIDER
+                        )
+                        if target is not None:
+                            _, gateway_running = await self._deployment_state(target_cluster_id, target[0], target[1])
+                        else:
+                            gateway_running = ready
+                else:
+                    # No controller-namespace access: the Gateway condition is the
+                    # running signal and Prometheus/KSM provides the IPP/node data.
+                    ipp_state, ipp_ready = "unknown", None
+                    gateway_running = ready if state == "installed" else None
+                    prom = await self._probe_gateway_details_via_prometheus(
+                        target_cluster_id, namespace, gateway_name=name, provider=provider
+                    )
+                    if prom.ipp_state is not None:
+                        ipp_state, ipp_ready = prom.ipp_state, prom.ipp_ready
+                    if not node_address and prom.gateway_node_address:
+                        node_address = prom.gateway_node_address
+                if not node_address and effective_port:
+                    node_address = await self._validated_gateway_node_host(
+                        kubeconfig_server_host(read_kubeconfig(target_cluster_id)),
+                        port_hint=effective_port,
+                    )
+                probe_source: str = "k8s"
             else:
-                # Non-admin cluster: zero gateway_namespace K8s reads, zero port-forward.
+                # Non-admin cluster without a readable Gateway: no direct reads.
                 state = "unknown"
                 ready = None
                 gateway_running = None
@@ -7804,37 +9745,21 @@ class GatewayOpsService:
                 ipp_state = "unknown"
                 ipp_ready = None
                 probe_source = "none"
-                saved_handoff_op = self.operations.latest_for_kind("route-handoff", cluster_id=target_cluster_id)
-                discovered_raw = (
-                    (saved_handoff_op.detail_json or {}).get("discoveredGateway") if saved_handoff_op else None
-                )
-                discovered_gw = (
-                    self._parse_discovered_gateway(discovered_raw) if isinstance(discovered_raw, Mapping) else None
-                )
-                if effective_port is None and discovered_gw and discovered_gw.get("gatewayPort"):
-                    effective_port = _valid_gateway_port(discovered_gw["gatewayPort"])
-
-                async def _validated_node_host(raw_host: str | None, *, port_hint: int | None) -> str | None:
-                    if not isinstance(raw_host, str) or not raw_host.strip():
-                        return None
-                    cand = raw_host.strip()
-                    node_url = format_host_port_url(cand, port_hint or 80)
-                    if not node_url:
-                        return None
-                    try:
-                        await _ensure_safe_gateway_url(node_url, allow_query=False, block_loopback=True)
-                    except ValueError:
-                        return None
-                    return cand
-
-                node_address = (
-                    await _validated_node_host(
+                if effective_port is None and discovered_gw:
+                    effective_port = _valid_gateway_port(discovered_gw.get("gatewayPort"))
+                self._persist_gateway_port(target_cluster_id, cluster, effective_port)
+                node_address = None
+                if discovered_gw:
+                    cand_node = discovered_gw.get("gatewayNodeAddress")
+                    node_address = await self._validated_gateway_node_host(
+                        cand_node if isinstance(cand_node, str) else None,
+                        port_hint=effective_port,
+                    )
+                if not node_address and cluster is not None and effective_port:
+                    node_address = await self._validated_gateway_node_host(
                         kubeconfig_server_host(read_kubeconfig(target_cluster_id)),
                         port_hint=effective_port,
                     )
-                    if cluster is not None and effective_port
-                    else None
-                )
                 probe_url = _external_gateway_probe_url(
                     cluster,
                     cluster_id=target_cluster_id,
@@ -7848,6 +9773,18 @@ class GatewayOpsService:
                         ready = http_code < 500
                         gateway_running = True
                         probe_source = "http"
+                    elif node_address and effective_port:
+                        # The recorded public URL may point at a node without a
+                        # local data-plane endpoint; try the selected node.
+                        formatted = format_host_port_url(node_address, effective_port)
+                        alternate = f"{formatted}/v1" if formatted else ""
+                        if alternate and alternate != probe_url:
+                            _, http_code = await self._probe_gateway_http(alternate)
+                            if http_code is not None:
+                                state = "installed"
+                                ready = http_code < 500
+                                gateway_running = True
+                                probe_source = "http"
                 elif discovered_gw:
                     candidate_specs = self._discovered_gateway_candidate_specs(target_cluster_id, discovered_gw)
                     _, _, http_code, _ = await self._probe_gateway_candidate_specs(candidate_specs)
@@ -7858,7 +9795,7 @@ class GatewayOpsService:
                         probe_source = "http"
                 if not node_address and discovered_gw:
                     cand_node = discovered_gw.get("gatewayNodeAddress")
-                    node_address = await _validated_node_host(
+                    node_address = await self._validated_gateway_node_host(
                         cand_node if isinstance(cand_node, str) else None,
                         port_hint=effective_port,
                     )
@@ -7886,7 +9823,7 @@ class GatewayOpsService:
                 if not node_address and prom.gateway_node_address:
                     node_address = prom.gateway_node_address
                 if not node_address and effective_port:
-                    node_address = await _validated_node_host(
+                    node_address = await self._validated_gateway_node_host(
                         kubeconfig_server_host(read_kubeconfig(target_cluster_id)),
                         port_hint=effective_port,
                     )
@@ -7914,8 +9851,11 @@ class GatewayOpsService:
                     can_manage_gateway_infra=caps.can_manage_gateway_infra,
                     can_manage_gateway_config=caps.can_manage_gateway_config,
                     can_reconcile_routes=caps.can_reconcile_routes,
+                    can_read_authz_policy=caps.can_read_authz_policy,
                     access_mode=caps.access_mode,
                     auth_error=None,
+                    authz_state=authz_state,
+                    gateway_repair_required=gateway_repair_required,
                     reconcile_status=reconcile_status,
                     handoff_mode=handoff_mode,
                     pending_operations_count=pending_count,
@@ -7925,6 +9865,146 @@ class GatewayOpsService:
                 )
             )
         return GatewayStatus(clusters=clusters)
+
+    async def reachable_gateway_base_url(
+        self,
+        cluster: Any,
+        *,
+        public_host: str = "",
+        global_url: str | None = None,
+        node_address: str | None = None,
+    ) -> tuple[str, bool]:
+        """The first candidate base URL that answers an HTTP probe, plus its reachability.
+
+        Connection readiness must not be inferred from a recorded NodePort alone:
+        a stale auto-recorded node address (``externalTrafficPolicy=Local`` with
+        no Envoy endpoint on that node) looks configured but is unusable.
+        """
+        port = _valid_gateway_port(getattr(cluster, "gateway_port", None))
+        public_raw = (getattr(cluster, "gateway_public_url", None) or "").strip()
+        cluster_id = getattr(cluster, "cluster_id", None)
+        api_host = kubeconfig_server_host(read_kubeconfig(cluster_id)) if cluster_id else None
+        candidates = gateway_base_url_candidates(
+            cluster,
+            public_host,
+            global_url,
+            node_address=node_address,
+            api_host=api_host if port else None,
+        )
+        if not candidates:
+            return "", False
+        # Drop only an *unconfigured, portless* candidate that points at the
+        # kubeconfig API-server host. On single-node clusters (kind/k3s/minikube/
+        # single kubeadm) the node IP IS the API-server host, so a discovered
+        # NodePort on that host must stay; explicitly configured public/global
+        # URLs must stay even without an explicit port.
+        if cluster_id and api_host:
+            api_hostname = api_host.rstrip(".").lower()
+            configured_urls: set[str] = set()
+            if (global_url or "").strip():
+                normalized_global = _normalize_gateway_url(global_url)
+                if normalized_global:
+                    configured_urls.add(normalized_global)
+            if public_raw:
+                normalized_public = _normalize_gateway_url(public_raw, default_port=port)
+                if normalized_public:
+                    configured_urls.add(normalized_public)
+
+            def is_portless_api_host_candidate(url: str) -> bool:
+                parsed = urlsplit(url)
+                return (
+                    (parsed.hostname or "").rstrip(".").lower() == api_hostname
+                    and parsed.port is None
+                    and url not in configured_urls
+                )
+
+            candidates = [url for url in candidates if not is_portless_api_host_candidate(url)]
+            if not candidates:
+                return "", False
+        # A bare Gateway status address with no discovered port/public URL is
+        # not a usable NodePort connection. Probing it would hit an unrelated
+        # service on the implicit HTTP port (for example another service on the
+        # API-server host's :80) and wrongly report ready.
+        has_known_endpoint = bool((global_url or "").strip() or public_raw or port)
+        if not has_known_endpoint:
+            return candidates[0], False
+        # Readiness cannot be established without a Programmed Gateway; do not
+        # spend request time probing every candidate for a stopped/broken cluster.
+        if not getattr(cluster, "gateway_ready", None):
+            return candidates[0], False
+        non_admin = getattr(cluster, "access_mode", None) == "non_admin"
+        block_loopback = (
+            non_admin
+            and not (global_url or "").strip()
+            and not (getattr(cluster, "gateway_public_url", None) or "").strip()
+        )
+
+        async def probe_candidate(url: str) -> bool:
+            try:
+                await _ensure_safe_gateway_url(url, allow_query=False, block_loopback=block_loopback)
+            except ValueError:
+                return False
+            try:
+                reachable, _http_code = await asyncio.wait_for(
+                    self._probe_gateway_http(url, block_loopback=block_loopback),
+                    timeout=3.5,
+                )
+            except Exception:  # noqa: BLE001 - a probe failure is simply "not reachable"
+                return False
+            return reachable is True
+
+        # Probe every candidate concurrently, but keep the declared preference
+        # order when selecting the winner (the public URL still beats a node URL
+        # when both answer). The outer deadline bounds a pathological resolver.
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*(probe_candidate(url) for url in candidates), return_exceptions=True),
+                timeout=4.0,
+            )
+        except TimeoutError:
+            return candidates[0], False
+        for url, result in zip(candidates, results, strict=True):
+            if result is True:
+                return url, True
+        return candidates[0], False
+
+    async def traffic_blocker(self, cluster_id: str) -> dict[str, Any] | None:
+        """Why gateway traffic must not start, plus the administrator repair handoff.
+
+        Returns ``None`` only when the Gateway routes are ready and the ext_authz
+        policy is proven current for this cluster.
+        """
+        status = await self.status(cluster_id=cluster_id)
+        for cluster in status.clusters:
+            if cluster.cluster_id != cluster_id:
+                continue
+            if cluster.auth_error:
+                return {
+                    "code": "gateway_auth_error",
+                    "reason": f"Gateway authentication failed: {cluster.auth_error}",
+                    "handoff": None,
+                }
+            if cluster.gateway_repair_required or cluster.authz_state in ("stale", "unknown"):
+                try:
+                    handoff = await self.get_remediation(cluster_id, mode="gateway_repair")
+                except Exception:  # noqa: BLE001 - the blocker still carries the reason
+                    handoff = None
+                return {
+                    "code": "authz_repair_required",
+                    "reason": (
+                        "Gateway ext_authz does not match this Lens cluster record; "
+                        "run the administrator gateway repair script."
+                    ),
+                    "handoff": handoff,
+                }
+            if not cluster.gateway_ready:
+                return {"code": "gateway_not_ready", "reason": "Gateway is not ready for traffic", "handoff": None}
+            return None
+        return {
+            "code": "gateway_status_unavailable",
+            "reason": "Gateway status is unavailable for this cluster",
+            "handoff": None,
+        }
 
     async def cluster_gateway_base_url(self, cluster_id: str | None) -> str | None:
         """One cluster's shared-Gateway base URL (``.../v1``), or ``None``.
@@ -7947,7 +10027,11 @@ class GatewayOpsService:
         for cluster in status.clusters:
             if cluster.cluster_id != cluster_id:
                 continue
-            if not cluster.gateway_ready:
+            if (
+                not cluster.gateway_ready
+                or getattr(cluster, "gateway_repair_required", False)
+                or getattr(cluster, "authz_state", None) in ("stale", "unknown")
+            ):
                 return None
             url = gateway_base_url(cluster, local_public_ip(), global_url) or None
             if url:

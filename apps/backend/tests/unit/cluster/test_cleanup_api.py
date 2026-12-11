@@ -15,6 +15,7 @@ from llm_d_lens.auth.records import UserRecord
 from llm_d_lens.cluster import registry, service
 from llm_d_lens.db.dao.user import UserDao
 from llm_d_lens.infrastructure.process import CommandResult
+from llm_d_lens.monitoring.cluster_stack.service import monitoring_namespace_hash
 
 cluster_router = importlib.import_module("llm_d_lens.cluster.router")
 kubernetes = importlib.import_module("llm_d_lens.infrastructure.kubernetes")
@@ -40,10 +41,7 @@ def _cluster(*, draft: bool = True, owner_user_id: str | None = None) -> registr
 
 
 def _target_namespaces(cluster: registry.Cluster) -> set[str]:
-    return {
-        registry.gateway_namespace_for(cluster.id, cluster.gateway_namespace),
-        f"llm-d-bench-storage-{cluster.id}",
-    }
+    return {cluster.lens_namespace}
 
 
 class _CleanupRunner:
@@ -217,7 +215,7 @@ def test_cleanup_allows_the_owner_and_rejects_other_principals(monkeypatch):
     assert denied.status_code == 403, denied.text
 
 
-def test_delete_returns_409_and_retains_the_record_when_cleanup_cannot_list(monkeypatch):
+def test_delete_keeps_an_uninspectable_namespace_and_still_removes_the_record(monkeypatch):
     cluster = _cluster(draft=False)
     registry.update_cluster(
         cluster.id,
@@ -241,14 +239,11 @@ def test_delete_returns_409_and_retains_the_record_when_cleanup_cannot_list(monk
     monkeypatch.setattr(kubernetes, "delete_secret", fake_delete_secret)
 
     with TestClient(app) as client:
-        response = client.delete(f"/api/cluster/clusters/{cluster.id}")
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteLensNamespace=true")
 
-    assert response.status_code == 409, response.text
-    body = response.json()
-    assert body["code"] == "cleanup_permission_denied"
-    assert body["namespace"] == "team-tokens"
+    assert response.status_code == 204, response.text
     assert "team-tokens" not in deleted_namespaces
-    assert registry.get_cluster(cluster.id) is not None
+    assert registry.get_cluster(cluster.id) is None
 
 
 def test_cleanup_route_is_registered_for_delete_permission():
@@ -263,6 +258,141 @@ def test_cleanup_route_is_registered_for_delete_permission():
         if entry.method == "POST" and entry.path == "/api/cluster/clusters/{cluster_id}/cleanup"
     )
     assert entry.permission == "cluster:cluster:delete"
+
+
+def test_deletion_preview_route_is_registered_for_delete_permission():
+    from llm_d_lens.auth import routes
+
+    entry = next(
+        entry
+        for entry in routes.ROUTE_PERMISSIONS
+        if entry.method == "GET" and entry.path == "/api/cluster/clusters/{cluster_id}/deletion-preview"
+    )
+    assert entry.permission == "cluster:cluster:delete"
+
+
+def test_deletion_preview_api_serializes_operations_and_not_deleted(monkeypatch):
+    cluster = _cluster(draft=True)
+
+    async def fake_preview(_cluster, **_options):
+        return {
+            "clusterId": cluster.id,
+            "deployments": [],
+            "deploymentNamespaces": [],
+            "lensNamespace": cluster.lens_namespace,
+            "crds": [],
+            "crdsNotDeleted": [],
+            "operations": [
+                {
+                    "id": "gateway.namespace",
+                    "title": "Delete Gateway namespace lens-system-a",
+                    "kind": "namespace",
+                    "name": "lens-system-a",
+                    "namespace": None,
+                    "required": True,
+                }
+            ],
+            "notDeleted": [
+                {
+                    "name": "exporter:intel_gpu",
+                    "component": "Intel GPU exporter",
+                    "reason": "already existed when the cluster was registered",
+                }
+            ],
+            "warnings": [
+                {
+                    "code": "lens_namespace_preexisting",
+                    "message": "The Lens namespace existed before Lens.",
+                }
+            ],
+            "options": {
+                "cleanDeployments": False,
+                "deleteLensNamespace": True,
+                "deleteCrds": False,
+            },
+        }
+
+    monkeypatch.setattr(service, "deletion_preview", fake_preview)
+
+    with TestClient(app) as client:
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/deletion-preview?deleteLensNamespace=true")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["operations"][0]["id"] == "gateway.namespace"
+    assert body["operations"][0]["namespace"] is None
+    assert body["notDeleted"][0]["reason"].startswith("already existed")
+    assert body["warnings"][0]["code"] == "lens_namespace_preexisting"
+
+
+def test_delete_and_preview_options_default_to_unchecked(monkeypatch):
+    cluster = _cluster(draft=True)
+    preview_calls: list[dict] = []
+    delete_calls: list[dict] = []
+
+    async def fake_preview(_cluster, **options):
+        preview_calls.append(options)
+        return {
+            "clusterId": cluster.id,
+            "deployments": [],
+            "deploymentNamespaces": [],
+            "lensNamespace": cluster.lens_namespace,
+            "crds": [],
+            "warnings": [],
+            "options": {
+                "cleanDeployments": options["clean_deployments"],
+                "deleteLensNamespace": options["delete_lens_namespace"],
+                "deleteCrds": options["delete_crds"],
+            },
+        }
+
+    async def fake_delete(_cluster_id, **options):
+        delete_calls.append(options)
+
+    monkeypatch.setattr(service, "deletion_preview", fake_preview)
+    monkeypatch.setattr(service, "delete_cluster", fake_delete)
+
+    with TestClient(app) as client:
+        preview = client.get(f"/api/cluster/clusters/{cluster.id}/deletion-preview")
+        deleted = client.delete(f"/api/cluster/clusters/{cluster.id}")
+        selected_preview = client.get(
+            f"/api/cluster/clusters/{cluster.id}/deletion-preview"
+            "?cleanDeployments=true&deleteLensNamespace=true&deleteCrds=true"
+        )
+        selected_delete = client.delete(
+            f"/api/cluster/clusters/{cluster.id}?cleanDeployments=true&deleteLensNamespace=true&deleteCrds=true"
+        )
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["options"] == {
+        "cleanDeployments": False,
+        "deleteLensNamespace": False,
+        "deleteCrds": False,
+    }
+    assert deleted.status_code == 204, deleted.text
+    assert selected_preview.status_code == 200, selected_preview.text
+    assert selected_preview.json()["options"] == {
+        "cleanDeployments": True,
+        "deleteLensNamespace": True,
+        "deleteCrds": True,
+    }
+    assert selected_delete.status_code == 204, selected_delete.text
+    assert preview_calls[0] == {
+        "clean_deployments": False,
+        "delete_lens_namespace": False,
+        "delete_crds": False,
+    }
+    assert preview_calls[1] == {
+        "clean_deployments": True,
+        "delete_lens_namespace": True,
+        "delete_crds": True,
+    }
+    assert delete_calls[0]["clean_deployments"] is False
+    assert delete_calls[0]["delete_lens_namespace"] is False
+    assert delete_calls[0]["delete_crds"] is False
+    assert delete_calls[1]["clean_deployments"] is True
+    assert delete_calls[1]["delete_lens_namespace"] is True
+    assert delete_calls[1]["delete_crds"] is True
 
 
 def test_delete_still_removes_the_record_after_cleanup_already_deleted_the_namespace(monkeypatch):
@@ -347,7 +477,7 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
     _install_stored_runner(monkeypatch, _ApiRunner())
 
     with TestClient(app) as client:
-        first = client.delete(f"/api/cluster/clusters/{cluster.id}")
+        first = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteLensNamespace=true")
         assert first.status_code == 409, first.text
         body = first.json()
         assert body["code"] == "cluster_admin_cleanup_required"
@@ -357,7 +487,23 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
         assert "# Lens Orchestration administrator cluster cleanup script." in body["script"]
         assert body["clusterId"] == cluster.id
         assert [op["id"] for op in body["operations"]] == ["gateway.namespace"]
-        assert {op["id"] for op in body["completedOperations"]} == {"hf-secret.secret", "handoff.marker"}
+        assert {op["id"] for op in body["completedOperations"]} == {
+            "hf-secret.secret",
+            "handoff.marker",
+            "handoff.model_service",
+            "monitoring.dashboards",
+            "monitoring.release.llmd",
+            "monitoring.grafana.release",
+            "ipp.release.lens-ipp",
+            "gateway.release.istiod",
+            "lens-namespace.rbac.binding",
+            "lens-namespace.rbac.role",
+            "lens-storage.rbac.binding",
+            "lens-storage.rbac.role",
+            "marker.reader.binding",
+            "marker.reader.role",
+            "monitoring.metrics_reader.binding",
+        }
         assert body["marker"]["status"] == "missing"
         assert body["canVerifyMarker"] is True
         assert body["confirmRequired"] is False
@@ -371,7 +517,7 @@ def test_delete_api_two_phase_admin_handoff_and_marker_verification(monkeypatch)
             "status": "completed",
             "completedAt": "2026-11-23T00:00:00Z",
         }
-        second = client.delete(f"/api/cluster/clusters/{cluster.id}")
+        second = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteLensNamespace=true")
         assert second.status_code == 204, second.text
         assert registry.get_cluster(cluster.id) is None
 
@@ -399,20 +545,22 @@ def test_delete_api_confirm_admin_cleanup_query_param_and_authz(monkeypatch):
     assert denied.status_code == 403, denied.text
     assert registry.get_cluster(cluster.id) is not None
 
-    # Owner with deployments present still hits 409 even with confirmAdminCleanup=true
     monkeypatch.setattr(
         cluster_router,
         "current_principal",
         lambda _request: Principal(user_id=owner.id, username="delete-owner"),
     )
-    monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: True)
+    # Storage volume protection remains a hard guard.
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: True)
     with TestClient(app) as client:
         blocked = client.delete(f"/api/cluster/clusters/{cluster.id}?confirmAdminCleanup=true")
     assert blocked.status_code == 409, blocked.text
-    assert blocked.json()["code"] == "cluster_has_available_deployments"
+    assert blocked.json()["code"] == "cluster_has_storage_volumes"
 
-    # Owner with no deployments/volumes succeeds with 204
-    monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
+    # Ready deployments are kept when the cleanup checkbox is not selected; they
+    # no longer block record deletion because the user explicitly chose to keep them.
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: True)
     with TestClient(app) as client:
         allowed = client.delete(f"/api/cluster/clusters/{cluster.id}?confirmAdminCleanup=true")
     assert allowed.status_code == 204, allowed.text
@@ -493,7 +641,7 @@ def test_delete_and_cleanup_block_stored_kubeconfig_ssrf_egress_before_dialing(m
         assert cleanup_res.json()["code"] == "kubeconfig_egress_blocked"
         assert cleanup_res.json()["reason"] == "metadata"
 
-        delete_res = client.delete(f"/api/cluster/clusters/{cluster.id}")
+        delete_res = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteLensNamespace=true")
         assert delete_res.status_code == 400, delete_res.text
         assert delete_res.json()["code"] == "kubeconfig_egress_blocked"
         assert delete_res.json()["reason"] == "metadata"
@@ -557,9 +705,9 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
     monkeypatch.setattr(kubernetes, "delete_namespace", ok_delete_namespace)
     _install_stored_runner(monkeypatch, _ExistingRunner())
     with TestClient(app) as client:
-        res_existing = client.delete(f"/api/cluster/clusters/{existing_cluster.id}")
+        res_existing = client.delete(f"/api/cluster/clusters/{existing_cluster.id}?deleteLensNamespace=true")
         assert res_existing.status_code == 204, res_existing.text
-    assert deleted_namespaces == [f"lens-gateway-{existing_cluster.id}"]
+    assert deleted_namespaces == [f"lens-system-{existing_cluster.id}"]
 
     # 2. Managed monitoring mode -> Step A hits 403 -> returns ordered 409 admin cleanup -> Step B marker -> 204
     managed_cluster = _cluster(draft=False)
@@ -625,30 +773,36 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
     monkeypatch.setattr(kubernetes, "delete_namespace", forbidden_delete_namespace)
     _install_stored_runner(monkeypatch, _ManagedRunner())
 
-    from llm_d_lens.monitoring.cluster_stack.service import monitoring_namespace_hash
-
-    obs_managed_hash = monitoring_namespace_hash("obs-managed")
+    obs_managed_hash = monitoring_namespace_hash(managed_cluster.lens_namespace)
     assert obs_managed_hash is not None
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {"monitoring": {"state": "installed", "namespace": managed_cluster.lens_namespace}},
+    )
 
     with TestClient(app) as client:
-        first = client.delete(f"/api/cluster/clusters/{managed_cluster.id}")
+        first = client.delete(f"/api/cluster/clusters/{managed_cluster.id}?deleteLensNamespace=true")
         assert first.status_code == 409, first.text
         body = first.json()
         assert body["code"] == "cluster_admin_cleanup_required"
         op_ids = [op["id"] for op in body["operations"]]
-        assert op_ids == [
-            "monitoring.release.llmd",
-            f"monitoring.rbac.binding.{obs_managed_hash}",
-            "monitoring.rbac.binding",
-            "monitoring.rbac.role",
-            "gateway.namespace",
-            "monitoring.namespace",
-        ]
-        assert f"kubectl delete clusterrolebinding llm-d-prism-metrics-reader-{obs_managed_hash}" in body["script"]
-        assert "helm uninstall llmd --namespace obs-managed" in body["script"]
-        assert body["script"].index("helm uninstall llmd --namespace obs-managed") < body["script"].index(
-            "kubectl delete namespace obs-managed"
+        assert "ipp.release.lens-ipp" in op_ids
+        assert "gateway.release.istiod" in op_ids
+        assert "monitoring.release.llmd" in op_ids
+        assert op_ids[-1] == "gateway.namespace"
+        assert op_ids.index("monitoring.release.llmd") < op_ids.index("gateway.namespace")
+        from llm_d_lens.monitoring.cluster_stack.service import metrics_reader_binding_name
+
+        leftover_binding = metrics_reader_binding_name(
+            managed_cluster.lens_namespace,
+            cluster_id=managed_cluster.id,
         )
+        assert f"kubectl delete clusterrolebinding {leftover_binding} --ignore-not-found=true" in body["script"]
+        assert f"helm uninstall llmd --namespace {managed_cluster.lens_namespace}" in body["script"]
+        assert body["script"].index(f"helm uninstall llmd --namespace {managed_cluster.lens_namespace}") < body[
+            "script"
+        ].index(f"kubectl delete namespace {managed_cluster.lens_namespace}")
 
         marker_store[body["marker"]["name"]] = {
             "clusterId": managed_cluster.id,
@@ -657,6 +811,143 @@ def test_delete_api_managed_monitoring_two_phase_cleanup_and_existing_isolation(
             "status": "completed",
             "completedAt": "2026-11-23T00:00:00Z",
         }
-        second = client.delete(f"/api/cluster/clusters/{managed_cluster.id}")
+        second = client.delete(f"/api/cluster/clusters/{managed_cluster.id}?deleteLensNamespace=true")
         assert second.status_code == 204, second.text
         assert registry.get_cluster(managed_cluster.id) is None
+
+
+def test_delete_started_draft_requires_admin_cleanup_not_silent_204(monkeypatch):
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = _cluster(draft=True)
+    plan = normalize_plan(
+        {
+            "gateway": {
+                "provider": "istio",
+                "namespace": f"lens-gateway-{cluster.id}",
+                "namespaceMode": "create",
+                "name": "lens-inference-gateway",
+            },
+            "accelerators": [],
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {
+                "tokenSource": "create-secret",
+                "secretNamespace": "lens-edit",
+                "secretNamespaceMode": "existing",
+                "secretName": f"hf-token-{cluster.id}",
+            },
+            "modelCache": {"enabled": False},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+            "handoff": {"namespace": "lens-edit"},
+            "monitoring": {"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
+        },
+        cluster_id=cluster.id,
+    )
+    ClusterDao().set_provisioning_plan(cluster.id, plan.model_dump(mode="json", by_alias=True))
+    ClusterDao().set_execution_operations(cluster.id, {"gateway.namespace": "admin_done"})
+    monkeypatch.setattr(service, "_has_available_deployments", lambda _cid: False)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "lens-edit")
+
+    async def fake_delete_namespace(namespace, *, cluster_id=None, timeout=None):
+        return CommandResult((), 1, "", "Error from server (Forbidden): namespaces is forbidden")
+
+    async def fake_delete_secret(name, *, namespace, cluster_id=None, timeout=None):
+        return CommandResult((), 0, "", "")
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None):  # noqa: A002
+            cmd = [str(x) for x in argv]
+            if cmd[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(cmd), 1, "", "Forbidden")
+            if cmd[:3] == ["kubectl", "get", "configmap"]:
+                return CommandResult(tuple(cmd), 1, "", "NotFound")
+            return CommandResult(tuple(cmd), 0, "", "")
+
+    monkeypatch.setattr(kubernetes, "delete_namespace", fake_delete_namespace)
+    monkeypatch.setattr(kubernetes, "delete_secret", fake_delete_secret)
+    _install_stored_runner(monkeypatch, _Runner())
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}?deleteLensNamespace=true")
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["code"] == "cluster_admin_cleanup_required"
+    assert body["script"]
+    assert registry.get_cluster(cluster.id) is not None
+
+
+def test_delete_unexecuted_draft_removes_the_record_directly(monkeypatch):
+    cluster = _cluster(draft=True)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}")
+
+    assert response.status_code == 204, response.text
+    assert registry.get_cluster(cluster.id) is None
+
+
+def _never_started_draft_with_monitoring():
+    from llm_d_lens.cluster.plan import normalize_plan
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = _cluster(draft=True)
+    plan = normalize_plan(
+        {
+            "gateway": {
+                "provider": "istio",
+                "namespace": f"lens-gateway-{cluster.id}",
+                "namespaceMode": "create",
+                "name": "lens-inference-gateway",
+            },
+            "accelerators": [],
+            "storage": {"kind": "none"},
+            "hfTokenSecret": {
+                "tokenSource": "create-secret",
+                "secretNamespace": "lens-edit",
+                "secretNamespaceMode": "existing",
+                "secretName": f"hf-token-{cluster.id}",
+            },
+            "modelCache": {"enabled": False},
+            "stack": {"lwsEnabled": False, "crdsEnabled": False, "imagePrepullEnabled": False},
+            "runtime": {"inotifyEnabled": False},
+            "handoff": {"namespace": "lens-edit"},
+            "monitoring": {"mode": "managed", "namespace": cluster.lens_namespace},
+        },
+        cluster_id=cluster.id,
+    )
+    ClusterDao().set_provisioning_plan(cluster.id, plan.model_dump(mode="json", by_alias=True))
+    return cluster
+
+
+def test_never_started_draft_with_monitoring_is_deleted_without_kube_cleanup(monkeypatch):
+    cluster = _never_started_draft_with_monitoring()
+    runner = _CleanupRunner()
+    _install_stored_runner(monkeypatch, runner)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}?cleanDeployments=true&deleteLensNamespace=true")
+
+    assert response.status_code == 204, response.text
+    assert registry.get_cluster(cluster.id) is None
+    assert runner.commands == []
+
+
+def test_never_started_draft_unreachable_kubeconfig_is_deleted_without_egress(monkeypatch):
+    cluster = _never_started_draft_with_monitoring()
+
+    def must_not_validate(*_args, **_kwargs):
+        raise AssertionError("never-started draft deletion must not validate egress")
+
+    monkeypatch.setattr(service, "_validate_cleanup_egress", must_not_validate)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+
+    with TestClient(app) as client:
+        response = client.delete(f"/api/cluster/clusters/{cluster.id}?cleanDeployments=true&deleteLensNamespace=true")
+
+    assert response.status_code == 204, response.text
+    assert registry.get_cluster(cluster.id) is None

@@ -43,6 +43,7 @@ from llm_d_lens.monitoring.cluster_stack.models import (
     ClusterSummary,
     HelmReleaseSummary,
 )
+from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
 
 
 @pytest.fixture(autouse=True)
@@ -74,12 +75,15 @@ class FakeRunner:
         access_mode: GpuAccess = "dra",
         gpu_nodes: bool = True,
         degraded: bool = False,
+        gpu_node_labels: dict[str, str] | None = None,
     ) -> None:
         self.installed = installed
         self.access_mode = access_mode
         self.gpu_nodes = gpu_nodes
         self.degraded = degraded
+        self.gpu_node_labels = dict(gpu_node_labels or {})
         self.labeled_nodes: list[str] = []
+        self.configmap_queries: list[tuple[str, str]] = []
 
     def executable(self, name: str) -> str | None:
         return f"/usr/bin/{name}"
@@ -116,7 +120,10 @@ class FakeRunner:
                     }
                 ]
             return _result(argv, json.dumps({"items": items}))
-        if "grafana_dashboard=1" in command:
+        if command.startswith("kubectl get configmaps"):
+            namespace = argv[argv.index("-n") + 1] if "-n" in argv else ""
+            selector = argv[argv.index("-l") + 1] if "-l" in argv else ""
+            self.configmap_queries.append((namespace, selector))
             items = []
             if self.installed and not self.degraded:
                 items = [{"kind": "ConfigMap", "metadata": {"name": "xpumd-dashboard"}}]
@@ -126,7 +133,7 @@ class FakeRunner:
             if self.gpu_nodes:
                 items = [
                     {
-                        "metadata": {"name": "gpu-node-1"},
+                        "metadata": {"name": "gpu-node-1", "labels": self.gpu_node_labels},
                         "status": {"allocatable": {"gpu.intel.com/monitoring": "1"}},
                     }
                 ]
@@ -343,6 +350,41 @@ async def test_prepare_nodes_labels_gpu_nodes_for_dra(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_prepare_nodes_lists_nodes_once_for_plugin(monkeypatch):
+    class _CountingRunner(FakeRunner):
+        node_list_calls = 0
+
+        async def run(self, argv, timeout=10):
+            if " ".join(argv).startswith("kubectl get nodes"):
+                self.node_list_calls += 1
+            return await super().run(argv, timeout)
+
+    provider = IntelGpuProvider()
+    runner = _patch_runner(monkeypatch, _CountingRunner(installed=False, access_mode="plugin", gpu_nodes=True))
+    await provider.prepare_nodes(None, access_mode="plugin")
+
+    assert runner.node_list_calls == 1
+    assert runner.labeled_nodes == ["gpu-node-1"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_nodes_preserves_existing_gpu_node_labels(monkeypatch):
+    provider = IntelGpuProvider()
+    runner = _patch_runner(
+        monkeypatch,
+        FakeRunner(
+            installed=False,
+            access_mode="dra",
+            gpu_nodes=True,
+            gpu_node_labels={"intel.feature.node.kubernetes.io/gpu": "true"},
+        ),
+    )
+    await provider.prepare_nodes(None, access_mode="dra")
+
+    assert runner.labeled_nodes == []
+
+
+@pytest.mark.asyncio
 async def test_prepare_nodes_labels_gpu_nodes_for_plugin(monkeypatch):
     provider = IntelGpuProvider()
     runner = _patch_runner(monkeypatch, FakeRunner(installed=False, access_mode="plugin", gpu_nodes=True))
@@ -408,6 +450,237 @@ def test_install_argv_wires_prometheus_exporter():
     )
 
     assert "config.service.pipelines.metrics.exporters={intel_xpu_info,prometheus}" in argv
+    assert "--labels" in argv
+    assert "lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in argv
+
+
+def test_intel_install_argv_rejects_invalid_label_key_or_value():
+    provider = IntelGpuProvider()
+    request = AcceleratorInstallRequest()
+    with pytest.raises(ValueError, match="not a valid Kubernetes label key"):
+        provider.install_argv(
+            request,
+            monitoring_namespace="llm-d-monitoring",
+            monitoring_release="llmd",
+            monitoring_labels={"bad key": "value"},
+        )
+    with pytest.raises(ValueError, match="not a valid Kubernetes label value"):
+        provider.install_argv(
+            request,
+            monitoring_namespace="llm-d-monitoring",
+            monitoring_release="llmd",
+            monitoring_labels={"release": "not a value!"},
+        )
+    with pytest.raises(ValueError, match="dashboard label"):
+        provider.install_argv(
+            request,
+            monitoring_namespace="llm-d-monitoring",
+            monitoring_release="llmd",
+            dashboard_label="not valid!",
+        )
+
+
+def test_intel_install_argv_propagates_all_monitoring_labels_to_helm_values():
+    argv = IntelGpuProvider().install_argv(
+        AcceleratorInstallRequest(),
+        monitoring_namespace="llm-d-monitoring",
+        monitoring_release="llmd",
+        monitoring_labels={"release": "monitoring", "team": "gpu", "example.com/name": "xpumd"},
+    )
+    joined = " ".join(argv)
+    assert "prometheus.release=monitoring" in joined
+    assert "prometheus.additionalLabels.release=monitoring" in joined
+    assert "prometheus.additionalLabels.team=gpu" in joined
+    assert r"prometheus.additionalLabels.example\.com/name=xpumd" in joined
+
+
+def test_intel_render_install_script_propagates_all_monitoring_labels(tmp_path: Path):
+    import subprocess
+
+    import yaml
+
+    provider = IntelGpuProvider()
+    labels = {"release": "monitoring", "team": "gpu"}
+    script = provider.render_install_script(
+        namespace="intel-xpumd",
+        monitoring_namespace="obs-mon",
+        monitoring_release="llmd",
+        monitoring_labels=labels,
+    )
+    values_block = script.split("cat <<'LENS_XPUMD_VALUES'")[1].split("LENS_XPUMD_VALUES")[0]
+    parsed = yaml.safe_load(values_block.split("\n", 1)[1])
+    assert parsed["prometheus"]["release"] == "monitoring"
+    assert parsed["prometheus"]["additionalLabels"] == {"release": "monitoring", "team": "gpu"}
+
+    sm_lines = provider._fallback_servicemonitor_lines(labels)
+    assert '    release: "monitoring"' in sm_lines
+    assert '    team: "gpu"' in sm_lines
+
+    log_file = tmp_path / "intel-labels.log"
+    values_copy = tmp_path / "intel-labels-values.yaml"
+    sm_file = tmp_path / "intel-labels-sm.yaml"
+    env = _setup_accelerator_script_env(
+        tmp_path,
+        log_file=log_file,
+        values_copy=values_copy,
+        sm_file=sm_file,
+        dashboard_file=tmp_path / "intel-labels-dash.yaml",
+        target_ns="intel-xpumd",
+    )
+    env["DS_ITEMS"] = "intel-xpumd\txpumd\t2\t2\n"
+    env["HAS_SM_CRD"] = "1"
+    env["SVC_LIST_ITEMS"] = "xpumd\n"
+    env["SVC_LABELS_LINE"] = "xpumd\t\t\n"
+    env["SVC_PORTS_LINES"] = "http-metrics\t8080\n"
+    proc = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    sm_doc = yaml.safe_load(sm_file.read_text(encoding="utf-8"))
+    assert sm_doc["metadata"]["labels"] == {
+        "app.kubernetes.io/managed-by": "lens",
+        "release": "monitoring",
+        "team": "gpu",
+    }
+
+
+@pytest.mark.asyncio
+async def test_intel_discovery_uses_configured_dashboard_namespace_and_label(monkeypatch):
+    provider = IntelGpuProvider()
+    runner = _patch_runner(monkeypatch, FakeRunner(installed=True))
+    monkeypatch.setattr(
+        intel_gpu,
+        "_dashboard_placement",
+        lambda *_args: GrafanaDashboardPlacement(
+            namespace="custom-dash",
+            label="lens_dashboard",
+            label_value="enabled",
+        ),
+    )
+    status = await provider.discover_status("intel-xpumd", None)
+    assert status.status == "ready"
+    assert runner.configmap_queries == [("custom-dash", "lens_dashboard=enabled")]
+
+
+@pytest.mark.asyncio
+async def test_intel_discovery_marks_external_dashboard_without_sidecar(monkeypatch):
+    provider = IntelGpuProvider()
+    runner = _patch_runner(monkeypatch, FakeRunner(installed=True))
+    monkeypatch.setattr(
+        intel_gpu,
+        "_dashboard_placement",
+        lambda *_args: GrafanaDashboardPlacement(
+            namespace="custom-dash",
+            label="grafana_dashboard",
+            label_value="1",
+            sidecar=False,
+            reason="Existing Grafana has no dashboard sidecar",
+        ),
+    )
+    status = await provider.discover_status("intel-xpumd", None)
+    by_name = {component.name: component for component in status.components}
+    assert status.status == "ready"
+    assert by_name["grafana_dashboard"].status == "external"
+    assert (by_name["grafana_dashboard"].ready, by_name["grafana_dashboard"].desired) == (0, 0)
+    assert runner.configmap_queries == []
+
+
+@pytest.mark.asyncio
+async def test_intel_preflight_honours_dashboard_placement_and_sidecar(monkeypatch):
+    provider = IntelGpuProvider()
+    _patch_runner(monkeypatch, FakeRunner(installed=False))
+    monkeypatch.setattr(intel_gpu, "which", lambda _name: "/usr/bin/tool")
+
+    async def hardware_present(_cluster_id):
+        return True
+
+    monkeypatch.setattr(intel_gpu, "_intel_hardware_present", hardware_present)
+    monitoring = ClusterStackStatusResponse(
+        cluster=ClusterSummary(reachable=True, platform="kubernetes"),
+        namespace="llm-d-monitoring",
+        release=HelmReleaseSummary(name="llmd", status="deployed"),
+        status="ready",
+        message="ready",
+        observed_at=datetime.now(UTC),
+    )
+    monkeypatch.setattr(
+        intel_gpu,
+        "_dashboard_placement",
+        lambda *_args: GrafanaDashboardPlacement(
+            namespace="custom-dash",
+            label="lens_dashboard",
+            label_value="enabled",
+        ),
+    )
+    result = await provider.preflight(
+        AcceleratorInstallRequest(accelerator="intel_gpu", namespace="intel-xpumd"),
+        None,
+        monitoring_status=monitoring,
+    )
+    preview = " ".join(result.command_preview)
+    assert "grafana.namespace=custom-dash" in preview
+    assert "grafana.dashboardLabel=lens_dashboard" in preview
+    assert "grafana.dashboards=true" in preview
+
+    monkeypatch.setattr(
+        intel_gpu,
+        "_dashboard_placement",
+        lambda *_args: GrafanaDashboardPlacement(
+            namespace="custom-dash",
+            label="grafana_dashboard",
+            label_value="1",
+            sidecar=False,
+            reason="Existing Grafana has no dashboard sidecar",
+        ),
+    )
+    result_no_sidecar = await provider.preflight(
+        AcceleratorInstallRequest(accelerator="intel_gpu", namespace="intel-xpumd"),
+        None,
+        monitoring_status=monitoring,
+    )
+    preview_no_sidecar = " ".join(result_no_sidecar.command_preview)
+    assert "grafana.dashboards=false" in preview_no_sidecar
+    assert "grafana.dashboardLabel" not in preview_no_sidecar
+
+
+def test_intel_install_script_skips_dashboards_without_sidecar(tmp_path: Path):
+    import subprocess
+
+    import yaml
+
+    provider = IntelGpuProvider()
+    placement = GrafanaDashboardPlacement(
+        namespace="custom-dash",
+        label="grafana_dashboard",
+        label_value="1",
+        sidecar=False,
+        reason="Existing Grafana has no dashboard sidecar",
+    )
+    script = provider.render_install_script(
+        namespace="intel-xpumd",
+        monitoring_namespace="obs-mon",
+        monitoring_release="llmd",
+        existing_monitoring=False,
+        dashboard_placement=placement,
+    )
+    assert 'DASHBOARDS_ENABLED="true"' not in script
+    log_file = tmp_path / "intel-nosidecar.log"
+    values_copy = tmp_path / "intel-nosidecar-values.yaml"
+    sm_file = tmp_path / "intel-nosidecar-sm.yaml"
+    dashboard_file = tmp_path / "intel-nosidecar-dash.yaml"
+    env = _setup_accelerator_script_env(
+        tmp_path,
+        log_file=log_file,
+        values_copy=values_copy,
+        sm_file=sm_file,
+        dashboard_file=dashboard_file,
+        target_ns="intel-xpumd",
+    )
+    env["DS_ITEMS"] = "intel-xpumd\txpumd\t2\t1\n"
+    env["HAS_SM_CRD"] = "1"
+    proc = subprocess.run(["bash", "-s"], input=script, text=True, env=env, capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    values = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
+    assert values["grafana"]["dashboards"] is False
+    assert not dashboard_file.exists()
 
 
 def test_observability_link_service_discovery():
@@ -701,6 +974,9 @@ def test_registry_profile_mapping_and_cleanup_specs():
         namespace="dcgm-exporter",
     )
     assert nv.cleanup_spec(namespace="custom-dcgm").namespace == "custom-dcgm"
+    assert nv.monitor_spec("cluster-1234").service_name_pattern == "dcgm-exporter"
+    assert nv.monitor_spec("cluster-1234").monitor_name == "lens-nvidia-gpu-exporter-monitor-cluster"
+    assert nv.monitor_spec("cluster-1234").metrics_port_numbers == (9400,)
 
     assert intel.cleanup_spec() == AcceleratorCleanupSpec(
         provider_id="intel_gpu",
@@ -709,11 +985,46 @@ def test_registry_profile_mapping_and_cleanup_specs():
         namespace="intel-xpumd",
     )
     assert intel.cleanup_spec(namespace="custom-xpumd").namespace == "custom-xpumd"
+    assert intel.monitor_spec("cluster-1234").service_name_pattern == "xpumd|intel-xpumanager"
+    assert intel.monitor_spec("cluster-1234").monitor_name == "lens-intel-gpu-exporter-monitor-cluster"
+    assert intel.monitor_spec("cluster-1234").metrics_port_numbers == (8080, 29999)
+    # xpumd has no node/hostname label; copy the exporter's own pod-node relabeling.
+    assert intel.monitor_spec("cluster-1234").endpoint_relabelings == (
+        {
+            "action": "replace",
+            "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+            "targetLabel": "node",
+        },
+    )
+    assert nv.monitor_spec("cluster-1234").endpoint_relabelings == ()
 
     with pytest.raises(ValueError):
         nv.cleanup_spec(namespace="Bad_NS")
     with pytest.raises(ValueError):
         intel.cleanup_spec(namespace="Bad_NS")
+
+
+def test_intel_endpoint_relabeling_target_label_comes_from_profile(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.hardware import registry as hardware_registry
+    from llm_d_lens.monitoring.accelerator.intel_gpu import IntelGpuProvider
+
+    profile = SimpleNamespace(telemetry=SimpleNamespace(label_schema={"node": "k8s_node_name"}))
+    monkeypatch.setattr(hardware_registry, "get_profile", lambda _profile_id: profile)
+    relabeling = IntelGpuProvider().monitor_spec("cluster-1234").endpoint_relabelings[0]
+    assert relabeling["targetLabel"] == "k8s_node_name"
+
+    monkeypatch.setattr(
+        hardware_registry,
+        "get_profile",
+        lambda _profile_id: (_ for _ in ()).throw(RuntimeError("no profile")),
+    )
+    assert IntelGpuProvider().monitor_spec("cluster-1234").endpoint_relabelings[0]["targetLabel"] == "node"
+
+    invalid = SimpleNamespace(telemetry=SimpleNamespace(label_schema={"node": "not a label"}))
+    monkeypatch.setattr(hardware_registry, "get_profile", lambda _profile_id: invalid)
+    assert IntelGpuProvider().monitor_spec("cluster-1234").endpoint_relabelings[0]["targetLabel"] == "node"
 
 
 def _setup_accelerator_script_env(
@@ -852,6 +1163,7 @@ def test_nvidia_render_install_script_managed_vs_existing(tmp_path: Path):
         assert "set -euo pipefail" in script
         assert "umask 077" in script
         assert "trap 'rm -rf -- \"$TMP_DIR\"' EXIT" in script
+        assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
         assert "~/.cache/lens/llm-d" not in script
         assert "jq" not in script
         assert "python" not in script
@@ -1063,9 +1375,7 @@ def test_intel_render_install_script_managed_vs_existing_and_modes(tmp_path: Pat
     label_node_calls = [
         line for line in calls_dra.splitlines() if line.startswith("kubectl label") and " node " in line
     ]
-    assert label_node_calls == [
-        "kubectl label --overwrite node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true"
-    ]
+    assert label_node_calls == ["kubectl label node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true"]
     assert "helm upgrade --install xpumd oci://ghcr.io/intel/xpumanager/charts/xpumd" in calls_dra
     values_dra = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
     assert values_dra["gpuAccess"] == "dra"
@@ -1085,7 +1395,7 @@ def test_intel_render_install_script_managed_vs_existing_and_modes(tmp_path: Pat
     assert proc_plugin.returncode == 0, proc_plugin.stderr
     calls_plugin = log_file.read_text(encoding="utf-8")
     assert "resource.kubernetes.io/admin-access" not in calls_plugin
-    assert "kubectl label --overwrite node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls_plugin
+    assert "kubectl label node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls_plugin
     assert "evil-node" not in calls_plugin
     values_plugin = yaml.safe_load(values_copy.read_text(encoding="utf-8"))
     assert values_plugin["gpuAccess"] == "plugin"
@@ -1141,10 +1451,23 @@ def test_intel_render_install_script_managed_vs_existing_and_modes(tmp_path: Pat
         assert sm_file.exists()
         sm_doc = yaml.safe_load(sm_file.read_text(encoding="utf-8"))
         assert sm_doc["metadata"]["name"] == "lens-managed-xpumd"
-        assert sm_doc["metadata"]["namespace"] == exp_ns
+        assert sm_doc["metadata"]["namespace"] == "obs-mon"
         assert sm_doc["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "lens", "release": "llmd"}
+        assert sm_doc["spec"]["namespaceSelector"] == {"matchNames": [exp_ns]}
         assert sm_doc["spec"]["selector"]["matchLabels"] == exp_sel
-        assert sm_doc["spec"]["endpoints"] == [{"port": exp_port, "path": "/metrics"}]
+        assert sm_doc["spec"]["endpoints"] == [
+            {
+                "port": exp_port,
+                "path": "/metrics",
+                "relabelings": [
+                    {
+                        "action": "replace",
+                        "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+                        "targetLabel": "node",
+                    }
+                ],
+            }
+        ]
 
 
 @pytest.mark.parametrize("access_mode", [None, "dra", "plugin"])
@@ -1259,7 +1582,7 @@ def test_intel_render_install_script_flag_ordering_and_double_dash_safety(
             if current and current[0] in {"kubectl", "helm"}:
                 kubectl_and_helm_cmds.append(current)
 
-    expected_cmd_count = (14 if existing_monitoring else 21) + (8 if access_mode in (None, "dra") else 7) + 5
+    expected_cmd_count = (14 if existing_monitoring else 21) + (8 if access_mode in (None, "dra") else 7) + 6
     assert len(kubectl_and_helm_cmds) == expected_cmd_count, (
         f"Expected {expected_cmd_count} kubectl/helm cmds, got {len(kubectl_and_helm_cmds)}: {kubectl_and_helm_cmds!r}"
     )
@@ -1291,7 +1614,7 @@ def test_intel_render_install_script_flag_ordering_and_double_dash_safety(
     node_label_cmds = [cmd for cmd in label_cmds if "node" in cmd]
     ns_label_cmds = [cmd for cmd in label_cmds if "namespace" in cmd]
     assert len(node_label_cmds) == 1
-    assert node_label_cmds[0].index("--overwrite") < node_label_cmds[0].index("--")
+    assert "--overwrite" not in node_label_cmds[0]
     assert node_label_cmds[0].index("--") < node_label_cmds[0].index("$node_name")
     if access_mode in (None, "dra"):
         assert len(ns_label_cmds) == 1
@@ -1320,10 +1643,10 @@ def test_intel_render_install_script_flag_ordering_and_double_dash_safety(
     calls = log_file.read_text(encoding="utf-8").splitlines()
     if access_mode in (None, "dra"):
         assert "kubectl label --overwrite namespace -- intel-xpumd resource.kubernetes.io/admin-access=true" in calls
-        assert "kubectl label --overwrite node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true" in calls
+        assert "kubectl label node -- gpu-node-dra intel.feature.node.kubernetes.io/gpu=true" in calls
     else:
         assert not any("resource.kubernetes.io/admin-access" in line for line in calls)
-        assert "kubectl label --overwrite node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls
+        assert "kubectl label node -- gpu-node-plugin intel.feature.node.kubernetes.io/gpu=true" in calls
 
 
 @pytest.mark.parametrize(
@@ -1414,9 +1737,16 @@ def test_accelerator_install_script_fallback_sm_guards_and_idempotency(
     assert sm_file.exists()
     import yaml
 
-    assert yaml.safe_load(sm_file.read_text(encoding="utf-8"))["spec"]["endpoints"] == [
-        {"port": "http-metrics", "path": "/metrics"}
-    ]
+    expected_endpoints = [{"port": "http-metrics", "path": "/metrics"}]
+    if provider_cls is IntelGpuProvider:
+        expected_endpoints[0]["relabelings"] = [
+            {
+                "action": "replace",
+                "sourceLabels": ["__meta_kubernetes_pod_node_name"],
+                "targetLabel": "node",
+            }
+        ]
+    assert yaml.safe_load(sm_file.read_text(encoding="utf-8"))["spec"]["endpoints"] == expected_endpoints
 
     # 4. Missing CRD -> skips fallback SM cleanly
     sm_file.unlink(missing_ok=True)
@@ -1532,7 +1862,7 @@ async def test_get_status_non_admin_probes_prometheus_without_k8s_or_port_forwar
 
     # 1. No Prometheus configured -> absent, can_manage=False, access_modes populated
     async def no_prom(cluster_id, *, allow_port_forward=True, use_cache=True):
-        assert allow_port_forward is False
+        assert allow_port_forward is True
         assert use_cache is False
         return
 
@@ -1548,7 +1878,7 @@ async def test_get_status_non_admin_probes_prometheus_without_k8s_or_port_forwar
     endpoint = PrometheusEndpoint(base_url="http://10.0.0.5:30090", source="explicit_url")
 
     async def has_prom(cluster_id, *, allow_port_forward=True, use_cache=True):
-        assert allow_port_forward is False
+        assert allow_port_forward is True
         return endpoint
 
     def make_client(_ep, *, timeout=5.0):
@@ -1753,6 +2083,252 @@ async def test_admin_script_recheck_and_non_admin_install_guard(monkeypatch):
     assert exc_info.value.code == "INSUFFICIENT_PERMISSIONS"
 
 
+def test_service_dashboard_placement_defaults_without_cluster():
+    from llm_d_lens.monitoring.accelerator import service as accel_service
+
+    placement = accel_service._resolve_dashboard_placement(None, "llm-d-monitoring")
+    assert placement.namespace == "llm-d-monitoring"
+    assert placement.label == "grafana_dashboard"
+    assert placement.label_value == "1"
+    assert placement.sidecar is True
+
+
+@pytest.mark.parametrize("accelerator", ["nvidia_gpu", "intel_gpu"])
+def test_service_passes_placement_and_labels_to_admin_script(monkeypatch, accelerator):
+    from llm_d_lens.monitoring.accelerator import service as accel_service
+    from llm_d_lens.monitoring.accelerator.registry import get_provider
+
+    placement = GrafanaDashboardPlacement(
+        namespace="dash-ns",
+        label="lens_dash",
+        label_value="on",
+        sidecar=False,
+        reason="no sidecar",
+    )
+    labels = {"release": "obs", "team": "gpu"}
+    captured: dict = {}
+    provider = get_provider(accelerator)
+
+    def fake_render_install_script(_self, **kwargs):
+        captured.update(kwargs)
+        return "#!/usr/bin/env bash\n"
+
+    monkeypatch.setattr(type(provider), "render_install_script", fake_render_install_script)
+    monkeypatch.setattr(accel_service, "_resolve_dashboard_placement", lambda *_args: placement)
+    monkeypatch.setattr(accel_service, "prometheus_monitor_labels", lambda *_args: labels)
+    monkeypatch.setattr(
+        accel_service,
+        "get_cluster_monitoring_settings",
+        lambda _cid: {"monitoring_mode": "managed", "monitoring_namespace": "obs-mon"},
+    )
+
+    response = accel_service.get_admin_script(accelerator, cluster_id="c-1")
+    assert response.script.startswith("#!/usr/bin/env bash")
+    assert captured["dashboard_placement"] is placement
+    assert captured["monitoring_labels"] == labels
+    assert captured["cluster_id"] == "c-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accelerator", ["nvidia_gpu", "intel_gpu"])
+async def test_service_passes_placement_and_labels_to_status_and_preflight(monkeypatch, accelerator):
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.monitoring.accelerator import service as accel_service
+    from llm_d_lens.monitoring.accelerator.models import AcceleratorPreflightResponse
+    from llm_d_lens.monitoring.accelerator.registry import get_provider
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    placement = GrafanaDashboardPlacement(
+        namespace="dash-ns",
+        label="lens_dash",
+        label_value="on",
+        sidecar=False,
+        reason="no sidecar",
+    )
+    labels = {"release": "obs", "team": "gpu"}
+    captured: dict = {}
+    provider = get_provider(accelerator)
+    cap = provider.capability()
+
+    async def fake_discover_status(_self, namespace, cluster_id, **kwargs):
+        captured["status"] = kwargs
+        return AcceleratorStatusResponse(
+            accelerator=cap.type,
+            cluster_reachable=True,
+            namespace=namespace,
+            release=HelmReleaseSummary(name=cap.release_name),
+            status="ready",
+            message="ready",
+            observed_at=datetime.now(UTC),
+        )
+
+    async def fake_preflight(_self, request, cluster_id, **kwargs):
+        captured["preflight"] = kwargs
+        return AcceleratorPreflightResponse(allowed=True, status="ready", checks=[], warnings=[])
+
+    monkeypatch.setattr(type(provider), "discover_status", fake_discover_status)
+    monkeypatch.setattr(type(provider), "preflight", fake_preflight)
+    monkeypatch.setattr(accel_service, "_resolve_dashboard_placement", lambda *_args: placement)
+    monkeypatch.setattr(accel_service, "prometheus_monitor_labels", lambda *_args: labels)
+    monkeypatch.setattr(
+        accel_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="admin",
+                can_manage=True,
+                context="ctx",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        accel_service,
+        "_monitoring_snapshot",
+        AsyncMock(
+            return_value=ClusterStackStatusResponse(
+                cluster=ClusterSummary(context="ctx", reachable=True, platform="kubernetes"),
+                namespace="obs-mon",
+                release=HelmReleaseSummary(name="llmd", status="deployed"),
+                status="ready",
+                message="ready",
+                observed_at=datetime.now(UTC),
+            )
+        ),
+    )
+
+    def no_runner(_cluster_id):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(accel_service.k8s, "scoped_runner", no_runner)
+
+    await accel_service.get_status(accelerator, "target-ns", cluster_id="c-1")
+    assert captured["status"]["dashboard_placement"] is placement
+    assert captured["status"]["monitoring_labels"] == labels
+
+    await accel_service.preflight(
+        AcceleratorInstallRequest(accelerator=accelerator, namespace="target-ns"), cluster_id=None
+    )
+    assert captured["preflight"]["dashboard_placement"] is placement
+    assert captured["preflight"]["monitoring_labels"] == labels
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accelerator", ["nvidia_gpu", "intel_gpu"])
+async def test_service_passes_sidecar_and_labels_to_install_and_configure(monkeypatch, accelerator):
+    from unittest.mock import AsyncMock
+
+    from llm_d_lens.monitoring.accelerator import service as accel_service
+    from llm_d_lens.monitoring.accelerator.models import (
+        AcceleratorOperationResponse,
+        AcceleratorPreflightResponse,
+    )
+    from llm_d_lens.monitoring.accelerator.registry import get_provider
+    from llm_d_lens.monitoring.service_links import MonitoringAccessResult
+
+    placement = GrafanaDashboardPlacement(
+        namespace="dash-ns",
+        label="lens_dash",
+        label_value="on",
+        sidecar=False,
+        reason="no sidecar",
+    )
+    labels = {"release": "obs", "team": "gpu"}
+    captured: dict = {}
+    provider = get_provider(accelerator)
+    cap = provider.capability()
+
+    async def fake_preflight(_request, *, cluster_id=None):
+        return AcceleratorPreflightResponse(allowed=True, status="absent", checks=[], warnings=[])
+
+    async def fake_verify_status(*_args, **_kwargs):
+        return AcceleratorStatusResponse(
+            accelerator=cap.type,
+            cluster_reachable=True,
+            namespace="target-ns",
+            release=HelmReleaseSummary(name=cap.release_name),
+            status="absent",
+            message="absent",
+            observed_at=datetime.now(UTC),
+        )
+
+    async def fake_stack_status(*_args, **_kwargs):
+        return ClusterStackStatusResponse(
+            cluster=ClusterSummary(context="ctx", reachable=True, platform="kubernetes"),
+            namespace="obs-mon",
+            release=HelmReleaseSummary(name="llmd", status="deployed"),
+            status="ready",
+            message="ready",
+            observed_at=datetime.now(UTC),
+        )
+
+    def fake_install_argv(_self, request, **kwargs):
+        captured["argv"] = kwargs
+        return ["helm", "upgrade"]
+
+    async def fake_configure(_self, monitoring_namespace, cluster_id, **kwargs):
+        captured["configure"] = {
+            "monitoring_namespace": monitoring_namespace,
+            "cluster_id": cluster_id,
+            **kwargs,
+        }
+
+    async def fake_create(
+        request, *, context, argv, verifier, post_install=None, idempotency_key=None, cluster_id=None
+    ):
+        captured["post_install"] = post_install
+        return AcceleratorOperationResponse(
+            operation_id="a" * 32,
+            status="queued",
+            phase="preflight",
+            accelerator=request.accelerator,
+            access_mode=request.access_mode,
+            namespace=request.namespace,
+        )
+
+    monkeypatch.setattr(accel_service, "preflight", fake_preflight)
+    monkeypatch.setattr(accel_service, "verify_status", fake_verify_status)
+    monkeypatch.setattr(accel_service, "_monitoring_snapshot", fake_stack_status)
+    monkeypatch.setattr(
+        accel_service,
+        "probe_monitoring_access",
+        AsyncMock(
+            return_value=MonitoringAccessResult(
+                reachable=True,
+                access_mode="admin",
+                can_manage=True,
+                context="ctx",
+            )
+        ),
+    )
+    monkeypatch.setattr(accel_service, "_ensure_namespace", AsyncMock())
+    monkeypatch.setattr(type(provider), "prepare_nodes", AsyncMock())
+    monkeypatch.setattr(type(provider), "install_argv", fake_install_argv)
+    monkeypatch.setattr(type(provider), "configure_monitoring", fake_configure)
+    monkeypatch.setattr(accel_service.operations, "create", fake_create)
+    monkeypatch.setattr(accel_service, "_resolve_dashboard_placement", lambda *_args: placement)
+    monkeypatch.setattr(accel_service, "prometheus_monitor_labels", lambda *_args: labels)
+
+    def no_runner(_cluster_id):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(accel_service.k8s, "scoped_runner", no_runner)
+
+    await accel_service.install(
+        AcceleratorInstallRequest(accelerator=accelerator, namespace="target-ns"),
+        idempotency_key="k-placement",
+        cluster_id="c-1",
+    )
+    assert captured["argv"]["dashboard_sidecar"] is False
+    assert captured["argv"]["dashboard_namespace"] == "dash-ns"
+    assert captured["argv"]["monitoring_labels"] == labels
+    assert captured["post_install"] is not None
+    await captured["post_install"]()
+    assert captured["configure"]["dashboard_placement"] is placement
+    assert captured["configure"]["monitoring_labels"] == labels
+
+
 def test_accelerator_router_enforces_cluster_access_on_routes(monkeypatch):
     import importlib
     from unittest.mock import AsyncMock
@@ -1933,15 +2509,16 @@ async def test_accelerator_missing_counts_and_custom_monitoring_namespace_end_to
             namespace=request.namespace,
         )
 
-    configured_ns_calls: list[tuple[str, str | None]] = []
+    configured_ns_calls: list[dict] = []
     monkeypatch.setattr(accel_service.operations, "create", fake_op_create)
     monkeypatch.setattr(accel_service, "_ensure_namespace", AsyncMock())
     monkeypatch.setattr(IntelGpuProvider, "prepare_nodes", AsyncMock())
-    monkeypatch.setattr(
-        IntelGpuProvider,
-        "configure_monitoring",
-        lambda _self, mon_ns, cid: configured_ns_calls.append((mon_ns, cid)) or _noop_async(),
-    )
+
+    def fake_configure_monitoring(_self, mon_ns, cid, **kwargs):
+        configured_ns_calls.append({"namespace": mon_ns, "cluster_id": cid, **kwargs})
+        return _noop_async()
+
+    monkeypatch.setattr(IntelGpuProvider, "configure_monitoring", fake_configure_monitoring)
 
     op = await accel_service.install(
         AcceleratorInstallRequest(
@@ -1957,7 +2534,11 @@ async def test_accelerator_missing_counts_and_custom_monitoring_namespace_end_to
     assert "grafana.namespace=llm-d-monitoring-123454" in captured_install["argv"]
     assert captured_install["post_install"] is not None
     await captured_install["post_install"]()
-    assert configured_ns_calls == [("llm-d-monitoring-123454", "2790b2ae")]
+    assert [(call["namespace"], call["cluster_id"]) for call in configured_ns_calls] == [
+        ("llm-d-monitoring-123454", "2790b2ae")
+    ]
+    assert configured_ns_calls[0]["dashboard_placement"].namespace == "llm-d-monitoring-123454"
+    assert "monitoring_labels" in configured_ns_calls[0]
 
     # 3. Router forwards optional ?monitoring_namespace= on status, links, admin-script, recheck
     monkeypatch.setattr(accel_router, "current_principal", lambda _req: None)
@@ -2204,6 +2785,7 @@ def test_intel_gpu_tolerations_and_schedulability_fail_fast(tmp_path: Path):
     script = provider.render_install_script(namespace="intel-xpumd", access_mode="dra")
     _assert_bash_syntax(script)
     assert "check_cluster_schedulability" in script
+    assert "--labels lens.llm-d.ai/managed-by=lens,lens.llm-d.ai/release-owner=lens" in script
 
     values_block = script.split("LENS_XPUMD_VALUES")[1]
     parsed_vals = yaml.safe_load(values_block.split("\n", 1)[1])
@@ -2334,3 +2916,63 @@ async def test_accelerator_service_blocks_422_on_unschedulable_and_recovers_pend
         cluster_id="c-ok",
     )
     assert events == ["recover:xpumd:intel-xpumd", "create"]
+
+
+def test_target_namespace_honors_an_explicit_legacy_default():
+    import importlib
+
+    accelerator_router = importlib.import_module("llm_d_lens.monitoring.accelerator.router")
+    assert accelerator_router._target_namespace("intel_gpu", "intel-xpumd", "cluster-a") == "intel-xpumd"
+
+
+def test_intel_exporter_script_scrapes_from_the_lens_namespace_and_preserves_node_labels():
+    from llm_d_lens.monitoring.cluster_stack.service import render_accelerator_exporter_script
+
+    script = render_accelerator_exporter_script(
+        "intel_gpu",
+        namespace="lens-system-abc12345",
+        access_mode="dra",
+        monitoring_namespace="lens-system-abc12345",
+    )
+    assert "kind: ServiceMonitor" in script
+    assert "namespace: ${MONITORING_NS}" in script
+    assert "namespaceSelector:" in script
+    assert "matchNames:" in script
+    assert "kubectl label --overwrite node" not in script
+    assert 'current_label="$(kubectl get node' in script
+    assert 'if [[ -z "$current_label" ]]' in script
+
+
+def test_dcgm_dashboard_manifest_follows_reused_grafana_placement():
+    from llm_d_lens.monitoring.accelerator.dcgm_dashboard import dashboard_manifest
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(
+        namespace="platform-grafana",
+        label="release",
+        label_value="monitoring",
+        folder="Platform",
+        folder_annotation="grafana_folder",
+        labels=placement_labels(),
+    )
+    manifest = dashboard_manifest("monitoring", placement=placement)
+    assert manifest is not None
+    assert manifest["metadata"]["namespace"] == "platform-grafana"
+    assert manifest["metadata"]["labels"]["release"] == "monitoring"
+    assert manifest["metadata"]["annotations"]["grafana_folder"] == "Platform"
+    assert manifest["metadata"]["labels"]["llm-d-prism.io/cluster-id"] == "cluster-1"
+
+    no_sidecar = GrafanaDashboardPlacement(
+        namespace="monitoring", label="release", label_value="monitoring", sidecar=False
+    )
+    assert dashboard_manifest("monitoring", placement=no_sidecar) is None
+
+
+def placement_labels():
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    return GrafanaDashboardPlacement(
+        namespace="platform-grafana",
+        label="release",
+        label_value="monitoring",
+    ).owned_labels("cluster-1")

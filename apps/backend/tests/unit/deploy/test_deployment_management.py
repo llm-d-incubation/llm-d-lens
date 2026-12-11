@@ -363,6 +363,71 @@ async def test_list_returns_all_deployments_with_metadata_fields(deployment_stor
         assert item["description"] == ""
         assert item["run_id"] == "run-1"
         assert item["case_id"]
+        assert item["namespace_pool"] is False
+        assert item["namespace_released"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_marks_pool_namespaces_explicitly(deployment_store):
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(execution.model_copy(update={"namespace": "lens-deploy-03"}))
+
+    response = await router.list_executions()
+
+    by_id = {item["execution_id"]: item for item in response["items"]}
+    assert by_id["execution-ready"]["namespace_pool"] is True
+    assert by_id["execution-cleaned"]["namespace_pool"] is False
+
+
+@pytest.mark.asyncio
+async def test_list_reports_recorded_pool_namespace_release(deployment_store):
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(
+        execution.model_copy(
+            update={
+                "namespace": "lens-deploy-03",
+                "diagnostics": VersionedPayload(
+                    schema_version="deploy-diagnostics.v1",
+                    value={"namespace_pool": {"namespace": "lens-deploy-03", "released": True}},
+                ),
+            }
+        )
+    )
+
+    response = await router.list_executions()
+
+    by_id = {item["execution_id"]: item for item in response["items"]}
+    assert by_id["execution-ready"]["namespace_released"] is True
+    assert by_id["execution-cleaned"]["namespace_released"] is None
+
+
+@pytest.mark.asyncio
+async def test_non_pool_failed_execution_has_no_pool_release_marker(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy.service import _record_namespace_pool_release
+
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+    execution = deployment_store.get_execution("execution-ready")
+    execution = execution.model_copy(
+        update={
+            "namespace": "qwen-custom",
+            "status": DeploymentStatus.FAILED,
+            "endpoint": None,
+            "diagnostics": VersionedPayload(
+                schema_version="deploy-diagnostics.v1",
+                value={"cleanup": {"cleaned_up": True}},
+            ),
+        }
+    )
+
+    _record_namespace_pool_release(execution, namespace="qwen-custom", warning=None)
+    deployment_store.save_execution(execution)
+
+    response = await router.list_executions()
+
+    by_id = {item["execution_id"]: item for item in response["items"]}
+    assert "namespace_pool" not in execution.diagnostics.value
+    assert by_id["execution-ready"]["namespace_released"] is None
 
 
 @pytest.mark.asyncio
@@ -523,12 +588,193 @@ async def test_delete_cleans_resources_then_removes_only_that_record(deployment_
 
 
 @pytest.mark.asyncio
+async def test_delete_stops_the_execution_endpoint_port_forward(deployment_store, worker_factory, monkeypatch):
+    service = FakeDeploymentService()
+    worker_factory(service)
+    stopped: list[tuple] = []
+
+    async def fake_stop(namespace, service_name, remote_port, *, address=None, cluster_id=None):
+        stopped.append((namespace, service_name, remote_port, address, cluster_id))
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.stop_port_forward_for", fake_stop)
+
+    await executions.delete_execution("execution-ready")
+
+    assert stopped == [("qwen-ready", "vllm", 8000, None, "cluster-1")]
+
+
+@pytest.mark.asyncio
 async def test_delete_without_namespace_cleanup_keeps_cluster_resources(deployment_store, worker_factory):
     service = FakeDeploymentService()
     worker_factory(service)
 
     await executions.delete_execution("execution-ready", delete_namespace=False)
 
+    assert service.cleaned == []
+    assert deployment_store.get_execution("execution-ready") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete_namespace", [True, False])
+async def test_delete_pool_namespace_always_cleans_and_releases_the_claim(
+    deployment_store, worker_factory, delete_namespace
+):
+    service = FakeDeploymentService()
+    worker_factory(service)
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(execution.model_copy(update={"namespace": "lens-deploy-07"}))
+
+    await executions.delete_execution("execution-ready", delete_namespace=delete_namespace)
+
+    assert service.cleaned == ["execution-ready"]
+    assert deployment_store.get_execution("execution-ready") is None
+
+
+@pytest.mark.asyncio
+async def test_delete_pool_deployment_with_recorded_release_skips_cluster_reads(
+    deployment_store, worker_factory, monkeypatch
+):
+    service = FakeDeploymentService()
+    worker_factory(service)
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(
+        execution.model_copy(
+            update={
+                "namespace": "lens-deploy-02",
+                "diagnostics": VersionedPayload(
+                    schema_version="deploy-diagnostics.v1",
+                    value={"namespace_pool": {"namespace": "lens-deploy-02", "released": True}},
+                ),
+            }
+        )
+    )
+
+    async def unexpected(*_args, **_kwargs):
+        raise AssertionError("a recorded release must not read the cluster")
+
+    monkeypatch.setattr(executions, "_pool_namespace_no_longer_owned", unexpected)
+
+    await executions.delete_execution("execution-ready", delete_namespace=True)
+
+    assert deployment_store.get_execution("execution-ready") is None
+    assert service.cleaned == []
+
+
+@pytest.mark.asyncio
+async def test_delete_pool_deployment_with_released_claim_drops_only_the_record(
+    deployment_store, worker_factory, monkeypatch
+):
+    service = FakeDeploymentService()
+    worker_factory(service)
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(execution.model_copy(update={"namespace": "lens-deploy-02"}))
+    checked: list[tuple[str, str]] = []
+
+    async def released(context, checked_execution):
+        checked.append((context.namespace, checked_execution.execution_id))
+        return True
+
+    monkeypatch.setattr(executions, "_pool_namespace_no_longer_owned", released)
+
+    await executions.delete_execution("execution-ready", delete_namespace=True)
+
+    assert checked == [("lens-deploy-02", "execution-ready")]
+    # Another Lens claim owns the namespace now: never clean it, just drop the record.
+    assert service.cleaned == []
+    assert deployment_store.get_execution("execution-ready") is None
+
+
+@pytest.mark.asyncio
+async def test_pool_namespace_no_longer_owned_by_another_claim(monkeypatch):
+    from llm_d_lens.deploy.namespace_pool import (
+        LEASE_UNREADABLE_DETAIL,
+        NAMESPACE_HELD_BY_OTHER_DETAIL,
+        NAMESPACE_STILL_REFERENCED_PREFIX,
+    )
+
+    context = SimpleNamespace(namespace="lens-deploy-02", cluster_id="cluster-a", execution_id="exec-1")
+    execution = SimpleNamespace(provenance={"namespace_claim_id": "draft-1"}, request_id="request-1")
+
+    class _EmptyDao:
+        def get(self, _cluster_id, _namespace):
+            return None
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.DeploymentNamespaceDao", lambda: _EmptyDao())
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: object())
+
+    async def unexpected_blockers(*_args, **_kwargs):
+        raise AssertionError("ownership is decided by the claim detail, not namespace contents")
+
+    monkeypatch.setattr("llm_d_lens.deploy.namespace_pool.namespace_blockers", unexpected_blockers)
+
+    # A readable foreign claim is enough to abandon cleanup even when the namespace is not empty.
+    async def foreign_claim(*_args, **_kwargs):
+        return False, NAMESPACE_HELD_BY_OTHER_DETAIL
+
+    monkeypatch.setattr("llm_d_lens.deploy.namespace_pool.pool_namespace_owned_by", foreign_claim)
+    assert await executions._pool_namespace_no_longer_owned(context, execution) is True
+
+    # Another non-terminal execution still references the namespace: also record-only.
+    async def still_referenced(*_args, **_kwargs):
+        return False, f"{NAMESPACE_STILL_REFERENCED_PREFIX}execution-other."
+
+    monkeypatch.setattr("llm_d_lens.deploy.namespace_pool.pool_namespace_owned_by", still_referenced)
+    assert await executions._pool_namespace_no_longer_owned(context, execution) is True
+
+    # An unreadable Lease keeps the fail-closed path.
+    async def unreadable_claim(*_args, **_kwargs):
+        return False, LEASE_UNREADABLE_DETAIL
+
+    monkeypatch.setattr("llm_d_lens.deploy.namespace_pool.pool_namespace_owned_by", unreadable_claim)
+    assert await executions._pool_namespace_no_longer_owned(context, execution) is False
+
+    # This execution still owns the claim: release it through the normal cleanup path.
+    async def owned_claim(*_args, **_kwargs):
+        return True, ""
+
+    monkeypatch.setattr("llm_d_lens.deploy.namespace_pool.pool_namespace_owned_by", owned_claim)
+    assert await executions._pool_namespace_no_longer_owned(context, execution) is False
+
+    # Any other Lease error/unknown state stays fail-closed.
+    async def other_error(*_args, **_kwargs):
+        return False, "The pool claim Lease could not be read for an unknown reason."
+
+    monkeypatch.setattr("llm_d_lens.deploy.namespace_pool.pool_namespace_owned_by", other_error)
+    assert await executions._pool_namespace_no_longer_owned(context, execution) is False
+
+    # A claim still recorded for this draft is released through the normal cleanup path.
+    class _HeldDao:
+        def get(self, _cluster_id, _namespace):
+            return SimpleNamespace(namespace="lens-deploy-02", holder_draft_id="draft-1")
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.DeploymentNamespaceDao", lambda: _HeldDao())
+    assert await executions._pool_namespace_no_longer_owned(context, execution) is False
+
+
+@pytest.mark.asyncio
+async def test_verify_cleanup_pool_record_removal_does_not_reclean(deployment_store, worker_factory, monkeypatch):
+    from llm_d_lens.deploy import orphans
+
+    service = FakeDeploymentService()
+    worker_factory(service)
+    execution = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(execution.model_copy(update={"namespace": "lens-deploy-08"}))
+
+    async def verified_cleanup(**_kwargs):
+        return {
+            "verified": True,
+            "status": "verified",
+            "message": "cleaned",
+            "remainingOperations": [],
+            "marker": {"namespace": "lens-edit", "name": "m", "status": "verified", "verified": True},
+            "canVerifyMarker": True,
+            "warnings": [],
+        }
+
+    monkeypatch.setattr(orphans, "verify_deployment_cleanup", verified_cleanup)
+    result = await executions.verify_execution_cleanup("execution-ready", delete_record_on_verify=True)
+
+    assert result["deleted"] is True
     assert service.cleaned == []
     assert deployment_store.get_execution("execution-ready") is None
 
@@ -1302,19 +1548,19 @@ async def test_delete_execution_and_delete_run_return_409_cleanup_handoff(
     handoff_payload = {
         "executionId": "execution-ready",
         "clusterId": "cluster-1",
-        "namespace": "llmd-qwen-ready",
+        "namespace": "lens-deploy-65",
         "phase1Completed": True,
         "deletedInNamespace": ["deployments.apps", "services"],
         "adminCleanup": {
             "clusterId": "cluster-1",
-            "namespace": "llmd-qwen-ready",
+            "namespace": "lens-deploy-65",
             "cleanupDigest": "a" * 64,
             "operations": [
                 {
                     "id": "cleanup.namespace",
-                    "title": "Delete Namespace llmd-qwen-ready",
+                    "title": "Delete Namespace lens-deploy-65",
                     "kind": "namespace",
-                    "name": "llmd-qwen-ready",
+                    "name": "lens-deploy-65",
                     "namespace": None,
                 }
             ],
@@ -1382,7 +1628,7 @@ async def test_cleanup_verify_rejects_force_delete_when_marker_verifiable_and_de
     from llm_d_lens.deploy import orphans
 
     execution = deployment_store.get_execution("execution-ready").model_copy(
-        update={"namespace": "llmd-qwen-ready", "provenance": {"cluster_server_id": "cluster-1"}}
+        update={"namespace": "lens-deploy-65", "provenance": {"cluster_server_id": "cluster-1"}}
     )
     deployment_store.save_execution(execution)
     service = FakeDeploymentService()
@@ -1459,10 +1705,10 @@ async def test_guide_service_clean_triggers_phase1_handoff_on_403_and_raises_on_
             return {"cleaned_up": False, "error": self._err}
 
     adapter = _Adapter()
-    adapter._err = 'namespaces "llmd-ns" is forbidden'
+    adapter._err = 'namespaces "lens-deploy-64" is forbidden'
     catalog = GuideCatalog([])
     monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
-    svc = GuideAdapterDeploymentService(catalog, lambda _req: "llmd-ns", log_archive=None)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-64", log_archive=None)
     monkeypatch.setattr(orphans, "is_deletable_deployment_namespace", lambda _ns, cluster_id=None: True)
     monkeypatch.setattr(
         orphans,
@@ -1472,7 +1718,7 @@ async def test_guide_service_clean_triggers_phase1_handoff_on_403_and_raises_on_
             result={
                 "executionId": "exec-clean",
                 "clusterId": "cluster-1",
-                "namespace": "llmd-ns",
+                "namespace": "lens-deploy-64",
                 "phase1Completed": True,
                 "deletedInNamespace": ["deployments.apps"],
                 "adminCleanup": {"detail": "Admin cleanup needed"},
@@ -1480,7 +1726,7 @@ async def test_guide_service_clean_triggers_phase1_handoff_on_403_and_raises_on_
         ),
     )
 
-    execution = _execution("exec-clean", DeploymentStatus.READY, "llmd-ns")
+    execution = _execution("exec-clean", DeploymentStatus.READY, "lens-deploy-64")
     with pytest.raises(DeploymentCleanupPermissionDenied):
         await svc.clean(execution)
 
@@ -1534,24 +1780,47 @@ async def test_start_run_ignores_unverified_target_namespace_and_enforces_owner_
     )
     alice = UserDao().create(UserRecord(username="alice-ns-test"))
     bob = UserDao().create(UserRecord(username="bob-ns-test"))
-    # 1. Unverified target_namespace in provenance is stripped & ignored
+    # 1. A target_namespace without a pool claim is rejected; a claim held by another user is refused too
+    from llm_d_lens.db.dao.cluster import ClusterDao, DeploymentNamespaceDao
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
     unverified_req = DeploymentRunCreateRequest(
         configurations=[cfg],
         provenance={
             "cluster_session_id": "sess-1",
             "cluster_server_id": "cluster-a",
             "deployment_name": "dep-1",
-            "target_namespace": "llmd-spoofed",
+            "target_namespace": "lens-deploy-66",
         },
     )
-    run_unverified = await svc.start_run(unverified_req, owner_user_id=alice.id)
-    assert "target_namespace" not in run_unverified.provenance
-    assert (run_unverified.cases[0].create_request.deployment_policy.value or {}).get("namespace_policy") is None
+    with monkeypatch.context() as scoped:
+        scoped.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+        with pytest.raises(namespace_pool.NamespaceClaimLostError):
+            await svc.start_run(unverified_req, owner_user_id=alice.id)
+        dao = ClusterDao()
+        scoped.setattr(dao, "_new_cluster_id", lambda _: "cluster-a")
+        dao.create("test", "", "")
+        DeploymentNamespaceDao().save(
+            DeploymentPoolNamespace(
+                cluster_id="cluster-a",
+                namespace="lens-deploy-66",
+                number=66,
+                state=PoolNamespaceState.LOCKED,
+                holder_draft_id="claim-bob",
+                owner_user_id=bob.id,
+            )
+        )
+        unverified_req.provenance["namespace_claim_id"] = "claim-bob"
+        with pytest.raises(namespace_pool.NamespaceClaimLostError, match="another user"):
+            await svc.start_run(unverified_req, owner_user_id=alice.id)
+        assert dao.delete("cluster-a")
+        assert DeploymentNamespaceDao().list("cluster-a") == []
 
     # 2. Cross-user verified namespace cannot be consumed by bob
     capabilities.record_verified_namespace(
         "cluster-a",
-        "llmd-alice-ns",
+        "lens-deploy-60",
         owner_user_id=alice.id,
         deployment_name="dep-alice",
     )
@@ -1566,21 +1835,52 @@ async def test_start_run_ignores_unverified_target_namespace_and_enforces_owner_
     run_bob = await svc.start_run(bob_req, owner_user_id=bob.id)
     assert run_bob.provenance.get("target_namespace") is None
 
-    # 3. Active namespace ownership rejects start_run for alice
-    deployment_store.save_execution(_execution("exec-busy", DeploymentStatus.READY, "llmd-alice-ns"))
+    # 3. Active namespace ownership rejects start_run for alice on the same cluster
+    busy_exec = _execution("exec-busy", DeploymentStatus.READY, "lens-deploy-60")
+    busy_exec.provenance["cluster_server_id"] = "cluster-a"
+    deployment_store.save_execution(busy_exec)
     with pytest.raises(ValueError, match="already used by an active deployment"):
         await svc.start_run(bob_req, owner_user_id=alice.id)
 
 
+def test_namespace_ownership_check_is_scoped_to_the_execution_cluster():
+    """Pool namespace names repeat across clusters: another cluster must not block reuse."""
+    from llm_d_lens.deploy.application import ensure_namespace_not_used_by_active_execution
+
+    sprocean_exec = _execution("exec-sprocean", DeploymentStatus.READY, "lens-deploy-01")
+    sprocean_exec.provenance = {"cluster_server_id": "sprocean"}
+    store = SimpleNamespace(list_executions=lambda: [sprocean_exec])
+
+    # Same namespace on another cluster is free for this cluster...
+    ensure_namespace_not_used_by_active_execution(store, "lens-deploy-01", cluster_id="a100")
+
+    # ...but still owned on the cluster where the execution actually runs.
+    with pytest.raises(ValueError, match="already used by an active deployment"):
+        ensure_namespace_not_used_by_active_execution(store, "lens-deploy-01", cluster_id="sprocean")
+
+    # An execution without a recorded cluster keeps blocking (fail closed).
+    legacy_exec = _execution("exec-legacy", DeploymentStatus.READY, "lens-deploy-01")
+    legacy_exec.provenance = {}
+    legacy_store = SimpleNamespace(list_executions=lambda: [legacy_exec])
+    with pytest.raises(ValueError, match="already used by an active deployment"):
+        ensure_namespace_not_used_by_active_execution(legacy_store, "lens-deploy-01", cluster_id="a100")
+
+
 @pytest.mark.asyncio
 async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_cluster_id(monkeypatch, tmp_path):
-    from llm_d_lens.deploy import orphans, prepared_plans
+    from llm_d_lens.deploy import namespace_pool, orphans, prepared_plans
     from llm_d_lens.deploy import service as service_mod
     from llm_d_lens.deploy.contracts import DeploymentKillRequest
     from llm_d_lens.deploy.providers import storage_mount
     from llm_d_lens.deploy.providers.guide_adapter import GuideDeploymentArtifact
     from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
 
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+
+    async def fake_occupy(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(namespace_pool, "occupy", fake_occupy)
     cleaned_namespaces: list[tuple[str, str]] = []
     validated_calls: list[tuple[str, str | None]] = []
 
@@ -1631,24 +1931,39 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
                 return SimpleNamespace(accepted=False, reasons=["CrashLoopBackOff"])
             if self.mode == "create_exception":
                 raise RuntimeError("boom during readiness")
+            if self.mode == "cancel":
+                import asyncio
+
+                raise asyncio.CancelledError()
             return SimpleNamespace(accepted=True, reasons=[])
 
         async def cleanup(self, _exec, _artifact, *, force=False):
-            return {"cleaned_up": False, "error": 'namespaces "llmd-test-ns" is forbidden'}
+            if self.mode == "kill_cleanup_exception":
+                raise RuntimeError("cleanup failed")
+            return {"cleaned_up": False, "error": 'namespaces "lens-deploy-67" is forbidden'}
 
     archive = service_mod.ExecutionLogArchive(tmp_path / "logs")
+    released_claims: list[bool] = []
+
+    async def fake_release_pool_namespace(_execution, *, cleaned_up):
+        released_claims.append(cleaned_up)
+        return
+
+    monkeypatch.setattr(service_mod, "_release_pool_namespace", fake_release_pool_namespace)
 
     # 1. Prepared plan passes cluster_id to validate_prepared_router, and readiness failure runs Phase-1 cleanup
     adapter_fail = _FakeAdapter(mode="readiness_fail")
     catalog_fail = GuideCatalog([])
     monkeypatch.setattr(catalog_fail, "get_adapter", lambda _ref: adapter_fail)
-    svc_fail = service_mod.GuideAdapterDeploymentService(catalog_fail, lambda _req: "llmd-test-ns", log_archive=archive)
+    svc_fail = service_mod.GuideAdapterDeploymentService(
+        catalog_fail, lambda _req: "lens-deploy-67", log_archive=archive
+    )
     prepared_artifact = await adapter_fail.render(None, {})
     monkeypatch.setattr(
         prepared_plans,
         "execution_artifact",
         lambda _req: _async_val(
-            (prepared_artifact, {"namespace": "llmd-test-ns", "runtime": {}, "data_plane": "standalone_router"})
+            (prepared_artifact, {"namespace": "lens-deploy-67", "runtime": {}, "data_plane": "standalone_router"})
         ),
     )
     json_artifact = _artifact().model_copy(update={"media_type": "application/json"})
@@ -1658,8 +1973,11 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
         provenance={"cluster_server_id": "cluster-42", "_prepared_plan_id": "plan-1"},
     )
     failed_exec = await svc_fail.create(req_prepared)
-    assert validated_calls == [("llmd-test-ns", "cluster-42")]
+    assert validated_calls == [("lens-deploy-67", "cluster-42")]
     assert failed_exec.status == DeploymentStatus.FAILED
+    release_marker = failed_exec.diagnostics.value["namespace_pool"]
+    assert release_marker["released"] is True
+    assert release_marker["namespace"] == "lens-deploy-67"
     cleanup_diag = failed_exec.diagnostics.value["cleanup"]
     assert cleanup_diag["cleaned_up"] is False
     assert cleanup_diag["in_namespace_cleaned"] is True
@@ -1669,7 +1987,7 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
     adapter_exc = _FakeAdapter(mode="create_exception")
     catalog_exc = GuideCatalog([])
     monkeypatch.setattr(catalog_exc, "get_adapter", lambda _ref: adapter_exc)
-    svc_exc = service_mod.GuideAdapterDeploymentService(catalog_exc, lambda _req: "llmd-exc-ns", log_archive=archive)
+    svc_exc = service_mod.GuideAdapterDeploymentService(catalog_exc, lambda _req: "lens-deploy-62", log_archive=archive)
     req_exc = DeploymentCreateRequest(
         configuration_artifacts=[json_artifact],
         deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-2"}),
@@ -1677,6 +1995,9 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
     )
     exc_exec = await svc_exc.create(req_exc)
     assert exc_exec.status == DeploymentStatus.FAILED
+    exc_marker = exc_exec.diagnostics.value["namespace_pool"]
+    assert exc_marker["released"] is True
+    assert exc_marker["namespace"] == "lens-deploy-62"
     assert exc_exec.diagnostics.value["cleanup"]["in_namespace_cleaned"] is True
     assert exc_exec.diagnostics.value["cleanup"]["cleaned_up"] is False
 
@@ -1684,7 +2005,7 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
     adapter_ok = _FakeAdapter(mode="ready")
     catalog_ok = GuideCatalog([])
     monkeypatch.setattr(catalog_ok, "get_adapter", lambda _ref: adapter_ok)
-    svc_ok = service_mod.GuideAdapterDeploymentService(catalog_ok, lambda _req: "llmd-kill-ns", log_archive=archive)
+    svc_ok = service_mod.GuideAdapterDeploymentService(catalog_ok, lambda _req: "lens-deploy-63", log_archive=archive)
     req_ok = DeploymentCreateRequest(
         configuration_artifacts=[json_artifact],
         deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-3"}),
@@ -1697,13 +2018,161 @@ async def test_failed_and_killed_deployments_clean_in_namespace_on_403_and_pass_
         ready_exec,
     )
     assert killed_exec.status == DeploymentStatus.FAILED
+    killed_marker = killed_exec.diagnostics.value["namespace_pool"]
+    assert killed_marker["released"] is True
+    assert killed_marker["namespace"] == "lens-deploy-63"
     assert killed_exec.diagnostics.value["cleanup"]["in_namespace_cleaned"] is True
     assert killed_exec.diagnostics.value["cleanup"]["cleaned_up"] is False
     assert cleaned_namespaces == [
-        ("cluster-42", "llmd-test-ns"),
-        ("cluster-42", "llmd-exc-ns"),
-        ("cluster-42", "llmd-kill-ns"),
+        ("cluster-42", "lens-deploy-67"),
+        ("cluster-42", "lens-deploy-62"),
+        ("cluster-42", "lens-deploy-63"),
     ]
+
+    # 4. Cancellation during readiness still releases the pool claim before propagating.
+    adapter_cancel = _FakeAdapter(mode="cancel")
+    catalog_cancel = GuideCatalog([])
+    monkeypatch.setattr(catalog_cancel, "get_adapter", lambda _ref: adapter_cancel)
+    svc_cancel = service_mod.GuideAdapterDeploymentService(
+        catalog_cancel, lambda _req: "lens-deploy-68", log_archive=archive
+    )
+    req_cancel = DeploymentCreateRequest(
+        configuration_artifacts=[json_artifact],
+        deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-4"}),
+        provenance={"cluster_server_id": "cluster-42"},
+    )
+    with pytest.raises(service_mod.DeploymentCreationCancelled) as cancelled:
+        await svc_cancel.create(req_cancel)
+    assert cancelled.value.execution.diagnostics.value["namespace_pool"]["released"] is True
+
+    # 5. A kill whose cleanup raises returns without releasing the claim, so it records no marker.
+    adapter_kill_exc = _FakeAdapter(mode="kill_cleanup_exception")
+    catalog_kill_exc = GuideCatalog([])
+    monkeypatch.setattr(catalog_kill_exc, "get_adapter", lambda _ref: adapter_kill_exc)
+    svc_kill_exc = service_mod.GuideAdapterDeploymentService(
+        catalog_kill_exc, lambda _req: "lens-deploy-69", log_archive=archive
+    )
+    req_kill_exc = DeploymentCreateRequest(
+        configuration_artifacts=[json_artifact],
+        deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-5"}),
+        provenance={"cluster_server_id": "cluster-42"},
+    )
+    ready_kill_exc = await svc_kill_exc.create(req_kill_exc)
+    failed_kill_exc = await svc_kill_exc.kill(
+        DeploymentKillRequest(execution_id=ready_kill_exc.execution_id, reason="cancelled"),
+        ready_kill_exc,
+    )
+    assert failed_kill_exc.status == DeploymentStatus.FAILED
+    assert "namespace_pool" not in failed_kill_exc.diagnostics.value
+
+    # A failed/killed/cancelled deployment releases its pool claim even when provider resources
+    # already existed; cleanup did not confirm full removal, so the namespace is not reusable.
+    assert released_claims == [False, False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_failed_deployment_records_pool_release_warning_and_delete_checks_live(
+    deployment_store, worker_factory, monkeypatch, tmp_path
+):
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy import service as service_mod
+    from llm_d_lens.deploy.contracts import DeploymentCreateRequest
+    from llm_d_lens.deploy.providers import storage_mount
+    from llm_d_lens.deploy.providers.guide_adapter import GuideDeploymentArtifact
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+
+    async def fake_occupy(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(namespace_pool, "occupy", fake_occupy)
+
+    async def _async_val(value):
+        return value
+
+    monkeypatch.setattr(storage_mount, "require_cached_model", lambda *_a, **_kw: _async_val(None))
+    monkeypatch.setattr(service_mod, "resolve_data_plane", lambda *_a, **_kw: _async_val(("standalone_router", None)))
+    monkeypatch.setattr(service_mod, "ensure_router_crds", lambda _cid: _async_val({"ok": True}))
+
+    class _FailingAdapter:
+        def discover(self):
+            return SimpleNamespace(provider_ref="optimized-baseline")
+
+        def validate_inputs(self, _def, _snap, _ovr):
+            return SimpleNamespace(accepted=True, reasons=[])
+
+        async def render(self, _def, _ovr):
+            return GuideDeploymentArtifact(
+                guide_id="optimized-baseline",
+                artifact_hash="hash-warn",
+                manifest_ref=str(tmp_path / "warn.yaml"),
+                manifest_checksum="sha256:warn",
+                source_ref="b" * 40,
+                deployment_contract={"data_plane_kind": "standalone_router"},
+            )
+
+        async def deploy(self, _artifact, ctx):
+            return {"namespace": ctx["namespace"], "endpoint_url": "http://router.local"}
+
+        async def diagnostics(self, _exec):
+            return {"pods": []}
+
+        async def readiness(self, _exec):
+            return SimpleNamespace(accepted=False, reasons=["CrashLoopBackOff"])
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            return {"cleaned_up": True}
+
+    async def fake_release(_execution, *, cleaned_up):
+        assert cleaned_up is True
+        return "Namespace lens-deploy-72 could not be returned to the pool: forbidden"
+
+    monkeypatch.setattr(service_mod, "_release_pool_namespace", fake_release)
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: _FailingAdapter())
+    service = service_mod.GuideAdapterDeploymentService(
+        catalog, lambda _req: "lens-deploy-72", log_archive=service_mod.ExecutionLogArchive(tmp_path / "logs")
+    )
+    request = DeploymentCreateRequest(
+        configuration_artifacts=[_artifact().model_copy(update={"media_type": "application/json"})],
+        deployment_policy=VersionedPayload(schema_version="v1", value={"deployment_name": "qwen-warn"}),
+        provenance={"cluster_server_id": "cluster-42"},
+    )
+
+    failed = await service.create(request)
+
+    assert failed.status == DeploymentStatus.FAILED
+    marker = failed.diagnostics.value["namespace_pool"]
+    assert marker["released"] is False
+    assert marker["namespace"] == "lens-deploy-72"
+    assert "could not be returned" in marker["warning"]
+
+    # A recorded non-release falls through to the live pool check when deleting.
+    stored = deployment_store.get_execution("execution-ready")
+    deployment_store.save_execution(
+        stored.model_copy(
+            update={
+                "namespace": "lens-deploy-72",
+                "diagnostics": failed.diagnostics.model_copy(update={"value": {"namespace_pool": dict(marker)}}),
+            }
+        )
+    )
+    checked: list[str] = []
+
+    async def live_check(_context, checked_execution):
+        checked.append(checked_execution.execution_id)
+        return False
+
+    monkeypatch.setattr(executions, "_pool_namespace_no_longer_owned", live_check)
+    fake_service = FakeDeploymentService()
+    worker_factory(fake_service)
+
+    await executions.delete_execution("execution-ready", delete_namespace=False)
+
+    assert checked == ["execution-ready"]
+    assert fake_service.cleaned == ["execution-ready"]
+    assert deployment_store.get_execution("execution-ready") is None
 
 
 @pytest.mark.asyncio
@@ -1713,7 +2182,7 @@ async def test_cleanup_verify_enforces_stored_digest_and_marker_requirement(depl
     from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError
     from llm_d_lens.deploy.executions import DeploymentExecutionConflictError
 
-    exec_rec = _execution("exec-dig", DeploymentStatus.READY, "llmd-dig-ns").model_copy(
+    exec_rec = _execution("exec-dig", DeploymentStatus.READY, "lens-deploy-61").model_copy(
         update={
             "provenance": {"cluster_server_id": "cluster-a"},
             "diagnostics": VersionedPayload(
@@ -2465,3 +2934,609 @@ async def test_local_only_delete_ignores_unsafe_kubeconfig_while_namespace_delet
     assert deployment_store.get_run(run_id) is None
     assert auth_service.list_resource_shares("deployment_execution", exec_id) == []
     assert auth_service.list_resource_shares("deployment_run", run_id) == []
+
+
+@pytest.mark.asyncio
+async def test_clean_refuses_to_release_pool_when_ownership_was_not_attempted(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import service as service_module
+    from llm_d_lens.deploy.contracts import DeploymentCleanupNotAttemptedError
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        async def diagnostics(self, _exec):
+            return {}
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            raise DeploymentCleanupNotAttemptedError("Namespace is not owned by this deployment")
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-01", log_archive=None)
+    released: list[bool] = []
+
+    async def fake_release(_execution, *, cleaned_up):
+        released.append(cleaned_up)
+
+    monkeypatch.setattr(service_module, "_release_pool_namespace", fake_release)
+    execution = deployment_store.get_execution("execution-ready").model_copy(update={"namespace": "lens-deploy-01"})
+    deployment_store.save_execution(execution)
+
+    with pytest.raises(DeploymentCleanupNotAttemptedError):
+        await svc.clean(execution)
+
+    assert released == []
+    assert deployment_store.get_execution("execution-ready").status == DeploymentStatus.READY
+
+
+@pytest.mark.asyncio
+async def test_clean_treats_a_released_pool_namespace_as_cleaned(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import service as service_module
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        async def diagnostics(self, _exec):
+            return {}
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            return {"cleaned_up": False, "error": 'namespaces "lens-deploy-01" is forbidden'}
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-01", log_archive=None)
+    svc._store = lambda execution: execution  # type: ignore[method-assign]
+    svc._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    released: list[bool] = []
+
+    async def fake_release(_execution, *, cleaned_up):
+        released.append(cleaned_up)
+
+    async def fake_stop(_execution):
+        return None
+
+    from llm_d_lens.deploy import namespace_pool
+
+    monkeypatch.setattr(service_module, "_release_pool_namespace", fake_release)
+    monkeypatch.setattr(executions, "_stop_execution_port_forward", fake_stop)
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+
+    execution = _execution("exec-pool-clean", DeploymentStatus.READY, "lens-deploy-01")
+    svc._provider_executions[execution.execution_id] = (adapter, SimpleNamespace(), {})
+
+    cleaned = await svc.clean(execution)
+
+    assert released == [False]
+    assert cleaned.status == DeploymentStatus.CLEANED
+    assert cleaned.diagnostics.value["cleanup"]["namespace_kept"] is True
+    assert cleaned.diagnostics.value["cleanup"]["namespace_pool_released"] is True
+    assert cleaned.diagnostics.value["namespace_pool"] == {
+        "namespace": "lens-deploy-01",
+        "released": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_clean_with_recorded_pool_release_skips_cluster(monkeypatch):
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        async def diagnostics(self, _exec):
+            raise AssertionError("a recorded release must not read the cluster")
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            raise AssertionError("a recorded release must not clean the namespace")
+
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: _Adapter())
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-02", log_archive=None)
+    svc._store = lambda execution: execution  # type: ignore[method-assign]
+    stopped: list[str] = []
+
+    async def fake_stop(context):
+        stopped.append(context.execution_id)
+
+    monkeypatch.setattr(executions, "_stop_execution_port_forward", fake_stop)
+    execution = _execution("exec-clean-released", DeploymentStatus.FAILED, "lens-deploy-02")
+    execution = execution.model_copy(
+        update={
+            "diagnostics": VersionedPayload(
+                schema_version="deploy-diagnostics.v1",
+                value={"namespace_pool": {"namespace": "lens-deploy-02", "released": True}},
+            )
+        }
+    )
+
+    cleaned = await svc.clean(execution)
+
+    assert stopped == ["exec-clean-released"]
+    assert cleaned.status == DeploymentStatus.CLEANED
+    assert cleaned.diagnostics.value["namespace_pool"]["released"] is True
+    assert cleaned.diagnostics.value["cleanup"] == {
+        "cleaned_up": True,
+        "reason": "namespace_pool_already_released",
+    }
+
+
+@pytest.mark.asyncio
+async def test_clean_cleanup_exception_records_pool_release_before_reraising(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy import service as service_module
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class CleanupBoomError(Exception):
+        pass
+
+    class _Adapter:
+        cleanup_calls = 0
+
+        async def diagnostics(self, _exec):
+            return {}
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            type(self).cleanup_calls += 1
+            raise CleanupBoomError("partial cleanup failed")
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-01", log_archive=None)
+    stored: dict[str, DeploymentExecution] = {}
+
+    def fake_store(saved_execution):
+        stored[saved_execution.execution_id] = saved_execution
+        return saved_execution
+
+    svc._store = fake_store  # type: ignore[method-assign]
+    svc._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    async def fake_release(_execution, *, cleaned_up):
+        assert cleaned_up is False
+
+    async def fake_stop(_execution):
+        return
+
+    monkeypatch.setattr(service_module, "_release_pool_namespace", fake_release)
+    monkeypatch.setattr(executions, "_stop_execution_port_forward", fake_stop)
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+    execution = _execution("exec-clean-boom", DeploymentStatus.READY, "lens-deploy-01")
+    execution = execution.model_copy(
+        update={
+            "diagnostics": VersionedPayload(
+                schema_version="deploy-diagnostics.v1",
+                value={"cleanup": {"cleaned_up": False}},
+            )
+        }
+    )
+    svc._provider_executions[execution.execution_id] = (adapter, SimpleNamespace(), {})
+
+    with pytest.raises(CleanupBoomError, match="partial cleanup failed"):
+        await svc.clean(execution)
+
+    saved = stored[execution.execution_id]
+    assert saved.diagnostics.value["namespace_pool"] == {
+        "namespace": "lens-deploy-01",
+        "released": True,
+    }
+
+    # A retry sees the recorded release and takes the record-only early branch.
+    cleaned = await svc.clean(saved)
+
+    assert adapter.cleanup_calls == 1
+    assert cleaned.status == DeploymentStatus.CLEANED
+    assert cleaned.diagnostics.value["cleanup"]["reason"] == "namespace_pool_already_released"
+
+
+@pytest.mark.asyncio
+async def test_refresh_diagnostics_keeps_pool_release_marker_only_while_failed(monkeypatch):
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        accepted = False
+
+        async def readiness(self, _exec):
+            return SimpleNamespace(accepted=self.accepted, reasons=[] if self.accepted else ["CrashLoopBackOff"])
+
+        async def diagnostics(self, _exec):
+            return {"pods": []}
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-02", log_archive=None)
+    svc._store = lambda execution: execution  # type: ignore[method-assign]
+    svc._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+    marker = VersionedPayload(
+        schema_version="deploy-diagnostics.v1",
+        value={"namespace_pool": {"namespace": "lens-deploy-02", "released": True}},
+    )
+
+    failed = _execution("exec-refresh-failed", DeploymentStatus.FAILED, "lens-deploy-02")
+    failed = failed.model_copy(update={"diagnostics": marker})
+    svc._provider_executions[failed.execution_id] = (adapter, SimpleNamespace(), {"endpoint_url": "http://x"})
+
+    refreshed = await svc.refresh_diagnostics(failed)
+
+    assert refreshed.status == DeploymentStatus.FAILED
+    assert refreshed.diagnostics.value["namespace_pool"]["released"] is True
+
+    adapter.accepted = True
+    ready = _execution("exec-refresh-ready", DeploymentStatus.READY, "lens-deploy-02")
+    ready = ready.model_copy(update={"diagnostics": marker})
+    svc._provider_executions[ready.execution_id] = (adapter, SimpleNamespace(), {"endpoint_url": "http://x"})
+
+    refreshed_ready = await svc.refresh_diagnostics(ready)
+
+    assert refreshed_ready.status == DeploymentStatus.READY
+    assert "namespace_pool" not in refreshed_ready.diagnostics.value
+
+
+@pytest.mark.asyncio
+async def test_clean_stops_port_forward_after_a_cleanup_attempt(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import service as service_module
+    from llm_d_lens.deploy.providers.guide_catalog import GuideCatalog
+    from llm_d_lens.deploy.service import GuideAdapterDeploymentService
+
+    class _Adapter:
+        async def diagnostics(self, _exec):
+            return {}
+
+        async def cleanup(self, _exec, _artifact, *, force=False):
+            return {"cleaned_up": False, "error": "partial cleanup"}
+
+    adapter = _Adapter()
+    catalog = GuideCatalog([])
+    monkeypatch.setattr(catalog, "get_adapter", lambda _ref: adapter)
+    svc = GuideAdapterDeploymentService(catalog, lambda _req: "lens-deploy-64", log_archive=None)
+    stopped: list[str] = []
+
+    async def fake_stop(context):
+        stopped.append(context.execution_id)
+
+    async def fake_release(_execution, *, cleaned_up):
+        return None
+
+    monkeypatch.setattr(executions, "_stop_execution_port_forward", fake_stop)
+    monkeypatch.setattr(service_module, "_release_pool_namespace", fake_release)
+    execution = _execution("exec-clean", DeploymentStatus.READY, "lens-deploy-64")
+    deployment_store.save_execution(execution)
+
+    await svc.clean(execution)
+
+    assert stopped == ["exec-clean"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("namespace", "expect_satellite_delete"),
+    [("lens-deploy-65", False), ("llmd-qwen-custom", True)],
+)
+async def test_clean_keeps_pool_satellite_pv_but_removes_non_pool_satellite_pv(
+    monkeypatch, namespace, expect_satellite_delete
+):
+    from llm_d_lens.deploy import executions as execution_module
+    from llm_d_lens.deploy import orphans
+    from llm_d_lens.deploy import service as deploy_service
+
+    deleted: list[tuple] = []
+
+    async def _delete_satellite_pv(*args, **_kwargs):
+        deleted.append(args)
+        return {"deleted": True}
+
+    monkeypatch.setattr(orphans, "delete_satellite_pv", _delete_satellite_pv)
+
+    async def _release(execution, *, cleaned_up):
+        return None
+
+    async def _stop(_execution):
+        return None
+
+    monkeypatch.setattr(deploy_service, "_release_pool_namespace", _release)
+    monkeypatch.setattr(execution_module, "_stop_execution_port_forward", _stop)
+
+    service = deploy_service.GuideAdapterDeploymentService(None, None)
+    service._store = lambda execution: execution  # type: ignore[method-assign]
+    service._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    class _Adapter:
+        async def diagnostics(self, _provider_execution):
+            return {}
+
+        async def cleanup(self, _provider_execution, _artifact, *, force):
+            return {"cleaned_up": True}
+
+    execution = _execution("execution-satellite", DeploymentStatus.READY, namespace)
+    service._provider_executions[execution.execution_id] = (_Adapter(), SimpleNamespace(), {})
+
+    await service.clean(execution)
+
+    assert bool(deleted) is expect_satellite_delete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cleaned_up", [True, False])
+async def test_clean_runs_cluster_rbac_cleanup_before_lease_release(monkeypatch, adapter_cleaned_up):
+    from llm_d_lens.deploy import executions as execution_module
+    from llm_d_lens.deploy import namespace_pool, orphans
+    from llm_d_lens.deploy import service as deploy_service
+
+    events: list[tuple[str, dict]] = []
+    lease_held = True
+    manifest_yaml = (
+        "kind: ClusterRoleBinding\nmetadata:\n  name: router-epp-rb\n"
+        "subjects:\n  - kind: ServiceAccount\n    name: epp\n    namespace: lens-deploy-68\n"
+    )
+
+    async def _fake_rbac(runner, namespace, *, manifest=None, helm_releases=()):
+        events.append(
+            (
+                "cluster_rbac",
+                {
+                    "lease_held": lease_held,
+                    "namespace": namespace,
+                    "manifest": manifest,
+                    "helm_releases": list(helm_releases),
+                },
+            )
+        )
+        return {"deleted": [{"kind": "clusterrolebinding", "name": "router-epp-rb"}]}
+
+    async def _fake_clean_resources(_runner, _ns, *, lens_only=False):
+        return {"cleaned_up": True, "deleted": []}
+
+    async def _fake_guard(_runner, _cid, _ns, _draft_id, *, locked_only=False):
+        return SimpleNamespace(acquire_time=None, holder="inst/cluster-1/req"), True, None
+
+    async def _fake_release_guard(_runner, _cid, _ns, _draft_id, _lease):
+        nonlocal lease_held
+        lease_held = False
+        events.append(("release_guard_lease", {}))
+        return True, False
+
+    async def _fake_blockers(_runner, _ns, **_kw):
+        return []
+
+    class _FakeDao:
+        def get(self, _cid, _ns):
+            return None
+
+        def save(self, entry):
+            return entry
+
+    async def _stop(_execution):
+        return None
+
+    monkeypatch.setattr(orphans, "cleanup_namespace_cluster_rbac", _fake_rbac)
+    monkeypatch.setattr(namespace_pool, "clean_namespace_resources", _fake_clean_resources)
+    monkeypatch.setattr(namespace_pool, "_guard_claim_for_cleanup", _fake_guard)
+    monkeypatch.setattr(namespace_pool, "_release_guard_lease", _fake_release_guard)
+    monkeypatch.setattr(namespace_pool, "_checked_blockers", _fake_blockers)
+    monkeypatch.setattr(namespace_pool, "_dao", lambda: _FakeDao())
+    monkeypatch.setattr(namespace_pool, "model_service_reference", lambda _c, _n: None)
+    monkeypatch.setattr(namespace_pool, "deployment_reference", lambda _c, _n, **_kw: None)
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _c: True)
+    monkeypatch.setattr(namespace_pool, "_runner_for", lambda _c, runner=None: SimpleNamespace())
+    monkeypatch.setattr(deploy_service, "scoped_runner", lambda _c: SimpleNamespace(), raising=False)
+    monkeypatch.setattr(
+        "llm_d_lens.infrastructure.kubernetes.scoped_runner",
+        lambda _c: SimpleNamespace(),
+    )
+    monkeypatch.setattr(execution_module, "_stop_execution_port_forward", _stop)
+
+    service = deploy_service.GuideAdapterDeploymentService(None, None)
+    service._store = lambda execution: execution  # type: ignore[method-assign]
+    service._archive_snapshot = lambda *_a, **_kw: None  # type: ignore[method-assign]
+
+    class _Adapter:
+        async def diagnostics(self, _provider_execution):
+            return {}
+
+        async def cleanup(self, _provider_execution, _artifact, *, force):
+            if adapter_cleaned_up:
+                return {"cleaned_up": True}
+            return {"cleaned_up": False, "error": 'namespaces "lens-deploy-68" is forbidden'}
+
+    execution = _execution("execution-rbac-order", DeploymentStatus.READY, "lens-deploy-68")
+    service._provider_executions[execution.execution_id] = (
+        _Adapter(),
+        SimpleNamespace(),
+        {"router_rendered_manifest": manifest_yaml, "router_release_name": "router-rel"},
+    )
+
+    cleaned = await service.clean(execution)
+
+    rbac_events = [item for item in events if item[0] == "cluster_rbac"]
+    assert len(rbac_events) == 1
+    assert rbac_events[0][1]["lease_held"] is True
+    assert rbac_events[0][1]["manifest"] == manifest_yaml
+    assert rbac_events[0][1]["helm_releases"] == ["router-rel"]
+    assert events.index(rbac_events[0]) < events.index(("release_guard_lease", {}))
+    assert cleaned.status == DeploymentStatus.CLEANED
+    assert cleaned.diagnostics.value["cleanup"]["cluster_rbac"] == {
+        "deleted": [{"kind": "clusterrolebinding", "name": "router-epp-rb"}]
+    }
+
+
+def _claim_start_run_request(*, claim_id: str, deployment_name: str):
+    from llm_d_lens.deploy.configuration_adapter import configuration_checksum
+    from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest
+
+    content = {"model": {"name": "Qwen/Qwen3-0.6B"}}
+    configuration = DeployableConfiguration(
+        type="optimized-baseline",
+        format="helm",
+        content=content,
+        provider_ref="optimized-baseline",
+        checksum=configuration_checksum(content),
+        provenance={"guide_id": "optimized-baseline"},
+    )
+    return DeploymentRunCreateRequest(
+        configurations=[configuration],
+        provenance={
+            "cluster_session_id": "sess-1",
+            "cluster_server_id": "cluster-a",
+            "deployment_name": deployment_name,
+            "namespace_claim_id": claim_id,
+        },
+    )
+
+
+def _claim_start_run_environment(monkeypatch, deployment_store):
+    from llm_d_lens.db.dao.cluster import ClusterDao, DeploymentNamespaceDao
+    from llm_d_lens.deploy import application, capabilities, namespace_pool
+    from llm_d_lens.deploy.contracts import DeploymentPoolNamespace, PoolNamespaceState
+
+    capabilities.clear_verified_namespaces()
+    svc = application.DeploymentRunManager(deployment_store)
+    monkeypatch.setattr(application, "require_active_session", lambda _sid: SimpleNamespace(server_id="cluster-a"))
+    monkeypatch.setattr(application, "cluster_deployment_source", lambda _s, _req=None: {"kind": "upstream"})
+    monkeypatch.setattr(svc, "_worker", lambda _run=None: SimpleNamespace())
+    monkeypatch.setattr(svc, "_schedule_run", lambda _run_id, _worker: None)
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+    dao = ClusterDao()
+    monkeypatch.setattr(dao, "_new_cluster_id", lambda _: "cluster-a")
+    assert dao.create("claim-start-run", "", "")
+    owner = UserDao().create(UserRecord(username="claim-start-run-owner"))
+    DeploymentNamespaceDao().save(
+        DeploymentPoolNamespace(
+            cluster_id="cluster-a",
+            namespace="lens-deploy-03",
+            number=3,
+            state=PoolNamespaceState.LOCKED,
+            holder_draft_id="claim-03",
+            owner_user_id=owner.id,
+        )
+    )
+    return svc, dao, owner, DeploymentNamespaceDao
+
+
+@pytest.mark.asyncio
+async def test_start_run_uses_a_claim_id_and_records_the_resolved_namespace(deployment_store, monkeypatch):
+    svc, dao, owner, deployment_namespace_dao = _claim_start_run_environment(monkeypatch, deployment_store)
+    request = _claim_start_run_request(claim_id="claim-03", deployment_name="dep-claim")
+    try:
+        run = await svc.start_run(request, owner_user_id=owner.id)
+        entry_state = deployment_namespace_dao().get("cluster-a", "lens-deploy-03").state.value
+    finally:
+        dao.delete("cluster-a")
+
+    assert run.provenance["namespace_claim_id"] == "claim-03"
+    assert run.provenance["target_namespace"] == "lens-deploy-03"
+    case = run.cases[0]
+    assert case.create_request.provenance["namespace_claim_id"] == "claim-03"
+    assert case.create_request.provenance["target_namespace"] == "lens-deploy-03"
+    policy = (case.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+    assert policy.get("exact") == "lens-deploy-03"
+    assert entry_state == "locked"
+
+
+@pytest.mark.asyncio
+async def test_start_run_rejects_an_unknown_claim_without_allocating_another_namespace(deployment_store, monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+
+    svc, dao, owner, deployment_namespace_dao = _claim_start_run_environment(monkeypatch, deployment_store)
+    request = _claim_start_run_request(claim_id="claim-gone", deployment_name="dep-gone")
+    before = [entry.namespace for entry in deployment_namespace_dao().list("cluster-a")]
+    try:
+        with pytest.raises(namespace_pool.NamespaceClaimLostError, match="not found"):
+            await svc.start_run(request, owner_user_id=owner.id)
+        after = [entry.namespace for entry in deployment_namespace_dao().list("cluster-a")]
+    finally:
+        dao.delete("cluster-a")
+
+    assert after == before
+    assert "lens-deploy-03" in after
+
+
+def test_retry_case_strips_the_consumed_claim_and_keeps_the_target_namespace():
+    from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRun, DeploymentRunStatus
+    from llm_d_lens.deploy.plan_service import DeploymentPlanService
+
+    case = _case("run-retry", 0, "exec-1", DeploymentCaseStatus.FAILED)
+    case.create_request.provenance = {
+        "cluster_server_id": "cluster-a",
+        "namespace_claim_id": "claim-old",
+        "target_namespace": "lens-deploy-03",
+    }
+    case.create_request.deployment_policy = VersionedPayload(
+        schema_version="v1",
+        value={"deployment_name": "qwen-0", "namespace_policy": {"exact": "lens-deploy-03"}},
+    )
+    run = DeploymentRun(
+        id="run-retry",
+        status=DeploymentRunStatus.FAILED,
+        source_configurations=[
+            DeployableConfiguration(
+                type="optimized-baseline",
+                format="helm",
+                content={"model": {"name": "Qwen/Qwen3-0.6B"}},
+                provider_ref="optimized-baseline",
+                checksum="checksum",
+            )
+        ],
+        cases=[case],
+    )
+    store = SimpleNamespace(get_run=lambda _run_id: run, save_run=lambda _run: None)
+
+    retry = DeploymentPlanService(store).retry_case(run.id, case.id)
+
+    assert "namespace_claim_id" not in retry.create_request.provenance
+    assert retry.create_request.provenance["target_namespace"] == "lens-deploy-03"
+    policy = (retry.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+    assert policy.get("exact") == "lens-deploy-03"
+
+
+@pytest.mark.asyncio
+async def test_occupy_pool_namespace_never_reallocates_a_claimed_namespace(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy import service as service_mod
+    from llm_d_lens.deploy.contracts import DeploymentCreateRequest
+
+    async def lost(*_args, **_kwargs):
+        raise namespace_pool.NamespaceClaimLostError("lost")
+
+    acquired: list[str] = []
+
+    async def fake_acquire(*_args, **_kwargs):
+        acquired.append("lens-deploy-09")
+        return SimpleNamespace(namespace="lens-deploy-09")
+
+    monkeypatch.setattr(namespace_pool, "occupy", lost)
+    monkeypatch.setattr(namespace_pool, "acquire", fake_acquire)
+    request = DeploymentCreateRequest(
+        configuration_artifacts=[_artifact()],
+        provenance={"cluster_server_id": "cluster-a", "namespace_claim_id": "claim-03"},
+        deployment_policy=VersionedPayload(schema_version="v1", value={}),
+    )
+
+    with pytest.raises(namespace_pool.NamespaceClaimLostError):
+        await service_mod._occupy_pool_namespace(request, "lens-deploy-03", prepared=False)
+    assert acquired == []
+
+    request.provenance.pop("namespace_claim_id")
+    assert await service_mod._occupy_pool_namespace(request, "lens-deploy-03", prepared=False) == "lens-deploy-09"
+    assert acquired == ["lens-deploy-09"]
+
+
+@pytest.mark.asyncio
+async def test_retry_target_namespace_is_accepted_after_the_claim_is_released(monkeypatch):
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.deploy.application import resolve_bootstrapped_target_namespace
+
+    monkeypatch.setattr(namespace_pool, "pool_managed", lambda _cid: True)
+    case = SimpleNamespace(create_request=SimpleNamespace(provenance={}))
+    retry = SimpleNamespace(
+        provenance={"target_namespace": "lens-deploy-03", "retry_of": {"run_id": "run", "case_id": "case"}}
+    )
+    assert await resolve_bootstrapped_target_namespace("cluster-a", retry, case) == "lens-deploy-03"
+
+    non_retry = SimpleNamespace(provenance={"target_namespace": "lens-deploy-03"})
+    with pytest.raises(namespace_pool.NamespaceClaimLostError):
+        await resolve_bootstrapped_target_namespace("cluster-a", non_retry, case)

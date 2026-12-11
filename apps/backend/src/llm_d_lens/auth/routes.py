@@ -148,6 +148,12 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("PUT", "/api/cluster/clusters/{cluster_id}/plan", "cluster:cluster:update"),
     RoutePermission("PUT", "/api/cluster/clusters/{cluster_id}/kubeconfig", "cluster:cluster:update"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-check", "cluster:cluster:read"),
+    RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/component-detection", "cluster:cluster:read"),
+    RoutePermission(
+        "POST",
+        "/api/cluster/clusters/{cluster_id}/inspect-lens-namespace",
+        "cluster:cluster:read",
+    ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-remediation", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/admin-handoff/status", "cluster:cluster:read"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/admin-handoff/verify", "cluster:cluster:update"),
@@ -158,7 +164,13 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/execution/cancel", "cluster:cluster:update"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/execution/complete", "cluster:cluster:update"),
+    RoutePermission(
+        "GET",
+        "/api/cluster/clusters/{cluster_id}/execution/complete/progress",
+        "cluster:cluster:read",
+    ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/cleanup", "cluster:cluster:delete"),
+    RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/deletion-preview", "cluster:cluster:delete"),
     RoutePermission("DELETE", "/api/cluster/clusters/{cluster_id}", "cluster:cluster:delete"),
     RoutePermission("PATCH", "/api/cluster/clusters/{cluster_id}", "cluster:cluster:update"),
     RoutePermission(
@@ -233,6 +245,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/aic/search", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/aic/support", "candidate:candidate:search"),
     RoutePermission("GET", "/api/v1/estimate-tools", "candidate:candidate:search"),
+    RoutePermission("POST", "/api/v1/estimate-tools/blis/install", "candidate:candidate:search", session_only=True),
     RoutePermission("POST", "/api/v1/estimate-tools/support", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/estimate-tools/estimate", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/estimate-tools/recommend", "candidate:candidate:search"),
@@ -317,6 +330,14 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/deployments/permission-check", "deployment:run:create"),
     RoutePermission("POST", "/api/v1/deployments/permission-remediation", "deployment:run:create"),
     RoutePermission("POST", "/api/v1/deployments/admin-handoff/verify", "deployment:run:create"),
+    RoutePermission("GET", "/api/v1/deployments/namespace-pool", "deployment:run:read"),
+    RoutePermission("POST", "/api/v1/deployments/namespace-pool/initialize", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/namespace-pool/expand", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/namespace-pool/admin-script", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/namespace-pool/verify", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/namespace-claims", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/namespace-claims/{claim_id}/renew", "deployment:run:create"),
+    RoutePermission("POST", "/api/v1/deployments/namespace-claims/{claim_id}/release", "deployment:run:create"),
     RoutePermission(
         "POST", "/api/v1/deployments/executions/{execution_id}/cleanup-verify", "deployment:execution:delete"
     ),
@@ -408,6 +429,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/acknowledge-nodes", "storage:volume:acknowledge"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/delete-preflight", "storage:volume:delete"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/scan-models", "storage:volume:scan"),
+    RoutePermission("GET", "/api/v1/storage/volumes/{volume_id}/scan-models/status", "storage:volume:scan"),
     RoutePermission("POST", "/api/v1/storage/volumes/{volume_id}/verify-delete", "storage:volume:delete"),
     # --- system ---
     RoutePermission("GET", "/api/v1/system/database", "system:database:read"),

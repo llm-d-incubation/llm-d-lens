@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from llm_d_lens.hardware import registry as hardware_registry
+from llm_d_lens.infrastructure.kubernetes import command_result_is_forbidden, crd_api_served
 from llm_d_lens.infrastructure.process import CommandNotFoundError, CommandResult, CommandRunner
 from llm_d_lens.monitoring.command_output import parse_command_json
 from llm_d_lens.monitoring.prometheus import (
@@ -33,6 +35,13 @@ from .models import (
 )
 
 _RELEASE_NOT_FOUND = ("release: not found", "release not found")
+#: Health probes are cheap; a down target must not hold the status request.
+_GRAFANA_HEALTH_TIMEOUT_SECONDS = 2.0
+#: Bound the whole Service probe so a hung tunnel cannot hold /status.
+_GRAFANA_PROBE_TIMEOUT_SECONDS = 7.0
+#: Avoid spawning kubectl port-forward on every status poll after a failed probe.
+_GRAFANA_REF_NEGATIVE_TTL_SECONDS = 10.0
+_GRAFANA_REF_CACHE: dict[tuple[str, str, str, int, bool], tuple[float, ClusterStackComponent]] = {}
 
 
 def _json(result: CommandResult, default: Any) -> Any:
@@ -227,14 +236,48 @@ def _is_node_exporter_resource(item: dict[str, Any]) -> bool:
     return bool(_SUFFIXED_NE_RE.fullmatch(name))
 
 
+def _is_prometheus_or_alertmanager_resource(item: dict[str, Any]) -> bool:
+    # Prometheus and Alertmanager are CR-managed StatefulSets (or their Pods).
+    # Deployments/DaemonSets in the same namespace are companion components
+    # (prometheus-adapter, node-exporter, KSM, Grafana) and must not be
+    # mistaken for the Prometheus server itself.
+    if str(item.get("kind") or "") not in {"StatefulSet", "Pod"}:
+        return False
+    if (
+        _is_prometheus_operator_resource(item)
+        or _is_node_exporter_resource(item)
+        or _is_kube_state_metrics_resource(item)
+        or _is_grafana_resource(item)
+    ):
+        return False
+    metadata = item.get("metadata") or {}
+    labels = metadata.get("labels") or {}
+    name = str(metadata.get("name") or "").lower()
+    if any(token in name for token in ("adapter", "admission", "node-exporter", "kube-state-metrics", "grafana")):
+        return False
+    app_name = str(labels.get("app.kubernetes.io/name") or "").lower()
+    app_label = str(labels.get("app") or "").lower()
+    if app_name in {"prometheus", "alertmanager"} or app_label in {"prometheus", "alertmanager"}:
+        return True
+    return name.startswith("prometheus-") or name.startswith("alertmanager-")
+
+
+def _parse_release_revision(value: Any) -> int | None:
+    try:
+        revision = int(value)
+    except (TypeError, ValueError):
+        return None
+    return revision if revision > 0 else None
+
+
 def _exclude_local_and_scaled_zero(
     items: list[dict[str, Any]],
-    namespace: str,
+    namespace: str | None,
 ) -> list[dict[str, Any]]:
     filtered: list[dict[str, Any]] = []
     for item in items:
         meta = item.get("metadata") or {}
-        if meta.get("namespace") == namespace:
+        if namespace is not None and meta.get("namespace") == namespace:
             continue
         kind = item.get("kind")
         status = item.get("status") or {}
@@ -343,12 +386,61 @@ def _dashboard_component(
     )
 
 
+async def _discover_dashboards(
+    runner: CommandRunner,
+    *,
+    namespace: str,
+    placement_namespace: str,
+    label: str,
+    label_value: str,
+    cluster_id: str | None,
+) -> list[dict[str, Any]]:
+    """Find Grafana dashboard ConfigMaps in the placement or Lens namespace."""
+    selector = f"{label}={label_value}"
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    async def _collect(args: list[str]) -> None:
+        result = await runner.run(args)
+        for item in (_json(result, {}) or {}).get("items", []):
+            if not isinstance(item, Mapping):
+                continue
+            name = str((item.get("metadata") or {}).get("name") or "")
+            if name and name not in seen:
+                seen.add(name)
+                items.append(dict(item))
+
+    await _collect(["kubectl", "get", "configmaps", "-n", placement_namespace, "-l", selector, "-o", "json"])
+    if placement_namespace != namespace:
+        await _collect(["kubectl", "get", "configmaps", "-n", namespace, "-l", selector, "-o", "json"])
+    if not items and cluster_id:
+        await _collect(
+            [
+                "kubectl",
+                "get",
+                "configmaps",
+                "--all-namespaces",
+                "-l",
+                f"{selector},llm-d-prism.io/cluster-id={cluster_id}",
+                "-o",
+                "json",
+            ]
+        )
+    return items
+
+
 async def discover_cluster_stack(
     namespace: str,
     runner: CommandRunner,
     *,
     active_operation_id: str | None = None,
     expected_dashboards: list[str] | None = None,
+    reused: bool = False,
+    cluster_id: str | None = None,
+    dashboard_namespace: str | None = None,
+    dashboard_label: str = "grafana_dashboard",
+    dashboard_label_value: str = "1",
+    grafana_namespace: str | None = None,
 ) -> ClusterStackStatusResponse:
     observed_at = datetime.now(UTC)
     try:
@@ -394,20 +486,59 @@ async def discover_cluster_stack(
     helm_payload = _json(helm, {})
     helm_error = f"{helm.stdout}\n{helm.stderr}".lower()
     release_missing = helm.returncode != 0 and any(marker in helm_error for marker in _RELEASE_NOT_FOUND)
-    chart = None
-    if helm.returncode == 0:
-        helm_list = await runner.run(["helm", "list", "-n", namespace, "--filter", "^llmd$", "-o", "json"])
-        listed_releases = _json(helm_list, [])
-        if listed_releases:
-            chart = listed_releases[0].get("chart")
+    release_name = "llmd"
+    release_status = (helm_payload.get("info") or {}).get("status") if helm_payload else None
+    release_chart = helm_payload.get("chart") if isinstance(helm_payload, Mapping) else None
+    release_revision = (
+        _parse_release_revision(helm_payload.get("version")) if isinstance(helm_payload, Mapping) else None
+    )
+    helm_list = await runner.run(["helm", "list", "-n", namespace, "-o", "json"])
+    listed_releases = _json(helm_list, [])
+    release_entry: Mapping[str, Any] | None = None
+    if isinstance(listed_releases, list):
+        release_entry = next(
+            (item for item in listed_releases if isinstance(item, Mapping) and str(item.get("name") or "") == "llmd"),
+            None,
+        )
+        if release_entry is None and helm.returncode != 0:
+            # A reused kube-prometheus-stack release is not named llmd. Match
+            # its chart type instead so an edit identity's status is not absent.
+            release_entry = next(
+                (
+                    item
+                    for item in listed_releases
+                    if isinstance(item, Mapping) and str(item.get("chart") or "").startswith("kube-prometheus-stack")
+                ),
+                None,
+            )
+    if release_entry is not None:
+        release_name = str(release_entry.get("name") or release_name)
+        release_status = release_status or release_entry.get("status")
+        release_chart = release_chart or release_entry.get("chart")
+        release_revision = release_revision or _parse_release_revision(release_entry.get("revision"))
+        release_missing = False
     release = HelmReleaseSummary(
-        status=((helm_payload.get("info") or {}).get("status") if helm_payload else None),
-        chart=chart,
-        revision=helm_payload.get("version"),
+        name=release_name,
+        status=release_status,
+        chart=release_chart,
+        revision=release_revision,
     )
 
-    resources_result = await runner.run(
-        [
+    # A reused stack (or a namespace that no longer carries the Lens llmd
+    # release) must be discovered by type in the configured namespace. The
+    # instance=llmd label only exists on Lens-owned chart resources.
+    scoped_by_namespace = reused or release_name != "llmd"
+    resource_command = [
+        "kubectl",
+        "get",
+        "pods,deployments,statefulsets,daemonsets,services",
+        "-n",
+        namespace,
+        "-o",
+        "json",
+    ]
+    if not scoped_by_namespace:
+        resource_command = [
             "kubectl",
             "get",
             "pods,deployments,statefulsets,daemonsets,services",
@@ -418,8 +549,21 @@ async def discover_cluster_stack(
             "-o",
             "json",
         ]
-    )
+    resources_result = await runner.run(resource_command)
     resources = (_json(resources_result, {}) or {}).get("items", [])
+    if not resources and not scoped_by_namespace:
+        resources_result = await runner.run(
+            [
+                "kubectl",
+                "get",
+                "pods,deployments,statefulsets,daemonsets,services",
+                "-n",
+                namespace,
+                "-o",
+                "json",
+            ]
+        )
+        resources = (_json(resources_result, {}) or {}).get("items", [])
     monitoring_result = await runner.run(
         [
             "kubectl",
@@ -434,11 +578,30 @@ async def discover_cluster_stack(
         ]
     )
     monitoring_resources = (_json(monitoring_result, {}) or {}).get("items", [])
+    if not monitoring_resources:
+        monitoring_resources = _filter_items(resources, _is_prometheus_or_alertmanager_resource)
     local_operator_resources = _filter_items(resources, _is_prometheus_operator_resource)
     local_node_exporter = _filter_items(resources, _is_node_exporter_resource)
     local_kube_state = _filter_items(resources, _is_kube_state_metrics_resource)
+    grafana_resources = _filter_items(resources, _is_grafana_resource)
+    if not grafana_resources and grafana_namespace and grafana_namespace != namespace:
+        grafana_result = await runner.run(
+            [
+                "kubectl",
+                "get",
+                "pods,deployments",
+                "-n",
+                grafana_namespace,
+                "-l",
+                "app.kubernetes.io/name=grafana",
+                "-o",
+                "json",
+            ]
+        )
+        grafana_resources = _filter_items((_json(grafana_result, {}) or {}).get("items", []), _is_grafana_resource)
 
     all_pods_deployments: list[dict[str, Any]] | None = None
+    exclude_namespace = None if reused else namespace
     operator_resources: list[dict[str, Any]] = []
     if not local_operator_resources:
         operator_result = await runner.run(
@@ -455,14 +618,34 @@ async def discover_cluster_stack(
         )
         operator_resources = _exclude_local_and_scaled_zero(
             _filter_items((_json(operator_result, {}) or {}).get("items", []), _is_prometheus_operator_resource),
-            namespace,
+            exclude_namespace,
         )
+        if not operator_resources:
+            operator_component = await runner.run(
+                [
+                    "kubectl",
+                    "get",
+                    "pods,deployments",
+                    "--all-namespaces",
+                    "-l",
+                    "app.kubernetes.io/component=prometheus-operator",
+                    "-o",
+                    "json",
+                ]
+            )
+            operator_resources = _exclude_local_and_scaled_zero(
+                _filter_items(
+                    (_json(operator_component, {}) or {}).get("items", []),
+                    _is_prometheus_operator_resource,
+                ),
+                exclude_namespace,
+            )
         if not operator_resources:
             operator_any = await runner.run(["kubectl", "get", "pods,deployments", "--all-namespaces", "-o", "json"])
             all_pods_deployments = (_json(operator_any, {}) or {}).get("items", [])
             operator_resources = _exclude_local_and_scaled_zero(
                 _filter_items(all_pods_deployments, _is_prometheus_operator_resource),
-                namespace,
+                exclude_namespace,
             )
 
     node_exporter_resources: list[dict[str, Any]] = []
@@ -481,15 +664,35 @@ async def discover_cluster_stack(
         )
         node_exporter_resources = _exclude_local_and_scaled_zero(
             _filter_items((_json(node_exporter_result, {}) or {}).get("items", []), _is_node_exporter_resource),
-            namespace,
+            exclude_namespace,
         )
+        if not node_exporter_resources:
+            node_exporter_named = await runner.run(
+                [
+                    "kubectl",
+                    "get",
+                    "pods,daemonsets",
+                    "--all-namespaces",
+                    "-l",
+                    "app.kubernetes.io/name=prometheus-node-exporter",
+                    "-o",
+                    "json",
+                ]
+            )
+            node_exporter_resources = _exclude_local_and_scaled_zero(
+                _filter_items(
+                    (_json(node_exporter_named, {}) or {}).get("items", []),
+                    _is_node_exporter_resource,
+                ),
+                exclude_namespace,
+            )
         if not node_exporter_resources:
             node_exporter_any = await runner.run(
                 ["kubectl", "get", "pods,daemonsets", "--all-namespaces", "-o", "json"]
             )
             node_exporter_resources = _exclude_local_and_scaled_zero(
                 _filter_items((_json(node_exporter_any, {}) or {}).get("items", []), _is_node_exporter_resource),
-                namespace,
+                exclude_namespace,
             )
 
     kube_state_resources: list[dict[str, Any]] = []
@@ -508,7 +711,7 @@ async def discover_cluster_stack(
         )
         kube_state_resources = _exclude_local_and_scaled_zero(
             _filter_items((_json(ksm_result, {}) or {}).get("items", []), _is_kube_state_metrics_resource),
-            namespace,
+            exclude_namespace,
         )
         if not kube_state_resources:
             if all_pods_deployments is None:
@@ -516,13 +719,17 @@ async def discover_cluster_stack(
                 all_pods_deployments = (_json(ksm_any, {}) or {}).get("items", [])
             kube_state_resources = _exclude_local_and_scaled_zero(
                 _filter_items(all_pods_deployments, _is_kube_state_metrics_resource),
-                namespace,
+                exclude_namespace,
             )
 
-    dashboards_result = await runner.run(
-        ["kubectl", "get", "configmaps", "-n", namespace, "-l", "grafana_dashboard=1", "-o", "json"]
+    dashboards = await _discover_dashboards(
+        runner,
+        namespace=namespace,
+        placement_namespace=dashboard_namespace or namespace,
+        label=dashboard_label,
+        label_value=dashboard_label_value,
+        cluster_id=cluster_id,
     )
-    dashboards = (_json(dashboards_result, {}) or {}).get("items", [])
 
     crd_names = (
         "servicemonitors.monitoring.coreos.com",
@@ -530,16 +737,28 @@ async def discover_cluster_stack(
         "prometheusrules.monitoring.coreos.com",
     )
     crd_ready = 0
+    crd_unknown = False
     for crd_name in crd_names:
         result = await runner.run(["kubectl", "get", "crd", crd_name, "-o", "name"])
-        crd_ready += int(result.returncode == 0)
+        if result.returncode == 0:
+            crd_ready += 1
+            continue
+        if command_result_is_forbidden(result):
+            served = await crd_api_served(runner, crd_name)
+            if served is True:
+                crd_ready += 1
+            elif served is None:
+                crd_unknown = True
+    crd_status: Literal["ready", "missing", "unknown"] = (
+        "ready" if crd_ready == len(crd_names) else "unknown" if crd_unknown else "missing"
+    )
 
     prometheus = _component(
         "prometheus",
         _by_label_name(monitoring_resources, "prometheus")
         or _matching(monitoring_resources, ("prometheus",), exclude=("alertmanager",)),
     )
-    grafana = _component("grafana", _filter_items(resources, _is_grafana_resource))
+    grafana = _component("grafana", grafana_resources)
     operator = _local_or_external_component("prometheus_operator", local_operator_resources, operator_resources)
     alertmanager = _component(
         "alertmanager",
@@ -550,7 +769,7 @@ async def discover_cluster_stack(
     dashboard_component = _dashboard_component(dashboards, expected_dashboards)
     crds = ClusterStackComponent(
         name="monitoring_crds",
-        status="ready" if crd_ready == len(crd_names) else "missing",
+        status=crd_status,
         kind="crd",
         ready=crd_ready,
         desired=len(crd_names),
@@ -568,18 +787,22 @@ async def discover_cluster_stack(
     # ready/desired component count (surfaced in the UI as "7/8") showed
     # something was actually wrong.
     core_components = (prometheus, grafana, operator, alertmanager, kube_state, node_exporter)
-    if release_missing and not has_core_resources:
+    # A reused stack with no readable release status may still be healthy; a
+    # known failed/pending release must keep the aggregate degraded.
+    release_ready = release.status == "deployed" if release.status else reused
+    if release_missing and not reused and not has_core_resources:
         status = "absent"
         message = "Monitoring stack is not installed"
     elif active_operation_id or any(component.status == "progressing" for component in core_components):
         status = "installing"
         message = "Monitoring stack is becoming ready"
     elif (
-        release.status == "deployed"
+        release_ready
         and prometheus.status == "ready"
         and grafana.status == "ready"
         and operator.status in {"ready", "external"}
-        and alertmanager.status in {"ready", "external"}
+        # Reused stacks may omit Alertmanager without degrading the stack.
+        and (alertmanager.status in {"ready", "external"} or (reused and alertmanager.status == "missing"))
         and kube_state.status in {"ready", "external"}
         and node_exporter.status in {"ready", "external"}
         and crds.status == "ready"
@@ -615,15 +838,201 @@ def _parse_scalar_count(rows: list[dict[str, Any]]) -> int:
         return 0
 
 
+def _unknown_component(name: str, *, kind: Literal["workload", "configmap"] = "workload") -> ClusterStackComponent:
+    return ClusterStackComponent(name=name, status="unknown", kind=kind, source="none")
+
+
+def invalidate_grafana_probe_cache(cluster_id: str | None = None) -> None:
+    """Drop cached Grafana Service probe outcomes for one cluster or all clusters."""
+    if cluster_id is None:
+        _GRAFANA_REF_CACHE.clear()
+        return
+    for key in [key for key in _GRAFANA_REF_CACHE if key[0] == cluster_id]:
+        _GRAFANA_REF_CACHE.pop(key, None)
+
+
+def _grafana_ref_cache_get(key: tuple[str, str, str, int, bool]) -> ClusterStackComponent | None:
+    entry = _GRAFANA_REF_CACHE.get(key)
+    if entry is None:
+        return None
+    component, expires_at = entry
+    if expires_at <= time.monotonic():
+        _GRAFANA_REF_CACHE.pop(key, None)
+        return None
+    return component.model_copy(deep=True)
+
+
+def _grafana_ref_cache_negative(key: tuple[str, str, str, int, bool], component: ClusterStackComponent) -> None:
+    if component.status == "ready":
+        _GRAFANA_REF_CACHE.pop(key, None)
+        return
+    _GRAFANA_REF_CACHE[key] = (component.model_copy(deep=True), time.monotonic() + _GRAFANA_REF_NEGATIVE_TTL_SECONDS)
+
+
+async def _probe_grafana_service_reference(
+    cluster_id: str,
+    *,
+    allow_port_forward: bool,
+) -> ClusterStackComponent | None:
+    """Probe a recorded Grafana Service, distinguishing forbidden from failed."""
+    from llm_d_lens.infrastructure.kubernetes import PortForwardError, ensure_port_forward  # noqa: PLC0415
+    from llm_d_lens.monitoring.service_links import (  # noqa: PLC0415
+        is_forbidden_error,
+        monitoring_service_reference,
+        redact_monitoring_error,
+    )
+
+    service_ref = monitoring_service_reference(cluster_id, "grafana")
+    if service_ref is None:
+        return None
+    namespace = str(service_ref["namespace"])
+    service = str(service_ref["service"])
+    port = int(service_ref.get("port") or 80)
+    target = f"{namespace}/{service}:{port}"
+    cache_key = (cluster_id, namespace, service, port, allow_port_forward)
+    cached = _grafana_ref_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    if not allow_port_forward:
+        component = ClusterStackComponent(
+            name="grafana",
+            status="unknown",
+            source="cluster",
+            diagnostics=[
+                ComponentDiagnostic(
+                    severity="info",
+                    code="GRAFANA_SERVICE_REFERENCE",
+                    message=(
+                        f"Grafana Service {target} is recorded, but no URL is configured and "
+                        "port-forward probing is unavailable in this mode."
+                    ),
+                )
+            ],
+        )
+        _grafana_ref_cache_negative(cache_key, component)
+        return component
+
+    async def probe() -> bool:
+        forward = await ensure_port_forward(namespace, service, port, cluster_id=cluster_id)
+        return await check_http_endpoint_reachable(
+            f"http://127.0.0.1:{forward.local_port}",
+            timeout=_GRAFANA_HEALTH_TIMEOUT_SECONDS,
+        )
+
+    try:
+        reachable = await asyncio.wait_for(probe(), timeout=_GRAFANA_PROBE_TIMEOUT_SECONDS)
+    except TimeoutError:
+        component = ClusterStackComponent(
+            name="grafana",
+            status="degraded",
+            ready=0,
+            desired=1,
+            source="cluster",
+            diagnostics=[
+                ComponentDiagnostic(
+                    severity="warning",
+                    code="GRAFANA_PROBE_TIMEOUT",
+                    message=f"Grafana Service {target} did not answer before the readiness probe timed out.",
+                )
+            ],
+        )
+        _grafana_ref_cache_negative(cache_key, component)
+        return component
+    except (PortForwardError, FileNotFoundError, OSError) as error:
+        message = redact_monitoring_error(str(error))
+        if is_forbidden_error(message):
+            component = ClusterStackComponent(
+                name="grafana",
+                status="unknown",
+                source="cluster",
+                diagnostics=[
+                    ComponentDiagnostic(
+                        severity="info",
+                        code="GRAFANA_PORT_FORWARD_FORBIDDEN",
+                        message=(
+                            f"Grafana Service {target} is recorded, but the edit identity may not open a port-forward: "
+                            f"{message}"
+                        ),
+                    )
+                ],
+            )
+        else:
+            component = ClusterStackComponent(
+                name="grafana",
+                status="degraded",
+                ready=0,
+                desired=1,
+                source="cluster",
+                diagnostics=[
+                    ComponentDiagnostic(
+                        severity="warning",
+                        code="GRAFANA_PORT_FORWARD_UNAVAILABLE",
+                        message=f"Grafana Service {target} could not be reached through a port-forward: {message}",
+                    )
+                ],
+            )
+        _grafana_ref_cache_negative(cache_key, component)
+        return component
+    if reachable:
+        _GRAFANA_REF_CACHE.pop(cache_key, None)
+        return ClusterStackComponent(
+            name="grafana",
+            status="ready",
+            ready=1,
+            desired=1,
+            source="cluster",
+            diagnostics=[
+                ComponentDiagnostic(
+                    severity="info",
+                    code="GRAFANA_SERVICE_PORT_FORWARD",
+                    message=f"Grafana Service {target} is reachable through a Lens port-forward.",
+                )
+            ],
+        )
+    component = ClusterStackComponent(
+        name="grafana",
+        status="degraded",
+        ready=0,
+        desired=1,
+        source="cluster",
+        diagnostics=[
+            ComponentDiagnostic(
+                severity="warning",
+                code="GRAFANA_PORT_FORWARD_UNREACHABLE",
+                message=f"Grafana Service {target} was found but did not answer through a Lens port-forward.",
+            )
+        ],
+    )
+    _grafana_ref_cache_negative(cache_key, component)
+    return component
+
+
 async def _probe_grafana_component(
     grafana_url: str | None,
     monitoring_mode: Literal["managed", "existing"] | None,
+    *,
+    cluster_id: str | None = None,
+    allow_port_forward: bool = False,
 ) -> ClusterStackComponent:
+    """Probe Grafana from a URL, then from its recorded Service.
+
+    ``ready`` requires positive evidence (URL answer or a successful probe over
+    a port-forward). A recorded Service that cannot be probed because the mode
+    forbids port-forwarding, or because RBAC denies it, is ``unknown`` and does
+    not degrade the aggregate. A probe that ran and failed (tunnel unavailable
+    or Grafana did not answer) is ``degraded``.
+    """
     cleaned = grafana_url.strip() if isinstance(grafana_url, str) else ""
     if cleaned:
         reachable = await check_http_endpoint_reachable(cleaned)
         if reachable:
             return ClusterStackComponent(name="grafana", status="ready", ready=1, desired=1, source="cluster")
+    if cluster_id:
+        component = await _probe_grafana_service_reference(cluster_id, allow_port_forward=allow_port_forward)
+        if component is not None:
+            return component
+    if cleaned:
         return ClusterStackComponent(
             name="grafana",
             status="degraded",
@@ -708,7 +1117,12 @@ async def discover_cluster_stack_via_http(
         use_cache=False,
     )
     if endpoint is None:
-        graf_comp = await _probe_grafana_component(graf_url, mon_mode)
+        graf_comp = await _probe_grafana_component(
+            graf_url,
+            mon_mode,
+            cluster_id=cluster_id,
+            allow_port_forward=allow_port_forward,
+        )
         prom_code = "PROMETHEUS_URL_INVALID" if prom_url else "PROMETHEUS_URL_UNSET"
         prom_msg = (
             "Configured Prometheus URL is invalid or blocked"
@@ -736,7 +1150,12 @@ async def discover_cluster_stack_via_http(
             release=HelmReleaseSummary(),
             status=status,
             message=message,
-            components=[prom_comp, graf_comp],
+            components=[
+                prom_comp,
+                graf_comp,
+                _unknown_component("prometheus_operator"),
+                _unknown_component("llm_d_dashboards", kind="configmap"),
+            ],
             active_operation_id=active_operation_id,
             observed_at=observed_at,
             access_mode=access_mode,
@@ -770,7 +1189,12 @@ async def discover_cluster_stack_via_http(
                     node_cpu_rows,
                     *accel_results,
                 ) = await asyncio.gather(
-                    _probe_grafana_component(graf_url, mon_mode),
+                    _probe_grafana_component(
+                        graf_url,
+                        mon_mode,
+                        cluster_id=cluster_id,
+                        allow_port_forward=allow_port_forward,
+                    ),
                     query_vector(client, "count(kube_node_info)"),
                     query_vector(client, "count(node_uname_info)"),
                     query_vector(client, "count(count by (instance) (node_cpu_seconds_total))"),
@@ -873,7 +1297,19 @@ async def discover_cluster_stack_via_http(
                         ],
                     )
 
-                grafana_ok = graf_comp.status == "ready" or (mon_mode == "existing" and graf_url is None)
+                grafana_service_unknown = graf_comp.status == "unknown" and any(
+                    diagnostic.code
+                    in {
+                        "GRAFANA_SERVICE_REFERENCE",
+                        "GRAFANA_PORT_FORWARD_FORBIDDEN",
+                    }
+                    for diagnostic in graf_comp.diagnostics
+                )
+                grafana_ok = (
+                    graf_comp.status == "ready"
+                    or (mon_mode == "existing" and graf_url is None)
+                    or grafana_service_unknown
+                )
                 all_core_ok = grafana_ok and kube_state_comp.status == "ready" and node_exp_comp.status == "ready"
                 status = "ready" if all_core_ok else "degraded"
                 message = (
@@ -887,7 +1323,15 @@ async def discover_cluster_stack_via_http(
                     release=HelmReleaseSummary(),
                     status=status,
                     message=message,
-                    components=[prom_comp, graf_comp, kube_state_comp, node_exp_comp, accel_comp],
+                    components=[
+                        prom_comp,
+                        graf_comp,
+                        kube_state_comp,
+                        node_exp_comp,
+                        accel_comp,
+                        _unknown_component("prometheus_operator"),
+                        _unknown_component("llm_d_dashboards", kind="configmap"),
+                    ],
                     active_operation_id=active_operation_id,
                     observed_at=observed_at,
                     access_mode=access_mode,
@@ -899,7 +1343,12 @@ async def discover_cluster_stack_via_http(
                     grafana_node_port=graf_np,
                 )
 
-    graf_comp = await _probe_grafana_component(graf_url, mon_mode)
+    graf_comp = await _probe_grafana_component(
+        graf_url,
+        mon_mode,
+        cluster_id=cluster_id,
+        allow_port_forward=allow_port_forward,
+    )
     prom_comp = ClusterStackComponent(
         name="prometheus",
         status="degraded",
@@ -920,7 +1369,12 @@ async def discover_cluster_stack_via_http(
         release=HelmReleaseSummary(),
         status="degraded",
         message=f"Prometheus endpoint {target_label} is unreachable",
-        components=[prom_comp, graf_comp],
+        components=[
+            prom_comp,
+            graf_comp,
+            _unknown_component("prometheus_operator"),
+            _unknown_component("llm_d_dashboards", kind="configmap"),
+        ],
         active_operation_id=active_operation_id,
         observed_at=observed_at,
         access_mode=access_mode,
@@ -950,5 +1404,8 @@ async def discover_cluster_stack_non_admin(
         active_operation_id=active_operation_id,
         access_mode="non_admin",
         can_manage=False,
-        allow_port_forward=False,
+        # A reused stack is frequently ClusterIP-only. The edit identity is
+        # granted pods/portforward in the monitoring namespace by the admin
+        # script, so use the same tunneled resolver instead of reporting absent.
+        allow_port_forward=True,
     )
