@@ -3648,3 +3648,36 @@ def test_baseline_requires_explicit_server_paths_and_only_exact_envelope():
     assert profile.kernel_construction == "confirmed"
     assert profile.verified_request.hardware.model == "H100"
     assert not availability(profile).available
+
+
+def test_managed_source_profile_enables_cpu_offload_and_adds_offload_coefficients(bundle_profile):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.managed_source_profile(
+        binary=bundle_profile.binary,
+        inputs=bundle_profile.inputs,
+        binary_digest=bundle_profile.binary_digest,
+        revision="a4207bedc7ecc372391f4bc81620793387300b02",
+        engine_version="0.34.0+0fda86a35419",
+        revisions=bundle_profile.revisions,
+    )
+    assert profile.cpu_offload_enabled is True
+    assert all("CPU KV offload is not verified" not in item for item in profile.limitations)
+
+    coeffs_dir = bundle_profile.inputs / "registry" / "coefficients"
+    coeffs_dir.mkdir(parents=True, exist_ok=True)
+    (coeffs_dir / "cost-model-offload-tiers.yaml").write_text("tiers: {}\n")
+
+    offload_profile = bundle_profile.model_copy(update={"cpu_offload_enabled": True})
+    request = offload_profile.verified_request.model_copy(deep=True)
+    request.configuration.offload = KVOffload.model_validate({"tiers": [{"bytes": 8 * 1024**3}]})
+    documents = _deployment_documents(request, offload_profile)
+    assert not isinstance(documents, Problem)
+    scenario, deployment = documents
+    assert "cost-model-offload-tiers" in scenario["coefficients"]
+    assert deployment["offload"]["tiers"] == [{"tier": "cpu_dram", "bytes": 8 * 1024**3}]
+
+    request.configuration.engine_settings["enable_prefix_caching"] = False
+    problem = _deployment_documents(request, offload_profile)
+    assert isinstance(problem, Problem)
+    assert problem.code == "offload_requires_prefix_caching"

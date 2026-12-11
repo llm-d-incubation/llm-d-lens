@@ -321,13 +321,25 @@ export function estimateCardTopology(count, capacities, declared) {
 }
 
 export function estimateSemanticProblems(effective, selection, draft) {
-    if (!selection.tools.includes('aisimulate')) return [];
     const problems = [];
+    let settings;
+    try { settings = JSON.parse(draft.engineSettings); } catch { settings = null; }
+    if (effective.configuration.offload) {
+        if (!(effective.configuration.offload.tiers?.[0]?.bytes > 0)) {
+            problems.push('CPU KV cache size must be greater than zero.');
+        }
+        if (settings?.enable_prefix_caching === false) {
+            problems.push('KV offloading requires prefix caching to be enabled.');
+        }
+        if (selection.tools.includes('blis') && effective.configuration.mode === 'disagg') {
+            problems.push('BLIS does not support P/D disaggregation with CPU KV offload.');
+        }
+    }
+    if (!selection.tools.includes('aisimulate')) return problems;
     const vllm = effective.configuration.engine === 'vllm';
     const replaySettings = vllm ? VLLM_REPLAY_SETTINGS : effective.configuration.engine === 'sglang' ? ['cp_size', 'dcp_size', 'prefill', 'decode'] : [];
     if (!vllm && (effective.model.precision || effective.model.quantization)) problems.push('Explicit precision and quantization require vLLM replay.');
-    let settings;
-    try { settings = JSON.parse(draft.engineSettings); } catch { settings = null; }
+    if (effective.configuration.offload && !vllm) problems.push('AISimulate KV offloading is only supported for vLLM.');
     if (BATCH_SIZE_FIELDS.some(key => settings?.[key] != null)) problems.push('AISimulate engine replay does not support explicit batch sizes.');
     if (Object.keys(settings || {}).some(key => !BATCH_SIZE_FIELDS.includes(key) && !replaySettings.includes(key))) problems.push('AISimulate cannot verify these explicit engine settings.');
     if (!vllm && effective.configuration.roles.some(role => role.expert_parallel || (role.pp ?? 1) !== 1 || (role.dp ?? 1) !== 1)) problems.push('AISimulate cannot represent this parallel topology.');
@@ -373,6 +385,9 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
         if (value != null && (!Number.isSafeInteger(value) || value < 1)) throw new Error(`${key} must be a positive whole number.`);
     }
     const configuration = { ...effective.configuration, engine: estimateEngine(effective.configuration.engine), engine_settings: engineSettings };
+    if (configuration.offload && !(configuration.offload.tiers?.[0]?.bytes > 0)) {
+        throw new Error('CPU KV cache size must be greater than zero.');
+    }
     if (mode === 'deployment_exact' && selection.tools.includes('blis') && configuration.mode === 'disagg' && draft.blisRouterSettings?.trim()) {
         const routerSettings = JSON.parse(draft.blisRouterSettings);
         if (!routerSettings || typeof routerSettings !== 'object' || Array.isArray(routerSettings) || !Object.keys(routerSettings).length) {
@@ -414,7 +429,6 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
             router_settings: {},
         };
         delete request.configuration.pod_placement;
-        delete request.configuration.offload;
         request.run = { ...request.run, request_deadline_s: null, wall_timeout_s: null };
     }
     finite(request);
@@ -916,6 +930,54 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                         </Select>
                     </div>;
                 })}
+            </div>
+            <div className="my-3 flex flex-wrap items-end gap-4">
+                <Checkbox
+                    label="Enable CPU KV offload"
+                    checked={Boolean(effective.configuration.offload)}
+                    disabled={disabled || busy}
+                    onChange={event => setEffective(current => ({
+                        ...current,
+                        configuration: {
+                            ...current.configuration,
+                            offload: event.target.checked
+                                ? {
+                                    tiers: [{ tier: 'cpu_dram', bytes: 10 * 1024 ** 3 }],
+                                    connector: 'OffloadingConnector',
+                                    spec: 'CPUOffloadingSpec',
+                                    eviction_policy: 'lru',
+                                }
+                                : null,
+                        },
+                    }))}
+                />
+                {effective.configuration.offload && <div className="w-44 min-w-0">
+                    <Label htmlFor={`${fieldId}-offloadGiB`}>CPU KV cache (GiB)</Label>
+                    <Input
+                        id={`${fieldId}-offloadGiB`}
+                        aria-label="CPU KV cache (GiB)"
+                        type="number"
+                        min="0.1"
+                        step="any"
+                        value={Math.round((effective.configuration.offload.tiers?.[0]?.bytes ?? 10 * 1024 ** 3) / 1024 ** 3 * 1000) / 1000}
+                        disabled={disabled || busy}
+                        onChange={event => {
+                            const gib = Number(event.target.value);
+                            setEffective(current => ({
+                                ...current,
+                                configuration: {
+                                    ...current.configuration,
+                                    offload: {
+                                        tiers: [{ tier: 'cpu_dram', bytes: Number.isFinite(gib) && gib > 0 ? Math.max(1, Math.round(gib * 1024 ** 3)) : 0 }],
+                                        connector: 'OffloadingConnector',
+                                        spec: 'CPUOffloadingSpec',
+                                        eviction_policy: 'lru',
+                                    },
+                                },
+                            }));
+                        }}
+                    />
+                </div>}
             </div>
             <div className="my-3 grid gap-3 sm:grid-cols-2">{effective.configuration.roles.map((role, index) => <fieldset key={role.role} className="min-w-0 border-l border-theme-border pl-3">
                 <legend className="text-xs text-theme-muted">{role.role} · TP {role.tp} · replicas {role.replicas}</legend>

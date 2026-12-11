@@ -86,7 +86,7 @@ test('replay preserves shared prefixes and runtime settings while projecting BLI
     assert.deepEqual(request.configuration.engine_settings, { max_model_len: 4096 });
     assert.deepEqual(request.configuration.router_settings, {});
     assert.equal(request.configuration.pod_placement, undefined);
-    assert.equal(request.configuration.offload, undefined);
+    assert.deepEqual(request.configuration.offload, deployment.configuration.offload);
     assert.deepEqual(blis.configuration.offload, deployment.configuration.offload);
     assert.equal(deployment.configuration.pod_placement, 'spread');
     assert.deepEqual(request.configuration.roles, deployment.configuration.roles);
@@ -629,6 +629,49 @@ test('transport preserves abort signal, selected tools and saved artifact identi
     assert.deepEqual(JSON.parse(calls[1].options.body).tools, ['blis']);
     assert.equal(calls[2].url, '/api/v1/estimate-tools/configurations/saved%2Fid/estimate');
     assert.equal(calls.length, 3);
+});
+
+test('CPU KV offload toggle configures offload bytes on estimate configuration', () => {
+    const htmlWithoutOffload = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(htmlWithoutOffload, /Enable CPU KV offload/);
+    assert.doesNotMatch(htmlWithoutOffload, /CPU KV cache \(GiB\)/);
+
+    const withOffload = {
+        ...context,
+        configuration: {
+            ...context.configuration,
+            offload: {
+                tiers: [{ tier: 'cpu_dram', bytes: 16 * 1024 ** 3 }],
+                connector: 'OffloadingConnector',
+                spec: 'CPUOffloadingSpec',
+                eviction_policy: 'lru',
+            },
+        },
+    };
+    const htmlWithOffload = renderToStaticMarkup(createElement(EstimateTools, { context: withOffload }));
+    assert.match(htmlWithOffload, /CPU KV cache \(GiB\)/);
+    assert.match(htmlWithOffload, /value="16"/);
+
+    assert.deepEqual(
+        estimateSemanticProblems(
+            { ...context, configuration: { ...context.configuration, mode: 'disagg', offload: { tiers: [{ tier: 'cpu_dram', bytes: 0 }] } } },
+            { tools: ['blis'] },
+            { ...draft, engineSettings: JSON.stringify({ enable_prefix_caching: false }) },
+        ),
+        [
+            'CPU KV cache size must be greater than zero.',
+            'KV offloading requires prefix caching to be enabled.',
+            'BLIS does not support P/D disaggregation with CPU KV offload.',
+        ],
+    );
+    assert.throws(
+        () => buildEstimateRequest(
+            { ...context, configuration: { ...context.configuration, offload: { tiers: [{ tier: 'cpu_dram', bytes: 0 }] } } },
+            { tools: ['blis'] },
+            draft,
+        ),
+        /CPU KV cache size must be greater than zero/,
+    );
 });
 
 test('estimate outcome renders deduplicated warnings as a compact list', () => {

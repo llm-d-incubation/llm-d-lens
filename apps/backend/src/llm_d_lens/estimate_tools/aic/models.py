@@ -82,6 +82,7 @@ class AICEstimateRequest(BaseModel):
     decode_dp: int = Field(default=1, ge=1)
     decode_replicas: int = Field(default=1, ge=1)
     engine_version: str | None = None
+    offload_bytes: int | None = Field(default=None, ge=1)
     engine_settings: dict[str, JsonValue] = Field(default_factory=dict)
     role_engine_settings: dict[Literal["prefill", "decode"], dict[str, JsonValue]] = Field(default_factory=dict)
 

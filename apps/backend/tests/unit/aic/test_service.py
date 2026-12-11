@@ -81,6 +81,80 @@ def estimate_request(**kwargs):
     return service.AICEstimateRequest(aic_system_name="test-system", **kwargs)
 
 
+def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch):
+    from types import SimpleNamespace
+
+    from aisimulate import capacity
+
+    captured = []
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+        def run(self, spec):
+            captured.append(spec)
+            return SimpleNamespace(
+                metrics={
+                    "num_requests": 32,
+                    "completed_requests": 32,
+                    "num_ttft_samples": 32,
+                    "num_tpot_samples": 32,
+                    "num_itl_samples": 32,
+                    "duration_ms": 1000.0,
+                    "mean_ttft_ms": 50.0,
+                    "mean_tpot_ms": 15.0,
+                    "output_throughput_tok_s": 120.0,
+                }
+            )
+
+    monkeypatch.setattr("aisimulate.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 163840)
+
+    service.estimate_sync(
+        estimate_request(
+            model_name="test/model",
+            scenario="inference_scheduling",
+            tp=2,
+            gpu_count=2,
+            offload_bytes=163840 * 16 * 512,
+            engine_settings={"block_size": 16},
+        )
+    )
+    assert len(captured) == 1
+    agg_args = captured[0].backend_deployment.agg_engine_args
+    assert agg_args["kv_cache_bytes_per_token"] == 163840
+    assert agg_args["native_host_offload"]["num_host_blocks"] == 512
+
+
+def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
+    from aisimulate import capacity
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("aisimulate.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 0)
+    with pytest.raises(service.AICError, match="bytes per token must be a positive integer"):
+        service.estimate_sync(
+            estimate_request(
+                model_name="test/model",
+                scenario="inference_scheduling",
+                tp=2,
+                gpu_count=2,
+                offload_bytes=163840 * 16 * 512,
+                engine_settings={"block_size": 16},
+            )
+        )
+
+
 def test_recommend_uses_engine_sweeper_without_replica_scaling(monkeypatch):
     from aisimulate.sweeper import Sweeper
 

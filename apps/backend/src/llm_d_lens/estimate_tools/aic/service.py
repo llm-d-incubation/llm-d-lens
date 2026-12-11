@@ -577,14 +577,60 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
 
         def engine_args(tp: int, pp: int, dp: int, role: str) -> dict[str, Any]:
             settings = payload.engine_settings | payload.role_engine_settings.get(role, {})
-            if "host_offload" in settings:
+            if payload.offload_bytes is not None or "host_offload" in settings:
                 from aisimulate.config.engine import HostOffloadConfig
 
-                if "kv_cache_bytes_per_token" not in settings:
-                    raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
-                settings["native_host_offload"] = HostOffloadConfig.model_validate(
-                    settings.pop("host_offload")
-                ).model_dump(mode="json")
+                if payload.offload_bytes is not None:
+                    kv_bytes_per_token = settings.get("kv_cache_bytes_per_token")
+                    if kv_bytes_per_token is None:
+                        try:
+                            from aisimulate.capacity import estimate_kv_bytes_per_token
+
+                            kv_bytes_per_token = estimate_kv_bytes_per_token(
+                                payload.model_name,
+                                tp_size=tp,
+                                pp_size=pp,
+                                moe_tp_size=settings.get("moe_tp_size", 1),
+                                moe_ep_size=settings.get("moe_ep_size", 1),
+                                kvcache_quant_mode=settings.get("kv_cache_dtype"),
+                                worker_type=role,
+                                system=payload.aic_system_name,
+                                backend=backend,
+                                backend_version=payload.engine_version,
+                                attention_dp_size=dp,
+                            )
+                        except Exception as error:
+                            raise AICError(
+                                f"Could not derive KV cache bytes per token for offload: {error}",
+                                public=True,
+                            ) from error
+                        settings["kv_cache_bytes_per_token"] = kv_bytes_per_token
+                    if (
+                        isinstance(kv_bytes_per_token, bool)
+                        or not isinstance(kv_bytes_per_token, int | float)
+                        or int(kv_bytes_per_token) <= 0
+                    ):
+                        raise AICError(
+                            "KV cache bytes per token must be a positive integer for offload",
+                            public=True,
+                        )
+                    block_size = settings.get("block_size", 16)
+                    if isinstance(block_size, bool) or not isinstance(block_size, int | float) or int(block_size) <= 0:
+                        raise AICError("KV cache block_size must be a positive integer for offload", public=True)
+                    num_host_blocks = payload.offload_bytes // (int(kv_bytes_per_token) * int(block_size))
+                    if num_host_blocks < 1:
+                        raise AICError("KV offload capacity is smaller than one KV cache block", public=True)
+                    host_offload_cfg = dict(settings.pop("host_offload", {}))
+                    host_offload_cfg.setdefault("num_host_blocks", num_host_blocks)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(host_offload_cfg).model_dump(
+                        mode="json"
+                    )
+                else:
+                    if "kv_cache_bytes_per_token" not in settings:
+                        raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(
+                        settings.pop("host_offload")
+                    ).model_dump(mode="json")
             moe_width = settings.get("moe_tp_size", 1) * settings.get("moe_ep_size", 1)
             if {"moe_tp_size", "moe_ep_size"} & settings.keys() and moe_width != tp * dp * context_size(role):
                 raise AICError("MoE TP x EP must equal attention TP x DP x PCP", public=True)
