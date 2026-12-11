@@ -1451,20 +1451,15 @@
             "description": "Candidate source ids Lens should include in the search."
           },
           "manualConfig": {
-            "description": "Optional manual candidate or YAML experiment input.",
+            "description": "Optional manual candidate input.",
             "type": "object",
             "properties": {
               "inputMode": {
-                "description": "Whether the manual candidate comes from structured form fields or an AISimulate legacy YAML file.",
+                "description": "Structured form input mode for manual candidates.",
                 "type": "string",
                 "enum": [
-                  "form",
-                  "yaml"
+                  "form"
                 ]
-              },
-              "yamlText": {
-                "description": "AISimulate legacy experiment YAML text when inputMode is yaml.",
-                "type": "string"
               },
               "name": {
                 "description": "Optional display name for a manual estimate.",

@@ -16,8 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from aisimulate.legacy_cli.api import cli_recommend
-from llm_d_lens.estimate_tools.aic.service import _plain
+from llm_d_lens.estimate_tools.aic import service as aic
+from llm_d_lens.estimate_tools.aic.models import AICRequest
 from llm_d_lens.estimate_tools.blis import service as blis
 from llm_d_lens.estimate_tools.models import Problem
 
@@ -169,28 +169,40 @@ async def run(args) -> None:
                 log = io.StringIO()
                 started = time.monotonic()
                 try:
+                    raw_aic = old["aic"]["request"]
+                    aic_request = AICRequest(
+                        model_name=raw_aic["model_path"],
+                        gpu_count=source["gpu_budget"],
+                        mean_input_tokens=raw_aic.get("isl", 4000),
+                        mean_output_tokens=raw_aic.get("osl", 1000),
+                        target_concurrency=raw_aic.get("target_concurrency"),
+                        target_request_rate=raw_aic.get("target_request_rate"),
+                        ttft_target_ms=raw_aic.get("ttft", case["ttft_ms"]),
+                        tpot_target_ms=raw_aic.get("tpot", case["tpot_ms"]),
+                        aic_system_name=raw_aic["system"],
+                        aic_backend_name=raw_aic.get("backend", "vllm"),
+                        aic_database_mode=raw_aic.get("database_mode", "SILICON"),
+                        max_candidates=min(raw_aic.get("top_n", 50), 50),
+                    )
                     with (
                         contextlib.redirect_stdout(log),
                         contextlib.redirect_stderr(log),
                     ):
-                        native = cli_recommend(**old["aic"]["request"])
+                        native = aic.search_sync(aic_request)
                     rows = {
-                        mode: _plain(frame.to_dict(orient="records"))
-                        for mode, frame in native.best_configs.items()
+                        "agg": [row for row in native.configs if row.get("mode") == "agg"],
+                        "disagg": [row for row in native.configs if row.get("mode") == "disagg"],
                     }
                     eligible = [
                         row
-                        for row in rows.get("agg", [])
-                        if row.get("pp", 1) == 1
-                        and row.get("dp", 1) == 1
-                        and row["ttft"] <= case["ttft_ms"]
-                        and row["tpot"] <= case["tpot_ms"]
-                        and row["num_total_gpus"] * row.get("replicas_needed", 1)
-                        <= source["gpu_budget"]
+                        for row in rows["agg"]
+                        if row["ttft_ms"] <= case["ttft_ms"]
+                        and row["tpot_ms"] <= case["tpot_ms"]
+                        and row["num_total_gpus"] <= source["gpu_budget"]
                     ]
                     selected = eligible[0] if eligible else None
                     record["aic"] = {
-                        "request": old["aic"]["request"],
+                        "request": aic_request.model_dump(mode="json"),
                         "rows": rows,
                         "selected_agg": selected,
                         "elapsed_s": time.monotonic() - started,
@@ -202,7 +214,7 @@ async def run(args) -> None:
                         )
                         role = validation.configuration.roles[0]
                         role.tp = int(selected["tp"])
-                        role.replicas = int(selected.get("replicas_needed", 1))
+                        role.replicas = int(selected.get("replicas", 1))
                         validation.space.tensor_parallel = [role.tp]
                         validation.space.replicas = [role.replicas]
                         validation.run.num_requests = 0
