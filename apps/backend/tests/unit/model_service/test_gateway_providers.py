@@ -7,15 +7,24 @@ import yaml
 
 from llm_d_lens.model_service.gateway_providers import (
     BASE_MODEL_HEADER,
+    CONTENT_HASH_ANNOTATION,
     DEFAULT_PROVIDER,
     PROVIDER_SPECS,
     PoolBinding,
+    authz_gateway_path,
+    authz_path_cluster_id,
+    authz_path_gateway_uid,
+    authz_policy_matches_cluster,
+    authz_policy_targets_gateway,
     available_providers,
     default_pool_name,
+    document_content_hash,
     provider_spec,
     render_inference_gateway,
+    render_model_rewrites,
     render_model_route,
     resource_name,
+    stamp_document_content_hash,
 )
 
 
@@ -62,6 +71,107 @@ def test_render_model_route_uses_dns_safe_names_for_model_ids():
     assert grant["metadata"]["name"] == "qwen-qwen3-0-6b-pool-grant"
     config_map = next(doc for doc in docs if doc["kind"] == "ConfigMap")
     assert config_map["metadata"]["name"] == "qwen-qwen3-0-6b-model-map"
+
+
+def test_rendered_route_documents_carry_a_stable_content_hash():
+    route_yaml = render_model_route(
+        namespace="lens-gateway",
+        model_name="qwen",
+        base_model="qwen",
+        pools=[PoolBinding("pool", 8000)],
+        gateway_name="lens-inference-gateway",
+        gateway_namespace="lens-gateway",
+    )
+    for doc in _docs(route_yaml):
+        assert doc["metadata"]["annotations"][CONTENT_HASH_ANNOTATION] == document_content_hash(doc)
+
+    rewrite_yaml = render_model_rewrites(
+        namespace="lens-gateway",
+        model_service_id="svc-1",
+        model_name="qwen",
+        public_model="public-qwen",
+        served_model="Qwen/Qwen3-0.6B",
+        pools=[PoolBinding("pool", 8000)],
+        cluster_id="cluster-a",
+    )
+    for doc in _docs(rewrite_yaml):
+        assert doc["metadata"]["annotations"][CONTENT_HASH_ANNOTATION] == document_content_hash(doc)
+
+    document = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "x", "annotations": {"other": "kept"}},
+        "data": {"a": "b"},
+    }
+    original_hash = document_content_hash(document)
+    stamped = stamp_document_content_hash(document)
+    assert stamped["metadata"]["annotations"][CONTENT_HASH_ANNOTATION] == original_hash
+    # Re-hashing the stamped document yields the same value: the annotation is
+    # excluded from its own hash and canonical JSON is stable.
+    assert document_content_hash(stamped) == original_hash
+    assert stamped["metadata"]["annotations"]["other"] == "kept"
+
+
+def test_authz_policy_matches_cluster_requires_every_authorize_path():
+    def policy(path: str | None) -> dict:
+        http_service = {} if path is None else {"path_prefix": path}
+        return {"spec": {"configPatches": [{"patch": {"value": {"typed_config": {"http_service": http_service}}}}]}}
+
+    assert authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/cluster-c"),
+        "istio",
+        "cluster-c",
+    )
+    assert not authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/cluster-a"),
+        "istio",
+        "cluster-c",
+    )
+    assert not authz_policy_matches_cluster({"spec": {"configPatches": []}}, "istio", "cluster-c")
+    assert not authz_policy_matches_cluster(policy(None), "istio", "cluster-c")
+
+    assert authz_gateway_path("gw-uid") == "/api/v1/internal/model-gateway/authorize/gateway/gw-uid"
+    assert authz_path_gateway_uid(authz_gateway_path("gw-uid")) == "gw-uid"
+    assert authz_path_cluster_id(authz_gateway_path("gw-uid")) is None
+    assert authz_policy_matches_cluster(
+        policy(authz_gateway_path("gw-uid")),
+        "istio",
+        "new-cluster",
+        "gw-uid",
+    )
+    assert not authz_policy_matches_cluster(
+        policy(authz_gateway_path("old-uid")),
+        "istio",
+        "new-cluster",
+        "gw-uid",
+    )
+    # A recorded legacy cluster path is accepted on a reused namespace.
+    assert authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/deleted-old"),
+        "istio",
+        "new-cluster",
+        legacy_cluster_ids=("deleted-old",),
+    )
+    assert not authz_policy_matches_cluster(
+        policy("/api/v1/internal/model-gateway/authorize/cluster/live-other"),
+        "istio",
+        "new-cluster",
+        legacy_cluster_ids=("deleted-old",),
+    )
+
+
+def test_authz_policy_targets_gateway_for_each_provider():
+    istio = {"spec": {"workloadSelector": {"labels": {"gateway.networking.k8s.io/gateway-name": "lens-gateway"}}}}
+    assert authz_policy_targets_gateway(istio, "istio", namespace="lens-ns", gateway_name="lens-gateway")
+    assert not authz_policy_targets_gateway(istio, "istio", namespace="lens-ns", gateway_name="other-gateway")
+
+    envoy = {"spec": {"targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "gw"}]}}
+    assert authz_policy_targets_gateway(envoy, "envoy-ai-gateway", namespace="lens-ns", gateway_name="gw")
+    assert not authz_policy_targets_gateway(envoy, "envoy-ai-gateway", namespace="lens-ns", gateway_name="other")
+
+    agent = {"spec": {"targetRef": {"kind": "Gateway", "name": "gw", "namespace": "lens-ns"}}}
+    assert authz_policy_targets_gateway(agent, "agentgateway", namespace="lens-ns", gateway_name="gw")
+    assert not authz_policy_targets_gateway(agent, "agentgateway", namespace="other-ns", gateway_name="gw")
 
 
 def test_render_inference_gateway_wires_envoy_proxy_for_service_type():
@@ -461,6 +571,18 @@ def test_ext_auth_path_carries_cluster_id():
     )
     policy = next(doc for doc in docs if doc["kind"] == "SecurityPolicy")
     assert policy["spec"]["extAuth"]["http"]["path"].endswith("/cluster/cluster-a")
+
+    uid_docs = render_gateway_ext_auth(
+        provider="envoy-ai-gateway",
+        namespace="lens-gateway",
+        gateway_name="gw",
+        authz_host="10.0.0.9",
+        authz_port=8084,
+        authz_gateway_uid="gw-uid-1",
+    )
+    uid_policy = next(doc for doc in uid_docs if doc["kind"] == "SecurityPolicy")
+    assert uid_policy["spec"]["extAuth"]["http"]["path"].endswith("/gateway/gw-uid-1")
+    assert uid_policy["metadata"]["annotations"]["lens.llm-d.ai/authz"] == "true"
 
 
 def test_istio_auth_is_scoped_to_each_gateway_namespace():

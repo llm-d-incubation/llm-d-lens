@@ -289,6 +289,9 @@ class Cluster:
     description: str
     created_at: str
     proxy: ProxyConfig | None = None  # new; see below
+    lens_namespace: str | None = (
+        None  # unified namespace for every namespaced Lens component
+    )
     llm_d_ref: str | None = None  # new: llm-d version or commit SHA
     llm_d_lensmark_ref: str | None = None  # new: llm-d-benchmark version or commit SHA
     data_plane: DataPlaneVersions | None = (
@@ -974,6 +977,777 @@ See the [database design](database-design.md) for relational boundaries.
 
 
 <!-- /design-part: wizard -->
+
+## Unified lens namespace and deployment namespace pool
+
+This section supersedes the earlier scattered per-component namespaces
+(`lens-gateway-<id8>`, `lens-monitoring-<id8>`, `lens-storage-<id8>`,
+`lens-images`, `lws-system`, provider namespaces, accelerator namespaces, and
+`llmd-*` deployment namespaces). It applies only to clusters registered with the
+current release. There is no migration: a cluster registered by an older release
+must be removed from Lens and registered again, and the permission preflight
+design describes the handoff.
+
+### Lens namespace
+
+One namespace per cluster holds every namespaced Lens component. The wizard asks
+for it in the basics step; the default is `lens-system-<short cluster id>` (for
+example `lens-system-283db094`) and the user may choose another DNS-1123 label.
+The plan field is `lensNamespace` and is mirrored to `clusters.lens_namespace`.
+
+`validate_lens_namespace` runs on `POST /clusters`, `PATCH /clusters/{id}`, and
+`PUT /plan`:
+
+- the value must be a DNS-1123 label of at most 63 characters;
+- it must not be one of the protected cluster namespaces
+  `default`, `kube-system`, `kube-public`, `kube-node-lease`, `istio-system`,
+  `envoy-gateway-system`, `envoy-ai-gateway-system`, or
+  `agentgateway-system` — except the kubeconfig's own namespace, which is
+  allowed because the identity already uses it and cleanup treats it as
+  non-deletable;
+- it must not use the reserved deployment pool prefix `lens-deploy-`.
+
+The Lens namespace is immutable once the cluster is finalized (`draft=false`),
+once its execution has started (an execution token or start timestamp exists),
+or once the operation ledger is non-empty. `PATCH /clusters/{id}` and
+`PUT /plan` return `409 lens_namespace_immutable` when a request tries to change
+it after that point. `GET /clusters/{id}` exposes
+`lensNamespaceImmutable` so clients can disable the control before submitting.
+
+In the wizard, the Step 1 field is disabled with an explanation once the server
+reports the namespace immutable. The monitoring and Grafana namespaces are
+independent, editable fields (see below); storage and image pre-pull cannot
+diverge from the Lens namespace. The HF token step shows the Secret's explicit
+namespace instead when it references an existing external Secret.
+
+A Lens namespace is also unique among live registrations for one Kubernetes API
+server. `POST /clusters`, `PATCH /clusters/{id}`, and `PUT /plan` return
+`409 lens_namespace_in_use`, naming the other cluster, when another draft or
+active cluster whose kubeconfig points at the same server endpoint already owns
+the namespace. Deleting the other cluster releases the namespace for reuse.
+Different API servers may use the same Lens namespace.
+
+### Permission handoff artifacts for the Lens namespace
+
+When the namespace-operator checks fail in SSAR (for example a new
+`lens-hf-token` Secret on a re-registered cluster that reuses an existing Lens
+namespace and whose components are all skipped-existing), the permission report
+adds the synthetic administrator operation `lens-namespace.rbac`. The check is
+permission-driven: sufficient rights add nothing. An administrator record never
+satisfies this synthetic operation. The
+rendered script then contains the `lens-namespace-operator`
+Role/RoleBinding, the completion marker write, and
+`append_done lens-namespace.rbac`; it may
+contain no other admin operation. Verifying the marker records
+`lens-namespace.rbac` as `admin_done`, after which the Secret operation becomes a
+normal runnable user operation. While the grant is still missing the Secret is
+reported as an `awaitingAdmin` user operation (status `admin_required`), not a
+blocker. If the marker verifies but SSAR still denies the grant, the operation
+becomes blocked (`admin_grant_missing`) and execution is rejected with
+`409 operation_blocked` until the latest script is re-run.
+
+When the shared Gateway lives in the Lens namespace, the same Role must also
+grant the edit identity `httproutes` and `configmaps` get/list/create/update/
+patch/delete there: the identity publishes model-service routes and model maps
+itself. Reusing a kept namespace revalidates these route writes and surfaces the
+same `lens-namespace.rbac` administrator step when they are missing. The
+model-service administrator handoff reconciles the Role additively with `kubectl
+auth reconcile`, so an existing grant is extended rather than replaced. A
+member-namespace `ReferenceGrant` or `InferenceModelRewrite` that Lens applies
+online to a permitted member namespace remains in the manifest hash but is not
+reported as a pending administrator operation. Namespace checks are normalized
+and de-duplicated before SSAR, so a cluster-admin wildcard does not produce a
+false `lens-namespace.rbac` step.
+
+The completion marker ConfigMap is read with the edit identity. When it lives in
+the Lens namespace, `lens-namespace-operator` includes a name-scoped
+`configmaps get` rule for exactly `lens-admin-handoff-<plan hash16>`; a plan
+change therefore regenerates the Role for the new marker name. When the marker
+lives in a different namespace, Lens creates a per-cluster
+`lens-marker-reader-<cluster8>` Role/RoleBinding there instead, so two clusters
+sharing a kubeconfig namespace do not overwrite each other. Cluster-deletion
+verification uses the same guarantee through
+`lens-cleanup-marker-reader-<cluster8>`.
+
+Edit-identity grants are namespace-level, not per cluster, because they describe
+what the identity may do inside one namespace:
+
+- `lens-namespace-operator` in the Lens namespace (namespaced plan checks,
+  marker read, and the admin-verification record read);
+- `lens-storage-operator` in the storage/model-cache namespace;
+- `lens-monitoring-operator-<sha256(lens namespace)[:8]>` in a reused
+  monitoring/Grafana namespace (`pods` get/list and `pods/portforward` create,
+  plus `services` get/list; no ConfigMaps or Secrets);
+- `lens-marker-reader-<cluster8>` and
+  `lens-cleanup-marker-reader-<cluster8>` where the markers live;
+- per-cluster `llm-d-prism-metrics-reader-<cluster8>` ClusterRoleBinding (the
+  shared `llm-d-prism-metrics-reader` ClusterRole is never deleted);
+- `lens-<provider>-exporter-monitor` ServiceMonitor in the Lens namespace, or
+  `lens-<provider>-exporter-monitor-<sha8>` in a shared monitoring namespace,
+  for accelerator scraping. The name is namespace-stable, kept with the Lens
+  namespace, and discovered by live detection.
+
+`lens-namespace-operator` and `lens-storage-operator` stay with the Lens
+namespace and are removed when that namespace is deleted. When an administrator
+script runs, applying the RoleBinding replaces its subject with the current
+kubeconfig identity, so re-registering with a different identity updates the
+grant instead of retaining the old subject. Cluster deletion removes the
+per-cluster RBAC last, after the resources it authorizes; the metrics-reader
+binding is best-effort. Record-only deletion also removes what it can best-effort
+and lists any leftovers in the preview/result. When `tokenSource` is
+`create-secret`, the HF token Secret name is fixed to `lens-hf-token` in the Lens
+namespace: the wizard and Edit cluster show it read-only, and the plan API rejects
+another name with `422 invalid_hf_secret_name`. An `existing-secret:*` source
+keeps the user's Secret name.
+
+A `lens-admin-verification` ConfigMap in the Lens namespace records the last
+successful full component verification: plan hash, cluster id, completion time,
+and healthy component entries. Detection order is live state, then this admin
+record, then unknown. An admin entry is reused only when its component key and
+versions still match the current plan, using the same version normalization as
+live detection; a different provider/version stays unknown and still needs an
+administrator. Namespace equality is enforced only for components Lens owns in
+its plan/lens namespace; for cluster-wide or externally installed components the
+record's actual namespace is authoritative. A versionless CRD/NodeFeatureRule
+record is accepted on state alone because its pinned CRD/version markers prove
+presence; other versionless components require the record's own
+`requiredVersion` to match. Lens writes the record when live detection verifies
+every component with full cluster visibility; a restricted identity whose Role
+only has `get` cannot write it. The administrator script merges its results into
+the existing record (it never replaces entries written by a live verification).
+The UI marks components taken from the record as **Reused admin
+verification**. Entries that embed a Lens cluster id (`gateway.authz`) carry
+their `clusterId` and are reused only for the same cluster record; operation
+states cached on the cluster row store the record's cluster id and are ignored
+unless it matches, so a cached state from another record cannot resurrect.
+Cluster-wide component entries remain valid across cluster records.
+
+Classification is permission-driven: an identity with sufficient rights gets
+zero administrator operations. Reusing a kept namespace with the same identity
+and matching detected components needs no administrator either; missing
+namespace-scoped rights produce only the specific synthetic grant operation
+(`lens-namespace.rbac`, `monitoring.rbac`, storage RBAC, and so on).
+
+The administrator record can satisfy only namespace-stable or cluster-wide
+operations whose effect is the same for every Lens cluster sharing the namespace:
+the namespace/CRD/LWS/controller/monitoring-stack installs, provider installs,
+and accelerator installs. Per-cluster or per-plan operations (shared Gateway
+manifests/authz/exposure, storage PV/PVC, HF/cache secrets and Jobs, image
+prepull, the pool, monitoring verification/dashboards) are never
+record-satisfied. A `satisfied-record` operation is treated as done by the
+permission check, script generation, verify, execution gates, and completion.
+
+The administrator script writes per-operation progress into the handoff marker
+(`op.<id>.state`, `op.<id>.at`, `op.<id>.detail`) and sets the overall marker
+status to `in-progress`, `complete`, or `failed`. Re-check returns those
+per-operation states, so the UI shows which step is running or failed; the script
+is idempotent and can be re-run. Completion itself can run asynchronously
+(`X-Lens-Async-Completion: 1`), publishing a polled progress record with each
+Lens step's state and detail. A dashboard apply failure is recorded as
+`lens_warning` and shown as a warning instead of failing the whole completion.
+Plan and cleanup manifests are serialized with a YAML dumper that keeps
+numeric-looking or id-like strings (for example `"001"`, `"1.0"`, `"true"`)
+quoted, so Kubernetes receives strings rather than numbers or booleans.
+
+Lens installs all of the following into that namespace:
+
+- the Gateway provider (Envoy AI Gateway, Istio, or Agent Gateway), the shared
+  `Gateway`, and the `ext_authz` resources;
+- the Inference Payload Processor (IPP);
+- LeaderWorkerSet (LWS);
+- Node Feature Discovery, DRA drivers, device plugins, and hardware exporters;
+- the accelerator exporters;
+- Storage PVCs and model-cache Jobs, the HF token Secret, and the image pre-pull
+  DaemonSet.
+
+### Monitoring and Grafana namespaces (reuse or install)
+
+Prometheus and Grafana are not tied to the Lens namespace. A cluster commonly
+has a platform-managed monitoring stack in a separate namespace such as
+`monitoring`, so the plan has two independent fields:
+
+- `monitoring.namespace` — the Prometheus stack; defaults to the Lens namespace;
+- `monitoring.grafanaNamespace` — Grafana; defaults to the Prometheus namespace.
+
+The wizard exposes both as editable fields that follow the Lens/monitoring
+namespace until the user edits them, with a separate validation helper:
+DNS-1123 label, not `lens-deploy-*`, and protected cluster namespaces are
+accepted only for reuse (installing a new stack there is refused). Both are
+immutable once the cluster is finalized or its execution has started, like the
+Lens namespace (`409 monitoring_namespace_immutable` / `409 grafana_namespace_immutable`).
+
+Detection decides reuse versus install in the chosen namespace:
+
+- a healthy Prometheus CR (`monitoring.coreos.com`) or ready StatefulSet/
+  Deployment plus a reachable query Service → reuse, record `skipped-existing`;
+- an existing but unhealthy stack → blocking error;
+- absent → install the managed kube-prometheus-stack; the namespace is created
+  when absent and Lens records `createdByLens`;
+- a healthy Grafana Deployment plus Service (and its *dashboard* sidecar
+  `LABEL`/`LABEL_VALUE`/`NAMESPACE`/`FOLDER`/`FOLDER_ANNOTATION` settings; a
+  datasource sidecar is ignored and an ambiguous multi-sidecar setup falls back
+  only when exactly one candidate is labelled) → reuse; absent → Lens installs
+  Grafana (`monitoring.grafana`) wired to the Prometheus datasource.
+
+Observability for a reused kube-prometheus-stack discovers components by type,
+not only the `instance=llmd` label: Prometheus and Alertmanager are found as
+their CR-managed StatefulSets/Pods, companion workloads are not mistaken for the
+server, and dashboards are read from the Grafana placement namespace (with the
+Lens namespace as fallback) using the sidecar's label. Components that cannot be
+determined are reported as `unknown` and are not counted as failures.
+
+When a stack is reused, Lens labels its own ServiceMonitors/PodMonitors with the
+existing Prometheus's `serviceMonitorSelector`/`podMonitorSelector` match labels
+(for example `release=monitoring`). Dashboard ConfigMaps (the cluster overview,
+upstream llm-d dashboards, and accelerator dashboards) are written where and how
+the discovered Grafana dashboard sidecar expects them: the sidecar `NAMESPACE`
+(`ALL` means the monitoring/Grafana namespace is acceptable), `LABEL`/
+`LABEL_VALUE`, and `FOLDER` with its `FOLDER_ANNOTATION`. They carry
+`llm-d-prism.io/cluster-id` and `llm-d-prism.io/component=dashboards`, so cluster
+deletion removes exactly Lens' dashboards, even when both Prometheus and Grafana
+are reused (the selector is cluster-scoped and runs before namespace deletion).
+When a reused Grafana has no discoverable sidecar, Lens does not modify it:
+detection/Review report that dashboards cannot be auto-provisioned
+(non-blocking) and links keep working. Reused Grafana datasources are left
+untouched: Lens relies on the existing default Prometheus datasource
+(dashboards use the datasource template variable where one is declared) instead
+of rewriting them. Prometheus/Grafana Services for datasource and link discovery
+are found by prometheus-operator labels
+(`operated-prometheus=true`, `app.kubernetes.io/name=prometheus|grafana`) and
+named ports (`web`/`http-web`, `http`) rather than assumed names; headless
+`prometheus-operated` is never chosen for NodePort exposure.
+
+A Lens-installed standalone Grafana uses the same pinned
+`kube-prometheus-stack` chart with only its Grafana subchart enabled
+(Prometheus, Alertmanager, operator and exporters disabled), so the pinned chart
+and offline mirrors keep working; its datasource points at the discovered
+Prometheus Service. The standalone Grafana Service is always exposed as a
+NodePort: a configured `monitoring.grafanaNodePort` pins the port, otherwise
+Kubernetes assigns one. An existing Grafana Deployment is reused unchanged, so a
+pre-existing separate-namespace ClusterIP install keeps its Service and relies
+on the port-forward readiness probe. Reused stacks are never deleted: cluster
+deletion only uninstalls and removes Lens-created resources. A Lens-created
+separate namespace is deleted only under the namespace-deletion option and only
+when `createdByLens` is recorded.
+
+Grafana readiness probes the configured `grafanaUrl` first, then the recorded
+`monitoringServiceRefs.grafana` over a port-forward when the URL is unset or
+stale. Diagnostic codes are: `GRAFANA_SERVICE_REFERENCE` (no URL and probing not
+attempted), `GRAFANA_PORT_FORWARD_FORBIDDEN` (the edit identity may not open the
+tunnel), `GRAFANA_PORT_FORWARD_UNAVAILABLE` (the Service/pod is gone or the
+tunnel could not be opened for another reason), `GRAFANA_PORT_FORWARD_UNREACHABLE`
+(the tunnel opened but Grafana did not answer), `GRAFANA_PROBE_TIMEOUT` (the
+bounded probe did not finish), and `GRAFANA_UNREACHABLE` (the configured URL is
+unreachable and no Service reference is available). `GRAFANA_SERVICE_REFERENCE`
+and `GRAFANA_PORT_FORWARD_FORBIDDEN` report `unknown` and do **not** degrade the
+aggregate: the component is installed but Lens cannot positively prove its data
+path from this identity. `GRAFANA_PORT_FORWARD_UNAVAILABLE`,
+`GRAFANA_PORT_FORWARD_UNREACHABLE`, `GRAFANA_PROBE_TIMEOUT`, and
+`GRAFANA_UNREACHABLE` are negative evidence and degrade. An identity that cannot
+port-forward therefore sees `unknown`, not `degraded`. Failed probes are cached
+briefly (10 s) to keep the 5 s status poll from repeatedly spawning `kubectl`.
+
+#### Reusing a monitoring stack
+
+When Prometheus/Grafana live in a reused namespace, the permission check lists
+the synthetic `monitoring.rbac` administrator operation if the edit identity
+lacks the namespaced monitoring rights. Its script creates
+`lens-monitoring-operator-<sha256(lens namespace)[:8]>` in each reused namespace
+with only `pods` get/list, `pods/portforward` create, and `services` get/list —
+no ConfigMaps or Secrets.
+
+A ClusterIP Prometheus is queried through a Lens-managed port-forward to the
+Service recorded in detection metadata; the administrator never has to change
+the Service. Service selection prefers the stored reference, excludes
+Alertmanager, the operator, node-exporter, kube-state-metrics, pushgateway,
+blackbox, and thanos sidecars, and falls back to a headless Service only for
+port-forward. A NodePort monitoring host is chosen by probing reachability: an
+explicit user-configured host wins, otherwise a verified reachable host beats the
+Gateway host. Dashboards go to the Lens namespace by default; only when the
+Grafana sidecar provably watches a specific namespace list that excludes the Lens
+namespace are they placed elsewhere, with a `resourceNames`-scoped grant for the
+deterministic dashboard ConfigMap names. For accelerator metrics, Lens ensures
+the reused Prometheus scrapes a Lens-owned
+`lens-<provider>-exporter-monitor` ServiceMonitor (suffixed with the Lens
+namespace hash when it lives in a shared monitoring namespace) carrying the
+Prometheus selector labels and the provider profile's node relabeling.
+
+To let Lens detect a reused Prometheus directly, the edit identity needs
+`monitoring.coreos.com` `prometheuses` get/list in that namespace; the built-in
+Kubernetes `edit` role does not include it.
+
+Cluster-scoped resources (CRDs, PVs, ClusterRoles, ClusterRoleBindings) are
+unaffected by the namespace choice. The IPP is Lens-owned in the Lens namespace.
+
+### Component detection before install
+
+Before installing anything, Lens searches for each component by its signature
+across all namespaces, not only the lens namespace. Detection uses API
+discovery, SelfSubjectAccessReview (SSAR) and direct reads; it installs nothing.
+
+| Detection result | Action |
+| --- | --- |
+| Present and working normally | Skip the install, record its namespace and version |
+| Present at a different version | Blocking error; never upgrade an existing component |
+| Present but unhealthy | Blocking error |
+| Confirmed absent | Install (Lens when the kubeconfig may, otherwise the administrator script) |
+| Undeterminable (insufficient permission) | The administrator script detects first and installs only when absent; it records each result in the handoff marker |
+
+"Working normally" requires all of the following:
+
+1. The component is present by its signature.
+2. The version matches the version Lens requires. Version sources are checked in
+   this order: Helm release, workload image tag or `app.kubernetes.io/version`,
+   then the CRD bundle-version annotation. If no source yields a version the
+   component is treated as version-unknown and blocked, not silently reused.
+3. Its Deployment or DaemonSet is ready (a DaemonSet covers all target nodes) and
+   has no recent restart loop.
+4. Functional checks pass where available: required CRDs are `Established`, serve
+   the API versions Lens uses, and carry the pinned bundle version; GatewayClass
+   is `Accepted`; the LWS webhook Service has endpoints; GPU resources are
+   allocatable or present in ResourceSlices; NFD labels exist on nodes; Prometheus
+   is Ready and queryable; IPP and `ext_authz` Services have endpoints.
+
+Additional rules:
+
+- A skipped component is removed from the operation list, so it is neither
+  permission-checked nor scripted.
+- Detection results are cached on the cluster row with a short TTL and durable
+  authoritative locations. Errors are not cached; the next evaluation re-detects
+  them so a fixed cluster is not stuck with an old failure.
+- The administrator script snapshots the cluster-scoped CRDs before an install
+  and records only CRDs it actually created. Cluster deletion uses that record as
+  ownership proof, together with the namespace creation proof recorded in the
+  handoff marker.
+- When a reused GatewayClass already exists, Lens does not install a second
+  provider copy; it records the namespace/controller location and reuses it.
+
+An edit identity is expected to read its own lens namespace, not the whole
+cluster. Detection reads Deployments, StatefulSets, DaemonSets, Services,
+Endpoints, Pods, ServiceAccounts, Gateways, and HTTPRoutes namespace-scoped
+(plus Prometheus/ServiceMonitor CRs when the monitoring stack lives there); it
+never reads Secrets. Namespace, IPP, Prometheus/Grafana, shared Gateway, and
+inotify DaemonSet are therefore detected and reused without an administrator.
+Cluster-wide components the edit identity cannot list are reported as unknown:
+the administrator script checks them first and installs only when missing, so an
+existing installation is reused rather than duplicated. A shared Gateway is
+reused only when it has the expected GatewayClass and is both `Accepted` and
+`Programmed`; a wrong class or unready Gateway is reapplied, and the same
+expected-class plus conditions rule applies to reusing a provider from an
+existing GatewayClass. Gateway ext_authz is keyed by the live Gateway UID:
+rendered policies use `/internal/model-gateway/authorize/gateway/<uid>`, while
+the legacy `/cluster/<id>` path still matches. The UID is resolved when the
+administrator script runs and is persisted for the finalized cluster; a draft
+never records one. A readable provider policy (Istio `EnvoyFilter`, Envoy AI
+Gateway `SecurityPolicy`, Agentgateway policy) is reused only when every
+authorize path matches the current cluster id or live Gateway UID. A readable
+policy that matches neither is stale; an unreadable policy is unknown. An
+unknown policy is satisfied only by same-cluster or same-Gateway-UID
+administrator-record evidence; otherwise the component stays unknown and is
+planned. `gateway.authz` is record-provable only through that evidence. The
+administrator script's bash detector applies the same rule at runtime and
+records the UID with its evidence, so a stale policy is re-rendered instead of
+skipped. A `gateway_repair` handoff grants read on the provider policy resource
+as well as route writes. Request-time resolution that cannot identify exactly one
+cluster for a Gateway UID returns `404`.
+
+A reused namespace may still carry a policy rendered for an older record. Its
+`/cluster/<id>` path is accepted as a legacy alias only when the policy targets
+the same Gateway, that old id is no longer a live cluster record, and no other
+record already owns the alias (the alias is 1:1 with one finalized record). A
+live old id, a second owner, or a policy targeting another Gateway is stale and
+needs re-rendering. For a draft or a legacy record with no persisted UID, the
+predicate matches `/gateway/<uid>` against the UID read from the plan's live
+Gateway (namespace/name), but only when no other finalized record owns that UID;
+a real conflict is stale, never reused. Drafts never persist the UID; the
+completion path records it, after which request-time `/gateway/<uid>` resolution
+works. `gateway.authz` is a permission-driven `lens_fallback` operation: when the
+identity can write the provider policy and the `lens-authz` Service/Endpoints in
+the Lens namespace, Lens renders the UID path itself; otherwise the operation is
+promoted to an administrator task (fail closed).
+
+When a restricted identity cannot list cluster-scoped CRDs, CRD presence falls
+back to API discovery (`kubectl api-resources`): every required resource served
+is `ready`, any definitive not-served answer is `missing`, and an unanswered
+discovery is `unknown`. The llm-d router additionally requires uncached discovery
+to serve `InferenceModelRewrite`. Model-service rewrite availability uses the
+same discovery check and then the administrator record. A denied LeaderWorkerSet
+controller read uses a healthy `lws` administrator-record entry; without one it
+reports `unknown`, never `missing`.
+
+For a concrete namespace-scoped kubeconfig setup, including the optional
+read-only discovery Role, long-lived ServiceAccount token and RoleBinding loop,
+see [Preparing a namespace-scoped (edit)
+kubeconfig](../site/i18n/en/docusaurus-plugin-content-docs/current/user-guide/clusters.mdx#preparing-a-namespace-scoped-edit-kubeconfig).
+
+#### Edit identities without cluster-wide read
+
+When `kubectl get nodes` or `kubectl get pods --all-namespaces` returns `403`,
+deployment planning and placement (including evaluation and agentic entry
+points) synthesize node and allocatable-accelerator inventory from Prometheus.
+This requires a reachable Prometheus with kube-state-metrics node/pod metrics,
+node-exporter node metrics, and the accelerator exporter/profile metrics used for
+device queries. A real `401` is never masked; if Prometheus is unavailable the
+inventory stays unavailable rather than fabricating capacity. Synthesized
+inventory may omit node taints and custom labels, which is reported as an
+unmodeled limitation.
+
+### Reusing a kept Lens namespace
+
+`POST /clusters/{cluster_id}/inspect-lens-namespace` is read-only and
+plan-agnostic. Given `lensNamespace` it returns `exists`, `gateway`,
+`accelerators`, `monitoring`, `hfSecret`, `storage`/`storageCandidates`,
+`components`, `suggestions`, `evidenceSource`, `verifiedAt`, and `warnings`.
+Suggestions cover the Gateway, accelerators, monitoring/Grafana, an existing HF
+Secret (name and namespace only, never values), storage `adoptExisting`, and the
+authz/pre-pull tri-state (`true`/`false` proven, `null` unverifiable so the
+wizard keeps its choice). Each component carries a state and a `source` of
+`live`, `admin-record`, `legacy-marker`, or `unknown`. Inspection also returns
+`gatewayCandidates` and `monitoringCandidates`; the wizard shows a picker only
+when more than one candidate is plausible.
+
+An administrator-prepared plain llm-d namespace is reused by default, not
+re-prompted for installation. Any GatewayClass whose controller maps to the
+planned provider is accepted and its `gatewayClassName` is recorded; a foreign
+Gateway is never applied or rewritten, and Lens only adds its own IPP, authz, and
+route resources around it. Restricted identities resolve CRDs through API
+discovery. Unlabelled bound PVCs are offered as default-adopted administrator
+storage with `namespaceMode: existing` and their `storageName` preserved; the
+wizard hides reusable steps behind compact summaries and keeps a picker only
+when candidates are ambiguous or unverifiable.
+
+Evidence precedence is live detection, then `lens-admin-verification`, then the
+newest completed legacy `lens-admin-handoff-*` marker for the namespace. The
+legacy marker is a read-only fallback: it is never written back into the
+verification record and can never prove `createdByLens` because the edit identity
+can write it. Only `lens-admin-verification` may persist namespace-creation
+proof. A record or marker may prove only `record_component_allowed` keys
+(cluster-wide/namespace-stable installs plus `exporter:*`); per-cluster monitors,
+Gateway manifests/authz, IPP, storage, Secrets, cache Jobs and similar stay out.
+
+The wizard runs inspection after Basic Info. Later reused steps become compact
+**Reused from <namespace>** cards with a **Change** action; Stack rows read
+**Reused (verified by administrator on …)** or **Reused (earlier admin handoff
+on …)**. An adopted-storage card asks for hostPath/NFS only when the retained
+PV's source is unreadable, and records whether the operator supplied it.
+
+`storage.adoptExisting` reuses a named PVC/PV by reference: Lens writes no PV or
+PVC, treats the source as optional/user-supplied, keeps satellite handling for
+cross-namespace mounts, and fails with a clear administrator-path error when a
+required source is unknown. Storage source discovery uses readable PV first, then
+the same-cluster administrator record, then a retained Lens storage record, and
+finally the home PVC's source annotation. The annotation is written only from a
+verified PV and is marked unverified when it merely prefills the wizard; every
+write path re-reads the live home PV and refuses a mismatch or unreadable PV
+before creating or resetting a satellite. Deleting a volume with **Keep PV and
+PVC** rewrites the annotation from the live PV before removing the record, so a
+later reuse does not need the cluster-scoped PV. A recorded HF Secret name is
+reused even when listing Secrets is denied. An adopted administrator-owned home
+PVC/PV is marked `adoptedForeign`: Lens never creates, relabels, annotates, or
+replaces it, and deleting the volume ignores the file/PV options, keeps the PVC,
+PV, and files, and removes only Lens satellites. The accelerator monitor
+reconcile also removes legacy Lens-labelled per-cluster ServiceMonitors for the
+same provider.
+
+### Tokenless completion and draft discard
+
+A fully reusable plan can call `execution/complete` without a token. Lens runs
+fresh detection, reads the handoff marker and administrator record, applies the
+same satisfaction model, and self-acquires the single-run lock only when every
+non-Lens operation is already satisfied by `done-marker`,
+`satisfied-detection`, or `satisfied-record`; a recorded `user_done`/`admin_done`
+without a token is still rejected. A synchronous caller that loses the lock gets
+`409 execution_in_progress`; only an async caller attaches to the running
+progress record.
+
+Wizard discard uses `DELETE /clusters/{id}?discard=true` (drafts only). It always
+removes the record, keeps the Lens namespace/components, frees the namespace
+claim, and returns `leftovers` plus an administrator cleanup script for anything
+the identity could not remove. A `409 lens_namespace_in_use` response identifies
+the conflicting cluster and, for a draft, includes its `createdAt` and
+`action: "discard-draft"` so the wizard can offer **Discard that draft**.
+`standard-vllm-runs` accepts `namespace_claim_id`. The kubectl discovery cache
+lives under the configured `LENS_CACHE_DIR` root, so it is isolated per
+kubeconfig and follows the operator's cache setting.
+
+### Operation satisfaction
+
+Permission check, the administrator script, marker verification, execution
+gates, and completion share one satisfaction model. Each plan operation is one
+of: satisfied by the execution ledger (`user_done`, `admin_done`, `lens_done`,
+or `satisfied_detection`); satisfied by a verified administrator marker;
+satisfied by live component detection; a Lens-local operation; pending for the
+user; pending for an administrator; or blocked. A user-owned Secret operation is
+never satisfied by the administrator marker: only the ledger can prove the user
+wrote it, so the marker can at most move it to `awaitingAdmin` until the grant
+exists and the user operation completes. Executing an operation while prerequisite
+operations are still unsatisfied returns `409 operation_dependency_missing` and
+names the missing prerequisites instead of applying the operation. Executing an
+operation that the current detection, admin record or execution ledger already
+proved done replays `200` with the operation's ledger-style status (for example
+`user_done` or `satisfied_detection`) and the current `executionOperations`, so a
+re-click is a no-op that never starts or extends a run. An optional operation
+that disappeared from the plan but has no done evidence still returns
+`409 operation_not_required`; the wizard refreshes its operation list instead of
+retrying.
+
+### Deployment namespace pool
+
+Deployments run in a per-cluster pool of fixed, cluster-global names
+`lens-deploy-01` … `lens-deploy-NN`. The initial pool is 20 namespaces. The pool
+is identified by name, not by the Lens cluster id, because the same Kubernetes
+cluster may be registered in more than one Lens installation. The database table
+`deployment_namespaces` caches each namespace's last observed state per cluster.
+
+Each pool namespace has one of these cached states: `available`, `locked`,
+`occupied`, `pending_authorization`, or `unavailable`.
+
+#### Claim Lease
+
+The source of truth for allocation is a `coordination.k8s.io/v1` Lease named
+`lens-namespace-claim` inside the namespace. The database is only a cache.
+
+- `holderIdentity` is `<Lens instance id>/<cluster id>/<deployment draft id>`.
+- `leaseDurationSeconds` defaults to 1800 seconds and is configurable with
+  `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS`.
+- The annotation `lens.llm-d.ai/claim-state` is `locked` or `occupied`.
+- Lens claims a namespace when the user starts configuring a deployment: it
+  creates the Lease, or takes over an expired `locked` Lease with an
+  optimistic-concurrency update; a 409 or an unexpired/occupied Lease moves on to
+  the next number. After locking it re-checks that the namespace is empty.
+- While the configuration page is open the frontend renews the Lease every five
+  minutes, regardless of user activity or tab visibility. A `locked` Lease
+  expires 30 minutes after its last renewal; an `occupied` Lease never expires.
+- Submitting the deployment changes the Lease to `occupied` after checking the
+  holder and expiry. Cancelling the configuration or deleting the deployment
+  releases the Lease immediately; cleanup failure does not leave a lock behind.
+- Renewal or submission that finds the Lease lost relocks the same namespace when
+  it is still free, otherwise moves the deployment to another namespace and tells
+  the user to review the plan again. A deployment record can only release its own
+  Lease, never another holder's. A deployment that supplies an explicit
+  `namespace_claim_id` never reallocates or takes over another holder's Lease: a
+  missing, expired, released or foreign claim is a 409 `namespace_claim_lost`, and
+  the user must claim a namespace again.
+
+Pool claims record the backend user as owner. A legacy or backend-managed entry
+without an owner uses its claim id as the ownership proof.
+
+The Lens instance id comes from `LENS_INSTANCE_ID`; when unset Lens generates one
+and persists it under its data directory so occupied Leases remain releasable
+after a restart.
+
+#### Empty namespace and self-heal
+
+A namespace is available only when it is empty. The emptiness inventory lists
+every listable namespaced type; an incomplete discovery (for example a broken
+aggregated API) keeps the namespace unavailable rather than treating it as empty.
+
+The following are baseline objects and do not make a namespace non-empty:
+
+- the Kubernetes-created `default` ServiceAccount, its token, and
+  `kube-root-ca.crt`; the OpenShift service CA ConfigMap; Istio CA ConfigMaps;
+- Lens's own Role/RoleBinding, bootstrap marker ConfigMap, and claim Lease;
+- a Bound satellite PVC of a ready Lens storage volume;
+- extra objects named by `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS`
+  (comma-separated `kind/name` entries) for other mesh or policy controllers.
+
+A namespace that is unavailable only because of Lens-labelled satellite storage
+leftovers is self-healed by deleting those leftovers (never foreign resources)
+and re-observed. A namespace referenced by a non-terminal deployment or a model
+service member is never considered empty. Pool namespaces are never deleted, and
+deleting a deployment removes only that deployment's resources; the namespace,
+its RBAC, and its bootstrap marker stay for reuse.
+
+#### Expansion and warnings
+
+When no namespace is available, the pool must expand: Lens adds the next ten
+numbers (`lens-deploy-21` … `lens-deploy-30`) itself when the kubeconfig may
+create namespaces, otherwise it returns one administrator script for creation and
+authorization. Existing non-empty namespaces are skipped, so an expansion may add
+fewer than ten. The pool has no hard limit. When the available count falls below
+`LENS_DEPLOY_NAMESPACE_LOW_WATERMARK` (default 3) Lens warns before the pool is
+exhausted, and it warns when the pool holds more than 100 namespaces.
+
+#### Pool authorization
+
+Pool access is evaluated with SSAR. The per-namespace deployment Role includes
+the Lease verbs and the deployment, model-service, Router RBAC, and storage
+permissions; the EPP `system:auth-delegator` binding is part of "may deploy".
+RoleBindings are created only when absent so a hand-made binding with extra
+subjects is never clobbered. The pool is initialised by the admin script together
+with the cluster setup; a non-admin registration reports
+`namespace-pool.admin` until the pool has at least one available namespace.
+
+One marker-validity predicate is shared by the permission preflight, pool
+availability, and deploy-time fallback. Pool namespaces are cluster-global, so a
+marker written for the same physical cluster by an older Lens registration stays
+valid; non-pool namespaces still reject a foreign `clusterId`. EPP coverage uses
+live ClusterRoleBindings when readable; otherwise the marker's explicit account
+list or its `namespace_serviceaccounts` scope proves the namespace-wide grant.
+Deployment monitoring keeps the namespace Group subject when it applies its own
+EPP auth-delegator binding, so enabling monitoring cannot narrow a previously
+bootstrapped binding. The pool administrator script always re-applies the
+namespace Group EPP binding and attempts every target even after one fails,
+reporting all failing namespaces and exiting non-zero.
+
+The pool is used by every deployment entry point: the UI, evaluation
+"deploy then test", agentic, MCP/assistant tools, and model services. There is no
+per-cluster namespace prefix and `LLM_D_BENCH_NAMESPACE_PREFIX` is removed.
+Evaluation prepares one immutable prepared plan per deployment group and reuses
+it for that group's scenarios. Preflight reserves only the simultaneous
+requirement (preserved groups plus one probe, or all groups when every group is
+preserved); each group acquires and
+permission-checks its namespace at deploy time and releases it on
+failure/cancel/delete, while a plan renews its claim through confirmation and
+queueing. A pool exhaustion or administrator requirement is attached to the
+workflow/case as structured `pool_exhausted` or `admin_handoff` for the UI
+handoff and retry. Retry never deletes a deployment it does not own, a preserved
+deployment, or one shared with a successful sibling, and it validates every
+retried configuration before deleting a previous deployment.
+
+### Deployment and cluster deletion
+
+Deleting a deployment cleans only its own resources, keeps the namespace and its
+RBAC, deletes the claim Lease immediately, and re-checks emptiness. For a pool
+namespace this cleanup and Lease release happen unconditionally, whichever value
+the deletion request's `delete_namespace` flag carries; that flag only controls a
+non-pool namespace. A namespace still holding foreign resources or a model-service
+reference becomes `unavailable` and is not allocated. A non-admin orphan scan does
+not need a cluster-wide namespace list: it checks the known pool names
+(`lens-deploy-NN` plus the database cache) namespace-scoped. Deleting a
+deployment also removes its cluster-scoped RBAC only when Lens can prove
+ownership from the captured Router manifest, a matching Helm release
+namespace/name, or Lens labels, and only when every ClusterRoleBinding subject is
+a ServiceAccount in that deployment namespace; shared or multi-namespace bindings
+are left alone, and a pool namespace keeps its EPP auth-delegator binding.
+
+Cluster deletion offers three independent options, all unchecked by default:
+
+1. clean deployment resources in pool namespaces (namespaces, RBAC, and markers
+   are kept);
+2. delete the lens namespace and every component inside it; when Lens did not
+   create that namespace, only Lens-owned resources inside it are removed and
+   the namespace is kept with a `lens_namespace_preexisting` notice;
+3. delete cluster-scoped CRDs only when Lens can prove it created them (a CRD
+   that already existed at detection time is never deleted).
+
+`GET /clusters/{id}/deletion-preview` returns the operations, plus
+`directOperations` (what Lens can attempt directly), the administrator-script
+operations, and `bestEffortOperations` (identity grants removed best-effort).
+It also returns `notDeleted` reasons, CRD candidates and `crdsNotDeleted`
+reasons, the model services that lose this cluster's providers, and warnings for
+risky combinations (keeping
+deployments while deleting the lens namespace or the CRDs, and the
+`lens_namespace_preexisting` / `lens_namespace_protected` cases). Pool namespaces
+are never deleted by any option. Model-service membership rows for this cluster
+are removed, and the Envoy AI Gateway per-Gateway filter Secret is deleted only
+when it is unowned. Cleanup that the stored kubeconfig cannot perform produces one
+idempotent administrator script whose marker is verified before the record is
+removed. A `partial` cleanup marker covers invisible namespace-scoped operations
+when its digest matches and its completed operations include deleting their
+namespace: every namespace-scoped object in a deleted namespace is treated as
+removed even if the kubeconfig can no longer probe it.
+
+Every Helm release Lens installs carries
+`lens.llm-d.ai/managed-by=lens` (and `lens.llm-d.ai/release-owner=lens`).
+Deleting the lens namespace first uninstalls releases in that namespace, before
+the namespace deletion would erase their release Secrets: a release that Lens
+installed is uninstalled directly, and a release the cluster only reused is
+uninstalled only when its Helm release Secret still carries the Lens ownership
+label (proven installed). CRD-only charts (for example `aieg-crd` and
+`agentgateway-crds`) are never uninstalled here; CRD removal remains gated by
+`deleteCrds` and the persisted creation proof. The same pass removes Lens's
+cluster-scoped residue such as the per-namespace metrics-reader ClusterRoleBinding.
+Handoff and cleanup marker ConfigMaps are deleted best-effort on every deletion
+path; when the identity cannot delete one, the preview/list reports it as left
+behind for an administrator.
+
+A never-started draft is deleted as record-only: the preview says nothing was
+created on the cluster and the deletion path removes only the record, even when
+the stored plan would otherwise schedule cleanup. A draft that has started (an
+execution ledger/token, recorded installs, an issued administrator script, or a
+recorded Storage volume) follows normal cluster cleanup, including the `409`
+administrator cleanup script when required.
+
+### Storage
+
+A standalone Storage volume with no explicit namespace defaults to the cluster's
+lens namespace, not a per-cluster `lens-storage-*` namespace and not the legacy
+`llm-d-bench-storage`. Deleting a volume removes every satellite PVC and PV
+labelled with its `prism.ai/storage-volume-id` across pool namespaces; the
+deployment-reuse path keeps a Bound satellite PVC so a redeploy needs no
+administrator intervention and resets a Released satellite PV before rebinding.
+Deployment permission verification waits briefly for a just-created satellite PVC
+to bind; once the PVC is Bound, an unreadable cluster-scoped PV no longer produces
+a readiness warning for that volume.
+
+Deleting a volume can keep model files, keep the PV and PVC, or both; keeping
+the Kubernetes objects implies keeping the files because Lens no longer deletes
+through a retained claim. On a later registration Lens scans Lens-labelled
+PV/PVC pairs and adopts the one whose source path/server, capacity, access mode,
+and namespace match the new volume spec, re-labels it with the new volume id,
+and then runs the normal model scan. Multiple matching pairs fail rather than
+guessing. The delete route accepts `keep_model_files`,
+`keep_kubernetes_objects`, `keepKubernetesObjects`, and `keepPvAndPvc`; any
+other query parameter returns `422`. When the identity cannot verify or delete
+the PV, DELETE returns `409 storage_cleanup_required` with the administrator
+preflight/script instead of marking the record failed; the record is never left
+in `failed` by this path. After the administrator cleanup script runs, DELETE may
+still return `409` briefly until the next Prometheus metrics scrape (~30–60 s)
+proves the PV/PVC are gone.
+
+The plan adds a `storage.satellites` operation for a planned or adopted
+model-cache `local-disk`/`nfs` volume. It applies the satellite PV/PVC manifests
+for every standard `lens-deploy-NN` pool name, so it is valid before the pool has
+been initialized. The operation is `lens_fallback`: Lens runs it when every
+required check is permitted and the evaluator resolves it to `lens`; otherwise it
+is promoted to the administrator script. Resolution is per evaluation and fails
+closed (blocked/unresolved stays admin). In the administrator script the embedded
+pool block runs before the satellite block, creating the namespaces first. Live
+detection requires a Bound satellite PVC owned by the volume (or a recorded
+adoption alias) in *every* pool namespace; an unreadable namespace keeps the
+component unknown rather than satisfied. Pool expansion creates satellites for
+existing volumes, and the storage create script/Lens direct path pre-create them
+as well.
+
+Satellites are pool baseline: pool refresh and self-heal never delete them.
+Storage-volume deletion is the only path that removes them, using a selector that
+accepts the volume id plus recorded owner aliases and excludes ids still owned by
+another live volume. A Released satellite PV with a stale claimRef is recovered
+by the shared recovery block in admin scripts, Lens direct execution, and the
+deploy bootstrap; non-Lens PV/PVC objects are refused rather than modified.
+
+Storage status resolves a live PVC/PV to a volume by the volume id or an accepted
+owner alias, or by the recorded PVC/PV name when an adopted administrator object
+has no Lens label. Reads are scoped to the volume namespaces rather than an
+all-namespace list, and a forbidden namespace degrades only that namespace's
+status instead of blanking every volume. The Storage list reports
+`satelliteReadiness` as **Ready in X/Y pool namespaces**, cached briefly and
+falling back to bounded per-namespace reads for restricted identities. With satellites pre-created, a deployment mounting model-cache storage
+needs no administrator for binding. The planned storage volume is registered (and
+satellites pre-created) only after completion's missing-operation and token checks
+pass, so a `409` leaves no storage record behind.
+
+Model Cache entries carry an `origin` of `downloaded`, `imported`, or `unknown`.
+Only `downloaded` entries are file-deletable; imported, adopted, and legacy rows
+are removed from the registry only. A physical source is shared when another
+live volume exposes the same normalized hostPath on the same physical cluster
+(an unknown cluster identity counts as shared) or the same NFS server/path. File
+deletion is refused when any other volume still has an entry with the same cache
+path. Local-disk cleanup Jobs are pinned to the hostname of each node with
+evidence of the copy; NFS uses one unpinned Job. The storage payload exposes
+`modelCacheOwnedPaths`, and the delete dialog lists those folders or states that
+no Lens-downloaded files will be deleted.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS` | `1800` | Claim Lease duration from the last renewal |
+| `LENS_DEPLOY_NAMESPACE_LOW_WATERMARK` | `3` | Warn when fewer namespaces are available |
+| `LENS_INSTANCE_ID` | generated and persisted | Identity used in Lease holder names |
+| `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS` | empty | Extra `kind/name` baseline objects for emptiness checks |
+
 
 <!-- design-part: bootstrap -->
 

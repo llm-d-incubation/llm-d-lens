@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hashlib
 import ipaddress
 import json
 import logging
@@ -51,6 +50,8 @@ if TYPE_CHECKING:
     from llm_d_lens.db.dao.cluster import ClusterDao
 
 _GATEWAY_LOCKS: dict[str, asyncio.Lock] = {}
+_GATEWAY_UID_INDEX: dict[str, set[str]] | None = None
+_LEGACY_AUTHZ_INDEX: dict[str, set[str]] | None = None
 logger = logging.getLogger(__name__)
 
 _DRAFT_HF_TOKEN_DIRNAME = "draft_hf_tokens"  # noqa: S105 - directory name, not a secret
@@ -350,16 +351,18 @@ def gateway_lock(cluster_id: str) -> asyncio.Lock:
 
 
 def gateway_namespace_for(cluster_id: str, namespace: str | None = None) -> str:
-    """Scope a Gateway namespace prefix to a stable Lens cluster-registration ID."""
+    """Return the unified lens namespace used by the shared Gateway and data plane."""
     if not cluster_id:
         raise ValueError("cluster id is required for Gateway namespace isolation")
-    suffix = (
-        cluster_id if re.fullmatch(r"[0-9a-f]{8}", cluster_id) else hashlib.sha256(cluster_id.encode()).hexdigest()[:8]
-    )
-    prefix = namespace or "lens-gateway"
-    if prefix.endswith(f"-{suffix}"):
-        return prefix
-    return f"{prefix[:54].rstrip('-')}-{suffix}"
+    cluster = get_cluster(cluster_id)
+    lens_namespace = getattr(cluster, "lens_namespace", None) if cluster is not None else None
+    if lens_namespace:
+        return lens_namespace
+    if namespace:
+        return namespace
+    from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415 - avoid an import cycle
+
+    return default_lens_namespace(cluster_id)
 
 
 @dataclass(frozen=True)
@@ -399,6 +402,8 @@ class Cluster:
     # step): one shared Gateway installed at cluster creation, provider selectable
     # (istio/gke/agentgateway/envoy-ai-gateway). See
     # docs/design/model-service-design.md#lens-model-service-design-per-cluster-native-llm-d section 5.
+    #: One namespace that holds every namespaced Lens component for this cluster.
+    lens_namespace: str | None = None
     gateway_provider: str | None = None
     gateway_namespace: str | None = None
     gateway_name: str | None = None
@@ -432,7 +437,12 @@ class Cluster:
     grafana_node_port: int | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "gateway_namespace", gateway_namespace_for(self.id, self.gateway_namespace))
+        # One user-chosen, cluster-global namespace for every Lens component.
+        if not self.lens_namespace:
+            from llm_d_lens.cluster.plan import default_lens_namespace  # noqa: PLC0415 - avoid an import cycle
+
+            object.__setattr__(self, "lens_namespace", default_lens_namespace(self.id))
+        object.__setattr__(self, "gateway_namespace", self.lens_namespace)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -456,6 +466,7 @@ class Cluster:
                 else None
             ),
             "draft": self.draft,
+            "lensNamespace": self.lens_namespace,
             "gatewayProvider": self.gateway_provider,
             "gatewayNamespace": self.gateway_namespace,
             "gatewayName": self.gateway_name,
@@ -522,6 +533,7 @@ class Cluster:
                 else None
             ),
             draft=bool(data.get("draft", False)),
+            lens_namespace=str(data.get("lensNamespace")) if data.get("lensNamespace") else None,
             gateway_provider=str(data.get("gatewayProvider")) if data.get("gatewayProvider") else None,
             gateway_namespace=str(data.get("gatewayNamespace")) if data.get("gatewayNamespace") else None,
             gateway_name=str(data.get("gatewayName")) if data.get("gatewayName") else None,
@@ -598,6 +610,231 @@ def get_cluster(cluster_id: str) -> Cluster | None:
     return _dao().get(cluster_id)
 
 
+def invalidate_gateway_uid_index() -> None:
+    """Drop the in-memory live-Gateway UID index; it rebuilds on next use."""
+    global _GATEWAY_UID_INDEX
+    _GATEWAY_UID_INDEX = None
+
+
+def _gateway_uid_index() -> dict[str, set[str]]:
+    global _GATEWAY_UID_INDEX
+    if _GATEWAY_UID_INDEX is None:
+        index: dict[str, set[str]] = {}
+        # Only finalized records own a live Gateway. A wizard draft is
+        # disposable; indexing it would let an abandoned draft block a real
+        # record or make /authorize resolve to two records.
+        for cluster in _dao().list(include_drafts=False):
+            data = _dao().get_component_detections(cluster.id) or {}
+            uid = str(data.get("gatewayUid") or "").strip()
+            if uid:
+                index.setdefault(uid, set()).add(cluster.id)
+        _GATEWAY_UID_INDEX = index
+    return _GATEWAY_UID_INDEX
+
+
+def gateway_uid_for_cluster(cluster_id: str) -> str | None:
+    """The live shared-Gateway UID last read for ``cluster_id``."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    uid = str(data.get("gatewayUid") or "").strip()
+    if uid:
+        cluster = _dao().get(cluster_id)
+        if cluster is not None and not cluster.draft:
+            _gateway_uid_index().setdefault(uid, set()).add(cluster_id)
+    return uid or None
+
+
+def cluster_ids_for_gateway_uid(gateway_uid: str) -> tuple[str, ...]:
+    """Cluster records that recorded ``gateway_uid`` (empty when unknown)."""
+    uid = str(gateway_uid or "").strip()
+    if not uid:
+        return ()
+    return tuple(sorted(_gateway_uid_index().get(uid, set())))
+
+
+def record_gateway_uid(cluster_id: str, gateway_uid: str | None) -> None:
+    """Persist and index the live shared-Gateway UID for one cluster record.
+
+    A Gateway UID is 1:1 with a live cluster record. Registering the same UID
+    for another record is rejected, mirroring the shared Lens namespace guard.
+    """
+    uid = str(gateway_uid or "").strip()
+    if not uid:
+        return
+    cluster = _dao().get(cluster_id)
+    is_draft = bool(getattr(cluster, "draft", False))
+    index = _gateway_uid_index()
+    if is_draft:
+        # Persist on the draft so finalizing can index it, but never let a
+        # scratch wizard own the live Gateway or block a finalized record.
+        current = _dao().get_component_detections(cluster_id) or {}
+        previous = str(current.get("gatewayUid") or "").strip()
+        if previous != uid:
+            _dao().mutate_component_detections(
+                cluster_id,
+                lambda stored: {**stored, "gatewayUid": uid},
+            )
+        index.get(previous, set()).discard(cluster_id)
+        index.get(uid, set()).discard(cluster_id)
+        return
+    owners = index.get(uid, set()) - {cluster_id}
+    if owners:
+        other = sorted(owners)[0]
+        raise ClusterOverviewError(
+            f"Gateway UID '{uid}' is already registered to cluster '{other}'.",
+            status_code=409,
+            code="gateway_uid_already_owned",
+            title="Gateway already registered",
+        )
+    current = _dao().get_component_detections(cluster_id) or {}
+    previous = str(current.get("gatewayUid") or "").strip()
+    if previous != uid:
+        _dao().mutate_component_detections(
+            cluster_id,
+            lambda stored: {**stored, "gatewayUid": uid},
+        )
+        if previous:
+            index.get(previous, set()).discard(cluster_id)
+    index.setdefault(uid, set()).add(cluster_id)
+
+
+def invalidate_legacy_authz_index() -> None:
+    """Drop the in-memory legacy-authz-id index; it rebuilds on next use."""
+    global _LEGACY_AUTHZ_INDEX
+    _LEGACY_AUTHZ_INDEX = None
+
+
+def _legacy_authz_index() -> dict[str, set[str]]:
+    global _LEGACY_AUTHZ_INDEX
+    if _LEGACY_AUTHZ_INDEX is None:
+        index: dict[str, set[str]] = {}
+        # Only finalized records resolve a legacy authorize path. Drafts may
+        # store the alias for display but never own it.
+        for cluster in _dao().list(include_drafts=False):
+            data = _dao().get_component_detections(cluster.id) or {}
+            raw = data.get("legacyAuthzClusterIds")
+            if not isinstance(raw, (list, tuple, set)):
+                continue
+            for legacy_id in raw:
+                value = str(legacy_id or "").strip()
+                if value:
+                    index.setdefault(value, set()).add(cluster.id)
+        _LEGACY_AUTHZ_INDEX = index
+    return _LEGACY_AUTHZ_INDEX
+
+
+def legacy_authz_cluster_ids(cluster_id: str) -> tuple[str, ...]:
+    """Legacy ``cluster/<id>`` authorize-path ids recorded for one cluster."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    raw = data.get("legacyAuthzClusterIds")
+    if not isinstance(raw, (list, tuple, set)):
+        return ()
+    values = sorted({str(item).strip() for item in raw if str(item or "").strip()})
+    cluster = _dao().get(cluster_id)
+    if cluster is not None and not cluster.draft:
+        index = _legacy_authz_index()
+        for value in values:
+            index.setdefault(value, set()).add(cluster_id)
+    return tuple(values)
+
+
+def cluster_ids_for_legacy_authz_id(legacy_id: str) -> tuple[str, ...]:
+    """Finalized records whose recorded legacy authorize path carries ``legacy_id``."""
+    value = str(legacy_id or "").strip()
+    if not value:
+        return ()
+    return tuple(sorted(_legacy_authz_index().get(value, set())))
+
+
+def record_legacy_authz_cluster_id(cluster_id: str, legacy_id: str | None) -> None:
+    """Persist a legacy ``cluster/<old-id>`` authorize-path alias for a record.
+
+    The alias is accepted only when ``legacy_id`` is not another live cluster
+    record and no other record already owns it; ambiguity would make the
+    authorize endpoint unresolvable.
+    """
+    value = str(legacy_id or "").strip()
+    if not value or value == cluster_id:
+        return
+    if get_cluster(value) is not None:
+        raise ClusterOverviewError(
+            f"Legacy authz id '{value}' is still a live cluster record.",
+            status_code=409,
+            code="legacy_authz_id_live",
+            title="Legacy authz id is live",
+        )
+    index = _legacy_authz_index()
+    owners = index.get(value, set()) - {cluster_id}
+    if owners:
+        other = sorted(owners)[0]
+        raise ClusterOverviewError(
+            f"Legacy authz id '{value}' is already registered to cluster '{other}'.",
+            status_code=409,
+            code="legacy_authz_id_already_owned",
+            title="Legacy authz id already registered",
+        )
+    current = _dao().get_component_detections(cluster_id) or {}
+    raw = current.get("legacyAuthzClusterIds")
+    existing = {str(item) for item in raw} if isinstance(raw, (list, tuple, set)) else set()
+    if value in existing:
+        return
+    updated = sorted(existing | {value})
+    _dao().mutate_component_detections(
+        cluster_id,
+        lambda stored: {**stored, "legacyAuthzClusterIds": updated},
+    )
+    cluster = _dao().get(cluster_id)
+    if cluster is not None and not cluster.draft:
+        index.setdefault(value, set()).add(cluster_id)
+
+
+def _require_unclaimed_gateway_uid(cluster_id: str) -> None:
+    """Reject finalizing a draft whose persisted Gateway UID another record owns."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    uid = str(data.get("gatewayUid") or "").strip()
+    if not uid:
+        return
+    invalidate_gateway_uid_index()
+    owners = _gateway_uid_index().get(uid, set()) - {cluster_id}
+    if owners:
+        other = sorted(owners)[0]
+        raise ClusterOverviewError(
+            f"Gateway UID '{uid}' is already registered to cluster '{other}'.",
+            status_code=409,
+            code="gateway_uid_already_owned",
+            title="Gateway already registered",
+        )
+
+
+def _require_unclaimed_legacy_authz_ids(cluster_id: str) -> None:
+    """Reject finalizing a draft whose persisted alias another finalized record owns."""
+    data = _dao().get_component_detections(cluster_id) or {}
+    raw = data.get("legacyAuthzClusterIds")
+    if not isinstance(raw, (list, tuple, set)):
+        return
+    invalidate_legacy_authz_index()
+    index = _legacy_authz_index()
+    for legacy_id in raw:
+        value = str(legacy_id or "").strip()
+        if not value:
+            continue
+        owners = index.get(value, set()) - {cluster_id}
+        if owners:
+            other = sorted(owners)[0]
+            raise ClusterOverviewError(
+                f"Legacy authz id '{value}' is already registered to cluster '{other}'.",
+                status_code=409,
+                code="legacy_authz_id_already_owned",
+                title="Legacy authz id already registered",
+            )
+        if get_cluster(value) is not None:
+            raise ClusterOverviewError(
+                f"Legacy authz id '{value}' is still a live cluster record.",
+                status_code=409,
+                code="legacy_authz_id_live",
+                title="Legacy authz id is live",
+            )
+
+
 def require_cluster(cluster_id: str) -> Cluster:
     cluster = get_cluster(cluster_id)
     if cluster is None:
@@ -647,6 +884,7 @@ def create_cluster(
     gie_version: str | None = None,
     ipp_version: str | None = None,
     vllm_image: str | None = None,
+    lens_namespace: str | None = None,
     draft: bool = False,
     owner_user_id: str | None = None,
 ) -> Cluster:
@@ -672,6 +910,7 @@ def create_cluster(
         gie_version=gie_version,
         ipp_version=ipp_version,
         vllm_image=vllm_image,
+        lens_namespace=lens_namespace,
         draft=draft,
         owner_user_id=owner_user_id,
     )
@@ -700,8 +939,11 @@ def update_cluster(
     # concurrent wizards could both draft the same name; re-check here
     # when a draft finalizes (draft True -> False) so the second one to
     # finish still gets a clear conflict instead of a silent duplicate.
-    elif current.draft and updates.get("draft") is False:
-        _require_unique_name(current.name, exclude_id=cluster_id)
+    if current.draft and updates.get("draft") is False:
+        if not ("name" in updates and updates["name"] is not None):
+            _require_unique_name(current.name, exclude_id=cluster_id)
+        _require_unclaimed_legacy_authz_ids(cluster_id)
+        _require_unclaimed_gateway_uid(cluster_id)
     # A ref update without an accompanying repo-path update means the ref
     # changed independently of a completed download (e.g. the wizard's
     # Step 3 PATCH firing before the download finishes) -- the previously
@@ -739,6 +981,8 @@ def update_cluster(
         raise ClusterOverviewError("Unknown cluster", status_code=404, code="cluster_not_found")
     if updates.get("draft") is False:
         delete_draft_hf_token(cluster_id)
+    invalidate_gateway_uid_index()
+    invalidate_legacy_authz_index()
     return updated
 
 
@@ -921,6 +1165,47 @@ def kubeconfig_server_host(kubeconfig_text: str | None) -> str | None:
     return extract_url_host(server) if isinstance(server, str) else None
 
 
+def kubeconfig_server_identity(kubeconfig_text: str | None) -> str | None:
+    """Canonical API-server identity (scheme://host:port) from a kubeconfig.
+
+    Two cluster records whose kubeconfigs point at the same server endpoint are
+    treated as the same Kubernetes API server for Lens-namespace ownership.
+    """
+    payload = _parse_kubeconfig_mapping(kubeconfig_text)
+    if payload is None:
+        return None
+    active_context, invalid_context = _active_kubeconfig_context(payload)
+    if invalid_context:
+        return None
+    raw_clusters = payload.get("clusters")
+    if not isinstance(raw_clusters, list):
+        return None
+    valid_clusters = [
+        item for item in raw_clusters if isinstance(item, Mapping) and isinstance(item.get("cluster"), Mapping)
+    ]
+    cluster_name = active_context.get("cluster") if active_context is not None else None
+    if isinstance(cluster_name, str) and cluster_name:
+        matched_cluster = next((item["cluster"] for item in valid_clusters if item.get("name") == cluster_name), None)
+    elif len(valid_clusters) == 1:
+        matched_cluster = valid_clusters[0]["cluster"]
+    else:
+        matched_cluster = None
+    if matched_cluster is None:
+        return None
+    server = matched_cluster.get("server")
+    if not isinstance(server, str):
+        return None
+    parsed = urlsplit(server.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    port = parsed.port or default_port
+    if port is None:
+        return f"{scheme}://{parsed.hostname.lower()}"
+    return f"{scheme}://{parsed.hostname.lower()}:{port}"
+
+
 def _monitoring_node_port(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -1050,13 +1335,17 @@ def persist_discovered_monitoring_endpoints(
     prometheus_node_port: int | None = None,
     grafana_node_port: int | None = None,
     host: str | None = None,
+    host_is_verified: bool = False,
 ) -> dict[str, Any]:
     """Merge runtime-discovered monitoring endpoints into ``provisioning_plan['monitoring']``.
 
     Explicit user-configured values are never overwritten, ``plan_hash`` stays
     invariant via ``autoDiscovered``, persistence uses
     ``ClusterDao().update_monitoring_plan(..., invalidate_execution=False)``,
-    and monitoring/Prometheus caches are invalidated.
+    and monitoring/Prometheus caches are invalidated. ``host_is_verified`` is
+    set by the NodePort reachability reconciler, whose host was actually probed:
+    it must win over a gateway public host that may not serve the monitoring
+    NodePort (the gateway and monitoring can be reachable on different nodes).
     """
     from llm_d_lens.cluster.plan import _MONITORING_AUTO_DISCOVERED_FIELDS, normalize_monitoring_plan  # noqa: PLC0415
 
@@ -1117,7 +1406,10 @@ def persist_discovered_monitoring_endpoints(
         resolved_host: str | None = explicit_host
         auto_discovered.discard("host")
     else:
-        resolved_host = gateway_host or discovered_host or prior_auto_host or kubeconfig_host
+        if host_is_verified:
+            resolved_host = discovered_host or gateway_host or prior_auto_host or kubeconfig_host
+        else:
+            resolved_host = gateway_host or discovered_host or prior_auto_host or kubeconfig_host
         if resolved_host is not None:
             auto_discovered.add("host")
 
@@ -1150,6 +1442,7 @@ def persist_discovered_monitoring_endpoints(
             "enabled": monitoring.enabled,
             "mode": monitoring.mode,
             "namespace": monitoring.namespace,
+            "grafanaNamespace": monitoring.grafana_namespace,
             "prometheusUrl": next_prom_url,
             "grafanaUrl": next_graf_url,
             "prometheusNodePort": next_prom_port,
@@ -1157,7 +1450,9 @@ def persist_discovered_monitoring_endpoints(
             "host": resolved_host,
             "installAcceleratorExporters": monitoring.install_accelerator_exporters,
             "autoDiscovered": sorted(auto_discovered),
-        }
+        },
+        cluster_id=cluster.id,
+        lens_namespace=cluster.lens_namespace,
     )
     monitoring_payload = normalized.model_dump(mode="json", by_alias=True)
     updated = _dao().update_monitoring_plan(
@@ -1179,6 +1474,59 @@ def persist_discovered_monitoring_endpoints(
         invalidate_prom(cluster.id)
 
     return monitoring_payload
+
+
+def persist_monitoring_service_references(
+    cluster_id: str,
+    *,
+    prometheus: Mapping[str, Any] | None = None,
+    grafana: Mapping[str, Any] | None = None,
+) -> None:
+    """Record the discovered Prometheus/Grafana Service coordinates for a ClusterIP stack.
+
+    Only the Service reference (namespace, name, port) is stored, never the
+    short-lived ``127.0.0.1`` port-forward URL. Later monitoring calls resolve
+    the Service from the monitoring namespace and open their own tunnel.
+    """
+    normalized: dict[str, dict[str, Any]] = {}
+    for kind, raw in (("prometheus", prometheus), ("grafana", grafana)):
+        if not isinstance(raw, Mapping):
+            continue
+        namespace = str(raw.get("namespace") or "").strip()
+        service = str(raw.get("service") or "").strip()
+        port = raw.get("port")
+        if not namespace or not service:
+            continue
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            port = None
+        normalized[kind] = {"namespace": namespace, "service": service, "port": port}
+    if not normalized:
+        return
+    from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+    def _merge(current: dict[str, Any]) -> dict[str, Any]:
+        stored = current.get("monitoringServiceRefs")
+        merged = dict(stored) if isinstance(stored, Mapping) else {}
+        for kind, entry in normalized.items():
+            merged[kind] = {**dict(merged.get(kind) or {}), **entry}
+        return {**current, "monitoringServiceRefs": merged}
+
+    try:
+        ClusterDao().mutate_component_detections(cluster_id, _merge)
+    except Exception:  # noqa: BLE001 - service references are diagnostic, not control flow
+        logger.debug("Could not persist monitoring service references for %s", cluster_id, exc_info=True)
+        return
+    # A changed reference invalidates any endpoint cached from the previous
+    # (possibly wrong) selection.
+    from llm_d_lens.monitoring import prometheus as prom_mod  # noqa: PLC0415
+    from llm_d_lens.monitoring.cluster_stack.discovery import (  # noqa: PLC0415
+        invalidate_grafana_probe_cache,
+    )
+
+    invalidate_grafana_probe_cache(cluster_id)
+    invalidate = getattr(prom_mod, "invalidate_prometheus_endpoint_cache", None)
+    if callable(invalidate):
+        invalidate(cluster_id)
 
 
 def get_cluster_monitoring_settings(cluster_id: str) -> dict[str, Any] | None:
@@ -1389,8 +1737,14 @@ def delete_draft_hf_token(cluster_id: str) -> None:
 
 
 def delete_cluster(cluster_id: str) -> bool:
-    """Remove a cluster's DB row and any materialized kubeconfig cache file."""
-    removed = _dao().delete(cluster_id)
+    """Remove a cluster row, its cluster-scoped model-service state, and cached files.
+
+    The DB changes commit together; the kubeconfig cache file and draft HF token
+    are removed only after that commit succeeds.
+    """
+    removed = bool(_dao().delete_with_model_service_state(cluster_id)["cluster"])
     (_kubeconfig_cache_directory() / f"{cluster_id}.kubeconfig").unlink(missing_ok=True)
     delete_draft_hf_token(cluster_id)
+    invalidate_gateway_uid_index()
+    invalidate_legacy_authz_index()
     return removed

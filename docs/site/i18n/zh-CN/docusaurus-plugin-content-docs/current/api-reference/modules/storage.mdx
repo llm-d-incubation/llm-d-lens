@@ -26,7 +26,7 @@ import TabItem from '@theme/TabItem';
     - `purpose`（`string`，query，可选）：目前仅支持 `model-cache`。
     - `query`（`string`，query，可选）：与 `name` 匹配的大小写不敏感子串。
 
-    响应：返回一个 `items` 数组，其中的存储卷负载对象附加了 `inUseCount`、`nodesAdded` 和 `modelCacheCount` 字段。`usedBytes` 为未来使用量跟踪预留，目前始终为 `null`。
+    响应：返回一个 `items` 数组，其中的存储卷负载对象附加了 `inUseCount`、`nodesAdded`、`modelCacheCount`、`modelCacheOwnedPaths`（删除文件时会移除的 Lens 下载模型文件夹）字段；对于 model-cache `local-disk`/`nfs` 卷，还包含部署池命名空间的 `satelliteReadiness: {ready, total}`。`adoptedForeign: true` 表示 home PVC/PV 由管理员拥有：Lens 绝不重写，删除时保留 PVC/PV 和文件，只移除 Lens satellite。状态按卷 ID 或接受的 owner alias，或按记录的 PVC/PV 名称（adopted 对象无 Lens 标签时）解析 live 对象；读取按卷命名空间限定，forbidden 命名空间只降低该命名空间的状态。`usedBytes` 为未来使用量跟踪预留，目前始终为 `null`。
 
     ```json
     {
@@ -48,6 +48,7 @@ import TabItem from '@theme/TabItem';
           },
           "pvcName": "prism-storage-storage-3e9a0f52",
           "pvName": "prism-storage-storage-3e9a0f52",
+          "adoptedForeign": false,
           "knownNodes": [
             "worker-1",
             "worker-2"
@@ -56,7 +57,9 @@ import TabItem from '@theme/TabItem';
           "updatedAt": "2026-09-23T08:31:12Z",
           "inUseCount": 1,
           "nodesAdded": [],
-          "modelCacheCount": 2
+          "modelCacheCount": 2,
+          "modelCacheOwnedPaths": ["hub/models--Qwen--Qwen2.5-7B-Instruct"],
+          "satelliteReadiness": {"ready": 18, "total": 20}
         }
       ]
     }
@@ -162,7 +165,7 @@ import TabItem from '@theme/TabItem';
           "persistentVolumeClaims": [
             {
               "name": "prism-storage-storage-3e9a0f52",
-              "namespace": "lens-storage-283db094",
+              "namespace": "lens-system-283db094",
               "phase": "Bound",
               "capacity": "500Gi",
               "accessModes": [
@@ -231,8 +234,8 @@ import TabItem from '@theme/TabItem';
     - `capacity`（`string`）：Kubernetes 数量格式，例如 `500Gi`。
     - `readOnly`（`boolean`，默认 `true`）
     - `purposes`（`StorageVolumePurpose[]`）：例如 `model-cache`。`model-cache` 用途不能与 `kind: "dynamic-pvc"` 组合使用（校验错误）；请改用 `local-disk` 或 `nfs`。
-    - `localDisk`（`LocalDiskSpec`，用于 `local-disk` 时可选）：包含 `hostPath` 与可选的 `namespace`（DNS-1123 标签；UI 默认使用 `lens-storage-<short-id>` 如 `lens-storage-283db094`，直接调用 `POST /api/v1/storage/volumes` 时若省略或针对已有记录则回退到遗留默认值 `llm-d-bench-storage`；需要时，`POST /api/v1/storage/volumes/preflight` 会为非管理员用户包含该命名空间的 `Role` 和 `RoleBinding`（`lens-storage-operator`）RBAC 引导）。
-    - `nfs`（`NfsSpec`，用于 `nfs` 时可选）：包含 `server`、`path` 与可选的 `namespace`（DNS-1123 标签、UI 默认 `lens-storage-<short-id>`、遗留 `llm-d-bench-storage` 省略回退以及预检 `lens-storage-operator` RBAC 引导规则与 `localDisk.namespace` 相同）。
+    - `localDisk`（`LocalDiskSpec`，用于 `local-disk` 时可选）：包含 `hostPath` 与可选的 `namespace`（DNS-1123 标签）。省略时，请求和已有记录都会解析为集群的统一 Lens 命名空间（`lens-system-<short-id>`，如 `lens-system-283db094`）。需要时，`POST /api/v1/storage/volumes/preflight` 会为非管理员用户包含该命名空间的 `Role` 和 `RoleBinding`（`lens-storage-operator`）RBAC 引导。
+    - `nfs`（`NfsSpec`，用于 `nfs` 时可选）：包含 `server`、`path` 与可选的 `namespace`（DNS-1123 标签、默认集群 Lens 命名空间以及预检 `lens-storage-operator` RBAC 引导规则与 `localDisk.namespace` 相同）。
     - `dynamicPvc`（`DynamicPvcSpec`，用于 `dynamic-pvc` 时可选）
 
     `local-disk` 卷示例：
@@ -370,9 +373,11 @@ import TabItem from '@theme/TabItem';
   </TabItem>
 </Tabs>
 
-### 扫描卷中已有的模型
+### 启动扫描卷中已有的模型
 
-重新扫描一个已就绪的 Lens 存储卷，查找磁盘上已经存在的模型文件，然后为任何已发现的模型自动注册 Model Cache 条目。导入工作在后台运行。
+扫描一个已就绪的 Lens 存储卷，查找 `<path>/hub/models--*` 下的模型文件，然后为任何已发现的模型自动注册 Model Cache 条目。请求会立即返回；请轮询状态端点获取进度和每个节点的结果。如果已有扫描正在运行，再次请求会返回相同的运行状态，而不会启动重复扫描。完成后的结果会在内存中保留五分钟。
+
+扫描也会核对已跟踪的条目。在共享的 NFS 卷上，文件已消失的 `ready` 条目会被标记为 `failed`，而陈旧的 `failed` 条目若在后续扫描中重新出现文件，会恢复为 `ready`。在 `local-disk` 卷上，只有当所有声明该条目的节点都扫描成功且都没有这些文件时，陈旧条目才会被标记为 `failed`；`local-disk` 条目不会被扫描自动修复（自愈）。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -382,11 +387,17 @@ import TabItem from '@theme/TabItem';
 
     - `volume_id`（`string`，path）：已就绪的存储卷 id。
 
-    响应：立即确认扫描已经开始。如果该卷的 `status` 不是 `ready`，则返回 `409` `storage_volume_not_ready` 问题。
+    响应：`202 Accepted`，返回当前扫描状态（启动扫描或已有扫描在运行时为 `running`）。如果该卷的 `status` 不是 `ready`，返回 `409` `storage_volume_not_ready` 问题；如果 kubeconfig 无法运行扫描 Job，返回 `403` `storage_scan_permission_denied`。
 
     ```json
     {
-      "status": "scanning"
+      "volumeId": "storage-3e9a0f52",
+      "status": "running",
+      "imported": 0,
+      "nodes": [],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": null
     }
     ```
   </TabItem>
@@ -401,7 +412,64 @@ import TabItem from '@theme/TabItem';
         volume = service.get("storage-3e9a0f52")
         if volume is None:
             raise RuntimeError("storage volume not found")
-        await import_existing_models_for_volume(volume)
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
+
+    asyncio.run(main())
+    ```
+  </TabItem>
+</Tabs>
+
+### 获取模型扫描状态
+
+轮询正在运行的扫描，获取最终状态与每个节点的结果。扫描 Job 最长等待 `LENS_MODEL_CACHE_SCAN_TIMEOUT_SECONDS`（默认 900 秒）。`status` 在所有节点完成时为 `completed`，部分节点超时或失败时为 `partial`，全部失败时为 `failed`，扫描无法运行时为 `skipped`。每个节点条目包含 `node`、`status`（`ready`、`timeout` 或 `failed`）以及可选的 `message`。完成后的结果过期后，端点返回 `404`。
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/storage/volumes/{volume_id}/scan-models/status`**
+
+    请求：无请求体。
+
+    - `volume_id`（`string`，path）：存储卷 id。
+
+    响应：`200 OK`，返回扫描状态。
+
+    ```json
+    {
+      "volumeId": "storage-3e9a0f52",
+      "status": "partial",
+      "imported": 1,
+      "nodes": [
+        {
+          "node": "skyocean",
+          "status": "timeout",
+          "message": "timed out after 900s; pod is Pending (ImagePullBackOff)"
+        },
+        {
+          "node": "worker-2",
+          "status": "ready",
+          "message": null
+        }
+      ],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": "2026-01-01T10:15:00Z"
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.storage.service import default_service, import_existing_models_for_volume
+
+    async def main() -> None:
+        service = default_service()
+        volume = service.get("storage-3e9a0f52")
+        if volume is None:
+            raise RuntimeError("storage volume not found")
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
 
     asyncio.run(main())
     ```
@@ -420,8 +488,9 @@ import TabItem from '@theme/TabItem';
 
     - `volume_id`（`string`，path）：存储卷 id。
     - `keep_model_files`（`boolean`，query，默认 `false`）：在删除时仅移除其 Lens 记录，而在磁盘上保留模型文件。
+    - `keep_kubernetes_objects`（`boolean`，query，默认 `false`；别名 `keepKubernetesObjects` 和 `keepPvAndPvc`）：保留 PersistentVolume 和 PersistentVolumeClaim，供之后注册采用。保留对象也会保留模型文件。
 
-    当该卷被一个或多个部署执行引用时，删除操作会被直接阻止（`409` `storage_volume_in_use`）；该卷上的 Model Cache 条目不再阻止删除——它们会在后台清理过程中被级联删除（可选择保留其文件）。
+    未知查询参数返回 `422`。当该卷被一个或多个部署执行引用时，删除操作会被直接阻止（`409` `storage_volume_in_use`）；该卷上的 Model Cache 条目不再阻止删除——它们会在后台清理过程中被级联删除（可选择保留其文件）。当 `keep_model_files=false` 时，只有 `origin` 为 `downloaded` 的条目可以删除文件；imported、adopted、legacy 和来源未知的条目保留文件。若另一个 live 卷暴露同一物理源（同一物理集群且规范化 hostPath 相同，或 NFS server/path 相同；集群身份未知视为共享），或仍有相同 cache path 的条目，文件也会保留。local-disk 清理 Job 按节点固定；NFS 使用一个不固定节点的 Job。对于 `adoptedForeign` 卷，文件/PV 选项被强制为保留：管理员拥有的 PVC/PV 和文件保留，只移除 Lens satellite。如果身份无法验证或删除 PV，DELETE 返回 `409 storage_cleanup_required` 并附带管理员预检和脚本；不会把卷记录留在 `failed`。管理员脚本刚运行后，DELETE 可能仍返回 `409`，直到下一次 Prometheus 抓取（约 30–60 秒）确认 PVC/PV 已消失。以 `keep_kubernetes_objects=true` 保留的卷可被重新注册采用：Lens 扫描带 Lens 标签的 PV/PVC 对，匹配源路径/服务器、容量、访问模式和命名空间，把该对重新标记为新卷 ID，然后执行常规模型扫描。
 
     响应：进入 `deleting` 状态的卷记录。
 

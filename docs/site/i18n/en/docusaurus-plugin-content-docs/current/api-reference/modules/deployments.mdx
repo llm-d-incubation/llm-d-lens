@@ -1033,7 +1033,8 @@ The Configuration page's **Exact estimates** panel uses the tool-neutral API
 below. It does not replace the legacy AISimulate recommendation flow.
 
 The accelerator and observed node capacity are prefilled when the cluster reports
-an unambiguous device model and homogeneous node capacity. Architecture labels do
+an unambiguous device model and homogeneous node capacity. The Accelerator selector
+sets both the hardware profile and the device model. Architecture labels do
 not prevent selecting a uniquely profile-matched device model. Saved nonempty
 hardware declarations and manual edits are preserved; ambiguous fields remain blank.
 
@@ -1048,21 +1049,10 @@ Switching to an accelerator without matching cluster capacity preserves the
 displayed count as an editable custom declaration rather than leaving it blank.
 Capacity matching recognizes canonical system aliases through the selected hardware
 profile in every tool mode; PCIe and SXM remain distinct, and request model names are preserved.
-The form lets AISimulate infer its hardware system from the selected accelerator and device model.
-
-Under **Runtime declarations**, select `precision` and `quantization` from the
-dropdowns. **Default (no override)** leaves the field unspecified. BLIS uses
-the selected catalog model; AISimulate uses its native dtype settings unless
-you supply explicit engine settings. The estimate does not convert model weights.
-Select the shared **Engine** next to **Accelerator**. When no engine is
-declared, it defaults to vLLM. SGLang support depends on the selected runtime.
-The form does not ask for an engine version: BLIS uses the managed runtime
-profile's version, and AISimulate uses its default for the selected hardware
-and engine. The two estimates may model different engine versions.
 
 The **Runtime declarations** panel keeps per-role TP, PP, DP and replicas in
-vLLM replay requests. AISimulate and BLIS retain separate advanced engine
-settings. Both receive the declared shared prefix and input
+vLLM replay requests and provides separate engine settings and version fields
+for AISimulate and BLIS. Both receive the declared shared prefix and input
 length convention. Running an estimate does not change the saved deployment.
 Selecting both tools submits separate requests with the same shared workload
 and retains each result independently. Direct and saved-configuration APIs remain strict;
@@ -1078,16 +1068,23 @@ Result cards do not show strategy, runtime profile, or evidence maturity labels.
 aborts outstanding requests without discarding completed results.
 
 The shared scenario starts with fixed lengths of 4000 input and 1000 output
-tokens, 100 requests, and a load target of 1 request per second. These fields
-stay visible even when only one tool is selected. AISimulate-only estimates
+tokens, 100 requests, and a load target of 1 request per second. AISimulate-only estimates
 can use `workload.distribution: native_random` and a `random_range_ratio`
 strictly between 0 and 1. The simulator samples input and output lengths from
 the rounded-down ratio times the declared length through the declared length,
 inclusive. The input length after sampling must leave room for the shared
-prefix and at least one suffix token. Request rate and concurrency are mutually
-exclusive. **Simulation duration (s)** is shared by both tools and defaults to
-300 seconds in the form. Both requests use seed 42 without a seed input.
-These are form defaults, not API defaults or measured traffic. Results sit side by side on wide screens;
+prefix and at least one suffix token. BLIS-only estimates with a managed catalog
+runtime can use `workload.distribution: blis_native` with independent
+`blis_input_distribution` and `blis_output_distribution` declarations. Each
+takes a `type` and numeric `params`: `constant` (`value`), `gaussian` (`mean`,
+`std_dev`, `min`, `max`), `exponential` (`mean`, optional `min`, `max`),
+`lognormal` (`mu`, `sigma`, optional `min`, `max`), `pareto_lognormal` (`alpha`,
+`xm`, `mu`, `sigma`, `mix_weight`), or `empirical` (token counts mapped to
+positive weights). Shared prefixes are not supported in this mode. Comparisons
+with both tools still use fixed lengths. Request rate and concurrency are mutually
+exclusive. The seed defaults to 42 in the UI and is sent to both tools.
+The simulated duration (300 seconds) is sent to both tools. These are editable UI defaults, not
+API defaults or measured traffic. Results sit side by side on wide screens;
 expand **Submitted scenario** to inspect what each tool received. Similar metric
 names do not imply identical measurement windows or populations. BLIS managed
 router settings apply only to BLIS.
@@ -1109,7 +1106,8 @@ overrides are `gemm_dtype`, `moe_dtype`, `fmha_dtype`, `kv_cache_dtype`, and
 `fp8` or `int4_wo`. It does not declare the MoE or KV cache format. GPU counts
 include TP × PP × DP × prefill context size × replicas for each role. `configuration.engine_version`
 is passed to the native runtime, and `router_settings: {"policy": "round_robin"}`
-declares the runner's fixed placement policy. Other router policies remain
+declares the runner's fixed placement policy. The Exact Estimates form uses this
+native default without a routing selector. Other router policies remain
 unsupported. These settings apply to fixed estimates, not recommendation searches.
 
 For P/D, put common settings at the top level of `engine_settings` and use
@@ -1174,10 +1172,18 @@ Saving a configuration automatically retains the declared estimator model,
 hardware and inference settings, without a separate opt-in checkbox. Workload
 token lengths, load targets, run controls and estimate results are not saved.
 
-If Check support reports `runtime_not_configured` for BLIS, the result prompts
-an administrator to install and register the managed runtime, restart the backend
-to activate it, and check support again. Selecting vLLM does not install BLIS;
-support checks never install or activate runtimes automatically.
+If **Check support** reports `runtime_not_configured` for BLIS, choose one setup method:
+
+- **Install a Lens-managed BLIS runtime** lets a global administrator select the
+  validated `main` snapshot, another official branch, or a full commit SHA. Lens
+  builds and verifies the resolved commit on the backend before installation.
+  This option needs no administrator-published bundle or browser-supplied paths.
+- **Configure a self-built BLIS v4 runtime** drafts backend environment variables
+  from the backend-visible paths, input tree digest, and simulated vLLM version.
+
+After a successful managed installation from the page, Lens activates the runtime
+and automatically checks support again. For a self-built runtime, restart the
+backend after applying the generated environment, then check support again.
 
 Support checks establish input mappings and known constraints, not successful
 native execution. If AISimulate reports missing measured performance data for the
@@ -1302,8 +1308,15 @@ The managed runtime accepts aggregated exact requests through locked catalog and
 compiler checks, rather than requiring equality with the installation baseline.
 Models resolve by catalog ID or the exact source repository declared in
 `model.yaml` (case-insensitive, without dropping repository owners). Explicit
-precision/quantization must agree with the catalog graph/configuration; omitted
-values use that catalog form, not a conversion. Hardware and fabric resolve by
+precision/quantization for a concrete model must agree with its catalog form.
+For registered model families, they can instead select a unique installed variant;
+ambiguous combinations require a concrete catalog ID. No weights are converted.
+Discovery returns the registered installed combinations in `model_variants`.
+Exact Estimates sends the current model and shared precision and quantization
+selections unchanged to each selected tool. Check Support reports each tool's
+compatibility and reason independently. A successful BLIS result shows the
+resolved catalog model ID.
+Hardware and fabric resolve by
 catalog ID (case-insensitive; underscores normalize to hyphens), within the
 runtime's hardware profile. Missing or ambiguous mappings are refused. For
 example, `h100` describes SXM hardware; the locked catalog has no `h100_pcie`
@@ -1318,16 +1331,17 @@ sets remain server-owned; the native kernel performs final construction,
 coefficient and memory checks during bounded execution. A successful support
 check does not guarantee execution, full workload completion or SLO satisfaction.
 `approved_inputs` records reference configurations, not an exhaustive catalog
-whitelist. A matching request with an available runtime and exact execution
-enabled is `supported` even without prior execution evidence.
-`execution_confirmed` is true only for the exact recorded baseline;
+whitelist. `execution_confirmed` is true only for the exact recorded baseline;
 other accepted requests remain unconfirmed until their own execution result.
 Results retain the declared configuration fingerprint and resolved catalog
 model/hardware/fabric plus native coefficient provenance. Artifact digests remain
 locked, and no request installs a runtime or modifies its catalog.
 
-BLIS P/D, search, capacity, replay and merged rankings remain unsupported. Independent exact
-Agentic evidence does not change recommendation scoring or authorize deployment.
+The managed BLIS baseline does not support P/D or explicit placement. Both are
+enabled by default for operator-configured v4 profiles, subject to runtime and
+request validation. BLIS search, capacity, replay and merged rankings remain
+unsupported. Independent exact Agentic evidence does not change recommendation
+scoring or authorize deployment.
 
 ### Search or size an AISimulate workload
 
@@ -1431,11 +1445,21 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     The response includes `execution_mode: "engine_replay"`, `mode`, topology fields,
     mean `ttft_ms` and `tpot_ms`, and completed output tokens per simulated second
     as `throughput_tokens_per_sec`. `replay_metrics` includes completion/sample counts
-    and `duration_ms`. Incomplete or invalid replay reports fail without analytical
-    fallback. Estimates do not prove SLO compliance or real-world accuracy.
+    and `duration_ms`. Invalid reports fail without analytical fallback. A virtual-time
+    cutoff can return a partial report rather than requiring every request to finish.
+    Estimates do not prove SLO compliance or real-world accuracy.
     The shared Python estimate uses runtime profile `aisimulate-engine-replay-v1`,
-    accepts workload concurrency/request rate and `run.num_requests`, and rejects
-    the old `aisimulate-native` profile for estimates and recommendations.
+    accepts workload concurrency/request rate and `run.num_requests`, and accepts
+    `run.horizon_s` as a virtual-time cutoff. When a cutoff is set, request accounting
+    includes `planned`, `submitted`, `completed`, and `incomplete` counts. Estimates
+    and recommendations reject the old `aisimulate-native` profile.
+    Shared exact estimates expose reported native latency percentiles, including
+    ITL separately from TPOT, mean end-to-end latency (`e2e_mean_ms`), interactivity,
+    and request throughput. Missing statistics are omitted. Selecting both tools
+    aligns related statistics side by side and preserves each tool's metric definition.
+    BLIS Result v4 reports ITL over consecutive output-token gaps and TPOT as
+    the average time per output token after the first, calculated separately for
+    each request with at least two output tokens. They appear on separate rows.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1452,6 +1476,14 @@ AISimulate recommendations, including replica counts outside the ordinary candid
 </Tabs>
 
 #### Shared estimate contracts (development)
+
+When an exact BLIS estimate is attempted, its result includes a random
+`run_id`. Operators can use it to correlate the result with the internal
+backend audit log, which records the selected binary SHA-256 and outcome.
+Keep that log restricted to operators. Public BLIS results omit build IDs,
+revisions, input digests, and raw native diagnostics. Metrics remain available
+with a generic `simulated` window label; drop counts are returned in aggregate.
+Failures report a structured error code without raw exception or stderr text.
 
 The separate shared Python contract in `llm_d_lens.estimate_tools.models`
 accepts an optional `Configuration.offload` block, for example
@@ -1708,7 +1740,8 @@ asyncio.run(main())
 ### Start a standard vLLM deployment run
 
 Start a Standard Kubernetes Service deployment run using Lens's allowlisted vLLM contract.
-The generated namespace uses the backend's configured deployment prefix (for example, `llmd-baseline-vllm-...`).
+The deployment runs in a namespace claimed from the cluster's `lens-deploy-NN`
+pool; the request does not generate a new namespace.
 Standard vLLM deployments use the baseline adapter for rollout readiness and cleanup; they do not require a published Guide manifest's `readinessDeployments` contract.
 Only registered Model Cache storage is accepted. It requires a ready entry for the selected model and serves it offline using the entry's downloaded revision; a conflicting custom vLLM `revision` is rejected. Requests using `local-cache` or direct `pvc` storage fail validation. Shared creation preflight also revalidates model/revision readiness and local-disk node synchronization through `llm_d_lens.deploy.providers.storage_mount.require_cached_model`. Ordinary provider rendering mounts the registered cache read-only for serving; `cacheOffline=false` cannot disable its offline flags. Exact published manifests are not covered by those rendering guarantees. Missing or incomplete models must be downloaded or synchronized through Model Cache.
 The generated run defaults to preferring replicas on one node without making it mandatory. `placement_replicas` also supports required co-location, balanced distribution, or required separation across model-server Pods in the same rendered manifest. For required co-location, `placement_node_label` can restrict the Pods to a selected cluster node by its `kubernetes.io/hostname` label; the label is checked against that cluster before deployment. Tensor-parallel accelerator claims are requested by each model-server Pod, keeping its TP devices in that Pod. Agentic planning inherits the same fields and applies the selected preset on approval.
@@ -1722,6 +1755,7 @@ The generated run defaults to preferring replicas on one node without making it 
     - `deployment_name` (`string`, required)
     - `description` (`string`, optional)
     - `cluster_session_id` (`string`, required)
+    - `namespace_claim_id` (`string`, optional; alias `namespaceClaimId`): the claim that locks this deployment's pool namespace. Omit it only for a backend-allocated namespace.
     - `replicas` (`integer`, required)
     - `tensor_parallel_size` (`integer`, required)
     - `placement_replicas` (`"prefer-same-node" | "same-node" | "balanced" | "spread"`, default `"prefer-same-node"`)
@@ -2078,6 +2112,7 @@ immediate re-check instead of waiting for that cycle.
           "cluster_id": "cluster-1",
           "cluster_session_id": "session-1",
           "namespace": "namespace",
+          "namespace_pool": false,
           "name": "qwen",
           "display_name": "",
           "description": "",
@@ -2109,6 +2144,8 @@ immediate re-check instead of waiting for that cycle.
       ]
     }
     ```
+
+    `namespace_pool` is `true` for a deployment in a reusable pool namespace (`lens-deploy-NN`); those namespaces are never deleted.
   </TabItem>
   <TabItem value="python-api" label="Python API">
 
@@ -2143,6 +2180,7 @@ Get one deployment execution by execution id.
       "cluster_id": "cluster-1",
       "cluster_session_id": "session-1",
       "namespace": "namespace",
+      "namespace_pool": false,
       "name": "qwen",
       "display_name": "",
       "description": "",
@@ -3334,7 +3372,14 @@ print(removed["success"], removed["namespace"])
 
 ### List orphan deployment namespaces
 
-List namespaces on a cluster that match the deployment namespace prefix but are not referenced by any v1 Lens execution record and do not hold a Lens engine instance. These are leftovers from records deleted without namespace cleanup, or from a rebuilt database. Namespaces holding a Lens engine instance are not listed; the scan fails if it cannot check a candidate namespace for engine instances.
+List pool namespaces (`lens-deploy-NN`) that hold resources no v1 Lens execution
+references and no Lens engine instance, and whose claim Lease is absent or held by
+this Lens installation and cluster. These are leftovers from records deleted
+without cleanup, or from a rebuilt database. Empty namespaces, namespaces claimed
+by another holder, and uncheckable namespaces are not listed; the scan fails if it
+cannot check a candidate namespace for engine instances. A non-admin kubeconfig
+that cannot list namespaces cluster-wide is scanned through the known pool names
+(`lens-deploy-NN` plus the database cache) using namespace-scoped reads.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -3343,14 +3388,14 @@ List namespaces on a cluster that match the deployment namespace prefix but are 
     Query parameters:
     - `cluster_id` (`string`, required): the cluster to scan.
 
-    Response: the deployment prefix and the orphan namespaces.
+    Response: the deployment pool prefix and the orphan namespaces.
 
     ```json
     {
       "clusterId": "cluster-a",
-      "prefix": "llmd-",
+      "prefix": "lens-deploy-",
       "items": [
-        { "name": "llmd-optimized-baseline-1-1-20260918032423139529", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
+        { "name": "lens-deploy-07", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
       ]
     }
     ```
@@ -3369,7 +3414,7 @@ List namespaces on a cluster that match the deployment namespace prefix but are 
 
 ### Clean orphan deployment namespaces
 
-Delete the given orphan namespaces (and the InferencePool/EPP/model server inside them). Names outside the deployment prefix, still referenced by a v1 Lens execution record, or holding a Lens engine instance are refused rather than deleted. Cleanup also refuses any namespace it cannot check for engine instances and reports a per-namespace failure.
+Clean the given orphan pool namespaces (their InferencePool/EPP/model server resources) and release this Lens installation's Lease. Names outside the pool prefix, still referenced by a v1 Lens execution record, holding a Lens engine instance, or claimed by another holder are refused rather than cleaned. Cleanup also refuses any namespace it cannot inventory and reports a per-namespace failure. The namespaces themselves are never deleted.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -3377,21 +3422,21 @@ Delete the given orphan namespaces (and the InferencePool/EPP/model server insid
 
     Request body (`CleanOrphansRequest`):
     - `clusterId` (`string`, required)
-    - `namespaces` (`string[]`, required): the orphan namespaces to delete.
+    - `namespaces` (`string[]`, required): the orphan pool namespaces to clean.
 
     ```json
     {
       "clusterId": "cluster-a",
-      "namespaces": ["llmd-optimized-baseline-1-1-20260918032423139529"]
+      "namespaces": ["lens-deploy-07"]
     }
     ```
 
-    Response: deleted names and any per-namespace failures.
+    Response: cleaned names and any per-namespace failures.
 
     ```json
     {
       "clusterId": "cluster-a",
-      "cleaned": ["llmd-optimized-baseline-1-1-20260918032423139529"],
+      "cleaned": ["lens-deploy-07"],
       "failed": []
     }
     ```
@@ -3403,9 +3448,7 @@ Delete the given orphan namespaces (and the InferencePool/EPP/model server insid
     from llm_d_lens.deploy.orphans import clean_orphan_namespaces
 
     cleaned, failed = asyncio.run(
-        clean_orphan_namespaces(
-            "cluster-a", ["llmd-optimized-baseline-1-1-20260918032423139529"]
-        )
+        clean_orphan_namespaces("cluster-a", ["lens-deploy-07"])
     )
     print({"cleaned": cleaned, "failed": failed})
     ```
@@ -3857,12 +3900,59 @@ Non-Admin (`edit`) cluster kubeconfigs use per-namespace SSAR preflight, idempot
 
 | Endpoint | Contract |
 | --- | --- |
-| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `missing`, `adminOperations`, `userOperations`, and `warnings`. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
-| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that creates the `Namespace`, namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, optional static `PersistentVolume` and bound `PersistentVolumeClaim`, and `lens-deployment-bootstrap` marker `ConfigMap`. |
-| `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in `<deployment-ns>`, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
-| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that `<deployment-ns>` and its per-namespace `ClusterRoleBinding` have been removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. |
+| `GET /api/v1/deployments/namespace-pool` | Query: `cluster_id` (required), `refresh` (default `true`; `false` serves the cached state). Returns the pool prefix, total and per-state counts, `available`, `lowWatermark`, `leaseDurationSeconds`, `warnings`, and each namespace's `state` (`available`, `locked`, `occupied`, `pending_authorization`, `unavailable`), `exists`, `detail`, and `heldByThisLens`. |
+| `POST /api/v1/deployments/namespace-pool/initialize` | Creates and authorizes the initial 20 pool namespaces with the kubeconfig's own permissions; returns the pool status plus an administrator script for anything left pending. |
+| `POST /api/v1/deployments/namespace-pool/expand` | Adds the next ten pool numbers, skipping existing non-empty namespaces, and returns the pool status plus an administrator script when Lens cannot create them. |
+| `POST /api/v1/deployments/namespace-pool/admin-script` | Renders the administrator script for pending pool namespaces, optionally for an explicit `subject_override`. |
+| `POST /api/v1/deployments/namespace-pool/verify` | Re-reads the pool after an administrator ran the script and reports whether at least one namespace is available (`verified`). |
+| `POST /api/v1/deployments/namespace-claims` | Body: `cluster_id`. Locks the first free pool namespace for a deployment draft and returns `claimId`, `namespace`, `state`, `leaseDurationSeconds`, `expiresAt`, `warnings`, and `available`. A pool-exhausted error carries `adminScript`. |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | Heartbeat for the claim. Extends the Lease, relocks it when it expired, or reallocates another namespace with `reallocated: true`, `previousNamespace`, and `message`. |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | Releases a configuration claim immediately and returns whether the namespace went back to the pool. An occupied claim must be deleted through its deployment instead. |
+| `POST /api/v1/deployments/permission-check` | Accepts `cluster_id` (`clusterId`), `namespace`, optional `namespace_claim_id` (`namespaceClaimId`), `deployment_name`, `provider_ref`, `storage_volume_id`, `uses_storage`, and optional `manifest`, `namespace_labels` (`namespaceLabels`), `agentic_deployment_run_id` (`agenticDeploymentRunId`), `prepared_plan_id` (`preparedPlanId`), `uses_lws`, `uses_router`, `epp_service_accounts`, and `subject_override` (`subjectOverride`). Runs per-namespace SSAR checks, including the Lease verbs and the pool emptiness inventory, and returns `sufficient`, `status` (`sufficient` or `admin_required`), `identity` (`overrideRequired`), `missing`, `adminOperations`, `userOperations`, and `warnings`. When a storage volume is mounted, the check waits briefly for a just-created satellite PVC to bind; once it is Bound, an unreadable cluster-scoped PV no longer produces a readiness warning. Real `401` kubeconfig failures return `401 kubeconfig_unauthorized`. |
+| `POST /api/v1/deployments/permission-remediation` | Accepts the same target fields plus optional `subject_override` (`subjectOverride`, with `kind`, `name`, `namespace`) when `identity.overrideRequired` is `true`. Returns a self-contained, idempotent bash script (`set -euo pipefail`, `umask 077`, zero plaintext secrets) that authorizes the claimed pool namespace with a namespace-scoped `Role`/`RoleBinding`, EPP `system:auth-delegator` `ClusterRoleBinding`, optional static `PersistentVolume` and bound `PersistentVolumeClaim`, and `lens-deployment-bootstrap` marker `ConfigMap`. It never creates the pool namespace itself. |
+| `POST /api/v1/deployments/admin-handoff/verify` | Accepts the target fields plus optional `expected_digest` (`expectedDigest`). Verifies the `lens-deployment-bootstrap` marker `ConfigMap` and required namespace-scoped SSAR permissions in the claimed namespace, returning `verified`, `sufficient`, `status` (`verified`, `pending`, or `stale`), `remainingOperations`, `missing`, `marker`, `warnings`, and `message`. |
+| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | Accepts `cleanupDigest` (`cleanup_digest`), `deleteRecordOnVerify` (`delete_record_on_verify`), and `forceDeleteRecord` (`force_delete_record`). Verifies that the deployment's resources were removed after running the cleanup script (or deletes the record when `forceDeleteRecord` is `true` and `canVerifyMarker` is `false`), returning `verified`, `deleted`, `status` (`deleted`, `verified`, or `pending_admin_cleanup`), `remainingOperations`, `marker`, `canVerifyMarker`, `warnings`, and `message`. The pool namespace, its RBAC, and its marker are kept. |
+
+Bootstrap marker validity is one rule shared by the permission check, pool
+availability, and deploy-time fallback. Pool namespaces are cluster-global, so a
+marker written for the same physical cluster by another Lens registration stays
+valid; non-pool namespaces reject a different `clusterId`. EPP coverage prefers
+live ClusterRoleBindings; when they are unreadable, a marker account list or the
+namespace-wide `namespace_serviceaccounts` scope proves it. The pool
+administrator script always re-applies the namespace Group EPP binding, attempts
+every target, and reports all failing namespaces.
+
+### Deployment namespace pool and claims
+
+The cluster's pool is a set of fixed, cluster-global names `lens-deploy-01` …
+`lens-deploy-NN` (initial 20, expanded by ten). The Kubernetes Lease
+`lens-namespace-claim` in each namespace is authoritative; the
+`deployment_namespaces` table only caches the observed state.
+
+- `POST /namespace-claims` locks the first available namespace for a deployment
+  draft. A claim is `locked` and expires 30 minutes after its last renewal (env
+  `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS`); while the configuration page is open
+  the client renews it every five minutes. Submitting the deployment changes it
+  to `occupied`, which never expires.
+- A lost claim reallocates (`reallocated: true`) and the deployment plan must be
+  reviewed again. `POST /namespace-claims/{claim_id}/release` releases a
+  configuration immediately; deleting a deployment releases its claim
+  immediately but keeps the namespace, RBAC, and marker.
+- `GET /namespace-pool` with `refresh=true` re-reads the cluster, including a
+  namespace inventory. An incomplete inventory keeps a namespace unavailable
+  rather than showing it as free.
+- `POST /namespace-pool/expand` adds ten numbers. `LENS_DEPLOY_NAMESPACE_LOW_WATERMARK`
+  (default 3) controls the low-availability warning; more than 100 namespaces
+  also warns.
+- `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS` adds `kind/name` entries that do not
+  make a namespace non-empty, alongside the built-in Kubernetes, OpenShift,
+  Istio, and Lens baselines.
+
+Deployment validation accepts only a claimed pool namespace (`namespace_claim_id`
+is the ownership proof) or a backend allocation. The old `LLM_D_BENCH_NAMESPACE_PREFIX`
+and `llmd-*` namespaces are gone.
 
 ### Handoff Error Responses (`409 Conflict`)
 
 - **`409 cleanup_marker_verification_required`**: Returned by `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` when `forceDeleteRecord` is `true` while `canVerifyMarker` is `true` and marker verification has not passed.
-- **`409 deployment_cleanup_permission_denied`**: Returned by `DELETE /api/v1/deployments/executions/{execution_id}` and `DELETE /api/v1/deployments/runs/{run_id}` after in-namespace resources are deleted if `Namespace` or `ClusterRoleBinding` deletion returns `403 Forbidden`. The RFC-7807 `extra` payload includes top-level `executionId`, `clusterId`, `namespace`, `phase1Completed`, `deletedInNamespace`, and `adminCleanup` (`clusterId`, `namespace`, `cleanupDigest`, `operations`, `completedOperations`, `script`, `scriptFilename`, `filename`, `instructions`, `marker`, `canVerifyMarker`, `confirmRequired`, `warnings`, `detail`) for Phase-2 cleanup handoff.
+- **`409 deployment_cleanup_permission_denied`**: Returned by `DELETE /api/v1/deployments/executions/{execution_id}` and `DELETE /api/v1/deployments/runs/{run_id}` when a required cleanup resource cannot be deleted (`403 Forbidden`). The RFC-7807 `extra` payload includes top-level `executionId`, `clusterId`, `namespace`, `phase1Completed`, `deletedInNamespace`, and `adminCleanup` (`clusterId`, `namespace`, `cleanupDigest`, `operations`, `completedOperations`, `script`, `scriptFilename`, `filename`, `instructions`, `marker`, `canVerifyMarker`, `confirmRequired`, `warnings`, `detail`) for Phase-2 cleanup handoff. The pool namespace is always kept; Lens cleans its resources and releases its claim immediately, regardless of the request's `delete_namespace` value, even when cleanup failed. Cluster-scoped RBAC is deleted only when provably owned (captured Router manifest, matching Helm release namespace/name, or Lens labels) and every ClusterRoleBinding subject is a ServiceAccount in that deployment namespace; shared or multi-namespace bindings are left alone.

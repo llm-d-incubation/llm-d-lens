@@ -21,6 +21,7 @@ from llm_d_lens.deploy.contracts import (
 from llm_d_lens.deploy.run_store import JsonDeploymentRunStore
 from llm_d_lens.deploy.service import DeploymentCreationCancelled, DeploymentService
 from llm_d_lens.deploy.usage import require_unused
+from llm_d_lens.infrastructure import yaml_dumps_all
 
 logger = logging.getLogger(__name__)
 
@@ -273,7 +274,6 @@ class DeploymentRunWorker:
         started_at: str,
         monitoring,
     ) -> dict[str, object]:
-        import yaml
 
         from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
         from llm_d_lens.deploy.capabilities import (
@@ -316,13 +316,19 @@ class DeploymentRunWorker:
                     answers = await _run_ssar_checks(keys, runner=runner)
                     permitted = all(answers.get(key) is True for key in keys)
                 if permitted:
+                    from llm_d_lens.monitoring.service_links import prometheus_monitor_labels  # noqa: PLC0415
+
                     epp_service = await monitoring._discover_epp_service(namespace, cluster_id)
+                    service_monitor_labels = prometheus_monitor_labels(cluster_id, kind="serviceMonitor")
+                    pod_monitor_labels = prometheus_monitor_labels(cluster_id, kind="podMonitor")
                     manifests = []
                     if epp_service:
-                        manifests.append(monitoring._epp_service_monitor(namespace, epp_service))
-                    manifests.append(monitoring._modelserver_pod_monitor(namespace))
+                        manifests.append(
+                            monitoring._epp_service_monitor(namespace, epp_service, extra_labels=service_monitor_labels)
+                        )
+                    manifests.append(monitoring._modelserver_pod_monitor(namespace, extra_labels=pod_monitor_labels))
                     manifests.append(monitoring._marker_configmap(namespace, "enabled"))
-                    document = yaml.safe_dump_all(manifests, sort_keys=False)
+                    document = yaml_dumps_all(manifests, sort_keys=False)
                     apply_res = await runner.run(
                         ["kubectl", "apply", "--namespace", namespace, "-f", "-"],
                         input=document,

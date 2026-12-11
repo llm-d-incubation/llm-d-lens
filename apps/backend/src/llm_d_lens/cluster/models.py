@@ -7,6 +7,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+#: Labels Helm stores on the release Secret for every release Lens installs.
+#: Cleanup only uninstalls releases carrying this ownership label unless the
+#: persisted component state already proves Lens installed them for this cluster.
+LENS_HELM_OWNERSHIP_LABEL = "lens.llm-d.ai/managed-by"
+LENS_HELM_RELEASE_LABELS = f"{LENS_HELM_OWNERSHIP_LABEL}=lens,lens.llm-d.ai/release-owner=lens"
+LENS_HELM_RELEASE_SELECTOR = f"{LENS_HELM_OWNERSHIP_LABEL}=lens"
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
@@ -54,6 +61,11 @@ class ClusterRecord(StrictModel):
     llm_d_lensmark_repo_path: str | None = Field(default=None, alias="llmDBenchmarkRepoPath")
     benchmark_source: dict | None = Field(default=None, alias="benchmarkSource")
     deployment_source: dict | None = Field(default=None, alias="deploymentSource")
+    lens_namespace: str | None = Field(
+        default=None,
+        alias="lensNamespace",
+        description="One namespace that holds every namespaced Lens component for this cluster.",
+    )
     gateway_provider: str | None = Field(default=None, alias="gatewayProvider")
     gateway_namespace: str | None = Field(
         default=None,
@@ -115,6 +127,13 @@ class ClusterDetailResponse(StrictModel):
         alias="draftHfTokenSaved",
         description="Whether an encrypted temporary HF token is currently stored for this draft cluster.",
     )
+    lens_namespace_immutable: bool = Field(
+        default=False,
+        alias="lensNamespaceImmutable",
+        description=(
+            "Whether the Lens namespace is fixed because the cluster is finalized or its plan has started executing."
+        ),
+    )
 
 
 class KubeconfigReplaceResponse(StrictModel):
@@ -147,8 +166,138 @@ class OperationExecuteResponse(StrictModel):
 
     operation_id: str = Field(alias="operationId")
     status: str
-    token: str
+    token: str | None = None
     result: dict[str, Any] = Field(default_factory=dict)
+    execution_operations: dict[str, str] = Field(
+        default_factory=dict,
+        alias="executionOperations",
+        description="Current operation ledger (operation id -> user_done/admin_done/lens_done/satisfied_detection).",
+    )
+
+
+class ComponentDetectionResponse(StrictModel):
+    """Per-component detection before install plus the deployment namespace pool state."""
+
+    plan_hash: str = Field(alias="planHash")
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list)
+    install: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    admin_required: list[str] = Field(default_factory=list, alias="adminRequired")
+    pool: dict[str, Any] | None = None
+
+
+class InspectLensNamespaceRequest(StrictModel):
+    """Plan-agnostic inspection of a Lens namespace the operator wants to reuse."""
+
+    lens_namespace: str = Field(alias="lensNamespace")
+
+
+class InspectLensNamespaceResponse(StrictModel):
+    """Discovery results the wizard can turn into reuse defaults."""
+
+    lens_namespace: str = Field(alias="lensNamespace")
+    exists: bool = False
+    gateway: dict[str, Any] | None = None
+    gateway_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="gatewayCandidates")
+    accelerators: list[dict[str, Any]] = Field(default_factory=list)
+    monitoring: dict[str, Any] | None = None
+    monitoring_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="monitoringCandidates")
+    hf_secret: dict[str, Any] | None = Field(default=None, alias="hfSecret")
+    storage: dict[str, Any] | None = None
+    storage_candidates: list[dict[str, Any]] = Field(default_factory=list, alias="storageCandidates")
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    suggestions: dict[str, Any] = Field(default_factory=dict)
+    evidence_source: str = Field(default="unknown", alias="evidenceSource")
+    verified_at: str | None = Field(default=None, alias="verifiedAt")
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ClusterDeletionDeployment(StrictModel):
+    """One deployment whose pool-namespace resources option 1 would clean."""
+
+    execution_id: str = Field(alias="executionId")
+    run_id: str | None = Field(default=None, alias="runId")
+    namespace: str
+    status: str
+    display_name: str = Field(alias="displayName")
+    model_services: list[str] = Field(default_factory=list, alias="modelServices")
+
+
+class ClusterDeletionWarning(StrictModel):
+    """A risky cleanup combination the confirmation dialog must show."""
+
+    code: str
+    message: str
+
+
+class ClusterDeletionModelServiceMember(StrictModel):
+    """One published provider that will be removed from its model service."""
+
+    id: str
+    execution_id: str = Field(alias="executionId")
+    namespace: str
+
+
+class ClusterDeletionModelService(StrictModel):
+    """A model service that will lose this cluster's providers but stay in place."""
+
+    id: str
+    name: str
+    members: list[ClusterDeletionModelServiceMember] = Field(default_factory=list)
+
+
+class ClusterDeletionCrdNotDeleted(StrictModel):
+    """A CRD candidate Lens leaves undeleted, with the reason shown in the UI."""
+
+    name: str | None = None
+    component: str
+    reason: str
+
+
+class ClusterDeletionOptions(StrictModel):
+    clean_deployments: bool = Field(default=False, alias="cleanDeployments")
+    delete_lens_namespace: bool = Field(default=False, alias="deleteLensNamespace")
+    delete_crds: bool = Field(default=False, alias="deleteCrds")
+
+
+class ClusterDeletionOperation(StrictModel):
+    """One Kubernetes resource or namespace the deletion would remove."""
+
+    id: str
+    title: str
+    kind: str
+    name: str
+    namespace: str | None = None
+    required: bool = True
+    selector: str | None = None
+    lens_owned: bool = Field(default=False, alias="lensOwned")
+
+
+class ClusterDeletionNotDeleted(StrictModel):
+    """A component or resource Lens keeps, with the reason shown in the UI."""
+
+    name: str | None = None
+    component: str
+    reason: str
+
+
+class ClusterDeletionPreviewResponse(StrictModel):
+    """Everything the delete-cluster confirmation needs; CRD ownership is best effort."""
+
+    cluster_id: str = Field(alias="clusterId")
+    deployments: list[ClusterDeletionDeployment] = Field(default_factory=list)
+    deployment_namespaces: list[str] = Field(default_factory=list, alias="deploymentNamespaces")
+    lens_namespace: str | None = Field(default=None, alias="lensNamespace")
+    crds: list[str] = Field(default_factory=list)
+    crds_not_deleted: list[ClusterDeletionCrdNotDeleted] = Field(default_factory=list, alias="crdsNotDeleted")
+    operations: list[ClusterDeletionOperation] = Field(default_factory=list)
+    direct_operations: list[str] = Field(default_factory=list, alias="directOperations")
+    best_effort_operations: list[str] = Field(default_factory=list, alias="bestEffortOperations")
+    not_deleted: list[ClusterDeletionNotDeleted] = Field(default_factory=list, alias="notDeleted")
+    model_services: list[ClusterDeletionModelService] = Field(default_factory=list, alias="modelServices")
+    warnings: list[ClusterDeletionWarning] = Field(default_factory=list)
+    options: ClusterDeletionOptions = Field(default_factory=ClusterDeletionOptions)
 
 
 class AdminHandoffStatusResponse(StrictModel):
@@ -196,6 +345,7 @@ class ClusterSettingsUpdateRequest(StrictModel):
     llm_d_ref: str | None = Field(default=None, alias="llmDRef")
     llm_d_lensmark_ref: str | None = Field(default=None, alias="llmDBenchmarkRef")
     gateway_provider: str | None = Field(default=None, alias="gatewayProvider")
+    lens_namespace: str | None = Field(default=None, alias="lensNamespace", max_length=63)
     gateway_namespace: str | None = Field(
         default=None,
         alias="gatewayNamespace",
@@ -215,6 +365,7 @@ class ClusterSettingsUpdateRequest(StrictModel):
     draft: bool | None = None
     monitoring_mode: Literal["managed", "existing"] | None = Field(default=None, alias="monitoringMode")
     monitoring_namespace: str | None = Field(default=None, alias="monitoringNamespace")
+    grafana_namespace: str | None = Field(default=None, alias="grafanaNamespace")
     prometheus_url: str | None = Field(default=None, alias="prometheusUrl")
     grafana_url: str | None = Field(default=None, alias="grafanaUrl")
     prometheus_node_port: int | None = Field(default=None, alias="prometheusNodePort")
@@ -251,6 +402,7 @@ class RepoDownloadStatus(StrictModel):
     state: Literal["idle", "downloading", "ready", "failed"] = "idle"
     path: str | None = None
     error: str | None = None
+    message: str | None = None
 
 
 class SoftwareDownloadStatusResponse(StrictModel):
@@ -288,6 +440,11 @@ class NodeMaintenanceResponse(StrictModel):
 class CreateClusterResponse(StrictModel):
     cluster: ClusterRecord
     session_id: str | None = Field(default=None, alias="sessionId")
+    #: Present on a PATCH that rewrites the draft plan (for example a Lens
+    #: namespace change), so the wizard can adopt the new hash immediately.
+    plan: dict[str, Any] | None = None
+    plan_hash: str | None = Field(default=None, alias="planHash")
+    plan_version: int | None = Field(default=None, alias="planVersion")
 
 
 # --- Kubernetes overview DTOs ---

@@ -837,7 +837,7 @@ GPU 节省量更大的方案。未知的估算值不会被视为失败。
 配置页的 **Exact estimates** 使用以下工具中立接口，不替代现有的 AISimulate 推荐流程。
 
 集群报告的设备型号明确且节点容量一致时，会预填加速器和探测到的节点容量。
-如果硬件 profile 能唯一匹配具体设备型号，附带的架构标签不会阻止预填。
+Accelerator 下拉框同时设置硬件 profile 和设备型号。如果硬件 profile 能唯一匹配具体设备型号，附带的架构标签不会阻止预填。
 已保存的非空硬件声明和手动修改会保留；有歧义的字段仍留空。
 
 **Cards** 可选择当前加速器型号的全部集群卡、当前可用卡或自定义卡数。
@@ -848,18 +848,9 @@ GPU 节省量更大的方案。未知的估算值不会被视为失败。
 切换到没有匹配集群容量的加速器时，会将当前卡数保留为可编辑的自定义声明，而不是显示为空。
 所有工具模式均通过所选硬件 profile 识别标准系统别名以匹配容量；PCIe 和 SXM 仍严格区分，
 提交请求中的设备型号名称保持原样。
-网页表单由 AISimulate 根据所选加速器和设备型号自动推断硬件系统。
 
-在 **Runtime declarations** 中，通过下拉框选择 `precision` 和 `quantization`。
-**Default (no override)** 表示不指定该字段。BLIS 使用所选目录模型；AISimulate
-使用原生 dtype 设置，除非通过引擎设置显式覆盖。估算不会转换模型权重。
-在 **Accelerator** 旁选择两个工具共用的 **Engine**。未声明引擎时默认使用
-vLLM，SGLang 支持取决于所选运行时。表单不再要求填写引擎版本：BLIS 使用
-托管运行时配置档中的版本，AISimulate 使用所选硬件和引擎对应的默认版本。
-两项估算可能使用不同的引擎版本。
-
-**Runtime declarations** 在 vLLM replay 请求中保留各角色的 TP、PP、DP 和副本数。
-AISimulate 与 BLIS 仍可分别配置高级引擎设置。两者都接收声明的共享前缀及
+**Runtime declarations** 在 vLLM replay 请求中保留各角色的 TP、PP、DP 和副本数，
+并为 AISimulate 与 BLIS 提供独立的引擎设置和版本字段。两者都接收声明的共享前缀及
 输入长度是否包含前缀。运行估算不会修改已保存的部署配置。
 双选时分别提交单工具请求，两者共用场景和负载，保留各自的高级设置和独立结果。
 直接调用及已保存配置估算 API 仍严格校验，
@@ -872,13 +863,18 @@ AISimulate 与 BLIS 仍可分别配置高级引擎设置。两者都接收声明
 **Cancel** 始终可见，仅在支持检查和估算期间启用；取消会中止未完成请求，保留已完成结果。
 
 公共场景默认使用固定的 4000 个输入和 1000 个输出 token、100 个请求及每秒 1 个请求。
-即使只选一个工具，这些字段仍然可见。仅选择 AISimulate 时，可用
+仅选择 AISimulate 时，可用
 `workload.distribution: native_random` 和严格介于 0 与 1 之间的 `random_range_ratio`。
 输入和输出长度在按比例向下取整的下限与声明长度之间抽样，包含两端。
-抽样的输入长度必须能容纳共享前缀和至少一个后缀 token。请求速率和并发数二选一。
-两个工具共用 **Simulation duration (s)**，界面默认值为 300 秒。
-两边的请求都使用随机种子 42，界面不提供种子输入。
-这些是界面默认值，不是 API 默认值
+抽样的输入长度必须能容纳共享前缀和至少一个后缀 token。仅选择 BLIS 且使用受管目录运行时，
+可用 `workload.distribution: blis_native`，分别设置 `blis_input_distribution`
+和 `blis_output_distribution`。每项包含 `type` 和数值 `params`：`constant`（`value`）、
+`gaussian`（`mean`、`std_dev`、`min`、`max`）、`exponential`（`mean`，可选 `min`、`max`）、
+`lognormal`（`mu`、`sigma`，可选 `min`、`max`）、`pareto_lognormal`（`alpha`、`xm`、`mu`、
+`sigma`、`mix_weight`）或 `empirical`（token 数到正权重的映射）。此模式不支持共享前缀。
+双选对比仍使用固定长度。请求速率和并发数二选一。
+界面的默认随机种子（42）和模拟时长（300 秒）均发送给两个工具。
+这些是可编辑的界面默认值，不是 API 默认值
 或实测流量。宽屏并排显示结果；展开 **Submitted scenario** 可查看各工具实际收到的
 请求。同名指标的统计总体和测量窗口不一定相同。BLIS 受管路由设置只作用于 BLIS。
 高级可选控制默认不设置请求 deadline，使用服务端 120 秒墙钟上限，共享前缀为 0。
@@ -895,6 +891,7 @@ AISimulate 的聚合和 P/D 估算均使用 engine replay。可在 `configuratio
 如 `fp8` 或 `int4_wo`，不同时声明 MoE 或 KV cache 格式。各角色所用 GPU 数为
 TP × PP × DP × prefill 上下文并行尺寸 × 副本数。`configuration.engine_version` 会传给原生运行时；
 `router_settings: {"policy": "round_robin"}` 可显式声明 runner 固定的轮询策略。
+精确估算表单直接使用此原生默认值，不提供路由策略选择。
 其他路由策略仍不支持。这些设置只适用于固定估算，不适用于推荐搜索。
 
 P/D 部署可将通用设置放在 `engine_settings` 顶层，通过 `prefill` 和 `decode` 对象覆盖
@@ -944,9 +941,15 @@ BLIS 必须显式声明 `block_size`、`max_num_seqs`、`max_num_batched_tokens`
 保存配置时会自动保留估算器中声明的模型、硬件和推理设置，无需单独勾选。
 负载 token 长度、负载目标、运行控制和估算结果不会保存。
 
-如果 Check support 为 BLIS 返回 `runtime_not_configured`，结果会提示管理员
-安装并注册受管运行时，重启后端激活后再次检查支持情况。选择 vLLM 不会安装 BLIS；
-支持检查不会自动安装或激活运行时。
+如果 **Check support** 为 BLIS 返回 `runtime_not_configured`，可以二选一：
+
+- **Install a Lens-managed BLIS runtime**：全局管理员可以选择已验证的 `main` 快照、其他官方分支或完整的
+  commit SHA。后端编译并验证解析后的提交再安装。不需要管理员发布制品或填写路径。
+- **Configure a self-built BLIS v4 runtime**：根据后端可见的路径、输入目录树摘要和
+  所模拟的 vLLM 版本，生成后端环境变量草稿。
+
+网页托管安装成功后，Lens 会激活运行时并自动重新检查支持情况。自建运行时则需要
+在应用环境变量后重启后端，再检查支持情况。
 
 支持检查只确认输入映射和已知限制，不保证原生执行成功。若 AISimulate 报告缺少请求
 几何的实测数据，估算返回 `native_perf_data_missing`，不会替换数据或生成指标。
@@ -1054,7 +1057,9 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
 参见[可选 BLIS 安装](/installation#可选的-blis-精确估算运行时)。
 受管运行时根据锁定目录与编译能力检查接受聚合精确请求，不再要求与安装基线逐字段相等。
 模型按目录 ID 或 `model.yaml` 中声明的完整来源仓库名解析，忽略大小写，但不会丢弃仓库所有者。
-显式精度、量化必须与目录图和配置一致；省略时使用目录原生形式，不执行转换。
+具体模型的显式精度和量化必须与其目录配置一致。对于已登记的模型家族，可以用这两个字段选择唯一的已安装变体；若有歧义，必须指定具体目录 ID。不会转换权重。
+运行时发现响应的 `model_variants` 列出已安装且已登记的组合。精确估算页面将当前模型和共用下拉框中的精度、量化选项原样提交给每个选中的工具。
+Check Support 分别显示各工具的支持状态及原因；BLIS 成功结果仍显示实际使用的目录模型 ID。
 硬件和互连按目录 ID 解析，忽略大小写并将下划线归一化为连字符，且须在运行时硬件 profile 范围内。
 缺失或歧义映射会被拒绝。例如，`h100` 描述 SXM 硬件；锁定目录中没有 `h100_pcie`，
 因此不会将 PCIe 静默映射为 SXM。多节点请求必须显式提供目录互连。既有批准基线映射仍然有效。
@@ -1064,12 +1069,12 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
 不支持同时启用 PP 和 DP，也不支持原生并发与共享前缀组合。系数集合仍由服务端锁定；
 原生内核在有界执行期间完成最终构造、系数与内存校验。支持检查成功不保证执行成功、
 负载完整完成或 SLO 满足。`approved_inputs` 记录参考配置，并非完整目录白名单。
-运行时可用、请求匹配且已启用精确估算时，即使没有预先登记的运行证据，也返回 `supported`。
 `execution_confirmed` 仅对已记录的精确基线为真；其他被接受请求仍须以自身执行结果为证。
 结果保留声明配置指纹、解析后的目录模型/硬件/互连及原生系数来源。
 制品摘要锁保持不变，请求不会安装运行时或修改目录。
 
-BLIS 的 P/D、搜索、容量估算、回放和合并排名仍不受支持。
+受管 BLIS 基线不支持 P/D 或显式放置。管理员配置的 v4 配置默认启用这两项功能，
+实际支持情况取决于运行时和请求校验。BLIS 仍不支持搜索、容量估算、回放和合并排名。
 独立的 Agentic 精确证据不会改变推荐评分，也不授予部署许可。
 
 ### 搜索或估算 AIC 负载容量
@@ -1158,10 +1163,18 @@ Agentic 负载目标规划会直接校验 AIC 原生推荐的精确拓扑，包�
 
     响应包含 `execution_mode: "engine_replay"`、`mode`、拓扑字段、均值 `ttft_ms` 和
     `tpot_ms`，以及按模拟窗口计算的已完成输出 token 吞吐 `throughput_tokens_per_sec`。
-    `replay_metrics` 包含完成数、样本数和 `duration_ms`。报告不完整或无效时明确失败，
-    不回退到分析方式。模拟结果不能证明符合 SLO，也不代表真实部署精度认证。
+    `replay_metrics` 包含完成数、样本数和 `duration_ms`。报告无效时明确失败，不回退到分析方式。
+    达到模拟时间上限时可以返回部分完成的结果，不要求所有请求都结束。
+    模拟结果不能证明符合 SLO，也不代表真实部署精度认证。
     共享 Python estimate 使用 `aisimulate-engine-replay-v1` 运行配置，接受工作负载并发或
-    QPS 及 `run.num_requests`；估算和推荐均拒绝旧的 `aisimulate-native` 运行配置。
+    QPS 及 `run.num_requests`，也接受 `run.horizon_s` 作为模拟时间上限。
+    设置上限时，请求计数包含 `planned`、`submitted`、`completed` 和 `incomplete`。
+    估算和推荐均拒绝旧的 `aisimulate-native` 运行配置。
+    共享精确估算会透出原生报告中的延迟百分位（ITL 与 TPOT 分开）、平均端到端延迟
+    （`e2e_mean_ms`）、交互性和请求吞吐。未报告的统计值会省略。
+    同时选择两个工具时，界面会并排展示相关统计值，并保留各工具的指标定义。
+    BLIS Result v4 的 ITL 按相邻输出 token 的间隔汇总；TPOT 排除首 token，
+    对至少输出两个 token 的请求逐个计算每个输出 token 的平均耗时。两者分行展示。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -1178,6 +1191,12 @@ Agentic 负载目标规划会直接校验 AIC 原生推荐的精确拓扑，包�
 </Tabs>
 
 #### 共享估算契约（开发中）
+
+尝试执行 BLIS 精确估算时，结果包含随机生成的 `run_id`。运维人员可用它关联
+内部后端审计日志，其中记录所选二进制文件的 SHA-256 和运行结果。该日志应仅限
+运维人员访问。公开的 BLIS 结果不包含构建标识、修订版本、输入摘要或原生诊断原文。
+指标仍会返回，窗口统一标记为 `simulated`；丢弃请求只返回总数。失败时返回结构化
+错误码，不包含异常原文或 stderr 内容。
 
 独立的共享 Python 契约 `llm_d_lens.estimate_tools.models` 接受可选的
 `Configuration.offload` 配置，例如
@@ -1400,6 +1419,7 @@ asyncio.run(main())
 ### 启动一次标准 vLLM 部署运行
 
 使用 Lens 的白名单 vLLM 契约，启动一次标准 Kubernetes 服务部署运行。
+部署运行在从集群 `lens-deploy-NN` 池声明的命名空间中；请求本身不会生成新命名空间。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1410,6 +1430,7 @@ asyncio.run(main())
     - `deployment_name`（`string`，必需）
     - `description`（`string`，可选）
     - `cluster_session_id`（`string`，必需）
+    - `namespace_claim_id`（`string`，可选；别名 `namespaceClaimId`）：锁定该部署池命名空间的 claim。仅在由后端分配命名空间时省略。
     - `replicas`（`integer`，必需）
     - `tensor_parallel_size`（`integer`，必需）
     - `storage_type`（`"local-cache" | "pvc" | "model-cache"`，默认 `"local-cache"`）
@@ -1759,6 +1780,7 @@ deployment_run_manager.rebind_cluster_session(
           "cluster_id": "cluster-1",
           "cluster_session_id": "session-1",
           "namespace": "namespace",
+          "namespace_pool": false,
           "name": "qwen",
           "display_name": "",
           "description": "",
@@ -1790,6 +1812,8 @@ deployment_run_manager.rebind_cluster_session(
       ]
     }
     ```
+
+    `namespace_pool` 为 `true` 表示该部署位于可复用的池命名空间（`lens-deploy-NN`）；这些命名空间永远不会被删除。
   </TabItem>
   <TabItem value="python-api" label="Python API">
 
@@ -1824,6 +1848,7 @@ for context in contexts:
       "cluster_id": "cluster-1",
       "cluster_session_id": "session-1",
       "namespace": "namespace",
+      "namespace_pool": false,
       "name": "qwen",
       "display_name": "",
       "description": "",
@@ -2996,10 +3021,12 @@ print(removed["success"], removed["namespace"])
 
 ### 列出孤儿部署命名空间
 
-列出集群上匹配部署命名空间前缀、但没有被任何 v1 Lens 执行记录引用，
-且不包含 Lens 引擎实例的命名空间。这些是因记录被删除而未清理命名空间，
-或因数据库重建而遗留下来的。包含 Lens 引擎实例的命名空间不会被列出；
-如果无法检查某个候选命名空间是否包含引擎实例，扫描将失败。
+列出部署池命名空间（`lens-deploy-NN`）中仍持有资源、但没有被任何 v1 Lens 执行记录
+引用且不包含 Lens 引擎实例，并且其声明 Lease 缺失或由当前 Lens 安装与集群持有的
+命名空间。这些是因记录被删除而未清理，或因数据库重建而遗留下来的。空命名空间、
+被其他持有者声明的命名空间以及无法检查的命名空间不会被列出；如果无法检查某个候选
+命名空间是否包含引擎实例，扫描将失败。非管理员 kubeconfig 无法集群级列出命名空间时，
+扫描使用已知池名称（`lens-deploy-NN` 加数据库缓存）进行命名空间级读取。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -3008,14 +3035,14 @@ print(removed["success"], removed["namespace"])
     查询参数：
     - `cluster_id`（`string`，必需）：要扫描的集群。
 
-    响应：部署前缀以及孤儿命名空间。
+    响应：部署池前缀以及孤儿命名空间。
 
     ```json
     {
       "clusterId": "cluster-a",
-      "prefix": "llmd-",
+      "prefix": "lens-deploy-",
       "items": [
-        { "name": "llmd-optimized-baseline-1-1-20260918032423139529", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
+        { "name": "lens-deploy-07", "createdAt": "2026-09-18T03:24:23Z", "phase": "Active" }
       ]
     }
     ```
@@ -3034,10 +3061,10 @@ print(removed["success"], removed["namespace"])
 
 ### 清理孤儿部署命名空间
 
-删除给定的孤儿命名空间（以及其中的 InferencePool/EPP/模型服务器）。
-超出部署前缀范围、仍被某个 v1 Lens 执行记录引用，或包含 Lens 引擎实例的
-命名空间会被拒绝而不会被删除。如果无法检查某个命名空间是否包含引擎实例，
-清理也会拒绝删除该命名空间，并返回对应的失败信息。
+清理给定的孤儿池命名空间（其中的 InferencePool/EPP/模型服务器资源）并释放当前
+Lens 安装的 Lease。超出池前缀范围、仍被某个 v1 Lens 执行记录引用、包含 Lens 引擎
+实例，或被其他持有者声明的命名空间会被拒绝而不会被清理。如果无法盘点某个命名空间，
+清理也会拒绝该命名空间，并返回对应的失败信息。命名空间本身永远不会被删除。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -3050,7 +3077,7 @@ print(removed["success"], removed["namespace"])
     ```json
     {
       "clusterId": "cluster-a",
-      "namespaces": ["llmd-optimized-baseline-1-1-20260918032423139529"]
+      "namespaces": ["lens-deploy-07"]
     }
     ```
 
@@ -3059,7 +3086,7 @@ print(removed["success"], removed["namespace"])
     ```json
     {
       "clusterId": "cluster-a",
-      "cleaned": ["llmd-optimized-baseline-1-1-20260918032423139529"],
+      "cleaned": ["lens-deploy-07"],
       "failed": []
     }
     ```
@@ -3072,7 +3099,7 @@ print(removed["success"], removed["namespace"])
 
     cleaned, failed = asyncio.run(
         clean_orphan_namespaces(
-            "cluster-a", ["llmd-optimized-baseline-1-1-20260918032423139529"]
+            "cluster-a", ["lens-deploy-07"]
         )
     )
     print({"cleaned": cleaned, "failed": failed})
@@ -3535,12 +3562,50 @@ AIC 结果解析会在序列化前规范化缺失的可选数据值，并拒绝�
 
 | 端点 | 契约 |
 | --- | --- |
-| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查，返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
-| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于创建 `Namespace`、命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`、可选静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。 |
-| `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证 `<deployment-ns>` 中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
-| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证 `<deployment-ns>` 及其按命名空间的 `ClusterRoleBinding` 已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。 |
+| `GET /api/v1/deployments/namespace-pool` | 查询参数：`cluster_id`（必需）、`refresh`（默认 `true`；`false` 返回缓存状态）。返回池前缀、总数与各状态计数、`available`、`lowWatermark`、`leaseDurationSeconds`、`warnings`，以及每个命名空间的 `state`（`available`、`locked`、`occupied`、`pending_authorization`、`unavailable`）、`exists`、`detail` 和 `heldByThisLens`。 |
+| `POST /api/v1/deployments/namespace-pool/initialize` | 使用 kubeconfig 自身权限创建并授权初始 20 个池命名空间；返回池状态，以及仍待处理项的管理员脚本。 |
+| `POST /api/v1/deployments/namespace-pool/expand` | 新增接下来的十个池编号，跳过已存在且非空的命名空间；Lens 无法创建时返回池状态与管理员脚本。 |
+| `POST /api/v1/deployments/namespace-pool/admin-script` | 为待处理的池命名空间渲染管理员脚本，可传入显式 `subject_override`。 |
+| `POST /api/v1/deployments/namespace-pool/verify` | 管理员执行脚本后重新读取池，并报告是否至少有一个可用命名空间（`verified`）。 |
+| `POST /api/v1/deployments/namespace-claims` | 请求体：`cluster_id`。为部署草稿锁定第一个空闲池命名空间，返回 `claimId`、`namespace`、`state`、`leaseDurationSeconds`、`expiresAt`、`warnings` 和 `available`。池耗尽错误会携带 `adminScript`。 |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | 声明心跳。延长 Lease；过期时重新锁定；或改分配另一个命名空间，并返回 `reallocated: true`、`previousNamespace` 和 `message`。 |
+| `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | 立即释放配置声明，并返回命名空间是否回到池中。已占用的声明必须通过删除其部署来释放。 |
+| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。挂载存储卷时，检查会短暂等待刚创建的 satellite PVC 绑定；一旦为 Bound，即使无法读取集群级 PV，也不会再产生就绪警告。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
+| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于为已声明的池命名空间授权：命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`、可选静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。它不会创建池命名空间本身。 |
+| `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证已声明命名空间中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
+| `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证该部署的资源已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。池命名空间、其 RBAC 和标记保留。 |
+
+初始化标记的有效性由权限检查、池可用性和部署时回退共享同一规则。池命名空间是集群全局的，
+因此同一物理集群的其他 Lens 注册写入的标记仍然有效；非池命名空间会拒绝不同的 `clusterId`。
+EPP 覆盖优先使用实时 ClusterRoleBinding；无法读取时，标记中的账户列表或命名空间级
+`namespace_serviceaccounts` 范围可证明覆盖。池管理员脚本始终重新应用命名空间 Group EPP
+绑定、尝试每个目标并报告所有失败命名空间。
+
+### 部署命名空间池与声明
+
+集群池是一组固定、集群全局的名称 `lens-deploy-01` … `lens-deploy-NN`
+（初始 20 个，每次扩容 10 个）。每个命名空间中的 Kubernetes Lease
+`lens-namespace-claim` 是权威来源；`deployment_namespaces` 表只缓存观察到的状态。
+
+- `POST /namespace-claims` 为部署草稿锁定第一个可用命名空间。声明处于 `locked`
+  状态，自最后一次续期起 30 分钟过期（环境变量
+  `LENS_DEPLOY_NAMESPACE_LEASE_SECONDS`）；配置页面打开期间客户端每 5 分钟续期。
+  提交部署后变为 `occupied`，不再过期。
+- 声明丢失会重新分配（`reallocated: true`），部署计划必须重新审查。
+  `POST /namespace-claims/{claim_id}/release` 立即释放配置声明；删除部署会立即释放
+  声明，但保留命名空间、RBAC 和标记。
+- `GET /namespace-pool?refresh=true` 会重新读取集群（包括命名空间资源盘点）。盘点
+  不完整时命名空间保持不可用，而不会显示为空闲。
+- `POST /namespace-pool/expand` 新增十个编号。
+  `LENS_DEPLOY_NAMESPACE_LOW_WATERMARK`（默认 3）控制低可用警告；池超过 100 个时
+  也会警告。
+- `LENS_DEPLOY_NAMESPACE_BASELINE_OBJECTS` 追加 `kind/name` 条目，与内置的
+  Kubernetes、OpenShift、Istio 和 Lens 基线一起，不计入命名空间占用。
+
+部署校验只接受已声明的池命名空间（`namespace_claim_id` 是所有权证明）或后端分配。
+旧的 `LLM_D_BENCH_NAMESPACE_PREFIX` 和 `llmd-*` 命名空间已移除。
 
 ### 交接错误响应（`409 Conflict`）
 
 - **`409 cleanup_marker_verification_required`**：当 `canVerifyMarker` 为 `true` 且标记验证尚未通过时，若 `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` 收到 `forceDeleteRecord=true`，则返回此错误。
-- **`409 deployment_cleanup_permission_denied`**：当 `DELETE /api/v1/deployments/executions/{execution_id}` 或 `DELETE /api/v1/deployments/runs/{run_id}` 在删除命名空间内资源后，若删除 `Namespace` 或 `ClusterRoleBinding` 返回 `403 Forbidden` 时返回。RFC-7807 `extra` 载荷包含顶层字段 `executionId`、`clusterId`、`namespace`、`phase1Completed`、`deletedInNamespace` 和 `adminCleanup`（包含 `clusterId`、`namespace`、`cleanupDigest`、`operations`、`completedOperations`、`script`、`scriptFilename`、`filename`、`instructions`、`marker`、`canVerifyMarker`、`confirmRequired`、`warnings`、`detail`），用于第二阶段清理交接。
+- **`409 deployment_cleanup_permission_denied`**：当 `DELETE /api/v1/deployments/executions/{execution_id}` 或 `DELETE /api/v1/deployments/runs/{run_id}` 无法删除某个必需的清理资源（`403 Forbidden`）时返回。RFC-7807 `extra` 载荷包含顶层字段 `executionId`、`clusterId`、`namespace`、`phase1Completed`、`deletedInNamespace` 和 `adminCleanup`（包含 `clusterId`、`namespace`、`cleanupDigest`、`operations`、`completedOperations`、`script`、`scriptFilename`、`filename`、`instructions`、`marker`、`canVerifyMarker`、`confirmRequired`、`warnings`、`detail`），用于第二阶段清理交接。池命名空间始终保留；无论请求的 `delete_namespace` 值为何，Lens 都会清理其资源并立即释放声明，即使清理失败。集群级 RBAC 只有在 Lens 能证明归属（捕获的 Router manifest、匹配的 Helm release 命名空间/名称或 Lens 标签）且所有 ClusterRoleBinding 主体都是该部署命名空间中的 ServiceAccount 时才会删除；共享或跨命名空间绑定会保留。

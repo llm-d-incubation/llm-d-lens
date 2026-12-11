@@ -31,6 +31,7 @@ async def test_custom_resource_missing_from_preferred_version_uses_other_served_
     from llm_d_lens.infrastructure.kubernetes.api import query_resource
 
     responses = {
+        "/api/v1": {"resources": []},
         "/apis": {
             "groups": [
                 {
@@ -823,10 +824,28 @@ exit 0
     proc_hook = subprocess.run(["bash", "-s"], input=hook_script, text=True, env=env_hooks, capture_output=True)
     assert proc_hook.returncode == 0, proc_hook.stderr
     logged = calls_log.read_text(encoding="utf-8")
-    assert "kubectl delete job --namespace obs-mon --ignore-not-found -- llmd-admission-create" in logged
-    assert "kubectl delete job --namespace obs-mon --ignore-not-found -- llmd-unlabeled-hook" in logged
+    assert "kubectl delete job/llmd-admission-create --namespace obs-mon --ignore-not-found" in logged
+    assert "kubectl delete job/llmd-unlabeled-hook --namespace obs-mon --ignore-not-found" in logged
     assert "llmd-adapter-hook" not in logged
     assert "llmd-done" not in logged
     assert "llmd-no-hook" not in logged
     assert "other-hook" not in logged
     assert "Bad_Name" not in logged
+
+
+@pytest.mark.asyncio
+async def test_unlisted_core_types_are_discovered_from_the_core_api(cluster_api):
+    from llm_d_lens.infrastructure.kubernetes.api import query_resource
+
+    responses = {
+        "/api/v1": {
+            "resources": [
+                {"name": "widgets", "singularName": "widget", "kind": "Widget", "namespaced": True},
+            ]
+        },
+        "/api/v1/namespaces/ns/widgets": {"items": [{"metadata": {"name": "one"}}]},
+    }
+    cluster_api.response = lambda req: responses[req.path]
+    result = await query_resource("widget", namespace="ns", kubeconfig=str(cluster_api.config))
+    assert result["items"] == [{"metadata": {"name": "one"}}]
+    assert cluster_api.calls[-1][0] == "/api/v1/namespaces/ns/widgets"

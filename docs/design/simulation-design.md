@@ -39,6 +39,17 @@ The implementation follows these rules:
    `SIMULATION_TASK_ROOT`; queued tasks resume after service restart.
 5. **Safe trace access.** Local trace paths must resolve inside
    `TRACE_REPLAY_DATA_DIR`.
+6. **Unattended reliability.** An in-cluster deployment benchmark with server
+   telemetry enabled waits up to
+   `SIMULATION_SCRAPE_READY_TIMEOUT_SECONDS` (default 90 s) for Prometheus to
+   scrape each serving pod (`up` plus two samples of
+   `vllm:num_requests_running` or `sglang:num_running_reqs` in 30 s) before
+   sending traffic; a timeout warns and continues, and the wait is cancellable.
+   A failed command reports the most useful evidence: per-request artifacts
+   (`profile_export.jsonl`, `requests.jsonl`) first, then the last tool `ERROR`
+   line, then the stderr tail, with secrets redacted before truncation. The
+   post-run telemetry window ends at the last successful request completion
+   (minimum 5 s); an all-failed run extends 10 s past the phase end.
 
 ### 2. Component model
 
@@ -1492,7 +1503,7 @@ existing Evaluate API and Guide adapter are not consumers of these contracts.
 ### 1. Runtime Incremental Telemetry Architecture
 
 - **`LiveTelemetryCollector`**: Runs alongside active simulation tasks (`queued`, `running`, `cancelling`) and eliminates repeated full-file `O(N)` scans during polling.
-  - **Client incremental tailing (1.5s)**: Locally uses `seek(offset)`. For in-cluster Pods (`incluster.py`), `AIPerfBackend` keeps `live_tail_relative_path = None` and continues using `sync_partial_artifacts` (with a final `kubectl cp` on task completion).
+  - **Client incremental tailing (1.5s)**: Locally uses `seek(offset)`. AIPerf writes one JSON record per completed request to `profile_export.jsonl`, which is its live tail path; in-cluster Pods continue using `sync_partial_artifacts` (with a final `kubectl cp` on task completion).
   - **O(1) polling & live error index**: `GET /tasks/{task_id}/live-telemetry`, `report_request_progress()`, `get_task()`, and `list_tasks()` read the in-memory `LiveTelemetryCollector` snapshot in `O(1)` when active, falling back to disk only for inactive/historical tasks. The collector maintains a bounded live error ring/index merging non-2xx/timeout records from `requests.jsonl` with transport/stream errors matched by `_REQUEST_ERROR_PATTERN` in `stdout.log`.
   - **Server Prometheus sliding scrape (5s)**: Executes parallel instant/short-range PromQL queries (aligned with `SCRAPE_INTERVAL = 5s`, `RATE_WINDOW = 10s`), updates bounded ring buffers (`<= 720` points), and evaluates hysteresis-guarded alert rules (`ERROR_BURST`, `QUEUE_SATURATION`, `KV_EVICTION_RISK`, `PD_IMBALANCE`, `SCHEDULE_DRIFT`).
 
@@ -1505,7 +1516,7 @@ When a task is `queued`, `running`, or `cancelling`, `SimulationTaskDetails` ren
 
 ### 3. Post-Run 6-Tab Diagnostic Workspace & Forensics
 
-Terminal tasks (`completed`, `failed`, `cancelled`, including partial/legacy runs) open a persistent 6-tab workspace:
+Terminal tasks (`completed`, `failed`, `cancelled`, including partial/legacy runs) open a persistent 6-tab workspace. Failed and cancelled runs that produced a partial report carry a minimal `SimulationResult` containing the report and log artifacts, so the same artifact list and report tabs work without claiming the run completed. The task's terminal status is set before report generation, so `run-manifest.yaml` records the final status rather than `running`:
 - **Toolbar**: `Profiling Steady-State` vs `Full Run` analysis window toggle (controlled by `backend_options.warmup_seconds`), **Compare Runs** (side-by-side comparison of 2–4 runs), **Download HTML Report**, and dropdown for `.tar.gz` bundle, Summary CSV, Forensics JSON, and individual artifacts.
 - **Tabs**:
   1. `Overview`: Automated Verdict Hero Card, SLO Attainment % & Goodput (`e2e_slo`, `ttft_slo`, `tpot_slo`, `error_rate_slo`), Warmup vs Steady-State KPI tiles, and 5 overview charts (Throughput, Latency, dual-source In-Flight Concurrency, Cold Start vs Steady State, Accelerator Power & Energy).
@@ -1552,6 +1563,7 @@ Generated artifacts are stored under `DATA/artifacts/simulations/<task_id>/artif
   - Always passes `--use-server-token-count`, `--slice-duration 1.0`, and `--streaming` (and requires `stream: true`).
   - Conditionally passes `--scenario inferencex-agentx-mvp` on compatible workloads (the 14 `semianalysis_cc_traces_weka_*` subagent datasets and `mooncake_trace` in Concurrency Slots mode), plus `--unsafe-override` when `duration_seconds < 900` or when using local `mooncake_trace`.
   - Optionally passes `--trajectory-start-min-ratio` and `--trajectory-start-max-ratio` (`[0.0, 1.0]`, `min <= max`) when set in `backend_options` for `inferencex-agentx-mvp`-compatible workloads, omitting unset/cleared keys so AIPerf uses its scenario defaults (`0.0` / `1.0`) while preserving `0.0`.
+  - In-cluster deployment runs pass `--no-server-metrics`: AIPerf's Kubernetes endpoint discovery cannot trust the API server CA, and Lens ignores its server-metrics export.
 - **Artifacts & Parsing**:
   - `rglob()` artifact discovery excludes `checkpoints/` (preferring direct root files, then shallowest non-`checkpoints` matches) and registers `profile_export_aiperf_timeslices.json` / `profile_export_aiperf_timeslices.csv`.
   - Warmup filtering checks `phase_kind` (`"warmup"`) alongside `benchmark_phase`.

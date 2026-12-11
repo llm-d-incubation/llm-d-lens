@@ -286,6 +286,33 @@ def sweep_stub(monkeypatch, *, used_gpus=4, topology=None, status="feasible", **
     return captured
 
 
+def test_replay_applies_virtual_time_cutoff_to_partial_report(monkeypatch):
+    captured = replay_stub(
+        monkeypatch,
+        num_requests=1,
+        completed_requests=0,
+        duration_ms=0,
+        num_ttft_samples=0,
+        num_tpot_samples=0,
+        output_throughput_tok_s=0,
+    )
+    result = service.estimate_sync(
+        estimate_request(
+            model_name="example/model",
+            scenario="inference_scheduling",
+            gpu_count=1,
+            num_requests=4,
+            max_virtual_time_s=0.001,
+        )
+    )
+    assert captured[0].workload["max_sim_time_ms"] == 1.0
+    assert result["replay_metrics"]["num_requests"] == 1
+    assert result["replay_metrics"]["completed_requests"] == 0
+    assert result["ttft_ms"] is None
+    assert result["tpot_ms"] is None
+    assert result["throughput_tokens_per_sec"] is None
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -522,21 +549,6 @@ def test_estimate_rejects_zero_latency_samples(monkeypatch):
                 decode_replicas=1,
             )
         )
-
-
-def test_time_limited_replay_allows_missing_latency_samples(monkeypatch):
-    replay_stub(monkeypatch, completed_requests=0, num_ttft_samples=0, num_tpot_samples=0)
-    result = service.estimate_sync(
-        estimate_request(
-            scenario="inference_scheduling",
-            model_name="example/model",
-            gpu_count=1,
-            max_virtual_time_s=5,
-        )
-    )
-
-    assert result["ttft_ms"] is None
-    assert result["tpot_ms"] is None
 
 
 def test_estimate_without_targets_replays_disaggregation(monkeypatch):

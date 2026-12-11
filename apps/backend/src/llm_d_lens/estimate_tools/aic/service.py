@@ -298,9 +298,7 @@ def search_sync(
                     "model_name": request.model_name,
                     "hardware_sku": request.aic_system_name,
                     "backend": [request.aic_backend_name.lower()],
-                    "deployment_mode": (
-                        ["agg", "disagg"] if topology_grid is None and request.gpu_count > 1 else ["agg"]
-                    ),
+                    "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
                     "database_mode": request.aic_database_mode.upper(),
                     "gpu_budget": request.gpu_count,
                     **(search_space or {}),
@@ -669,7 +667,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                 raise AICError(f"Engine replay returned invalid {name}")
             if name != "duration_ms" and value != int(value):
                 raise AICError(f"Engine replay returned invalid {name}")
-        if not 0 <= metrics["completed_requests"] <= metrics["num_requests"] <= payload.num_requests:
+        if not metrics["completed_requests"] <= metrics["num_requests"] <= payload.num_requests:
             raise AICError("Engine replay returned inconsistent request counts")
         if payload.max_virtual_time_s is None:
             if metrics["completed_requests"] != payload.num_requests:
@@ -691,7 +689,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "num_total_gpus": required_gpus,
             "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
             "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
-            "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s"),
+            "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s") if metrics["duration_ms"] else None,
             "replay_metrics": dict(metrics),
         }
         if is_agg:

@@ -26,7 +26,7 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
     - `purpose` (`string`, query, optional): currently `model-cache`.
     - `query` (`string`, query, optional): case-insensitive substring matched against `name`.
 
-    Response: returns an `items` array of storage-volume payloads augmented with `inUseCount`, `nodesAdded`, and `modelCacheCount`. `usedBytes` is reserved for future usage tracking and is currently always `null`.
+    Response: returns an `items` array of storage-volume payloads augmented with `inUseCount`, `nodesAdded`, `modelCacheCount`, `modelCacheOwnedPaths` (the Lens-downloaded model folders a file-deleting volume delete would remove), and, for model-cache `local-disk`/`nfs` volumes, `satelliteReadiness: {ready, total}` for the deployment pool namespaces. `adoptedForeign: true` means the home PVC/PV is administrator-owned: Lens never rewrites it and a delete keeps the PVC/PV and files, removing only Lens satellites. Status resolves live objects by volume id or accepted owner alias, or by recorded PVC/PV name when an adopted object has no Lens label; reads are scoped to the volume namespaces and a forbidden namespace degrades only that namespace. `usedBytes` is reserved for future usage tracking and is currently always `null`.
 
     ```json
     {
@@ -48,6 +48,7 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
           },
           "pvcName": "prism-storage-storage-3e9a0f52",
           "pvName": "prism-storage-storage-3e9a0f52",
+          "adoptedForeign": false,
           "knownNodes": [
             "worker-1",
             "worker-2"
@@ -56,7 +57,9 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
           "updatedAt": "2026-09-23T08:31:12Z",
           "inUseCount": 1,
           "nodesAdded": [],
-          "modelCacheCount": 2
+          "modelCacheCount": 2,
+          "modelCacheOwnedPaths": ["hub/models--Qwen--Qwen2.5-7B-Instruct"],
+          "satelliteReadiness": {"ready": 18, "total": 20}
         }
       ]
     }
@@ -162,7 +165,7 @@ Get live PVC and PV status for selected storage volumes. Unknown ids are ignored
           "persistentVolumeClaims": [
             {
               "name": "prism-storage-storage-3e9a0f52",
-              "namespace": "lens-storage-283db094",
+              "namespace": "lens-system-283db094",
               "phase": "Bound",
               "capacity": "500Gi",
               "accessModes": [
@@ -231,8 +234,8 @@ Create and provision a new Lens storage volume. The route registers the pending 
     - `capacity` (`string`): Kubernetes quantity like `500Gi`.
     - `readOnly` (`boolean`, default `true`)
     - `purposes` (`StorageVolumePurpose[]`): for example `model-cache`. A `model-cache` purpose cannot be combined with `kind: "dynamic-pvc"` (validation error); use `local-disk` or `nfs` instead.
-    - `localDisk` (`LocalDiskSpec`, optional for `local-disk`): supports `hostPath` and optional `namespace` (DNS-1123 label; the UI defaults to `lens-storage-<short-id>` such as `lens-storage-283db094`, while omitting it on direct `POST /api/v1/storage/volumes` calls or existing rows falls back to legacy `llm-d-bench-storage`; `POST /api/v1/storage/volumes/preflight` includes per-namespace `Role` and `RoleBinding` (`lens-storage-operator`) RBAC bootstrap for Non-Admin users when needed).
-    - `nfs` (`NfsSpec`, optional for `nfs`): supports `server`, `path`, and optional `namespace` (same DNS-1123 label, `lens-storage-<short-id>` UI default, legacy `llm-d-bench-storage` omission fallback, and preflight `lens-storage-operator` RBAC bootstrap behavior as `localDisk.namespace`).
+    - `localDisk` (`LocalDiskSpec`, optional for `local-disk`): supports `hostPath` and optional `namespace` (DNS-1123 label). When omitted, the request and existing rows resolve to the cluster's unified Lens namespace (`lens-system-<short-id>`, such as `lens-system-283db094`). `POST /api/v1/storage/volumes/preflight` includes per-namespace `Role` and `RoleBinding` (`lens-storage-operator`) RBAC bootstrap for Non-Admin users when needed.
+    - `nfs` (`NfsSpec`, optional for `nfs`): supports `server`, `path`, and optional `namespace` (same DNS-1123 label, cluster Lens namespace default, and preflight `lens-storage-operator` RBAC bootstrap behavior as `localDisk.namespace`).
     - `dynamicPvc` (`DynamicPvcSpec`, optional for `dynamic-pvc`)
 
     Example for a `local-disk` volume:
@@ -370,9 +373,11 @@ Acknowledge newly added nodes for a `local-disk` storage volume after you have r
   </TabItem>
 </Tabs>
 
-### Scan a volume for existing models
+### Start a model scan for a volume
 
-Re-scan a ready Lens storage volume for model files that already exist on disk, then auto-register Model Cache entries for any discovered models. The import work runs in the background.
+Start a scan of a ready Lens storage volume for model files under `<path>/hub/models--*`, then auto-register Model Cache entries for any discovered models. The request returns immediately; poll the status endpoint for progress and per-node outcomes. A second request while a scan is already running returns the same running state instead of starting another scan. Finished results are kept in memory for five minutes.
+
+The scan also reconciles already-tracked entries. On a shared NFS volume, a `ready` entry whose files are gone becomes `failed`, and a stale `failed` entry is restored to `ready` if its files reappear on a later scan. On a `local-disk` volume a stale entry is only marked `failed` when every node that claimed it was scanned successfully and none still has the files; local-disk entries are never auto-healed by a scan.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -382,11 +387,17 @@ Re-scan a ready Lens storage volume for model files that already exist on disk, 
 
     - `volume_id` (`string`, path): ready storage volume id.
 
-    Response: immediate acknowledgement that the scan has started. Returns a `409` `storage_volume_not_ready` problem if the volume's `status` is not `ready`.
+    Response: `202 Accepted` with the current scan state (`running` when a scan was started or is already in flight). Returns a `409` `storage_volume_not_ready` problem if the volume's `status` is not `ready`, and `403` `storage_scan_permission_denied` when the kubeconfig cannot run scan Jobs.
 
     ```json
     {
-      "status": "scanning"
+      "volumeId": "storage-3e9a0f52",
+      "status": "running",
+      "imported": 0,
+      "nodes": [],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": null
     }
     ```
   </TabItem>
@@ -401,7 +412,64 @@ Re-scan a ready Lens storage volume for model files that already exist on disk, 
         volume = service.get("storage-3e9a0f52")
         if volume is None:
             raise RuntimeError("storage volume not found")
-        await import_existing_models_for_volume(volume)
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
+
+    asyncio.run(main())
+    ```
+  </TabItem>
+</Tabs>
+
+### Get model-scan status
+
+Poll a running scan for its final state and per-node outcomes. The scan Jobs wait up to `LENS_MODEL_CACHE_SCAN_TIMEOUT_SECONDS` (default 900 seconds). `status` becomes `completed` when every node finished, `partial` when some node scans timed out or failed, `failed` when none succeeded, and `skipped` when the scan could not run. Each node entry reports `node`, `status` (`ready`, `timeout`, or `failed`) and an optional `message`. The endpoint returns `404` once the finished result expires.
+
+<Tabs>
+  <TabItem value="rest-api" label="REST API">
+    **`GET /api/v1/storage/volumes/{volume_id}/scan-models/status`**
+
+    Request: no request body.
+
+    - `volume_id` (`string`, path): storage volume id.
+
+    Response: `200 OK` with the scan state.
+
+    ```json
+    {
+      "volumeId": "storage-3e9a0f52",
+      "status": "partial",
+      "imported": 1,
+      "nodes": [
+        {
+          "node": "skyocean",
+          "status": "timeout",
+          "message": "timed out after 900s; pod is Pending (ImagePullBackOff)"
+        },
+        {
+          "node": "worker-2",
+          "status": "ready",
+          "message": null
+        }
+      ],
+      "reason": null,
+      "startedAt": "2026-01-01T10:00:00Z",
+      "finishedAt": "2026-01-01T10:15:00Z"
+    }
+    ```
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+    ```python
+    import asyncio
+
+    from llm_d_lens.storage.service import default_service, import_existing_models_for_volume
+
+    async def main() -> None:
+        service = default_service()
+        volume = service.get("storage-3e9a0f52")
+        if volume is None:
+            raise RuntimeError("storage volume not found")
+        result = await import_existing_models_for_volume(volume)
+        print(result.imported, result.nodes)
 
     asyncio.run(main())
     ```
@@ -420,8 +488,9 @@ Delete a Lens storage volume registration and, where relevant, its Kubernetes re
 
     - `volume_id` (`string`, path): storage volume id.
     - `keep_model_files` (`boolean`, query, default `false`): keep model files on disk while deleting only their Lens records.
+    - `keep_kubernetes_objects` (`boolean`, query, default `false`; aliases `keepKubernetesObjects` and `keepPvAndPvc`): keep the PersistentVolume and PersistentVolumeClaim so a later registration can adopt them. Keeping the objects also keeps the model files.
 
-    Deletion is blocked outright (`409` `storage_volume_in_use`) while the volume is referenced by one or more deployment executions; Model Cache entries on the volume no longer block deletion -- they are cascade-deleted (optionally keeping their files) as part of the background cleanup instead.
+    Unknown query parameters return `422`. Deletion is blocked outright (`409` `storage_volume_in_use`) while the volume is referenced by one or more deployment executions; Model Cache entries on the volume no longer block deletion -- they are cascade-deleted (optionally keeping their files) as part of the background cleanup instead. With `keep_model_files=false`, only entries whose `origin` is `downloaded` are file-deletable; imported, adopted, legacy, and unknown-origin entries keep their files. Files are also kept when another live volume exposes the same physical source (same physical cluster and normalized hostPath, or same NFS server/path; unknown cluster identity counts as shared) or still has an entry with the same cache path. Local-disk cleanup Jobs are pinned per node; NFS uses one unpinned Job. For `adoptedForeign` volumes the file/PV options are forced to keep: the administrator-owned PVC/PV and files stay, and only Lens satellites are removed. If the identity cannot verify or delete the PV, DELETE returns `409 storage_cleanup_required` with the administrator preflight and script; it never leaves the volume record `failed`. Immediately after the administrator script, DELETE may still return `409` until the next Prometheus scrape (~30–60 s) confirms the PVC/PV are gone. A volume kept with `keep_kubernetes_objects=true` can be adopted by a re-registration: Lens scans Lens-labelled PV/PVC pairs, matches the source path/server, capacity, access mode, and namespace, re-labels the pair with the new volume id, and then runs the normal model scan.
 
     Response: the volume record as it enters `deleting` state.
 

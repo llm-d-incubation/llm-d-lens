@@ -162,6 +162,10 @@ class AIPerfBackend(CommandBackend):
     # pre-installed; ``pip install`` only kicks in as a fallback if that
     # image is overridden to a bare Python one.
     pip_installable_in_pod = "aiperf"
+    #: AIPerf writes one JSON record per completed request here (rather than
+    #: the retired trace-replayer's ``requests.jsonl``); the live collector
+    #: understands its ``metadata``/``metrics``/``error`` shape.
+    live_tail_relative_path = "profile_export.jsonl"
     _install_lock = asyncio.Lock()
     trace_formats: ClassVar[list[str]] = [
         "mooncake_trace",
@@ -611,6 +615,13 @@ class AIPerfBackend(CommandBackend):
                 "1.0",
             ]
         )
+        if task.endpoint_mode == "deployment":
+            # AIPerf runs in-cluster here and its Kubernetes endpoint discovery
+            # talks to the API server with a CA it does not trust (0.14.0 has
+            # no discovery-only switch). Lens ignores AIPerf's server-metrics
+            # export, so disable that collection for every in-cluster run to
+            # avoid the failed discovery call even when Lens telemetry is off.
+            args.append("--no-server-metrics")
         if self._supports_inferencex_agentx_mvp(runtime_trace, trace, options):
             args.extend(["--scenario", self.INFERENCEX_AGENTX_MVP_SCENARIO])
             if (

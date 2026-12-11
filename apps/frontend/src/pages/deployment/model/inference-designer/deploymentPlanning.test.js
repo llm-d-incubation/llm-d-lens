@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { candidateCompositionDraft, catalogCapability, combinationKey, deploymentEditorSnapshot, deploymentPlanManifest } from './deploymentPlanning';
+import { acceleratorProfileError, candidateCompositionDraft, catalogCapability, combinationKey, deploymentEditorSnapshot, deploymentPlanManifest } from './deploymentPlanning';
+import { blueprintClusterProfiles } from './blueprint';
+import { loadClusterOverviewWithHardware, resetRestrictedClusterCache } from '../../../optimization/ui/OptimizationWorkspace/clusterBackend';
 import { compositionRequest } from './compositionPolicy';
 
 const catalog = {
@@ -158,11 +160,85 @@ test('candidate bridge resolves sourceNamespace from localDisk, nfs, or default 
         entry,
         { id: 'v-default', localDisk: { hostPath: '/models' } },
     );
-    assert.equal(fallbackDraft.sourceNamespace, 'llm-d-bench-storage');
+    assert.equal(fallbackDraft.sourceNamespace, 'lens-system');
 });
 
 test('explicitly disabled tool calling becomes a disabling source flag', () => {
     const tools = { request: { ...run.request, vllm_arguments: [{ name: 'enable-auto-tool-choice', value: 'false' }] } };
     const parameters = candidateCompositionDraft(tools, candidate, catalog, profile, entry, volume).runtimeConfiguration.customParameters;
     assert.deepEqual(parameters.map(item => [item.name, item.value]), [['no-enable-auto-tool-choice', '']]);
+});
+
+const restrictedOverview = {
+    kubernetes: {
+        hardware: { accelerators: [] }, nodes: [], restrictedResources: ['nodes'],
+        telemetrySource: 'unavailable', prometheusReachable: false,
+        notice: 'This kubeconfig cannot list cluster-wide Kubernetes nodes (403 Forbidden) and Prometheus is not reachable yet.',
+    },
+};
+const restrictedPrometheusOverview = {
+    kubernetes: {
+        hardware: { accelerators: [{ id: profile.id, gpuCount: 32 }] },
+        nodes: [{ gpuByProfile: { [profile.id]: 32 } }],
+        restrictedResources: ['nodes'], telemetrySource: 'prometheus', prometheusReachable: true,
+    },
+};
+const adminEmptyOverview = {
+    kubernetes: {
+        hardware: { accelerators: [] }, nodes: [], restrictedResources: [],
+        telemetrySource: 'kubernetes', prometheusReachable: false,
+    },
+};
+
+test('a restricted overview resolves cluster profiles after the telemetry fallback', async () => {
+    resetRestrictedClusterCache();
+    const loadOverview = async (_clusterId, options = {}) => (options.includeTelemetry ? restrictedPrometheusOverview : restrictedOverview);
+    const overview = await loadClusterOverviewWithHardware('cluster', { loadOverview });
+    assert.deepEqual(blueprintClusterProfiles(overview, [profile]), [profile]);
+});
+
+test('a node-restricted overview resolves an intel-xpu profile from the telemetry fallback', async () => {
+    const intelXpu = { id: 'intel-xpu', display_name: 'Intel XPU' };
+    const telemetryOff = {
+        kubernetes: {
+            hardware: { accelerators: [] }, nodes: [], restrictedResources: ['nodes'],
+            telemetrySource: 'unavailable', prometheusReachable: false,
+        },
+    };
+    const telemetryOn = {
+        kubernetes: {
+            hardware: { accelerators: [{ id: 'intel-xpu', gpuCount: 8 }] }, nodes: [],
+            restrictedResources: ['nodes'], telemetrySource: 'prometheus', prometheusReachable: true,
+        },
+    };
+    resetRestrictedClusterCache();
+    const loadOverview = async (_clusterId, options = {}) => (options.includeTelemetry ? telemetryOn : telemetryOff);
+
+    assert.deepEqual(blueprintClusterProfiles(telemetryOff, [intelXpu]), []);
+    const overview = await loadClusterOverviewWithHardware('cluster-xpu', { loadOverview });
+    assert.deepEqual(blueprintClusterProfiles(overview, [intelXpu]), [intelXpu]);
+    assert.equal(overview.kubernetes.telemetrySource, 'prometheus');
+});
+
+test('a restricted overview without monitoring explains the missing accelerator detection', () => {
+    assert.match(acceleratorProfileError(restrictedOverview), /cannot list nodes and Prometheus is unreachable/);
+});
+
+test('a restricted overview with Prometheus reachable keeps the generic profile message', () => {
+    assert.equal(
+        acceleratorProfileError({
+            kubernetes: {
+                hardware: { accelerators: [] }, restrictedResources: ['nodes'],
+                telemetrySource: 'prometheus', prometheusReachable: true,
+            },
+        }),
+        'Select a supported accelerator profile for this cluster, then retry resource generation.',
+    );
+});
+
+test('an unrestricted empty overview keeps the generic profile message', () => {
+    assert.equal(
+        acceleratorProfileError(adminEmptyOverview),
+        'Select a supported accelerator profile for this cluster, then retry resource generation.',
+    );
 });

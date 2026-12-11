@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import math
+import re
 from importlib.metadata import PackageNotFoundError, version
 from itertools import product
 
@@ -52,9 +53,22 @@ def availability() -> ToolSupport:
     )
 
 
+_SAFE_REPLAY_ERROR_RE = re.compile(
+    r"^no KV budget:\s*non-KV memory \(\d+\s*bytes\) meets/exceeds the KV-cache memory limit \(capacity=\d+\s*bytes\)$"
+)
+
+
+def _sanitize_replay_error(error: Exception) -> str:
+    """Return a sanitized user-facing replay error message for allowlisted diagnostics."""
+    if not isinstance(error, service.AICError):
+        return "AISimulate engine replay failed"
+    detail = " ".join(str(error).split())
+    if _SAFE_REPLAY_ERROR_RE.match(detail):
+        return f"AISimulate engine replay failed: {detail}"
+    return "AISimulate engine replay failed"
+
+
 def system_name(request: Request) -> str | None:
-    if isinstance(request, EstimateRequest) and request.hardware.aisimulate_system is not None:
-        return request.hardware.aisimulate_system
     try:
         profile = get_profile(request.hardware.profile_id)
     except HardwareProfileNotFoundError:
@@ -114,9 +128,9 @@ def representation_problem(request: Request) -> Problem | None:
     vllm_replay = is_estimate and configuration.engine == "vllm"
     sglang_replay = is_estimate and configuration.engine == "sglang"
     if configuration.pod_placement is not None:
-        return Problem(code="placement_not_representable", message="The legacy AIC API cannot represent Pod placement")
+        return Problem(code="placement_not_representable", message="AISimulate cannot represent Pod placement")
     if configuration.offload is not None:
-        return Problem(code="offload_not_representable", message="The legacy AIC API cannot represent KV offloading")
+        return Problem(code="offload_not_representable", message="AISimulate cannot represent KV offloading")
     if request.runtime_profiles.get("aisimulate", PROFILE_ID) != PROFILE_ID:
         return Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
     if system_name(request) is None:
@@ -163,19 +177,18 @@ def representation_problem(request: Request) -> Problem | None:
             code="workload_not_representable",
             message="AISimulate cannot represent this workload distribution/prefix",
         )
-    controls = request.run.model_dump(exclude={"num_requests", "seed", "horizon_s"} if is_estimate else set())
-    if any(value is not None for value in controls.values()):
+    supported_controls = {"num_requests", "seed", "horizon_s"} if is_estimate else set()
+    controls = request.run.model_dump(exclude=supported_controls, exclude_none=True)
+    if controls:
+        operation = "engine replay estimate" if is_estimate else "recommendation"
         return Problem(
-            code="run_controls_not_representable", message="The legacy AIC API cannot honor these run controls"
+            code="run_controls_not_representable",
+            message=f"AISimulate {operation} does not support these run controls: {', '.join(sorted(controls))}",
         )
     if not vllm_replay and any(role.expert_parallel or role.dp != 1 for role in configuration.roles):
-        return Problem(
-            code="parallelism_not_representable", message="The legacy AIC API cannot verify DP or EP settings"
-        )
+        return Problem(code="parallelism_not_representable", message="AISimulate cannot verify DP or EP settings")
     if not vllm_replay and any(role.pp != 1 for role in configuration.roles):
-        return Problem(
-            code="parallelism_not_representable", message="The legacy AIC response cannot verify this PP topology"
-        )
+        return Problem(code="parallelism_not_representable", message="AISimulate cannot verify this PP topology")
     if is_estimate and request.run.num_requests is not None and not 1 <= request.run.num_requests <= 100000:
         return Problem(
             code="run_controls_not_representable", message="Engine replay requires between 1 and 100000 requests"
@@ -203,13 +216,25 @@ async def support(request: Request) -> ToolSupport:
         return result.model_copy(update={"status": "unsupported", "matching": "unsupported", "reason": problem})
     if not result.available:
         return result
+    probe = legacy_request(request)
     try:
-        response = await service.check_support(legacy_request(request))
-    except service.AICError:
+        response = await service.check_support(probe)
+    except service.AICError as error:
+        logging.getLogger(__name__).exception(
+            "AISimulate support probe failed for model=%r system=%r backend=%r",
+            probe.model_name,
+            probe.aic_system_name,
+            probe.aic_backend_name,
+        )
         return result.model_copy(
             update={
                 "status": "unknown",
-                "reason": Problem(code="support_probe_failed", message="AISimulate support probe failed"),
+                "reason": Problem(
+                    code="support_probe_failed",
+                    message=(
+                        error.public_message or "AISimulate support probe failed. Check the backend logs for details."
+                    ),
+                ),
             }
         )
     matched = response.agg_supported if request.configuration.mode == "agg" else response.disagg_supported
@@ -601,9 +626,56 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         if raw.get("execution_mode") != "engine_replay":
             raise service.AICError("Expected an engine-replay report")
         accounting = raw["replay_metrics"]
+        itl_sample_count = accounting.get("num_itl_samples", accounting.get("num_tpot_samples"))
+        values = [
+            ("ttft_ms", "ms", "mean", "mean_ttft_ms", "completed_requests", raw.get("ttft_ms")),
+            ("tpot_ms", "ms", "mean", "mean_tpot_ms", "completed_requests", raw.get("tpot_ms")),
+            (
+                "throughput_tokens_per_sec",
+                "token/s",
+                "rate",
+                "output_throughput_tok_s",
+                "pooled_tokens",
+                raw.get("throughput_tokens_per_sec"),
+            ),
+        ]
+        for family, native_family, sample_count, population, statistics in (
+            ("ttft", "ttft", "num_ttft_samples", "completed_requests", ("p50", "p90", "p95", "p99")),
+            ("tpot", "tpot", "num_tpot_samples", "completed_requests", ("p50", "p90", "p95", "p99")),
+            (
+                "e2e",
+                "e2e_latency",
+                "num_e2e_latency_samples",
+                "completed_requests",
+                ("mean", "p50", "p90", "p95", "p99"),
+            ),
+            ("itl", "itl", "num_itl_samples", "token_gaps", ("mean", "p50", "p90", "p95", "p99")),
+        ):
+            samples = itl_sample_count if family == "itl" else accounting.get(sample_count)
+            if samples == 0:
+                continue
+            for statistic in statistics:
+                native = f"{'median' if statistic == 'p50' else statistic}_{native_family}_ms"
+                values.append((f"{family}_{statistic}_ms", "ms", statistic, native, population, accounting.get(native)))
+        if itl_sample_count != 0:
+            for statistic in ("mean", "p50", "p90"):
+                native = f"{'median' if statistic == 'p50' else statistic}_output_token_throughput_per_user"
+                values.append(
+                    (f"interactivity_{statistic}", "token/s", statistic, native, "token_gaps", accounting.get(native))
+                )
+        if accounting.get("duration_ms", 0) > 0:
+            values.append(
+                (
+                    "request_throughput",
+                    "requests_per_s",
+                    "rate",
+                    "request_throughput_rps",
+                    "completed_requests",
+                    accounting.get("request_throughput_rps"),
+                )
+            )
         metrics = []
-        for name, unit in (("ttft_ms", "ms"), ("tpot_ms", "ms"), ("throughput_tokens_per_sec", "token/s")):
-            value = raw.get(name)
+        for name, unit, statistic, native, population, value in values:
             if value is None:
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -617,9 +689,9 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                     name=name,
                     value=float(value),
                     unit=unit,
-                    statistic="mean" if name != "throughput_tokens_per_sec" else "rate",
-                    formula=f"aisimulate_engine_replay_{name}",
-                    population="completed_requests",
+                    statistic=statistic,
+                    formula=f"aisimulate_engine_replay_{native}",
+                    population=population,
                     window=f"replay_duration_ms={accounting['duration_ms']}",
                 )
             )
@@ -636,12 +708,12 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                 ),
             ),
         )
-    except (service.AICError, KeyError, TypeError):
+    except (service.AICError, KeyError, TypeError) as error:
         logging.getLogger(__name__).exception("AISimulate engine replay failed")
         return Evaluation(
             **base,
             status="failed",
-            error=Problem(code="engine_replay_failed", message="AISimulate engine replay failed"),
+            error=Problem(code="engine_replay_failed", message=_sanitize_replay_error(error)),
         )
     try:
         revision = version("aisimulate")

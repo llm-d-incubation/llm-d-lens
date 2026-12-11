@@ -255,7 +255,12 @@ versions step:
 #### 5.1 Gateway and Deployment semantics
 
 - **Start the shared Gateway at cluster creation:** install Gateway API/GAIE
-  CRDs, provider, Gateway, and IPP (§5), one Gateway per cluster.
+  CRDs, provider, Gateway, and IPP (§5), one Gateway per cluster. The provider,
+  Gateway, `ext_authz`, and IPP are namespaced into the cluster's unified lens
+  namespace (`lens_namespace`, default `lens-system-<short id>`). HTTPRoutes and
+  the IPP model-map ConfigMaps also live in that namespace; only
+  InferencePool/EPP/model servers and the cross-namespace ReferenceGrants live in
+  the deployment pool namespaces.
 - **New deployments retain a standalone proxy:** direct deployment testing and
   independent access do not require a shared Gateway or publication.
 - **Deployments retain their EPP + InferencePool:** EPP:pool is 1:1. Pool
@@ -555,6 +560,14 @@ Select cluster + deployment (already supplies InferencePool + EPP)
 - **Dimension:** Pool available; **Evidence:** EPP candidates and ready model
   server
 - **Dimension:** Correct model; **Evidence:** Served-name/adapter probe
+
+InferencePool readiness is evaluated per parent: `Accepted`/`ResolvedRefs` are
+read from each `status.parents` entry, and one rejecting parent degrades the pool
+even when another parent accepts it. A routed pool whose controller published no
+parent status (an Envoy Gateway issue, envoyproxy/gateway#9536) is reported as
+unreported and treated ready only when independent signals prove the path — the
+serving probe is ready, or for Envoy AI Gateway the HTTPRoute is ready and the
+model server is ready — provided EPP and serving are not failed.
 
 Disable/delete/update handle desired/observed revisions and draining. Deleting
 one model does not uninstall shared Gateway/IPP.
@@ -1041,9 +1054,12 @@ One Gateway per cluster; **one HTTPRoute per model service**, whose
   Envoy Gateway:
 
   ```bash
+  # Lens installs the provider into the cluster's unified lens namespace. A
+  # provider that already existed before registration may instead live in
+  # envoy-gateway-system and is reused in place.
   base=https://raw.githubusercontent.com/envoyproxy/ai-gateway/v0.7.0
   helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
-    --version v1.8.1 -n envoy-gateway-system --create-namespace \
+    --version v1.8.1 -n lens-system-1234abcd --create-namespace \
     -f "$base/manifests/envoy-gateway-values.yaml" \
     -f "$base/examples/inference-pool/envoy-gateway-values-addon.yaml"
   ```
@@ -1060,8 +1076,10 @@ One Gateway per cluster; **one HTTPRoute per model service**, whose
   ```
 
   > If automation repeatedly runs `helm upgrade eg`, include these values there.
-  > Manual edits to `envoy-gateway-system/envoy-gateway-config` are overwritten
-  > on upgrade.
+  > Manual edits to the provider ConfigMap (for example
+  > `lens-system-1234abcd/envoy-gateway-config`, or
+  > `envoy-gateway-system/envoy-gateway-config` for a reused pre-existing
+  > install) are overwritten on upgrade.
 
 - **The cluster must allocate a LoadBalancer address.** With empty
   `status.addresses`, Gateway stays `Programmed=False`
@@ -1115,9 +1133,12 @@ New cluster fields (migration `c1f7a2b9d4e6`):
 - **Field:** `gateway_provider`; **Description:** `gke` / `istio` /
   `agentgateway` / `envoy-ai-gateway`
 
-- **Field:** `gateway_namespace` / `gateway_name`; **Description:** Default
-  `lens-gateway-<cluster-id>` / `lens-inference-gateway`; custom namespace
-  prefixes receive the same stable short-ID suffix
+- **Field:** `gateway_namespace` / `gateway_name`; **Description:** The Gateway
+  lives in the cluster's unified lens namespace (`lens_namespace`, default
+  `lens-system-<short id>`); `gateway_name` defaults to
+  `lens-inference-gateway`. The provider, shared Gateway, `ext_authz`, and IPP
+  all install there; deployment namespaces come from the deployment pool and
+  keep their own names
 
 - **Field:** `router_version` / `gie_version` / `ipp_version`; **Description:**
   Pinned versions
@@ -1138,6 +1159,21 @@ New cluster fields (migration `c1f7a2b9d4e6`):
   registration for retry. Deletion, reconciliation and auto-healing share an
   in-process cluster lock; this is not cross-process database isolation. Legacy
   unsuffixed namespaces and shared controllers are not removed by this cleanup.
+
+Gateway endpoint discovery runs in the administrator script even when the
+Gateway is reused. It finds the data-plane Service through the provider's
+owning-gateway labels (including a Service in the Envoy controller namespace),
+reads the `http` NodePort, and chooses a node address; with
+`externalTrafficPolicy=Local` it only uses a node hosting a ready Envoy endpoint
+(before falling back to a healthy worker and then a ready node). Lens persists
+the discovered `gatewayPort` and a derived public URL, but never overwrites a
+user-configured `gatewayPublicUrl`. The Model services connection indicator is
+ready only when a known serving endpoint actually answers an HTTP probe; a bare
+Gateway status address without a discovered port is not probed. An unconfigured
+portless candidate that points at the kubeconfig API-server host is dropped, but
+the API-server host with a known NodePort is a valid candidate (on single-node
+clusters the node IP is the API-server host). Explicitly configured public URLs
+always stay.
 
 #### 4.2 Publish model services and members
 
@@ -1211,6 +1247,28 @@ await GatewayOpsService().reconcile_cluster("cluster-a")
 - **ConfigMap:** `<slug>-model-map` in Gateway namespace, label
   `inference.llm-d.ai/ipp-managed=true`, containing `data.baseModel` and
   `adapters`.
+- **Non-admin handoff RBAC:** when the shared Gateway namespace is the Lens
+  namespace, the administrator script additively reconciles
+  `lens-namespace-operator` with HTTPRoute and ConfigMap writes. Member-namespace
+  `ReferenceGrant`/`InferenceModelRewrite` objects applied online stay in the
+  manifest hash but are not pending operations. Ext_authz is keyed by the live
+  Gateway UID (`/authorize/gateway/<uid>`); the legacy cluster path still
+  matches. Status exposes `authzState` (`matches`, `stale`, `unknown`),
+  `gatewayRepairRequired`, and `canReadAuthzPolicy`. A stale or unknown policy
+  returns `gateway_repair` instead of publishing routes; the handoff grants read
+  on the provider policy resource and records the Gateway UID with its evidence.
+  The administrator script's bash detector applies the same authorize-path rule
+  and re-renders a stale policy. Simulation, evaluation, and model-service
+  traffic preflight call the traffic blocker and refuse to start measured
+  traffic while authz is stale or unknown; the UI shows the same guard. A
+  request-time UID that resolves to no unique cluster returns `404`.
+- **Live route verification:** rendered route/model documents carry a
+  `lens.llm-d.ai/content-hash` annotation, and pending operations expose the same
+  `contentHash`. Gateway status reports `synced` only when every pending
+  gateway-namespace document is live with the matching hash and every HTTPRoute
+  is ready. Objects created before this annotation (the first upgrade of an
+  existing published group) do not prove sync, so an edit identity may need one
+  route handoff to reconcile them.
 
 `llm_d_lens/api/main.py` reconciles all clusters with non-disabled members every
 `LENS_MODEL_RECONCILE_INTERVAL_SECONDS`. Apply is idempotent and safe to repeat.
@@ -1251,17 +1309,20 @@ audited in `model_service_gateway_operations`.
 
 ```bash
 # Gateway ready (requires an address)
-kubectl get gateway lens-inference-gateway -n lens-gateway-1234abcd
+kubectl get gateway lens-inference-gateway -n lens-system-1234abcd
 # NAME                     CLASS              ADDRESS       PROGRAMMED
 # lens-inference-gateway   envoy-ai-gateway   10.x.x.x      True
 
-# Route references resolved
+# Route references resolved; HTTPRoutes and the IPP model-map ConfigMap live in
+# the cluster's unified lens namespace. InferencePools/EPPs remain in the
+# deployment pool namespaces.
 # Expect ResolvedRefs=True.
-kubectl get httproute -n lens-gateway-1234abcd -o yaml | grep -A3 ResolvedRefs
+kubectl get httproute -n lens-system-1234abcd -o yaml | grep -A3 ResolvedRefs
 
-# Direct local verification without an LB address
-kubectl port-forward -n envoy-gateway-system \
-  svc/$(kubectl get svc -n envoy-gateway-system \
+# Direct local verification without an LB address. A reused pre-existing
+# provider may keep its data-plane Service in envoy-gateway-system.
+kubectl port-forward -n lens-system-1234abcd \
+  svc/$(kubectl get svc -n lens-system-1234abcd \
         -l gateway.envoyproxy.io/owning-gateway-name=lens-inference-gateway \
         -o jsonpath='{.items[0].metadata.name}') 8899:80
 curl -s localhost:8899/v1/completions -H 'Content-Type: application/json' \
@@ -1272,8 +1333,9 @@ curl -s localhost:8899/v1/completions -H 'Content-Type: application/json' \
 ### 6. Troubleshooting
 
 - **Symptom:** `Programmed=False` (`AddressNotAssigned`); **Cause/check:** No LB
-  address; inspect `EXTERNAL-IP` with `kubectl get svc -n envoy-gateway-system`;
-  install cloud-provider-kind/MetalLB for kind
+  address; inspect `EXTERNAL-IP` with `kubectl get svc -n <lens namespace>`
+  (a reused pre-existing provider may still be in `envoy-gateway-system`); install
+  cloud-provider-kind/MetalLB for kind
 - **Symptom:** HTTPRoute `ResolvedRefs=False` (`InvalidKind`); **Cause/check:**
   Missing InferencePool addon (§2); verify `extensionManager.backendResources`
   includes `inference.networking.k8s.io/v1 InferencePool`

@@ -145,6 +145,74 @@ async def test_standalone_and_workflow_detail_have_identical_enrichment(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_workflow_details_mark_pool_deployment_namespaces(monkeypatch):
+    case = {
+        **deepcopy(make_record("evaluation")),
+        "kind": "guide",
+        "evaluation_run_id": "run",
+        "workload_ids": ["workload"],
+        "deployment_run_id": "deployment",
+    }
+    workflow = {"id": "workflow", "status": "succeeded", "cluster_id": "cluster-a", "cases": [case]}
+    executions = {
+        "execution-pool": SimpleNamespace(
+            namespace="lens-deploy-07",
+            status=DeploymentStatus.READY,
+            monitoring_setup=None,
+            diagnostics=SimpleNamespace(value={"namespace_pool": {"released": True}}),
+            endpoint=None,
+            provenance={},
+        ),
+        "execution-custom": SimpleNamespace(
+            namespace="llmd-qwen-custom",
+            status=DeploymentStatus.READY,
+            monitoring_setup=None,
+            diagnostics=None,
+            endpoint=None,
+            provenance={},
+        ),
+    }
+    deployment = SimpleNamespace(
+        id="deployment",
+        cases=[
+            SimpleNamespace(
+                id="case-pool",
+                status="ready",
+                provider_ref="guide",
+                attempt=1,
+                failure=None,
+                execution_id="execution-pool",
+            ),
+            SimpleNamespace(
+                id="case-custom",
+                status="ready",
+                provider_ref="guide",
+                attempt=1,
+                failure=None,
+                execution_id="execution-custom",
+            ),
+        ],
+    )
+
+    monkeypatch.setattr(router, "_get", lambda kind, _: workflow if kind == "workflow" else None)
+    monkeypatch.setattr(router, "_save", lambda _: None)
+    monkeypatch.setattr(router, "_kubernetes_resource_snapshot", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        router,
+        "_store",
+        SimpleNamespace(get_run=lambda _: deployment, get_execution=lambda execution_id: executions.get(execution_id)),
+    )
+
+    details = await router.get_workflow_run_details("workflow")
+
+    deployment_cases = details["cases"][0]["deployment_cases"]
+    assert [(item["namespace"], item["namespace_pool"], item["namespace_released"]) for item in deployment_cases] == [
+        ("lens-deploy-07", True, True),
+        ("llmd-qwen-custom", False, None),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_standalone_hydrates_read_only_context_without_recapturing_history(monkeypatch):
     run = {
         "id": "run",
@@ -407,6 +475,8 @@ async def test_deployment_monitoring_splits_namespace_monitors_and_cluster_rbac(
                             "namespace": "ns-split",
                             "status": "completed",
                             "eppAuthDelegator": "applied",
+                            "eppSubjectScope": "namespace_serviceaccounts",
+                            "eppServiceAccounts": "vllm-epp-sa",
                         },
                     }
                 )
@@ -458,6 +528,12 @@ async def test_deployment_monitoring_splits_namespace_monitors_and_cluster_rbac(
                 )
             if argv[:3] == ["kubectl", "get", "configmap"]:
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if argv[:3] == ["kubectl", "get", "clusterrolebindings"]:
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="Error from server (Forbidden): clusterrolebindings.rbac.authorization.k8s.io is forbidden",
+                )
             if argv[:2] == ["kubectl", "get"] and any(
                 arg.startswith(("servicemonitor/", "podmonitor/")) for arg in argv
             ):

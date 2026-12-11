@@ -4,7 +4,7 @@ import { recommendOptimizations, DEFAULT_DEPLOYMENT_INTENT } from './optimizatio
 import { generateSourceBundle, loadSourceCatalog } from '../../ui/inference-designer/sourceCompositionBackend';
 import { rebaseFinalConfiguration } from './sourceParameters';
 import { getHardwareProfiles } from '../../../clusters/ui/ClusterMonitoringStack/hardwareProfilesBackend';
-import { loadClusterOverview } from '../../../optimization/ui/OptimizationWorkspace/clusterBackend';
+import { loadClusterOverviewWithHardware } from '../../../optimization/ui/OptimizationWorkspace/clusterBackend';
 import { listModelCacheEntries } from '../../../model-cache/ui/ModelCache/modelCacheBackend';
 import { hasPendingSync, sourceRepository } from '../../../model-cache/ui/ModelCache/modelCachePresentation';
 import { listStorageVolumes } from '../../../storage/ui/StorageManagement/storageManagementBackend';
@@ -68,7 +68,7 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
         clusterId: requirements.cluster_id, model: run.request.model,
         modelCacheEntryId: entry.id, storageVolumeId: volume.id,
         profileId: profile.id, accelerator: profile.upstream_variant, image: '',
-        sourceCommit: catalog.commit, sourceNamespace: volume.dynamicPvc?.namespace || volume.localDisk?.namespace || volume.nfs?.namespace || 'llm-d-bench-storage',
+        sourceCommit: catalog.commit, sourceNamespace: volume.namespace || volume.dynamicPvc?.namespace || volume.localDisk?.namespace || volume.nfs?.namespace || 'lens-system',
         sourceVariables: compositionDefaults(catalog), selectedGuides, capabilityOverrides: overrides, guideChoices: {},
         candidateCapabilities: Object.keys(overrides).filter(id => !userChoices.has(id)),
         planningMode: run.request.planning_mode,
@@ -95,18 +95,28 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
     return resolveCompositionDraft(catalog, draft);
 }
 
+/** Choose the message for an empty accelerator list from the overview's access flags. */
+export function acceleratorProfileError(overview) {
+    const kubernetes = overview?.kubernetes || {};
+    const restriction = kubernetes.restrictedResources || [];
+    if (restriction.includes('nodes') && (kubernetes.telemetrySource === 'unavailable' || kubernetes.prometheusReachable === false)) {
+        return "This kubeconfig cannot list nodes and Prometheus is unreachable, so Lens cannot detect accelerators. Check the cluster's monitoring, then retry.";
+    }
+    return 'Select a supported accelerator profile for this cluster, then retry resource generation.';
+}
+
 export async function renderDeploymentPlan(run, { compare = false, editedDraft, profileId, onProgress } = {}) {
     const clusterId = run.request.requirements.cluster_id;
     onProgress?.('Loading the pinned Guide catalog, hardware profiles and model cache.');
     const [catalog, hardware, overview, entries, volumes] = await Promise.all([
-        loadSourceCatalog(clusterId), getHardwareProfiles(), loadClusterOverview(clusterId),
+        loadSourceCatalog(clusterId), getHardwareProfiles(), loadClusterOverviewWithHardware(clusterId),
         listModelCacheEntries({ clusterId, storageVolumeId: run.request.storage_volume_id }),
         listStorageVolumes({ clusterId }),
     ]);
     const profiles = blueprintClusterProfiles(overview, hardware.profiles || []);
     const selectedProfile = editedDraft?.profileId || profileId || run.configuration_plan?.source_draft?.profileId;
     const profile = profiles.find(item => item.id === selectedProfile) || (!selectedProfile && profiles.length === 1 ? profiles[0] : null);
-    if (!profile?.upstream_variant) throw Object.assign(new Error('Select a supported accelerator profile for this cluster, then retry resource generation.'), { profiles });
+    if (!profile?.upstream_variant) throw Object.assign(new Error(acceleratorProfileError(overview)), { profiles });
     const entry = entries.find(item => item.status === 'ready' && !hasPendingSync(item)
         && sourceRepository(item).toLowerCase() === run.request.model.toLowerCase()
         && (!run.request.model_revision || (item.source?.huggingface?.revision || 'main') === run.request.model_revision) && item.storageVolumeId === run.request.storage_volume_id);

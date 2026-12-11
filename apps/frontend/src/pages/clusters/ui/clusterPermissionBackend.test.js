@@ -6,15 +6,20 @@ import {
     completeExecution,
     deleteCluster,
     executeOperation,
+    executionCompletionProgress,
     getCluster,
     getPlan,
+    OPERATION_PROGRESS_MAX_FAILURES,
     parseDeleteCleanupHandoff,
     permissionCheck,
     permissionDetails,
     permissionRemediation,
+    previewClusterDeletion,
     putPlan,
+    recoverExecutionRun,
     saveDraftHfToken,
     verifyAdminHandoff,
+    waitForOperationProgress,
 } from './clusterPermissionBackend.js';
 
 test('cluster and plan reads target the encoded cluster routes', async (t) => {
@@ -123,6 +128,20 @@ test('executeOperation sends plan/token headers and only secret values when pres
     assert.equal(calls[1].options.headers.get('X-Lens-Execution-Token'), 'run-token');
 });
 
+test('executeOperation opts into async execution with the completion header', async (t) => {
+    let captured;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        captured = { url, options };
+        return Response.json({ status: 'running', phase: 'starting' });
+    });
+
+    const started = await executeOperation('c1', 'images.prepull', { planHash: 'plan-hash', background: true });
+    assert.equal(started.body.status, 'running');
+    assert.equal(captured.url, '/api/cluster/clusters/c1/operations/images.prepull/execute');
+    assert.equal(captured.options.headers.get('X-Lens-Async-Completion'), '1');
+    assert.equal(captured.options.headers.get('X-Lens-Plan-Hash'), 'plan-hash');
+});
+
 test('completeExecution posts the plan hash and run token', async (t) => {
     let captured;
     t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -133,6 +152,23 @@ test('completeExecution posts the plan hash and run token', async (t) => {
     assert.equal(captured.url, '/api/cluster/clusters/c1/execution/complete');
     assert.equal(captured.options.headers.get('X-Lens-Plan-Hash'), 'plan-hash');
     assert.equal(captured.options.headers.get('X-Lens-Execution-Token'), 'run-token');
+});
+
+test('completeExecution supports a fully reusable plan with no token', async (t) => {
+    let captured;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        captured = { url, options };
+        return Response.json({ status: 'running', phase: 'operations' });
+    });
+
+    assert.deepEqual(
+        await completeExecution('c1', { planHash: 'plan-hash', token: null, background: true }),
+        { status: 'running', phase: 'operations' },
+    );
+    assert.equal(captured.url, '/api/cluster/clusters/c1/execution/complete');
+    assert.equal(captured.options.headers.get('X-Lens-Plan-Hash'), 'plan-hash');
+    assert.equal(captured.options.headers.get('X-Lens-Execution-Token'), null);
+    assert.equal(captured.options.headers.get('X-Lens-Async-Completion'), '1');
 });
 
 test('cancelExecution forwards the token and force flag', async (t) => {
@@ -194,7 +230,7 @@ test('getCluster forwards caller abort to the fetch request', async (t) => {
     await assert.rejects(pending, /navigation cancelled/);
 });
 
-test('deleteCluster sends DELETE and optional confirmAdminCleanup query param', async (t) => {
+test('deleteCluster sends DELETE and only the selected cleanup options', async (t) => {
     const calls = [];
     t.mock.method(globalThis, 'fetch', async (url, options) => {
         calls.push({ url, options });
@@ -203,11 +239,84 @@ test('deleteCluster sends DELETE and optional confirmAdminCleanup query param', 
 
     assert.deepEqual(await deleteCluster('a/b'), {});
     assert.deepEqual(await deleteCluster('c1', { confirmAdminCleanup: true }), {});
+    assert.deepEqual(
+        await deleteCluster('c2', {
+            confirmAdminCleanup: true,
+            cleanDeployments: true,
+            deleteLensNamespace: true,
+            deleteCrds: true,
+        }),
+        {},
+    );
 
     assert.equal(calls[0].url, '/api/cluster/clusters/a%2Fb');
     assert.equal(calls[0].options.method, 'DELETE');
     assert.equal(calls[1].url, '/api/cluster/clusters/c1?confirmAdminCleanup=true');
     assert.equal(calls[1].options.method, 'DELETE');
+    assert.equal(
+        calls[2].url,
+        '/api/cluster/clusters/c2?confirmAdminCleanup=true&cleanDeployments=true&deleteLensNamespace=true&deleteCrds=true',
+    );
+});
+
+test('deleteCluster supports the draft discard path and returns the leftover script', async (t) => {
+    let captured;
+    const body = {
+        discarded: true,
+        leftovers: [{ id: 'crd.metrics-reader', title: 'Delete ClusterRoleBinding metrics-reader' }],
+        script: '#!/usr/bin/env bash\nkubectl delete clusterrolebinding metrics-reader\n',
+        scriptFilename: 'lens-cluster-leftovers.sh',
+        instructions: 'Run the script to remove the cluster-scoped leftovers.',
+    };
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        captured = { url, options };
+        return Response.json(body);
+    });
+
+    assert.deepEqual(await deleteCluster('a/b', { discard: true }), body);
+    assert.equal(captured.url, '/api/cluster/clusters/a%2Fb?discard=true');
+    assert.equal(captured.options.method, 'DELETE');
+});
+
+test('previewClusterDeletion sends only the selected options', async (t) => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, options });
+        return Response.json({ clusterId: 'c1' });
+    });
+
+    const empty = {
+        clusterId: 'c1',
+        deployments: [],
+        crds: [],
+        crdsNotDeleted: [],
+        operations: [],
+        notDeleted: [],
+        warnings: [],
+    };
+    assert.deepEqual(await previewClusterDeletion('a/b'), empty);
+    assert.deepEqual(await previewClusterDeletion('c1', { deleteLensNamespace: true, deleteCrds: true }), empty);
+
+    assert.equal(calls[0].url, '/api/cluster/clusters/a%2Fb/deletion-preview');
+    assert.equal(calls[0].options?.method, undefined);
+    assert.equal(
+        calls[1].url,
+        '/api/cluster/clusters/c1/deletion-preview?deleteLensNamespace=true&deleteCrds=true',
+    );
+});
+
+test('previewClusterDeletion exposes operations and notDeleted lists', async (t) => {
+    t.mock.method(globalThis, 'fetch', async () =>
+        Response.json({
+            clusterId: 'c1',
+            operations: [{ id: 'gateway.namespace', title: 'Delete namespace' }],
+            notDeleted: [{ component: 'Intel GPU exporter', reason: 'pre-existing' }],
+        }),
+    );
+
+    const preview = await previewClusterDeletion('c1', { deleteLensNamespace: true });
+    assert.deepEqual(preview.operations, [{ id: 'gateway.namespace', title: 'Delete namespace' }]);
+    assert.deepEqual(preview.notDeleted, [{ component: 'Intel GPU exporter', reason: 'pre-existing' }]);
 });
 
 test('parseDeleteCleanupHandoff parses 409 admin cleanup and 502 unreachable handoffs', async (t) => {
@@ -301,4 +410,114 @@ test('parseDeleteCleanupHandoff returns null for non-handoff delete errors', () 
     });
     assert.equal(scriptOnly502?.confirmRequired, true);
     assert.equal(scriptOnly502?.unreachable, true);
+});
+
+test('completeExecution can start background completion and poll its progress', async (t) => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push({ url, options });
+        if (options?.method === 'POST') {
+            return new Response(JSON.stringify({ status: 'running', phase: 'preparing' }), {
+                status: 202,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        }
+        return new Response(JSON.stringify({ status: 'succeeded', phase: 'done' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        });
+    });
+    assert.deepEqual(
+        await completeExecution('c1', { planHash: 'plan-hash', token: 'run-token', background: true }),
+        { status: 'running', phase: 'preparing' },
+    );
+    assert.equal(calls[0].options.headers.get('X-Lens-Async-Completion'), '1');
+    assert.deepEqual(await executionCompletionProgress('c1'), { status: 'succeeded', phase: 'done' });
+    assert.equal(calls[1].url, '/api/cluster/clusters/c1/execution/complete/progress');
+});
+
+test('recoverExecutionRun reloads the ledger and adopts the progress token', async (t) => {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+        if (url.endsWith('/execution/complete/progress')) {
+            return Response.json({
+                status: 'succeeded',
+                result: { operationId: 'gateway.namespace', status: 'user_done', token: 'live-token' },
+            });
+        }
+        if (url === '/api/cluster/clusters/c1') {
+            return Response.json({ executionOperations: { 'gateway.namespace': 'user_done' } });
+        }
+        return Response.json({});
+    });
+
+    const recovered = await recoverExecutionRun('c1');
+    assert.deepEqual(recovered.ledger, { 'gateway.namespace': 'user_done' });
+    assert.equal(recovered.token, 'live-token');
+    assert.equal(recovered.progress.status, 'succeeded');
+});
+
+test('waitForOperationProgress retries transient failures with backoff', async () => {
+    const sleeps = [];
+    let calls = 0;
+    const progress = await waitForOperationProgress(
+        'c1',
+        { status: 'running' },
+        {
+            poll: async () => {
+                calls += 1;
+                if (calls < 3) {
+                    const error = new Error('bad gateway');
+                    error.status = 502;
+                    throw error;
+                }
+                return { status: 'succeeded', result: { token: 'run-token' } };
+            },
+            sleep: async (ms) => { sleeps.push(ms); },
+        },
+    );
+
+    assert.equal(progress.result.token, 'run-token');
+    assert.equal(calls, 3);
+    assert.ok(sleeps.length >= 4);
+    assert.ok(sleeps.includes(2000), 'consecutive failures must back off');
+});
+
+test('waitForOperationProgress fails fast on authorization errors', async () => {
+    let calls = 0;
+    const error = new Error('forbidden');
+    error.status = 403;
+
+    await assert.rejects(
+        waitForOperationProgress(
+            'c1',
+            { status: 'running' },
+            {
+                poll: async () => { calls += 1; throw error; },
+                sleep: async () => {},
+            },
+        ),
+        (failure) => failure === error,
+    );
+    assert.equal(calls, 1);
+});
+
+test('waitForOperationProgress stops after bounded transient failures', async () => {
+    let calls = 0;
+    await assert.rejects(
+        waitForOperationProgress(
+            'c1',
+            { status: 'running' },
+            {
+                poll: async () => {
+                    calls += 1;
+                    const error = new Error('unavailable');
+                    error.status = 503;
+                    throw error;
+                },
+                sleep: async () => {},
+            },
+        ),
+        /Lost contact while waiting for the operation/,
+    );
+    assert.equal(calls, OPERATION_PROGRESS_MAX_FAILURES);
 });

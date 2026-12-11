@@ -96,17 +96,50 @@ def single_case_namespace_lookup(request, case) -> tuple[str | None, str | None]
     )
 
 
-async def resolve_bootstrapped_target_namespace(cluster_id: str, request, case) -> str | None:
-    """Validate an explicit target_namespace and confirm its cluster bootstrap marker."""
+async def resolve_bootstrapped_target_namespace(
+    cluster_id: str, request, case, *, owner_user_id: str | None = None
+) -> str | None:
+    """Resolve the run's target namespace from an explicit target or a supplied claim.
+
+    A claim id alone is enough: it is the ownership proof for exactly one pool
+    namespace, so the deploy must land there instead of acquiring a fresh one.
+    """
     from llm_d_lens.deploy import capabilities
+    from llm_d_lens.deploy.namespace_pool import resolve_claim, validate_claim
 
     case_prov = case.create_request.provenance or {}
+    claim_id = request.provenance.get("namespace_claim_id") or case_prov.get("namespace_claim_id")
     requested_ns = request.provenance.get("target_namespace") or case_prov.get("target_namespace")
     if isinstance(requested_ns, str) and requested_ns.strip():
         validated_ns = capabilities.validate_deployment_namespace(requested_ns.strip(), cluster_id=cluster_id)
-        if await capabilities.is_bootstrap_marker_present(cluster_id, validated_ns):
+        if claim_id:
+            return validate_claim(cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=claim_id)
+        if request.provenance.get("retry_of"):
+            # A retry reuses its previous target after the claim was released;
+            # the worker's occupy path re-locks it or refuses a foreign holder.
             return validated_ns
+        return validate_claim(cluster_id, validated_ns, owner_user_id=owner_user_id, claim_id=None)
+    if claim_id:
+        return resolve_claim(
+            cluster_id,
+            str(claim_id),
+            owner_user_id=owner_user_id,
+        )
     return None
+
+
+async def ensure_pool_capacity(cluster_id: str, run) -> None:
+    """Fail before persisting a run when the namespace pool cannot place its unbound cases."""
+    if cluster_registry.get_cluster(cluster_id) is None:
+        return
+    from llm_d_lens.deploy.namespace_pool import ensure_capacity
+
+    unbound = 0
+    for case in run.cases:
+        policy = (case.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+        if not (isinstance(policy, dict) and policy.get("exact")):
+            unbound += 1
+    await ensure_capacity(cluster_id, unbound)
 
 
 class DuplicateActiveDeploymentNameError(ValueError):
@@ -242,20 +275,29 @@ def ensure_unique_active_deployment_names(store, cluster_id: str | None, run) ->
             )
 
 
-def ensure_namespace_not_used_by_active_execution(store, namespace: str) -> None:
-    """Reject reusing a verified namespace that already belongs to an active execution."""
+def ensure_namespace_not_used_by_active_execution(store, namespace: str, *, cluster_id: str | None = None) -> None:
+    """Reject reusing a verified namespace that already belongs to an active execution.
+
+    ``lens-deploy-NN`` pool namespaces exist on every cluster, so an execution
+    only blocks reuse on the cluster it actually runs on. Executions whose
+    cluster is not recorded keep blocking (fail closed).
+    """
     list_executions = getattr(store, "list_executions", None)
     if not callable(list_executions):
         return
-    active_owner = next(
-        (
-            execution
-            for execution in list_executions()
-            if execution.namespace == namespace
-            and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
-        ),
-        None,
-    )
+    from llm_d_lens.deploy.executions import execution_cluster_id
+
+    active_owner = None
+    for execution in list_executions():
+        if execution.namespace != namespace:
+            continue
+        if execution.status in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
+            continue
+        owner_cluster = execution_cluster_id(execution)
+        if cluster_id and owner_cluster is not None and owner_cluster != cluster_id:
+            continue
+        active_owner = execution
+        break
     if active_owner is not None:
         raise ValueError(
             f"target namespace '{namespace}' is already used by an active deployment ({active_owner.execution_id})"
@@ -276,6 +318,7 @@ def bind_single_case_target_namespace(run, case, verified_ns: str | None) -> Non
         run.provenance.pop("target_namespace", None)
         if case.create_request.provenance is not None:
             case.create_request.provenance.pop("target_namespace", None)
+            case.create_request.provenance.pop("namespace_claim_id", None)
         policy_value = dict(case.create_request.deployment_policy.value or {})
         ns_policy = policy_value.get("namespace_policy")
         if isinstance(ns_policy, dict) and "exact" in ns_policy:
@@ -406,9 +449,21 @@ class DeploymentRunManager:
         # A connected cluster is the authority for the llm-d checkout used by
         # every deployment path. Do not clone a second copy from an artifact's
         # guide_source or reconstruct a cache path.
+        request.provenance.pop("_owner_user_id", None)
+        for configuration in request.configurations:
+            configuration.provenance.pop("_owner_user_id", None)
         request.provenance["deployment_source"] = cluster_deployment_source(session, deployment_source)
         run = DeploymentPlanService(self.store).build_run(request)
+        run.provenance.pop("_owner_user_id", None)
+        for run_case in run.cases:
+            run_case.create_request.provenance.pop("_owner_user_id", None)
+        if owner_user_id:
+            # Internal: lets the namespace factory record the backend caller as claim owner.
+            run.provenance["_owner_user_id"] = owner_user_id
+            for run_case in run.cases:
+                run_case.create_request.provenance["_owner_user_id"] = owner_user_id
         async with self.verified_namespace_binding(run, request, session.server_id, owner_user_id):
+            await ensure_pool_capacity(session.server_id, run)
             with self._create_run_lock:
                 ensure_unique_active_deployment_names(self.store, session.server_id, run)
                 run = self.store.create_run(run)
@@ -441,9 +496,22 @@ class DeploymentRunManager:
         try:
             verified_ns = consumed_ns
             if verified_ns is None:
-                verified_ns = await resolve_bootstrapped_target_namespace(server_id, request, case)
+                verified_ns = await resolve_bootstrapped_target_namespace(
+                    server_id, request, case, owner_user_id=owner_user_id
+                )
             if verified_ns:
-                ensure_namespace_not_used_by_active_execution(self.store, verified_ns)
+                from llm_d_lens.deploy.namespace_pool import validate_claim
+
+                validate_claim(
+                    server_id,
+                    verified_ns,
+                    owner_user_id=owner_user_id,
+                    claim_id=request.provenance.get("namespace_claim_id"),
+                )
+                claim_id = request.provenance.get("namespace_claim_id")
+                if claim_id:
+                    case.create_request.provenance["namespace_claim_id"] = claim_id
+                ensure_namespace_not_used_by_active_execution(self.store, verified_ns, cluster_id=server_id)
             bind_single_case_target_namespace(run, case, verified_ns)
             yield
         except BaseException:

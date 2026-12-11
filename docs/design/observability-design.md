@@ -41,7 +41,22 @@ The MVP does not include:
 
 The design follows the current behavior of the script on the llm-d `main` branch:
 
-- The default namespace is `llm-d-monitoring`.
+- The standalone monitor service's default namespace is `llm-d-monitoring`.
+  A cluster registered through the Lens create-cluster wizard chooses a
+  monitoring namespace (`monitoring.namespace`, defaulting to the unified Lens
+  namespace) and a Grafana namespace (`monitoring.grafanaNamespace`, defaulting
+  to the monitoring namespace). Detection reuses a healthy existing
+  Prometheus/Grafana there (`skipped-existing`) and labels Lens monitors and
+  dashboard ConfigMaps for the existing selectors/sidecar; otherwise Lens
+  installs the managed stack and records namespace ownership. Lens dashboard
+  ConfigMaps are placed in the dashboard sidecar's `NAMESPACE` with its
+  `LABEL`/`LABEL_VALUE` and `FOLDER_ANNOTATION` (the datasource sidecar is
+  ignored), and carry per-cluster ownership labels for deletion, so they are
+  removed even when both Prometheus and Grafana are reused; a reused Grafana
+  without a sidecar is left untouched and reported as non-blocking. Reused
+  stacks are never deleted. Accelerator exporters install in the Lens namespace.
+  Grafana links and datasources use Services discovered by operator labels and
+  named ports, never the headless operator Service.
 - The Helm release is fixed as `llmd`.
 - The installed chart is `prometheus-community/kube-prometheus-stack`.
 - Central mode is used by default, and Prometheus discovers ServiceMonitor, PodMonitor, and PrometheusRule across namespaces.
@@ -183,6 +198,10 @@ unreachable  Kubernetes API unreachable or credentials lack permissions
 If the release does not exist but residual core resources are detected, the status is `degraded` rather than `absent`, and the installation operation returns a conflict to avoid overwriting resources of unknown origin.
 
 The response contains `observed_at` and `stale`. After a frontend request fails, the last successful snapshot is retained, but it must be shown as stale and must not continue to appear healthy.
+
+Deployment monitoring shares the deployment bootstrap-marker rule: a completed marker in a pool namespace remains valid across Lens registrations, and EPP coverage prefers live ClusterRoleBindings, then the marker's explicit account list or `namespace_serviceaccounts` scope. ServiceMonitor and PodMonitor selector labels are read per kind from the administrator record, then the live detection cache. When a reused external Prometheus's labels are unknown, the status item carries `warnings` and the deployment observability panel shows them; the deployment worker applies the same labels when it creates monitors.
+
+A reused kube-prometheus-stack is discovered by component type rather than only the Lens `instance=llmd` label: Prometheus and Alertmanager are recognized through their CR-managed StatefulSets/Pods, companion workloads are excluded, and Grafana dashboards are read from the sidecar's placement namespace (falling back to the Lens namespace) with the sidecar's label. Components that cannot be determined are reported as `unknown` and are not counted as failures in the aggregate stack status.
 
 ### 5. Backend API
 
@@ -817,9 +836,10 @@ class AcceleratorInstallRequest(StrictModel):
 Prometheus / Grafana are **always enabled** (Decision 4): xpumd does not deploy an
 independent monitoring stack; instead it reuses the existing Cluster infrastructure
 Prometheus and Grafana—`prometheus.release` uses the cluster stack release (`llmd`),
-and `grafana.namespace` uses the cluster stack namespace (`llm-d-monitoring`); see
-the install command in §6.2. Therefore the request body no longer exposes
-`enable_prometheus` / `enable_grafana` switches.
+and `grafana.namespace` uses the cluster stack namespace (the cluster's unified
+lens namespace for wizard-registered clusters, or the explicit standalone
+`llm-d-monitoring` namespace); see the install command in §6.2. Therefore the
+request body no longer exposes `enable_prometheus` / `enable_grafana` switches.
 
 #### 4.3 `AcceleratorStatusResponse`
 
@@ -1027,9 +1047,11 @@ install when the release does not exist, reconcile by upgrade when it exists but
 `ready` via the preflight `stack_state` check (409 `ALREADY_INSTALLED`).
 
 Here, `<cluster-stack release>` / `<cluster-stack namespace>` are obtained from
-`cluster_stack.get_status()` detection (default `llmd` / `llm-d-monitoring`),
-consistent with the deployment performed by `install-prometheus-grafana.sh`; both
-can be overridden by configuration, but default to following the cluster stack.
+`cluster_stack.get_status()` detection (default `llmd` / `llm-d-monitoring` for
+the standalone service, or the cluster's unified lens namespace for a
+wizard-registered cluster), consistent with the deployment performed by
+`install-prometheus-grafana.sh`; both can be overridden by configuration, but
+default to following the cluster stack.
 
 When `access_mode == "dra"`, the service layer first ensures that the namespace has
 the required label (creating the namespace and applying

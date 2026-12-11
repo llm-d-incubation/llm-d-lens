@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
@@ -34,6 +36,8 @@ from llm_d_lens.infrastructure.artifacts.store import register_artifacts
 from llm_d_lens.infrastructure.kubernetes import scoped_runner
 from llm_d_lens.infrastructure.storage.paths import storage_path
 
+logger = logging.getLogger(__name__)
+
 
 def requires_prepared_plan(configurations) -> bool:
     for configuration in configurations:
@@ -52,6 +56,7 @@ def request_identity(request) -> str:
     value = request.model_dump(mode="json", exclude={"prepared_plan_id", "expected_plan_digest", "acknowledge_unknown"})
     value["provenance"].pop("cluster_session_id", None)
     value["provenance"].pop("target_namespace", None)
+    value["provenance"].pop("_owner_user_id", None)
     if value.get("runtime_binding"):
         value["runtime_binding"].pop("cluster_session_id", None)
     return configuration_checksum(value)
@@ -83,6 +88,11 @@ async def _api_group_available(cluster_id: str, path: str) -> bool:
 
 
 async def _namespace_bootstrapped(cluster_id: str, namespace: str) -> bool:
+    from llm_d_lens.deploy.namespace_pool import is_pool_namespace
+
+    # Pool namespaces exist by design; their claim, access and emptiness are verified when locked.
+    if is_pool_namespace(namespace):
+        return True
     try:
         from llm_d_lens.deploy.capabilities import is_bootstrap_marker_present
     except ImportError:
@@ -301,6 +311,7 @@ async def storage_resources(context: dict) -> list[dict]:
         _satellite_pv_manifest,
         _satellite_pvc_manifest,
         get_ready_volume,
+        volume_source_unknown,
     )
 
     volume_id = (context.get("runtime") or {}).get("storageVolumeId")
@@ -312,6 +323,12 @@ async def storage_resources(context: dict) -> list[dict]:
         return []
     if volume.kind == StorageVolumeKind.DYNAMIC_PVC:
         raise ValueError("A dynamic PVC cannot be mirrored into the prepared deployment namespace")
+    if volume_source_unknown(volume):
+        raise ValueError(
+            f"storage volume {volume.id} reuses the retained claim {volume.pvc_name!r}, but its "
+            "PersistentVolume source (hostPath or NFS server/path) is unknown. Provide the source "
+            "on the adopted volume before preparing the deployment."
+        )
     return [_satellite_pv_manifest(volume, namespace=namespace), _satellite_pvc_manifest(volume, namespace=namespace)]
 
 
@@ -323,14 +340,22 @@ def restart_request(run, case_id):
         raise ValueError("Only stopped or failed deployment cases can be prepared for restart")
     if run.provenance.get("evaluation_id"):
         raise ValueError("Retry this deployment through its owning Evaluation workflow")
+    case_provenance = getattr(getattr(case, "create_request", None), "provenance", None) or {}
+    target_namespace = case_provenance.get("target_namespace") or run.provenance.get("target_namespace")
+    provenance = {
+        **{key: value for key, value in run.provenance.items() if not key.startswith("_prepared")},
+        "retry_of": {"run_id": run.id, "case_id": case.id},
+    }
+    # The previous attempt consumed its claim. Reuse the verified target via
+    # the exact policy so the new plan re-locks it; never replay the stale id.
+    provenance.pop("namespace_claim_id", None)
+    if isinstance(target_namespace, str) and target_namespace.strip():
+        provenance["target_namespace"] = target_namespace
     return DeploymentRunCreateRequest(
         configurations=[run.source_configurations[case.source_configuration_ordinal].model_copy(deep=True)],
         failure_policy=run.failure_policy,
         runtime_binding=run.provenance.get("runtime_binding"),
-        provenance={
-            **{key: value for key, value in run.provenance.items() if not key.startswith("_prepared")},
-            "retry_of": {"run_id": run.id, "case_id": case.id},
-        },
+        provenance=provenance,
     )
 
 
@@ -344,15 +369,24 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
         raise ValueError("Prepared plan requires the selected cluster and its active session")
     identity = request_identity(request)
     bound = request.model_copy(deep=True)
+    bound.provenance.pop("_owner_user_id", None)
     bound.provenance["deployment_source"] = cluster_deployment_source(
         session, bound.provenance.get("deployment_source")
     )
     for configuration in bound.configurations:
+        configuration.provenance.pop("_owner_user_id", None)
         if configuration.checksum != configuration_checksum(configuration.content):
             raise ValueError("Configuration checksum does not match content")
         if (configuration.provenance.get("cluster_ref") or {}).get("id") != session.server_id:
             raise ValueError("Configuration must be regenerated for the selected cluster")
     run = DeploymentPlanService(manager.store).build_run(bound)
+    run.provenance.pop("_owner_user_id", None)
+    for run_case in run.cases:
+        run_case.create_request.provenance.pop("_owner_user_id", None)
+    if owner_user_id:
+        run.provenance["_owner_user_id"] = owner_user_id
+        for run_case in run.cases:
+            run_case.create_request.provenance["_owner_user_id"] = owner_user_id
     if len(run.cases) == 1:
         from llm_d_lens.deploy import capabilities
         from llm_d_lens.deploy.application import (
@@ -372,47 +406,90 @@ async def prepare(manager, request, *, owner_user_id: str | None = None) -> Depl
             prepared_plan_id=None,
         )
         if verified_ns is None:
-            verified_ns = await resolve_bootstrapped_target_namespace(session.server_id, bound, case)
+            verified_ns = await resolve_bootstrapped_target_namespace(
+                session.server_id, bound, case, owner_user_id=owner_user_id
+            )
         if verified_ns:
-            ensure_namespace_not_used_by_active_execution(manager.store, verified_ns)
+            from llm_d_lens.deploy.namespace_pool import validate_claim
+
+            claim_id = bound.provenance.get("namespace_claim_id")
+            if claim_id:
+                validate_claim(
+                    session.server_id,
+                    verified_ns,
+                    owner_user_id=owner_user_id,
+                    claim_id=claim_id,
+                )
+                case.create_request.provenance["namespace_claim_id"] = claim_id
+            elif not bound.provenance.get("retry_of"):
+                # Non-retry target namespaces still require a live claim.
+                validate_claim(session.server_id, verified_ns, owner_user_id=owner_user_id)
+            ensure_namespace_not_used_by_active_execution(manager.store, verified_ns, cluster_id=session.server_id)
         bind_single_case_target_namespace(run, case, verified_ns)
     worker = manager._worker(run)
-    artifacts = []
+    acquired_drafts: list[str] = []
     for case in run.cases:
-        artifact, context = await worker.prepare_case(case)
-        manifest = Path(artifact.manifest_ref).read_text(encoding="utf-8")
-        comparison = bound.configurations[case.source_configuration_ordinal].content.get("comparisonBudget")
-        if comparison:
-            actual = workload_summary(list(yaml.safe_load_all(manifest)))
-            if actual["unmodeled"] or actual["resourceRequests"].get(comparison["resource"]) != comparison["quantity"]:
-                raise ValueError("Rendered baseline accelerator requests do not match the source DS comparison budget")
-            context["comparison_budget"] = comparison
-        validate_review_resources(
-            [item for item in yaml.safe_load_all(manifest) if item is not None], context["namespace"]
+        case_provenance = case.create_request.provenance or {}
+        policy = (case.create_request.deployment_policy.value or {}).get("namespace_policy") or {}
+        exact_namespace = policy.get("exact") if isinstance(policy, Mapping) else None
+        if not case_provenance.get("target_namespace") and not exact_namespace:
+            acquired_drafts.append(str(case_provenance.get("namespace_claim_id") or case.create_request.request_id))
+    try:
+        artifacts = []
+        for case in run.cases:
+            artifact, context = await worker.prepare_case(case)
+            manifest = Path(artifact.manifest_ref).read_text(encoding="utf-8")
+            comparison = bound.configurations[case.source_configuration_ordinal].content.get("comparisonBudget")
+            if comparison:
+                actual = workload_summary(list(yaml.safe_load_all(manifest)))
+                if (
+                    actual["unmodeled"]
+                    or actual["resourceRequests"].get(comparison["resource"]) != comparison["quantity"]
+                ):
+                    raise ValueError(
+                        "Rendered baseline accelerator requests do not match the source DS comparison budget"
+                    )
+                context["comparison_budget"] = comparison
+            validate_review_resources(
+                [item for item in yaml.safe_load_all(manifest) if item is not None], context["namespace"]
+            )
+            frozen = asdict(artifact)
+            frozen["deployment_contract"]["preparedStorage"] = await storage_resources(context)
+            frozen["manifest_ref"] = None
+            frozen["manifest_checksum"] = text_checksum(manifest)
+            artifacts.append({"artifact": frozen, "manifest": manifest, "context": context})
+        raw_target_ns = request.provenance.get("target_namespace")
+        requested_target_ns = (
+            raw_target_ns.strip() if isinstance(raw_target_ns, str) and raw_target_ns.strip() else None
         )
-        frozen = asdict(artifact)
-        frozen["deployment_contract"]["preparedStorage"] = await storage_resources(context)
-        frozen["manifest_ref"] = None
-        frozen["manifest_checksum"] = text_checksum(manifest)
-        artifacts.append({"artifact": frozen, "manifest": manifest, "context": context})
-    raw_target_ns = request.provenance.get("target_namespace")
-    requested_target_ns = raw_target_ns.strip() if isinstance(raw_target_ns, str) and raw_target_ns.strip() else None
-    payload = {
-        "schemaVersion": "deployment-plan.v1",
-        "requestIdentity": identity,
-        "requestedTargetNamespace": requested_target_ns,
-        "run": run.model_dump(mode="json"),
-        "artifacts": artifacts,
-    }
-    plan = DeploymentPreparedPlan(
-        cluster_id=session.server_id,
-        owner_user_id=owner_user_id,
-        digest=configuration_checksum(payload),
-        payload=payload,
-        preflight={},
-    )
-    plan.preflight = await preflight(plan)
-    return DeploymentPlanDao().create(plan)
+        payload = {
+            "schemaVersion": "deployment-plan.v1",
+            "requestIdentity": identity,
+            "requestedTargetNamespace": requested_target_ns,
+            "run": run.model_dump(mode="json"),
+            "artifacts": artifacts,
+        }
+        plan = DeploymentPreparedPlan(
+            cluster_id=session.server_id,
+            owner_user_id=owner_user_id,
+            digest=configuration_checksum(payload),
+            payload=payload,
+            preflight={},
+        )
+        plan.preflight = await preflight(plan)
+        return DeploymentPlanDao().create(plan)
+    except BaseException:
+        # A plan that fails before creation must not leave the pool namespace it acquired locked.
+        from llm_d_lens.deploy import namespace_pool
+
+        for draft in acquired_drafts:
+            try:
+                await namespace_pool.release_claim(session.server_id, draft, owner_user_id=owner_user_id)
+            except namespace_pool.NamespacePoolError:
+                pass
+            except Exception:  # noqa: BLE001 - preserve the original preparation error
+                logger.warning("Could not release failed prepared-plan claim %s", draft, exc_info=True)
+        raise
 
 
 def public_plan(plan: DeploymentPreparedPlan) -> dict:
@@ -560,6 +637,13 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
     if report["status"] == "fail" or report["status"] == "unknown" and not request.acknowledge_unknown:
         raise ValueError("Deployment preflight failed or its unknown constraints have not been acknowledged")
     run = DeploymentRun.model_validate(plan.payload["run"])
+    run.provenance.pop("_owner_user_id", None)
+    for run_case in run.cases:
+        run_case.create_request.provenance.pop("_owner_user_id", None)
+    if owner_user_id:
+        run.provenance["_owner_user_id"] = owner_user_id
+        for run_case in run.cases:
+            run_case.create_request.provenance["_owner_user_id"] = owner_user_id
     is_single_case = len(run.cases) == 1 and len(artifacts) == 1
     case_ns: str | None = None
     consumed_ns: str | None = None
@@ -586,6 +670,8 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
                 deployment_name=deployment_name_str,
                 prepared_plan_id=plan.id,
             )
+    occupied_claims: list[tuple[str, str]] = []
+    consumed = False
     try:
         from llm_d_lens.deploy.application import (
             ensure_namespace_not_used_by_active_execution,
@@ -595,8 +681,20 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
         for entry in artifacts:
             entry_ns = (entry.get("context") or {}).get("namespace")
             if isinstance(entry_ns, str) and entry_ns:
-                ensure_namespace_not_used_by_active_execution(manager.store, entry_ns)
+                ensure_namespace_not_used_by_active_execution(manager.store, entry_ns, cluster_id=plan.cluster_id)
         await _ensure_consume_permissions(plan, run, request, verified_ns=consumed_ns)
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace, occupy
+
+        # Check the name conflict before turning configuration locks into occupied, non-expiring ones.
+        ensure_unique_active_deployment_names(manager.store, plan.cluster_id, run)
+        for entry, case in zip(artifacts, run.cases, strict=True):
+            entry_ns = (entry.get("context") or {}).get("namespace")
+            if is_pool_namespace(entry_ns):
+                claim_id = case.create_request.provenance.get("namespace_claim_id")
+                draft = claim_id or case.create_request.request_id
+                # Submitting turns the configuration lock into an occupied, non-expiring claim.
+                await occupy(plan.cluster_id, entry_ns, draft_id=draft, claimed=bool(claim_id))
+                occupied_claims.append((str(entry_ns), str(draft)))
         run.provenance.update({"_prepared_plan_id": plan.id, "cluster_session_id": session.id})
         for index, case in enumerate(run.cases):
             case.create_request.provenance.update(
@@ -616,9 +714,22 @@ async def consume(manager, request, *, owner_user_id: str | None = None):
         else:
             ensure_unique_active_deployment_names(manager.store, plan.cluster_id, run)
             run_id = dao.consume(plan.id, plan.digest, run)
+        consumed = True
         saved = manager.store.get_run(run_id)
         worker = manager.worker_for_run(run_id)
     except BaseException:
+        if not consumed:
+            from llm_d_lens.deploy import namespace_pool
+
+            for namespace, draft in occupied_claims:
+                try:
+                    await namespace_pool.release_after_cleanup(
+                        plan.cluster_id, namespace, cleaned_up=True, draft_id=draft
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not release the rollback claim on %s after consume failed", namespace, exc_info=True
+                    )
         if consumed_ns:
             from llm_d_lens.deploy import capabilities
 
