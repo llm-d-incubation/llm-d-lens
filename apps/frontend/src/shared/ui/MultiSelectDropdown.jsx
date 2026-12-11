@@ -18,7 +18,7 @@ import { Button } from './Button';
 import { Input } from './FormControls';
 import { cn } from '../lib/cn';
 
-export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel, className = '', searchable = false, searchPlaceholder = 'Search…', disabledOptions, optionDescription, optionGroup, inlineMenu = false, defaultOpen = false, variant = 'filter' }) => {
+export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel, className = '', searchable = false, searchPlaceholder = 'Search…', disabled = false, disabledOptions, optionDescription, optionGroup, inlineMenu = false, defaultOpen = false, variant = 'filter' }) => {
     const [isOpen, setIsOpen] = useState(defaultOpen);
     const [query, setQuery] = useState('');
     const containerRef = useRef(null);
@@ -66,6 +66,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
         <div className="relative" ref={containerRef}>
             <Button variant="ghost"
                 type="button"
+                disabled={disabled}
                 onClick={() => setIsOpen(!isOpen)}
                 aria-label={isField ? label : undefined}
                 aria-expanded={isOpen}

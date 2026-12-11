@@ -3,11 +3,13 @@ import { Check, Download, Play, Plus, Square, X } from 'lucide-react';
 import { Badge } from '../../../shared/ui/Badge';
 import { Button } from '../../../shared/ui/Button';
 import { Checkbox, Input, Label, Select, Textarea } from '../../../shared/ui/FormControls';
+import { MultiSelectDropdown } from '../../../shared/ui/MultiSelectDropdown';
 import { usePolling } from '../../../shared/lib/usePolling';
 import { profileForKey } from '@repo/shared/hardware/profiles';
 import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
 
 const TOOLS = [{ id: 'blis', label: 'BLIS' }, { id: 'aisimulate', label: 'AISimulate' }];
+const TOOL_OPTION_LABELS = { blis: 'BLIS (llm-d-supported)', aisimulate: 'AISimulate' };
 const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark:text-slate-400';
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
 const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
@@ -847,7 +849,20 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     }));
     return <section className={embedded ? 'min-w-0' : 'min-w-0 border-t border-theme-border py-4'} aria-label={embedded ? 'Estimate performance' : 'Exact estimates'}>
         <div className="flex flex-wrap items-center justify-between gap-3">{!embedded && <h3 className="text-sm font-semibold text-theme-text">Exact estimates</h3>}
-            <div className="flex flex-wrap gap-4">{TOOLS.map(tool => <Checkbox key={tool.id} label={tool.label} checked={selection.tools.includes(tool.id)} disabled={disabled || busy} onChange={event => setSelection(current => selectedEstimateTools(current, tool.id, event.target.checked))} />)}</div>
+            <MultiSelectDropdown
+                variant="field"
+                label="Simulator"
+                options={TOOLS.map(tool => tool.id)}
+                selected={new Set(selection.tools)}
+                formatLabel={id => TOOL_OPTION_LABELS[id] || id}
+                clearLabel="All simulators"
+                emptyLabel="Select simulator"
+                disabled={disabled || busy}
+                className="mt-0 w-auto min-w-[14rem] rounded-lg"
+                onChange={toolId => setSelection(current => !toolId
+                    ? { ...current, tools: TOOLS.map(tool => tool.id) }
+                    : selectedEstimateTools(current, toolId, !current.tools.includes(toolId)))}
+            />
         </div>
         {discoveryError && <p role="alert" className="mt-3 break-words text-xs text-theme-muted">Tool discovery: {discoveryError}</p>}
         <div className="my-3 flex flex-wrap gap-3 text-xs text-theme-muted">{discovery.filter(item => selection.tools.includes(item.tool)).map(item => <span key={`${item.tool}-${item.runtime_profile}`}>{TOOLS.find(tool => tool.id === item.tool)?.label}: {item.available ? 'runtime available' : 'runtime unavailable'}{item.reason ? ` · ${item.reason.code}` : ''}</span>)}</div>
