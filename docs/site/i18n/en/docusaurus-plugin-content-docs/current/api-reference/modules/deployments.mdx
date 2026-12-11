@@ -1377,8 +1377,7 @@ AISimulate recommendations, including replica counts outside the ordinary candid
     `search_complete: false`. Each candidate carries its native `replay_metrics`
     and `engine_configuration`; reproduce those engine settings with the topology.
     Percentile SLOs, global optimality and real-world accuracy are not established.
-    The separately named legacy `/experiments` YAML API is unchanged and is not
-    used by estimate or recommendation.
+    The legacy `/api/v1/aic/experiments` YAML API has been retired.
     Agentic forwards that reason to the frontend error alert for request-rate targets.
     When AIC cannot predict a concurrency target, Agentic and Manual planning continue
     with deterministic candidates whose serving replicas are sized from per-replica

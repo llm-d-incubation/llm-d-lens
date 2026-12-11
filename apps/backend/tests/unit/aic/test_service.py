@@ -111,7 +111,6 @@ def test_recommend_uses_engine_sweeper_without_replica_scaling(monkeypatch):
         )
 
     monkeypatch.setattr(Sweeper, "run", sweep)
-    monkeypatch.setattr(service, "_cli", lambda: pytest.fail("No analytical recommendation"))
     result = service.search_sync(
         service.AICRequest(
             model_name="Qwen/Qwen3-8B",
@@ -208,25 +207,6 @@ def test_search_stops_at_wall_budget_and_keeps_completed_predictions(monkeypatch
     assert any("wall-clock budget" in warning for warning in result.warnings)
 
 
-def test_legacy_experiment_normalization_scales_both_pd_worker_pools():
-    result = service._candidate(
-        "disagg",
-        {
-            "(p)tp": 2,
-            "(p)workers": 1,
-            "(d)tp": 1,
-            "(d)workers": 2,
-            "num_total_gpus": 4,
-            "replicas_needed": 3,
-            "tokens/s": 100,
-        },
-    )
-    assert result["prefill_replicas"] == 3
-    assert result["decode_replicas"] == 6
-    assert result["num_total_gpus"] == 12
-    assert result["throughput_tokens_per_sec"] == 300
-
-
 def test_search_rejects_closest_recommendation_that_exceeds_slo(monkeypatch):
     sweep_stub(monkeypatch, mean_tpot_ms=50)
     with pytest.raises(service.AICError, match="no complete configuration meeting the TTFT/TPOT"):
@@ -282,7 +262,6 @@ def sweep_stub(monkeypatch, *, used_gpus=4, topology=None, status="feasible", **
         )
 
     monkeypatch.setattr(Sweeper, "run", sweep)
-    monkeypatch.setattr(service, "_cli", lambda: pytest.fail("No analytical fallback"))
     return captured
 
 
@@ -408,7 +387,6 @@ def test_estimate_rejects_a_different_aggregated_topology(monkeypatch):
         raise RuntimeError("replay unavailable")
 
     monkeypatch.setattr(EngineReplayRunner, "run", fail)
-    monkeypatch.setattr(service, "experiments_sync", lambda request: pytest.fail("No analytical fallback"))
     with pytest.raises(service.AICError, match="replay unavailable"):
         service.estimate_sync(
             estimate_request(
@@ -445,8 +423,6 @@ def test_estimate_passes_exact_aggregated_topology_and_workload(monkeypatch):
 
 
 def test_estimate_rejects_inconsistent_gpu_count(monkeypatch):
-    monkeypatch.setattr(service, "experiments_sync", lambda request: pytest.fail("SDK must not be called"))
-
     with pytest.raises(service.AICError, match="requires 4 GPUs"):
         service.estimate_sync(
             estimate_request(
@@ -669,52 +645,27 @@ def test_replay_rejects_invalid_report(monkeypatch, changes):
         )
 
 
-def test_native_nan_values_do_not_crash_candidate_serialization(monkeypatch):
-    import pandas as pd
+def test_check_support_uses_sdk_without_legacy_cli(monkeypatch):
+    captured = []
 
-    result = SimpleNamespace(
-        chosen_exp="agg",
-        best_configs={
-            "agg": pd.DataFrame(
-                [
-                    {"tp": 2, "num_total_gpus": 2, "replicas_needed": float("nan"), "ttft": float("nan"), "tpot": 10},
-                ]
-            )
-        },
+    def fake_check_support(model, system, backend, *, architecture=None):
+        captured.append((model, system, backend, architecture))
+        return SimpleNamespace(agg_supported=True, disagg_supported=False)
+
+    monkeypatch.setattr(
+        service,
+        "_support_sdk",
+        lambda: (fake_check_support, lambda _model: {"architecture": "Qwen3ForCausalLM"}),
     )
-    monkeypatch.setattr(service, "_cli", lambda: (None, lambda **_: result, None))
-    response = service.experiments_sync(service.AICExperimentRequest(yaml_text="agg: {}"))
-    assert response.experiments[0]["replicas"] == 1
-    assert response.experiments[0]["ttft_ms"] is None
-
-
-def test_invalid_native_experiment_result_becomes_aic_error(monkeypatch):
-    result = SimpleNamespace(chosen_exp="agg", best_configs={"agg": None})
-    monkeypatch.setattr(service, "_cli", lambda: (None, lambda **_: result, None))
-    with pytest.raises(service.AICError):
-        service.experiments_sync(service.AICExperimentRequest(yaml_text="agg: {}"))
-
-
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), 0, -1, 1.5])
-def test_native_invalid_topology_is_not_replaced_with_a_fabricated_count(value):
-    with pytest.raises(service.AICError, match="invalid topology"):
-        service._candidate("agg", {"tp": value, "num_total_gpus": 2})
-
-
-@pytest.mark.parametrize(
-    "name,row,mode",
-    [
-        ("manual", {"tp": 2, "num_total_gpus": 4}, "agg"),
-        ("agg_vllm", {"tp": 2, "num_total_gpus": 4}, "agg"),
-        ("my_pd_experiment", {"(p)tp": 1, "(d)tp": 2, "(p)workers": 2, "(d)workers": 1, "num_total_gpus": 4}, "disagg"),
-    ],
-)
-def test_experiment_names_do_not_determine_serving_mode(monkeypatch, name, row, mode):
-    import pandas as pd
-
-    result = SimpleNamespace(chosen_exp=name, best_configs={name: pd.DataFrame([row])})
-    monkeypatch.setattr(service, "_cli", lambda: (None, lambda **_: result, None))
-    response = service.experiments_sync(service.AICExperimentRequest(yaml_text="manual: {}"))
-    assert response.experiments[0]["mode"] == mode
-    assert response.experiments[0]["num_total_gpus"] == 4
-    assert response.experiments[0]["is_chosen"]
+    response = service.check_support_sync(
+        service.AICRequest(
+            model_name="Qwen/Qwen3-32B",
+            aic_system_name="h200_sxm",
+            aic_backend_name="vLLM",
+            gpu_count=8,
+        )
+    )
+    assert captured == [("Qwen/Qwen3-32B", "h200_sxm", "vllm", "Qwen3ForCausalLM")]
+    assert response.supported is True
+    assert response.agg_supported is True
+    assert response.disagg_supported is False
