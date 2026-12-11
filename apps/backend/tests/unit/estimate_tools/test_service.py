@@ -3,6 +3,7 @@
 import asyncio
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -121,6 +122,75 @@ async def test_aisimulate_recommendation_keeps_native_identity_and_integer_count
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["cp_size", "dcp_size", "unknown_setting"])
+async def test_aisimulate_recommendation_rejects_unmappable_engine_settings(monkeypatch, name):
+    data = recommendation_payload()
+    data["configuration"] = {"engine_settings": {"max_num_seqs": 16, name: 2}}
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+    monkeypatch.setattr(adapter.service, "search_sync", lambda *args, **kwargs: pytest.fail("Unexpected native search"))
+
+    result = await adapter.recommend(request)
+
+    assert result.status == "unsupported"
+    assert result.reason.code == "settings_not_representable"
+    assert name in result.reason.message
+    assert not result.candidates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config_patch",
+    [
+        {"router_settings": {"policy": "kv_cache_aware"}},
+        {"engine": "sglang", "engine_version": "0.4.0"},
+    ],
+)
+async def test_aisimulate_recommendation_rejects_unverified_router_or_non_vllm_version(monkeypatch, config_patch):
+    data = recommendation_payload()
+    data["configuration"] = config_patch
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+    monkeypatch.setattr(adapter.service, "search_sync", lambda *args, **kwargs: pytest.fail("Unexpected native search"))
+
+    result = await adapter.recommend(request)
+
+    assert result.status == "unsupported"
+    assert result.reason.code == "settings_not_representable"
+    assert not result.candidates
+
+
+@pytest.mark.asyncio
+async def test_aisimulate_recommendation_rejects_none_host_offload(monkeypatch):
+    data = recommendation_payload()
+    data["configuration"] = {"engine_settings": {"host_offload": None, "block_size": 64}}
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+    monkeypatch.setattr(adapter.service, "search_sync", lambda *args, **kwargs: pytest.fail("Unexpected native search"))
+
+    result = await adapter.recommend(request)
+
+    assert result.status == "unsupported"
+    assert result.reason.code == "settings_not_representable"
+    assert not result.candidates
+
+
+def test_search_sync_ignores_none_request_count_override(monkeypatch):
+    from aisimulate.sweeper import Sweeper
+
+    request = adapter.legacy_request(RecommendationRequest.model_validate(recommendation_payload()))
+    monkeypatch.setattr(Sweeper, "run", lambda _sweeper, config, **_options: SimpleNamespace(candidates=[]))
+
+    response = adapter.service.search_sync(
+        request,
+        topology_grid=([1], [1]),
+        workload_options={"request_count": None},
+    )
+
+    assert response.configs == []
+
+
+@pytest.mark.asyncio
 async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(monkeypatch):
     data = recommendation_payload()
     data.update(
@@ -129,7 +199,15 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
             "mode": "disagg",
             "engine_version": "0.24.0",
             "roles": [{"role": "prefill", "tp": 2}, {"role": "decode", "tp": 2}],
-            "engine_settings": {"max_num_seqs": 16, "moe_dtype": "fp8", "decode": {"max_num_seqs": 32}},
+            "engine_settings": {
+                "max_num_seqs": 16,
+                "moe_dtype": "fp8",
+                "decode": {
+                    "max_num_seqs": 32,
+                    "host_offload": {"num_host_blocks": 1024},
+                    "kv_cache_bytes_per_token": 4096,
+                },
+            },
         },
         space={
             "mode": "find_configuration",
@@ -139,13 +217,17 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
     request = RecommendationRequest.model_validate(data)
     monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
 
-    def search(native, *, search_space, load_domain, e2e_target_ms):
+    def search(native, *, search_space, load_domain, e2e_target_ms, workload_options):
         assert native.tpot_target_ms == 30
         assert load_domain is e2e_target_ms is None
+        assert workload_options == {"cached_prefix_tokens": 0, "random_range_ratio": 1.0}
         assert search_space["backend_version"] == "0.24.0"
         assert search_space["gemm_quant_mode"] == search_space["moe_quant_mode"] == "fp8"
         assert search_space["prefill_max_num_seqs"] == [16]
         assert search_space["decode_max_num_seqs"] == [32]
+        assert search_space["decode_kv_bytes_per_token"] == 4096
+        offload = search_space["decode_native_host_offload"]
+        assert offload["num_host_blocks"] == 1024
         domains = search_space["parallel_custom_configs_by_mode"]["disagg"]
         assert [shape["pp"] for shape in domains["prefill"]] == [1, 2]
         assert domains["prefill"][1]["moe_ep"] == 2
@@ -165,6 +247,8 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
                         "backend_version": "0.24.0",
                         "prefill_max_num_seqs": 16,
                         "decode_max_num_seqs": 32,
+                        "decode_kv_bytes_per_token": 4096,
+                        "decode_native_host_offload": offload,
                     },
                     "ttft_ms": 10.0,
                     "tpot_ms": 2.0,
@@ -183,9 +267,52 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
         "gemm_dtype": "fp8",
         "moe_dtype": "fp8",
         "prefill": {"max_num_seqs": 16},
-        "decode": {"max_num_seqs": 32},
+        "decode": {
+            "max_num_seqs": 32,
+            "kv_cache_bytes_per_token": 4096,
+            "host_offload": {"num_host_blocks": 1024, "d2h_bandwidth_gbps": 32.0, "h2d_bandwidth_gbps": 32.0},
+        },
     }
     assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+
+
+@pytest.mark.asyncio
+async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypatch):
+    from aisimulate.sweeper import Sweeper
+
+    data = recommendation_payload()
+    data.update(
+        workload={
+            "distribution": "native_random",
+            "input_tokens": 200,
+            "output_tokens": 80,
+            "prefix_tokens": 40,
+            "input_includes_prefix": False,
+            "random_range_ratio": 0.5,
+        },
+        space={"mode": "find_capacity", "concurrencies": [4, 8]},
+        run={"num_requests": 10, "seed": 0, "horizon_s": 2.5},
+    )
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+
+    def sweep(_sweeper, config, **_options):
+        workload = config.workload
+        assert workload.isl == 240
+        assert workload.osl == 80
+        assert workload.cached_prefix_tokens == 40
+        assert workload.random_range_ratio == 0.5
+        assert workload.load_choices == [4, 8]
+        assert workload.request_count == 10
+        assert workload.random_seed == workload.arrival_seed == 0
+        assert workload.max_sim_time_ms == 2500
+        return SimpleNamespace(candidates=[])
+
+    monkeypatch.setattr(Sweeper, "run", sweep)
+    assert (await adapter.recommend(request)).status == "succeeded"
+    blis = await service.EstimateService()._recommend_blis(request, 0)
+    assert blis.status == "unsupported"
+    assert blis.reason.code == "workload_not_representable"
 
 
 def test_capacity_request_does_not_require_a_separate_workload_target():
@@ -563,3 +690,193 @@ async def test_blis_defaults_missing_engine_version_from_unique_profile(tmp_path
     (rejected,) = await estimator.support(mismatched)
     assert rejected.status == "unsupported"
     assert rejected.reason.code == "configuration_not_verified"
+
+
+@pytest.mark.asyncio
+async def test_aisimulate_recommendation_supports_engine_setting_search_axes(monkeypatch):
+    data = recommendation_payload()
+    data.update(
+        configuration={
+            "mode": "disagg",
+            "roles": [{"role": "prefill", "tp": 2}, {"role": "decode", "tp": 2}],
+            "engine_settings": {"max_num_seqs": 8},
+        },
+        space={
+            "mode": "find_configuration",
+            "engine_settings": {"block_size": [16, 64]},
+            "role_grids": {
+                "prefill": {"tp": [2]},
+                "decode": {
+                    "tp": [2],
+                    "engine_settings": {"max_num_seqs": [16, 32], "gpu_memory_utilization": [0.85, 0.9]},
+                },
+            },
+        },
+    )
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+
+    def search(native, *, search_space, load_domain, e2e_target_ms, workload_options):
+        assert search_space["prefill_max_num_seqs"] == [8]
+        assert search_space["prefill_block_size"] == [16, 64]
+        assert search_space["decode_block_size"] == [16, 64]
+        assert search_space["decode_max_num_seqs"] == [16, 32]
+        assert search_space["decode_gpu_memory_utilization"] == [0.85, 0.9]
+        return adapter.service.AICSearchResponse(
+            configs=[
+                {
+                    "prefill_tp": 2,
+                    "prefill_replicas": 1,
+                    "decode_tp": 2,
+                    "decode_replicas": 1,
+                    "num_total_gpus": 4,
+                    "engine_configuration": {
+                        "prefill_max_num_seqs": 8,
+                        "prefill_block_size": 16,
+                        "decode_max_num_seqs": 32,
+                        "decode_block_size": 64,
+                        "decode_gpu_memory_utilization": 0.9,
+                    },
+                    "ttft_ms": 10.0,
+                    "tpot_ms": 2.0,
+                    "throughput_tokens_per_sec": 30.0,
+                    "replay_metrics": {"num_requests": 32, "completed_requests": 32, "duration_ms": 1000.0},
+                }
+            ]
+        )
+
+    monkeypatch.setattr(adapter.service, "search_sync", search)
+    (candidate,) = (await adapter.recommend(request)).candidates
+    assert candidate.effective_configuration.configuration.engine_settings == {
+        "prefill": {"max_num_seqs": 8, "block_size": 16},
+        "decode": {"max_num_seqs": 32, "block_size": 64, "gpu_memory_utilization": 0.9},
+    }
+    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+
+
+@pytest.mark.asyncio
+async def test_aisimulate_recommendation_forwards_goal_and_sweep_options(monkeypatch):
+    from aisimulate.sweeper import Sweeper
+
+    data = recommendation_payload()
+    data.update(
+        aisimulate_target="pareto",
+        aisimulate_pareto_objectives=["throughput", "ttft"],
+        aisimulate_strict_sla=False,
+        aisimulate_sweep_algorithm="bayesian",
+        aisimulate_candidates_per_round=4,
+        aisimulate_max_rounds=6,
+        aisimulate_sweep_seed=99,
+    )
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+
+    def sweep(_sweeper, config, **_options):
+        assert config.goal.target.value == "pareto"
+        assert [item.value for item in config.goal.pareto_objectives] == ["throughput", "ttft"]
+        assert config.goal.strict_sla is False
+        assert config.goal.min_goodput_rps is None
+        assert config.sweep.algorithm == "bayesian"
+        assert config.sweep.candidates_per_round == 4
+        assert config.sweep.max_rounds == 6
+        assert config.sweep.seed == 99
+        record = SimpleNamespace(
+            status="feasible",
+            used_gpus=1,
+            config={"deployment_mode": "agg", "tp": 1, "replicas": 1},
+            metrics={
+                "mean_ttft_ms": 5000.0,
+                "mean_tpot_ms": 50.0,
+                "output_throughput_tok_s": 100.0,
+                "duration_ms": 1000.0,
+                "completed_requests": 32,
+                "num_requests": 32,
+                "num_ttft_samples": 32,
+                "num_tpot_samples": 32,
+            },
+        )
+        return SimpleNamespace(candidates=[record])
+
+    monkeypatch.setattr(Sweeper, "run", sweep)
+    result = await adapter.recommend(request)
+    assert result.status == "succeeded"
+    assert len(result.candidates) == 1
+
+    with pytest.raises(ValidationError, match="Pareto"):
+        RecommendationRequest.model_validate({**recommendation_payload(), "aisimulate_target": "pareto"})
+
+
+@pytest.mark.asyncio
+async def test_aisimulate_recommendation_supports_backend_modes_and_heterogeneous_hardware(monkeypatch):
+    data = recommendation_payload()
+    data.update(
+        configuration={
+            "mode": "disagg",
+            "roles": [{"role": "prefill", "tp": 2}, {"role": "decode", "tp": 2}],
+            "engine_settings": {
+                "moe_backend": "triton",
+                "attention_backend": "flashinfer",
+                "moe_kernel_source": "aiter",
+                "enable_eplb": True,
+                "wideep_num_slots": 64,
+                "speculation": {"kind": "ngram", "num_speculative_tokens": 3, "acceptance_rates": [0.8, 0.5, 0.3]},
+                "kv_transfer_bytes_per_token": 1024,
+                "kv_transfer_bandwidth": 400.0,
+                "kv_transfer_timing_mode": "overlap",
+            },
+        },
+        space={"mode": "find_configuration", "role_grids": {"prefill": {"tp": [2]}, "decode": {"tp": [2]}}},
+        aisimulate_database_mode="HYBRID",
+        aisimulate_estimation_mode="op_level",
+        aisimulate_prefill_hardware_profile_id="prefill-hw",
+        aisimulate_decode_hardware_profile_id="decode-hw",
+    )
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "_hardware_sku", lambda profile_id, _model: f"sku_{profile_id}")
+
+    def search(native, *, search_space, load_domain, e2e_target_ms, workload_options):
+        assert search_space["database_mode"] == "HYBRID"
+        assert search_space["estimation_mode"] == "op_level"
+        assert search_space["prefill_hardware_sku"] == "sku_prefill-hw"
+        assert search_space["decode_hardware_sku"] == "sku_decode-hw"
+        assert search_space["moe_backend"] == "triton"
+        assert search_space["attention_backend"] == "flashinfer"
+        assert search_space["moe_kernel_source"] == "aiter"
+        assert search_space["enable_eplb"] is True
+        assert search_space["wideep_num_slots"] == 64
+        assert search_space["speculation"]["num_speculative_tokens"] == 3
+        assert search_space["kv_transfer_bytes_per_token"] == 1024
+        assert search_space["kv_transfer_bandwidth"] == 400.0
+        assert search_space["kv_transfer_timing_mode"] == "overlap"
+        return adapter.service.AICSearchResponse(
+            configs=[
+                {
+                    "prefill_tp": 2,
+                    "prefill_replicas": 1,
+                    "decode_tp": 2,
+                    "decode_replicas": 1,
+                    "num_total_gpus": 4,
+                    "engine_configuration": {
+                        "moe_backend": "triton",
+                        "attention_backend": "flashinfer",
+                        "enable_eplb": True,
+                        "kv_transfer_bandwidth": 400.0,
+                    },
+                    "ttft_ms": 10.0,
+                    "tpot_ms": 2.0,
+                    "throughput_tokens_per_sec": 30.0,
+                    "replay_metrics": {"num_requests": 32, "completed_requests": 32, "duration_ms": 1000.0},
+                }
+            ]
+        )
+
+    monkeypatch.setattr(adapter.service, "search_sync", search)
+    (candidate,) = (await adapter.recommend(request)).candidates
+    assert candidate.effective_configuration.configuration.engine_settings["moe_backend"] == "triton"
+    assert candidate.effective_configuration.configuration.engine_settings["kv_transfer_bandwidth"] == 400.0
+
+    agg_data = recommendation_payload()
+    agg_data["aisimulate_prefill_hardware_profile_id"] = "prefill-hw"
+    agg_result = await adapter.recommend(RecommendationRequest.model_validate(agg_data))
+    assert agg_result.status == "unsupported"
+    assert agg_result.reason.code == "settings_not_representable"
