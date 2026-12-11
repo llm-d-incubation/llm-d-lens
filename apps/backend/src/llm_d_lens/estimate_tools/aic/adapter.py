@@ -280,6 +280,13 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
     accepted = RECOMMENDATION_SCHEDULER | RECOMMENDATION_DTYPES.keys() | {"enable_chunked_prefill"}
     if unsupported := fixed.keys() - accepted:
         raise ValueError(f"AISimulate recommendation cannot pin engine settings: {', '.join(sorted(unsupported))}")
+    if request.configuration.engine != "vllm" and request.configuration.engine_version is not None:
+        raise ValueError("AISimulate recommendation engine_version requires vLLM")
+    allowed_router = request.configuration.engine == "vllm" and request.configuration.router_settings == {
+        "policy": "round_robin"
+    }
+    if request.configuration.router_settings and not allowed_router:
+        raise ValueError("AISimulate recommendation cannot verify these router settings")
     if request.configuration.engine != "vllm" and (request.model.precision or request.model.quantization):
         raise ValueError("Explicit recommendation precision requires vLLM")
     for field in ("precision", "quantization"):
@@ -312,13 +319,16 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
         if problem := service.vllm_settings_problem(settings):
             raise ValueError(problem)
         if "host_offload" in settings:
-            from aisimulate.config.engine import HostOffloadConfig
+            if settings["host_offload"] is None:
+                settings.pop("host_offload")
+            else:
+                from aisimulate.config.engine import HostOffloadConfig
 
-            if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
-                raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
-            settings["host_offload"] = HostOffloadConfig.model_validate(settings["host_offload"]).model_dump(
-                mode="json"
-            )
+                if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
+                    raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
+                settings["host_offload"] = HostOffloadConfig.model_validate(settings["host_offload"]).model_dump(
+                    mode="json"
+                )
         prefix = "agg" if role.role == "colocated" else role.role
         for key, value in settings.items():
             native = {"kv_cache_bytes_per_token": "kv_bytes_per_token", "host_offload": "native_host_offload"}.get(
