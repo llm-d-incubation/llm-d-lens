@@ -267,7 +267,7 @@ def search_sync(
         if load_domain is not None:
             field, choices = load_domain
             request_count = max(request.num_requests, 2 * max(choices) if field == "concurrency" else 0)
-        workload_options = workload_options or {}
+        workload_options = {key: value for key, value in (workload_options or {}).items() if value is not None}
         request_count = workload_options.get("request_count", request_count)
         if request_count > 100000:
             raise AICError("Engine replay request count exceeds 100000")

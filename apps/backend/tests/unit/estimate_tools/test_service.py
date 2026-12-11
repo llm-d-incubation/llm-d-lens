@@ -139,6 +139,58 @@ async def test_aisimulate_recommendation_rejects_unmappable_engine_settings(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config_patch",
+    [
+        {"router_settings": {"policy": "kv_cache_aware"}},
+        {"engine": "sglang", "engine_version": "0.4.0"},
+    ],
+)
+async def test_aisimulate_recommendation_rejects_unverified_router_or_non_vllm_version(monkeypatch, config_patch):
+    data = recommendation_payload()
+    data["configuration"] = config_patch
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+    monkeypatch.setattr(adapter.service, "search_sync", lambda *args, **kwargs: pytest.fail("Unexpected native search"))
+
+    result = await adapter.recommend(request)
+
+    assert result.status == "unsupported"
+    assert result.reason.code == "settings_not_representable"
+    assert not result.candidates
+
+
+@pytest.mark.asyncio
+async def test_aisimulate_recommendation_rejects_none_host_offload(monkeypatch):
+    data = recommendation_payload()
+    data["configuration"] = {"engine_settings": {"host_offload": None, "block_size": 64}}
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+    monkeypatch.setattr(adapter.service, "search_sync", lambda *args, **kwargs: pytest.fail("Unexpected native search"))
+
+    result = await adapter.recommend(request)
+
+    assert result.status == "unsupported"
+    assert result.reason.code == "settings_not_representable"
+    assert not result.candidates
+
+
+def test_search_sync_ignores_none_request_count_override(monkeypatch):
+    from aisimulate.sweeper import Sweeper
+
+    request = adapter.legacy_request(RecommendationRequest.model_validate(recommendation_payload()))
+    monkeypatch.setattr(Sweeper, "run", lambda _sweeper, config, **_options: SimpleNamespace(candidates=[]))
+
+    response = adapter.service.search_sync(
+        request,
+        topology_grid=([1], [1]),
+        workload_options={"request_count": None},
+    )
+
+    assert response.configs == []
+
+
+@pytest.mark.asyncio
 async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(monkeypatch):
     data = recommendation_payload()
     data.update(
