@@ -245,12 +245,18 @@ class RoleSearchGrid(Contract):
     dp: list[PositiveInt] = Field(default_factory=list)
     replicas: list[PositiveInt] = Field(default_factory=list)
     expert_parallel: list[Annotated[bool, Field(strict=True)]] = Field(default_factory=list)
+    engine_settings: dict[str, list[JsonValue]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def check_axes(self) -> Self:
-        axes = self.model_dump().values()
-        if not any(axes) or any(len(set(axis)) != len(axis) for axis in axes):
+        topology_axes = (self.tp, self.pp, self.dp, self.replicas, self.expert_parallel)
+        if not any(topology_axes) and not self.engine_settings:
             raise ValueError("Role grids require at least one axis and distinct values")
+        if any(len(set(axis)) != len(axis) for axis in topology_axes):
+            raise ValueError("Role grids require at least one axis and distinct values")
+        for values in self.engine_settings.values():
+            if not values or len({json.dumps(item, sort_keys=True) for item in values}) != len(values):
+                raise ValueError("Role engine setting grids require non-empty distinct values")
         return self
 
 
@@ -289,9 +295,13 @@ class SearchSpace(Contract):
 
 class RecommendationSpace(SearchSpace):
     role_grids: dict[Literal["colocated", "prefill", "decode"], RoleSearchGrid] = Field(default_factory=dict)
+    engine_settings: dict[str, list[JsonValue]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def check_grid(self) -> Self:
+        for values in self.engine_settings.values():
+            if not values or len({json.dumps(item, sort_keys=True) for item in values}) != len(values):
+                raise ValueError("Engine setting grids require non-empty distinct values")
         return self._check_grid(has_role_grids=bool(self.role_grids))
 
 
@@ -337,12 +347,36 @@ class OptimizeRequest(Request):
     space: SearchSpace
 
 
+AISimulateGoalTarget = Literal[
+    "throughput",
+    "throughput_per_gpu",
+    "throughput_per_user",
+    "ttft",
+    "e2e_latency",
+    "goodput",
+    "goodput_per_gpu",
+    "min_gpus",
+]
+
+
 class RecommendationRequest(OptimizeRequest):
     tools: list[ToolId] = Field(default_factory=lambda: ["aisimulate", "blis"], min_length=2, max_length=2)
     space: RecommendationSpace
     aisimulate_ttft_target_ms: PositiveFloat = 2000
     aisimulate_tpot_target_ms: PositiveFloat = 30
     aisimulate_e2e_target_ms: PositiveFloat | None = None
+    aisimulate_target: Literal[AISimulateGoalTarget, "pareto"] | None = None
+    aisimulate_pareto_objectives: list[AISimulateGoalTarget] = Field(default_factory=list)
+    aisimulate_strict_sla: bool | None = None
+    aisimulate_min_goodput_rps: PositiveFloat | None = None
+    aisimulate_sweep_algorithm: Literal["random", "bayesian"] | None = None
+    aisimulate_candidates_per_round: PositiveInt | None = None
+    aisimulate_max_rounds: PositiveInt | None = None
+    aisimulate_sweep_seed: Annotated[int, Field(strict=True, ge=0)] | None = None
+    aisimulate_database_mode: Literal["SILICON", "HYBRID", "EMPIRICAL", "SOL"] | None = None
+    aisimulate_estimation_mode: Literal["auto", "op_level", "fpm_interpolation", "fpm_regression"] | None = None
+    aisimulate_prefill_hardware_profile_id: NonemptyString | None = None
+    aisimulate_decode_hardware_profile_id: NonemptyString | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -378,9 +412,24 @@ class RecommendationRequest(OptimizeRequest):
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
         if self.budget.cross_evaluations:
             raise ValueError("Candidate union does not automatically cross-evaluate candidates")
+        if self.aisimulate_target == "pareto" and not self.aisimulate_pareto_objectives:
+            raise ValueError("AISimulate Pareto target requires at least one Pareto objective")
+        if self.aisimulate_pareto_objectives and self.aisimulate_target not in {None, "pareto"}:
+            raise ValueError("AISimulate Pareto objectives require target='pareto'")
+        if len(set(self.aisimulate_pareto_objectives)) != len(self.aisimulate_pareto_objectives):
+            raise ValueError("AISimulate Pareto objectives must be unique")
+        if self.aisimulate_min_goodput_rps is not None and self.aisimulate_target not in {None, "min_gpus"}:
+            raise ValueError("AISimulate min_goodput_rps is only supported with target='min_gpus'")
         axes_by_role = self.recommendation_axes()
-        if math.prod(max(1, len(axis)) for axes in axes_by_role.values() for axis in axes.values()) > 4096:
+        topology_count = math.prod(max(1, len(axis)) for axes in axes_by_role.values() for axis in axes.values())
+        if topology_count > 4096:
             raise ValueError("Recommendation topology grid exceeds the server limit of 4096")
+        engine_count = math.prod(
+            [len(values) for values in self.space.engine_settings.values()]
+            + [len(values) for grid in self.space.role_grids.values() for values in grid.engine_settings.values()]
+        )
+        if engine_count > 4096:
+            raise ValueError("Recommendation engine setting grid exceeds the server limit of 4096")
         if max(len(self.space.request_rates), len(self.space.concurrencies)) > 4096:
             raise ValueError("Recommendation load grid exceeds the server limit of 4096")
         return self
@@ -399,7 +448,9 @@ class RecommendationRequest(OptimizeRequest):
         if self.space.role_grids.keys() - axes_by_role.keys():
             raise ValueError("Role grids must match the configured serving mode")
         for name, grid in self.space.role_grids.items():
-            axes_by_role[name].update({key: axis for key, axis in grid.model_dump().items() if axis})
+            axes_by_role[name].update(
+                {key: axis for key, axis in grid.model_dump(exclude={"engine_settings"}).items() if axis}
+            )
         return axes_by_role
 
 
