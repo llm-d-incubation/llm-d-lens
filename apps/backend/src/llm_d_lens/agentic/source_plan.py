@@ -348,6 +348,32 @@ async def render_source_plan(service, run_id, payload, request):
                 if not candidate.deployable or candidate.slo_status == "not_satisfied":
                     raise ValueError("Candidate does not satisfy resource or SLO constraints.")
                 body = dict(proposal.composition)
+                layers = (body.get("router") or {}).get("values") or []
+                latency_layers = [
+                    layer
+                    for layer in layers
+                    if str(layer.get("path", "")).startswith("guides/predicted-latency-routing/router/")
+                ]
+                if latency_layers or candidate.provider_ref == "predicted-latency-routing":
+                    modes = {"predicted-latency.values.yaml": False, "predicted-latency-slo.values.yaml": True}
+                    uses_slo = (
+                        modes.get(str(latency_layers[0]["path"]).rsplit("/", 1)[-1])
+                        if len(latency_layers) == 1
+                        else None
+                    )
+                    if uses_slo is None:
+                        raise ValueError("Predicted latency routing needs exactly one pinned router mode.")
+                    if uses_slo and original.request.planning_facts.streaming_admission is None:
+                        raise ValueError(
+                            "SLO-aware admission can reject requests. Allow it with TTFT and TPOT budgets under "
+                            "Workload & limits, then plan again."
+                        )
+                    if candidate.streaming_admission and not uses_slo:
+                        raise ValueError("The approved SLO-aware admission requires the SLO-aware router values.")
+                    if any(layer.get("content") is not None for layer in layers) or body.get("finalConfiguration"):
+                        raise ValueError(
+                            "The approved latency routing mode requires unmodified pinned router values and resources."
+                        )
                 if body.get("clusterId") != session.server_id:
                     raise ValueError("Composition must use the plan's cluster.")
                 body["clusterSessionId"] = session.id
@@ -550,6 +576,12 @@ def apply_source_record(run, record, *, rejected):
         state = states.get(identifier, {}).get("state")
         proposal = reasons.get(identifier, {})
         status = {"configured": "enabled", "disabled": "user_disabled", "mixed": "conflict"}.get(state, "unknown")
+        if identifier == "latency" and status == "enabled":
+            label = (
+                "Predicted latency routing (SLO-aware: sheddable requests can be rejected)"
+                if states["latency"].get("mode") == "slo-aware"
+                else "Predicted latency routing (routing only)"
+            )
         reason = (
             "Established by final manifest; runtime behavior remains unverified."
             if status == "enabled"

@@ -199,6 +199,9 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 - `planning_facts.max_candidates`：Agentic 保留候选数量上限，1–10。
   Manual 即使收到较小上限，也保留各个不同的已支持能力族。
   实际空闲资源优先于客户端提交的硬件数据。
+- `planning_facts.streaming_admission`：可选的 `{ttft_ms, tpot_ms}`（正整数）。这是运营者明确授权
+  SLO-aware 预测延迟路由拒绝可丢弃请求的凭据，绝不会从 `ttft_slo_ms`/`tpot_slo_ms` 推断。
+  未提供时，选择 `predicted-latency-slo.values.yaml` 的组合请求返回 `409`。
 - `execution_policy.max_total_duration_minutes`：规划截止时间，1–180 分钟。
 - `execution_policy.allow_trials`：默认 false；启用后允许另行审批 `/optimize`，
   不会在规划期间自动开始测试。

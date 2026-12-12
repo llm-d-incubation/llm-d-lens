@@ -1263,6 +1263,8 @@ def build_deployment_service_from_environment(
         _build_pd_disaggregation_provider(settings),
         _build_tiered_prefix_cache_provider(settings),
         _build_precise_prefix_cache_routing_provider(settings),
+        _build_predicted_latency_routing_provider(settings),
+        _build_predicted_latency_routing_slo_provider(settings),
     ]
     catalog = GuideCatalog(
         [
@@ -1511,6 +1513,73 @@ def _build_precise_prefix_cache_routing_provider(settings: RuntimeEnvironment) -
         settings.helm_path,
         settings.kubeconfig,
         accelerator=settings.accelerator,
+    )
+
+
+def _predicted_latency_routing_adapter(
+    settings: RuntimeEnvironment, *, guide_id: str, router_values_filename: str
+) -> HelmKustomizeGuideAdapter:
+    if settings.helm_path is None:
+        raise RuntimeConfigurationError(f"LLM_D_BENCH_HELM_PATH is required for {guide_id}")
+    guide_root = settings.manifest_root / "llm-d"
+    if not guide_root.is_dir():
+        guide_root = settings.manifest_root
+    variants = guide_overlays(guide_root, "predicted-latency-routing", accelerator=settings.accelerator)
+    descriptor = HelmKustomizeGuideDescriptor(
+        guide_id=guide_id,
+        guide_root=guide_root,
+        variants=variants,
+        default_variant=default_guide_variant(variants, guide=guide_id, accelerator=settings.accelerator)
+        if variants
+        else "",
+        router_chart="oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
+        router_version=router_chart_version(),
+        router_values=(
+            guide_root / "guides/recipes/router/base.values.yaml",
+            guide_root / "guides/predicted-latency-routing/router" / router_values_filename,
+        ),
+        release_name=guide_id,
+        # The overlay patches the optimized-baseline modelserver resources in place; the
+        # Deployment and baseline Service keep the upstream optimized-baseline names, not
+        # this guide's name.
+        readiness_deployments=(f"optimized-baseline-{overlay_variant(accelerator=settings.accelerator)}-vllm-decode",),
+        endpoint_service=f"{guide_id}-epp",
+        endpoint_port=80,
+        data_plane_kind="llm-d-router",
+        baseline_service="optimized-baseline-modelserver",
+        baseline_port=8000,
+    )
+    runner = RestrictedKubectlRunner(
+        settings.kubectl_path,
+        settings.namespace_prefix,
+        max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
+        settings.kubeconfig,
+    )
+    return HelmKustomizeGuideAdapter(
+        descriptor,
+        runner,
+        settings.kubectl_path,
+        settings.helm_path,
+        settings.namespace_prefix,
+        settings.readiness_timeout_seconds,
+        settings.kubeconfig,
+        accelerator=settings.accelerator,
+    )
+
+
+def _build_predicted_latency_routing_provider(settings: RuntimeEnvironment) -> HelmKustomizeGuideAdapter:
+    """Routing-only mode (SLO_AWARE=false)."""
+    return _predicted_latency_routing_adapter(
+        settings, guide_id="predicted-latency-routing", router_values_filename="predicted-latency.values.yaml"
+    )
+
+
+def _build_predicted_latency_routing_slo_provider(settings: RuntimeEnvironment) -> HelmKustomizeGuideAdapter:
+    """SLO-aware mode (SLO_AWARE=true): enforces x-llm-d-slo-ttft-ms / x-llm-d-slo-tpot-ms and requires streaming."""
+    return _predicted_latency_routing_adapter(
+        settings,
+        guide_id="predicted-latency-routing-slo",
+        router_values_filename="predicted-latency-slo.values.yaml",
     )
 
 

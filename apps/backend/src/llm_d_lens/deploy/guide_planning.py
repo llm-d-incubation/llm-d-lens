@@ -376,11 +376,15 @@ def estimate_model(model: str) -> dict:
 
 
 def normalize_guide_settings(guide: str, settings) -> dict:
+    from llm_d_lens.configuration.guide_settings import predicted_latency_mode
+
     if not isinstance(settings, dict):
         raise ValueError("Guide settings must be an object.")
-    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "routerValues"}:
+    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "routerValues", "predictedLatencyMode"}:
         raise ValueError("Unknown Guide setting.")
     result = {}
+    if "predictedLatencyMode" in settings:
+        result["predictedLatencyMode"] = predicted_latency_mode(guide, settings)
     for field in ("cacheCpuGiB", "rdmaNicCount"):
         raw = settings.get(field)
         if raw is None or str(raw).strip() == "":
@@ -1635,7 +1639,9 @@ async def prepare(request: Request):
     "/plan",
     summary="Render a configuration from selected Guide inputs",
     description=(
-        "Render official, local or remote Guide inputs and validate resource and runtime settings. Optional "
+        "Render official, local or remote Guide inputs and validate resource and runtime settings. "
+        "predicted-latency-routing accepts guideSettings.predictedLatencyMode (routing-only by default, "
+        "or slo-aware). Optional "
         "disaggregatedSet selects slices, placementPolicy and soft sliceRouting. Official expectedSourceCommit "
         "rejects source drift. Returns rendered manifests, saved Router inputs and workloadSummary; DS plans with "
         "a cluster session also return sliceCapacity, per-placement Slice ceilings for the rendered roles (an "
@@ -1876,6 +1882,11 @@ async def plan_resources(request: Request, body: dict):
                         prefix_routing=body.get("prefixRouting"),
                         slice_routing=ds_settings.get("sliceRouting", "inherit"),
                         precise_routing=precise_composed,
+                        **(
+                            {"latency_mode": settings["predictedLatencyMode"]}
+                            if "predictedLatencyMode" in settings
+                            else {}
+                        ),
                     ),
                 )
             except (TypeError, ValueError) as error:

@@ -88,6 +88,9 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
             customParameters: run.request.vllm_arguments.map(item => ({ ...item, name: BARE_FLAGS.has(item.name) && item.value === 'false' ? `no-${item.name}` : item.name, value: BARE_FLAGS.has(item.name) && ['true', 'false'].includes(item.value) ? '' : item.value, target: 'both', kind: 'argument' })),
         },
     };
+    if (guide === 'predicted-latency-routing') {
+        draft.sourceVariables[guide] = { ...draft.sourceVariables[guide], SLO_AWARE: candidate.streaming_admission ? 'true' : 'false' };
+    }
     if (candidate.guide_variant) draft.sourceVariables[guide] = {
         ...draft.sourceVariables[guide], MODEL_SERVER: 'vllm', VARIANT: candidate.guide_variant,
     };

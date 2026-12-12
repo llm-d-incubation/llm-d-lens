@@ -6,7 +6,7 @@ import CatalogModelEditor from './CatalogModelEditor';
 import ModelParametersForm from './ModelParametersForm';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { Badge, Button, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
+import { Badge, Button, Checkbox, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
 import { cn } from '../../../shared/lib/cn';
 import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
@@ -93,7 +93,8 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [mode, setMode] = useState('manual'), [draft, setDraft] = useState(null);
     const [objective, setObjective] = useState('balanced');
     const [placement, setPlacement] = useState('prefer-same-node'), [placementNode, setPlacementNode] = useState('');
-    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '' });
+    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '', requestTtftMs: '', requestTpotMs: '' });
+    const [allowAdmission, setAllowAdmission] = useState(false);
     const [loadTarget, setLoadTarget] = useState('concurrency');
     const [serving, setServing] = useState(() => defaultServing(selected));
     const [planner, setPlanner] = useState({ provider: '', prompt: '' }), [providers, setProviders] = useState([]);
@@ -175,19 +176,20 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     }, [selected, storage, cluster]);
     useEffect(() => { setCacheReady(false); if (isActive) checkCache(); return () => { cacheRequest.current += 1; }; }, [checkCache, isActive]);
     usePolling(checkCache, { enabled: isActive && Boolean(selected && storage && cluster), intervalMs: 10000 });
-    const choose = model => { setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); };
+    const choose = model => { setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); setAllowAdmission(false); };
     const begin = event => {
         event.preventDefault(); setError('');
         if (!cacheReady) { setError('The selected model must be ready in the selected model cache.'); return; }
         const invalid = Object.entries(workload).find(([key, value]) => value !== '' && (key === 'requestRate' ? !(Number(value) > 0) : !/^[1-9]\d*$/.test(String(value))));
         if (invalid) { setError(`${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
+        if (allowAdmission && !(workload.requestTtftMs && workload.requestTpotMs)) { setError('SLO-aware admission needs both the TTFT and TPOT request budgets.'); return; }
         if (mode === 'agentic' && !planner.provider) { setError('Agentic planning requires an AI provider. Add one under AI Providers, or use Manual.'); return; }
         const plannerPrompt = mode === 'agentic' ? planner.prompt.trim() : '';
         let vllmArguments;
         try { vllmArguments = servingArguments(serving, selected.vllmArguments || []); }
         catch (failure) { setError(failure.message); return; }
         const defaults = standardRecommendation(selected, hardware);
-        const { contextLength, ...limits } = workload;
+        const { contextLength, requestTtftMs, requestTpotMs, ...limits } = workload;
         setDraft({
             modelCatalogId: selected.id, modelCatalogVersion: selected.version, modelRevision: selected.revision, servingOverrides: { ...serving },
             model: selected.repository, modelTitle: selected.name, modelWeightGiB: selected.weightGiB || selected.sizeGiB,
@@ -198,6 +200,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             initialProvider: mode === 'agentic' ? planner.provider : '',
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
+                ...(allowAdmission ? { allowStreamingAdmission: true, requestTtftMs, requestTpotMs } : {}),
                 ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden }),
             },
         });
@@ -338,8 +341,14 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('ttftMs', 'P95 TTFT target (ms)', 'No target')}
                                     {workloadField('tpotMs', 'P95 TPOT target (ms)', 'No target')}
                                 </div>
+                                <Checkbox className="mt-3" label="Allow SLO-aware admission for streaming clients" checked={allowAdmission} onChange={event => setAllowAdmission(event.target.checked)} />
+                                <p className="mt-1 text-xs text-theme-muted">Lets predicted latency routing reject sheddable requests it cannot serve within the request budgets. This is permission, not a target, and does not enable autoscaling.</p>
+                                {allowAdmission && <div className="mt-3 grid gap-4 sm:grid-cols-2">
+                                    {workloadField('requestTtftMs', 'Request TTFT budget (ms)', 'Required')}
+                                    {workloadField('requestTpotMs', 'Request TPOT budget (ms)', 'Required')}
+                                </div>}
                             </WorkloadGroup>
-                            {customCount > 0 && <Button type="button" size="xs" variant="ghost" onClick={() => setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, ''])))}>Reset to defaults</Button>}
+                            {customCount > 0 && <Button type="button" size="xs" variant="ghost" onClick={() => { setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, '']))); setAllowAdmission(false); }}>Reset to defaults</Button>}
                         </div>
                     </details>
                     {mode === 'manual' && <details id="deployment-optimizations" className="deployment-workload">

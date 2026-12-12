@@ -71,6 +71,18 @@ const GUIDE_REPORT_SECTIONS = {
         evidence: ["Working set versus HBM", "Offload/restore activity", "Effective cache hit", "TTFT and queue pressure", "Stable capacity"],
         tradeoffs: "Tier capacity benefit must be weighed against restore latency, transfer traffic, and host-memory consumption.",
     },
+    "predicted-latency-routing": {
+        title: "Predicted Latency Routing evidence",
+        architecture: "Loose affinity filter → latency predictor scorer → weighted-random picker → model-server endpoint",
+        evidence: ["TTFT tail versus Kubernetes RR and Optimized Baseline", "Throughput and queue pressure", "Predictor training/prediction sidecar readiness"],
+        tradeoffs: "Routing-only mode trains on end-to-end TTFT; SLO admission and TPOT enforcement require the SLO-aware mode, which is not evaluated here.",
+    },
+    "predicted-latency-routing-slo": {
+        title: "SLO-Aware Predicted Latency Routing evidence",
+        architecture: "SLO admitter + strict affinity filter → SLO-headroom tier filter → loose affinity filter → latency predictor scorer → weighted-random picker → model-server endpoint",
+        evidence: ["TTFT/TPOT versus Kubernetes RR and Optimized Baseline", "SLO violation rate", "Throughput and queue pressure", "Predictor training/prediction sidecar readiness"],
+        tradeoffs: "Streams every request and trains both TTFT and TPOT; admission-rejected sheddable requests are an expected outcome but are not yet distinguished from real failures in the reported success/error rate.",
+    },
 };
 
 export function evaluationReportFilename(details) {

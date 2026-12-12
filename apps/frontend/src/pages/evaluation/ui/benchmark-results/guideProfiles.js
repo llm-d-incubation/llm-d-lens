@@ -2,6 +2,8 @@ export const SUPPORTED_BENCHMARK_GUIDES = [
     "optimized-baseline",
     "pd-disaggregation",
     "precise-prefix-cache-routing",
+    "predicted-latency-routing",
+    "predicted-latency-routing-slo",
     "tiered-prefix-cache",
 ];
 
@@ -59,6 +61,30 @@ export const GUIDE_RESULT_PROFILES = {
         deployment: ["Cache Topology", "Connector Backend", "CPU Cache Size", "Filesystem / PVC Status", "Tiered Cache Validation"],
         diagnosis: [...commonDiagnosis, "Working Set Does Not Exceed HBM", "CPU Offload Not Observed", "Insufficient Cache Pressure", "HBM Saturation", "CPU Cache Saturation", "Restore / Transfer Bottleneck", "Filesystem Bottleneck", "Low Effective Cache Hit", "CPU Memory Pressure"],
         reportSection: "Tiered Cache Evidence",
+    },
+    "predicted-latency-routing": {
+        label: "Predicted Latency Routing",
+        primaryMetrics: ["TTFT P95/P99", "Predicted vs Actual TTFT", "Throughput"],
+        arms: ["Kubernetes RR", "Optimized Baseline", "Predicted Latency Routing"],
+        benefits: ["Predicted-Latency Routing Benefit"],
+        mechanismQuestion: "Did routing on a trained latency predictor lower the TTFT tail versus Kubernetes RR and Optimized Baseline, without starving any pod (routing-only mode)?",
+        mechanism: ["Predicted TTFT", "Actual TTFT", "Prediction Error", "Predicted vs Actual TTFT Convergence", "Training Samples Count", "Prediction Server Readiness", "Last Model Load", "Placeholder Model Warm-up", "Per-Pod Request Distribution", "Per-Pod In-flight Token Load", "Token Load CV", "Request Destination Distribution"],
+        system: ["Per-Pod Requests/s", "Per-Pod Output Tokens/s", "In-flight Tokens", "Running / Waiting Requests", "Load CV", "Queue Depth", "TTFT Tail", "Throughput", "Router Overhead", "Accelerator Utilization"],
+        deployment: ["Latency Predictor Sidecars (training-server, prediction-server)", "Scheduling Mode (routing-only)", "Router Plugin Chain", "Predictor Readiness"],
+        diagnosis: [...commonDiagnosis, "Prediction Server Unreachable", "Placeholder Model Still Serving", "Predicted / Actual TTFT Drift", "Predicted Latency Not Better Than Baseline", "Router / EPP Bottleneck"],
+        reportSection: "Predicted Latency Routing Evidence",
+    },
+    "predicted-latency-routing-slo": {
+        label: "Predicted Latency Routing (SLO-aware)",
+        primaryMetrics: ["SLO Violation Rate", "Predicted vs Actual TTFT/TPOT", "Throughput"],
+        arms: ["Kubernetes RR", "Optimized Baseline", "Predicted Latency Routing (SLO-aware)"],
+        benefits: ["SLO-Aware Routing Benefit"],
+        mechanismQuestion: "Did SLO-aware admission and TPOT-trained routing meet requested TTFT/TPOT SLOs without starving any pod?",
+        mechanism: ["Predicted TTFT", "Predicted TPOT", "Actual TTFT", "Actual TPOT", "SLO Violation Rate", "Training Samples Count", "Prediction Server Readiness", "Last Model Load", "Placeholder Model Warm-up", "Per-Pod Request Distribution", "Per-Pod In-flight Token Load", "Token Load CV"],
+        system: ["Per-Pod Requests/s", "Per-Pod Output Tokens/s", "In-flight Tokens", "Running / Waiting Requests", "Load CV", "Queue Depth", "TTFT Tail", "TPOT Tail", "Throughput", "Accelerator Utilization"],
+        deployment: ["Latency Predictor Sidecars (training-server, prediction-server)", "Scheduling Mode (SLO-aware)", "Router Plugin Chain", "Predictor Readiness"],
+        diagnosis: [...commonDiagnosis, "Prediction Server Unreachable", "Placeholder Model Still Serving", "Predicted / Actual TTFT Drift", "High SLO Violation Rate", "Admission Rejections Not Distinguished From Failures", "Router / EPP Bottleneck"],
+        reportSection: "SLO-Aware Predicted Latency Routing Evidence",
     },
 };
 

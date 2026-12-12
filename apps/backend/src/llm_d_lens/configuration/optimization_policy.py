@@ -187,6 +187,7 @@ def resolve_optimization_policy(request: dict, documents: list[dict]) -> tuple[d
     for guide, label in [
         ("pd-disaggregation", "Prefill / Decode separation"),
         ("precise-prefix-cache-routing", "Precise cache routing"),
+        ("predicted-latency-routing", "Predicted latency routing"),
         ("tiered-prefix-cache", "External KV cache"),
     ]:
         selected = request.get("guide") == guide

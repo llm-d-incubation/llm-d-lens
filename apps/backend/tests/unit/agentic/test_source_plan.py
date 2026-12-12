@@ -1,13 +1,14 @@
 import asyncio
 import json
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from llm_d_lens.agentic import source_plan as source
 from llm_d_lens.agentic.models import AgenticCandidate, AgenticDeploymentCreateRequest, AgenticDeploymentRun
-from llm_d_lens.agentic.planner import PlannedCandidate, PlanningFacts, WorkloadProfile
+from llm_d_lens.agentic.planner import PlannedCandidate, PlanningFacts, StreamingAdmissionBudgets, WorkloadProfile
 from llm_d_lens.agentic.planning_snapshot import PlanningSnapshotStore
 from llm_d_lens.agentic.service import AgenticDeploymentService
 from llm_d_lens.configuration.decision_engine import rank_manual_candidates
@@ -240,6 +241,40 @@ def test_required_feature_failure_and_foreign_cluster_leave_original_untouched(w
         )
     assert service.get(run.id) is run
     assert run.configuration_plan.source_bundle is None
+
+
+@pytest.mark.parametrize(
+    ("mode_file", "approved", "message"),
+    [
+        ("predicted-latency.values.yaml", False, None),
+        ("predicted-latency.values.yaml", True, None),
+        ("predicted-latency-slo.values.yaml", True, None),
+        ("predicted-latency-slo.values.yaml", False, "SLO-aware admission can reject requests"),
+        ("predicted-latency-pd.values.yaml", True, "exactly one pinned router mode"),
+    ],
+)
+def test_slo_aware_latency_routing_needs_the_operators_explicit_admission_permission(
+    workflow, mode_file, approved, message
+):
+    service, run, proposals = workflow
+    if approved:
+        budgets = StreamingAdmissionBudgets(ttft_ms=1375, tpot_ms=73)
+        run.request = run.request.model_copy(
+            update={"planning_facts": replace(run.request.planning_facts, streaming_admission=budgets)}
+        )
+    proposal = proposals[0]
+    proposal["composition"]["router"] = {
+        "values": [
+            {"path": "guides/recipes/router/base.values.yaml"},
+            {"path": f"guides/predicted-latency-routing/router/{mode_file}"},
+        ]
+    }
+    request = source.SourcePlanRequest(revision=1, candidates=[proposal])
+    if message is None:
+        asyncio.run(source.render_source_plan(service, run.id, request, None))
+    else:
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(source.render_source_plan(service, run.id, request, None))
 
 
 def test_identical_source_failures_are_reported_once_without_changing_plan(workflow, monkeypatch):

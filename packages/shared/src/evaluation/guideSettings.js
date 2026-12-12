@@ -1,8 +1,12 @@
 export function normalizeGuideSettings(guide, _variant, settings = {}) {
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('Guide settings must be an object.');
-    const supported = ['cacheCpuGiB', 'rdmaNicCount', 'routerValues'];
+    const supported = ['cacheCpuGiB', 'rdmaNicCount', 'routerValues', 'predictedLatencyMode'];
     if (Object.keys(settings).some(key => !supported.includes(key))) throw new Error('Unknown Guide setting.');
     const result = {};
+    if (settings.predictedLatencyMode !== undefined) {
+        if (guide !== 'predicted-latency-routing' || !['routing-only', 'slo-aware'].includes(settings.predictedLatencyMode)) throw new Error('Unsupported predicted latency routing mode for this Guide.');
+        result.predictedLatencyMode = settings.predictedLatencyMode;
+    }
     for (const field of ['cacheCpuGiB', 'rdmaNicCount']) {
         const raw = settings[field];
         if (raw == null || String(raw).trim() === '') continue;

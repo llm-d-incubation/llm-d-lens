@@ -5079,6 +5079,20 @@ async def _collect_observability_window(
         "epp_processing_rate_rps": f"sum(rate(llm_d_epp_request_processing_duration_seconds_count{matcher}[30s]))",
         "epp_render_latency_mean_ms": _hist_mean_ms("llm_d_epp_token_producer_render_duration_seconds", matcher, "30s"),
     }
+    if guide_type in {"predicted-latency-routing", "predicted-latency-routing-slo"}:
+        pod_selector = f'namespace="{safe_ns}",pod=~"{guide_type}-epp-.*"'
+        epp_selector = "{" + pod_selector + "}"
+        router_queries["slo_violations_per_second"] = (
+            f"sum(rate(llm_d_epp_request_slo_violation_total{epp_selector}[30s]))"
+        )
+        for target in ("ttft", "tpot"):
+            router_queries[f"training_{target}_samples"] = (
+                f'sum(training_samples_count{{{pod_selector},model="{target}"}})'
+            )
+            for signal, prefix in (("predicted", "predicted_"), ("actual", "")):
+                router_queries[f"{signal}_{target}_mean_ms"] = _hist_mean_ms(
+                    f"llm_d_epp_request_{prefix}{target}_seconds", epp_selector, "30s"
+                )
     per_endpoint_queries = {
         "inflight_token_load": (
             f"sum(llm_d_epp_inflight_tokens{matcher}) by (endpoint_name, pod, endpoint, target_pod, model_server)"

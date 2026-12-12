@@ -972,11 +972,11 @@ def test_manual_source_comparison_reports_rejected_recipes_and_checks_the_winner
 
     winner = asyncio.run(service.compare_manual_resources(original.id, original.selected_candidate.id, render))
     # Manual retains prefix-affinity and load-aware combinations; precise KV-event routing is not offered.
-    assert len(checked) == 2
+    assert len(checked) == 3
     assert original.model_dump(mode="json") == before
     assert winner.selected_candidate.provider_ref == "optimized-baseline"
     assert winner.configuration_plan.validation["status"] == "resources_checked"
-    assert "1 passed, 1 excluded" in winner.decision.rationale
+    assert "2 passed, 1 excluded" in winner.decision.rationale
     assert len(winner.rejected_candidates) > len(original.rejected_candidates)
     decision = next(item for item in winner.configuration_plan.decisions if item.capability_id == "prefix_routing")
     assert decision.status == "resource_limited"

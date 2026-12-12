@@ -229,6 +229,10 @@ In addition to the Standard serving and active-session fields:
 - `planning_facts.max_candidates`: Agentic retained-candidate limit, 1–10.
   Manual preserves each distinct supported capability family even for a smaller limit.
   Live free resources override client-supplied hardware facts.
+- `planning_facts.streaming_admission`: optional `{ttft_ms, tpot_ms}` positive integers. It is the
+  operator's explicit permission for SLO-aware predicted latency routing to reject sheddable
+  requests; it is never inferred from `ttft_slo_ms`/`tpot_slo_ms`. Without it, a composition that
+  selects `predicted-latency-slo.values.yaml` returns `409`.
 - `execution_policy.max_total_duration_minutes`: planning deadline, 1–180.
 - `execution_policy.allow_trials`: defaults to false. Enabling it permits a later,
   separately approved `/optimize` request; it never starts testing during planning.

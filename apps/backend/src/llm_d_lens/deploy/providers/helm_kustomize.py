@@ -75,6 +75,10 @@ class HelmKustomizeGuideDescriptor:
     #: Static data plane the guide declares: "llm-d-router" routes non-evaluation
     #: deployments through the shared Gateway; "external" leaves the provider alone.
     data_plane_kind: str = "external"
+    #: Plain Kubernetes Service bypassing the router, for Evaluate's `kubernetes-service`
+    #: baseline. Empty when the guide does not expose one (the default).
+    baseline_service: str = ""
+    baseline_port: int = 0
     log_selector: str = "llm-d.ai/role=decode"
     log_container: str = "modelserver"
 
@@ -310,6 +314,10 @@ class HelmKustomizeGuideAdapter:
         execution["endpoint_url"] = (
             f"http://{self._descriptor.endpoint_service}.{namespace}.svc:{self._descriptor.endpoint_port}"
         )
+        if self._descriptor.baseline_service:
+            execution["baseline_endpoint_url"] = (
+                f"http://{self._descriptor.baseline_service}.{namespace}.svc:{self._descriptor.baseline_port}"
+            )
         return ValidationResult(True)
 
     async def diagnostics(self, execution):

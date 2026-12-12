@@ -63,6 +63,15 @@ Agentic 还会从书面目标推断；规划后可在 **Deployment settings** �
 Manual 中，AIC 支持当前模型与硬件时会按 TTFT 和 TPOT 目标检查每个候选拓扑，方案顶部显示所选拓扑是否满足；
 这些是 AIC 估算，不是实测结果。
 
+在 **SLA 目标**下，**Allow SLO-aware admission for streaming clients** 默认关闭。它是授权而不是目标：
+允许 Predicted Latency Routing 在无法满足你填写的 **Request TTFT budget** 与 **Request TPOT budget**
+（毫秒，两项必填）时拒绝可丢弃请求。P95 目标不会授予该权限，也不会启用自动扩缩容。
+只有一张加速器时，在方案的 **Endpoint selection** 阶段打开 **Predicted latency routing**，选择
+**Enable and edit parameters**，再把 **SLO AWARE** 设为 `true`。未授权时 Lens 会拒绝 `true`；
+审批页会将该模式列为 "Predicted latency routing (SLO-aware: sheddable requests can be rejected)"。
+它是完整的服务 Guide，因此与 Prefill / Decode 分离冲突，启用后会移除精确前缀缓存路由和
+token 负载评分。
+
 **Optimizations（优化）**（Manual）列出 llm-d 的核心优化，默认全部勾选。
 每一行会预览方案是否尝试启用及原因。勾选的优化在拓扑、硬件和固定源码支持时启用；
 否则方案会注明该优化未使用及原因。取消勾选即禁止该优化。

@@ -34,6 +34,10 @@ export const routerMetrics = {
 };
 
 export const topologyMetricDefinitions = {
+    predicted_ttft_mean_ms: ['Predicted TTFT', 'ms'], actual_ttft_mean_ms: ['Router-observed TTFT', 'ms'],
+    predicted_tpot_mean_ms: ['Predicted TPOT', 'ms'], actual_tpot_mean_ms: ['Router-observed TPOT', 'ms'],
+    training_ttft_samples: ['TTFT training samples', 'samples'], training_tpot_samples: ['TPOT training samples', 'samples'],
+    slo_violations_per_second: ['Router SLO violations', 'violations/s'],
     request_rate_rps: ['Completed requests', 'requests/s'],
     waiting_requests: ['Waiting', 'requests'], running_requests: ['Running', 'requests'],
     inflight_token_load: ['In-flight load', 'tokens'],

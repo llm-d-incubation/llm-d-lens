@@ -59,13 +59,26 @@ _PROVIDER_GUIDANCE = (
     "- pd-disaggregation: separate prefill and decode roles; useful for prefill-heavy or long-input workloads.\n"
     "- tiered-prefix-cache: vLLM with tiered prefix caching that uses available CPU buffer for eligible KV/cache data "
     "to relieve GPU VRAM pressure.\n"
-    "- precise-prefix-cache-routing: vLLM deployment with precise prefix-cache routing."
+    "- precise-prefix-cache-routing: vLLM deployment with precise prefix-cache routing.\n"
+    "- predicted-latency-routing: compare predicted latency across serving replicas; routing only unless the "
+    "operator granted streaming admission, which you cannot grant or infer."
 )
 
 
 def provider_guidance() -> str:
     """Return controlled, provider-specific semantics for AI planning prompts."""
     return _PROVIDER_GUIDANCE
+
+
+class StreamingAdmissionBudgets(BaseModel):
+    """Explicit operator consent for streaming admission with per-request budgets."""
+
+    model_config = ConfigDict(extra="forbid")
+    ttft_ms: int = Field(strict=True, gt=0, le=2147483647)
+    tpot_ms: int = Field(strict=True, gt=0, le=2147483647)
+
+    def headers(self) -> dict[str, str]:
+        return {"x-llm-d-slo-ttft-ms": str(self.ttft_ms), "x-llm-d-slo-tpot-ms": str(self.tpot_ms)}
 
 
 class PlannedCandidate(BaseModel):
@@ -78,12 +91,14 @@ class PlannedCandidate(BaseModel):
         "pd-disaggregation",
         "tiered-prefix-cache",
         "precise-prefix-cache-routing",
+        "predicted-latency-routing",
     ] = "optimized-baseline"
     replicas: int = Field(ge=1)
     tensor_parallel_size: int = Field(ge=1)
     prefill_replicas: int | None = Field(default=None, ge=1)
     prefill_tensor_parallel_size: int | None = Field(default=None, ge=1)
     guide_variant: str | None = None
+    streaming_admission: StreamingAdmissionBudgets | None = None
     native_cpu_cache_gib: float | None = Field(default=None, gt=0, le=1024, allow_inf_nan=False)
     prefix_routing: bool | None = Field(
         default=None, description="Independent prefix-affinity routing choice; null preserves legacy source routing."
@@ -274,6 +289,7 @@ class PlanningFacts:
     shared_prefix_ratio: float = 0
     prefill_heavy: bool = False
     use_case: str = "general-chat"
+    streaming_admission: StreamingAdmissionBudgets | None = None
     ttft_slo_ms: float | None = None
     tpot_slo_ms: float | None = None
     end_to_end_latency_slo_ms: float | None = None
@@ -736,10 +752,13 @@ class DeterministicPlanner:
         if facts.cpu_buffer_gib >= facts.required_cpu_buffer_gib:
             shared_prefix_guides.append(("tiered-prefix-cache", "native/cpu/base"))
         providers = [("optimized-baseline", None), *shared_prefix_guides]
+        if replicas > 1:
+            providers.append(("predicted-latency-routing", None))
         return [
             PlannedCandidate(
                 id=f"{provider}-tp{tensor_parallel_size}-r{replicas}",
                 provider_ref=provider,
+                streaming_admission=facts.streaming_admission if provider == "predicted-latency-routing" else None,
                 replicas=replicas,
                 tensor_parallel_size=tensor_parallel_size,
                 guide_variant=variant,
@@ -1039,6 +1058,8 @@ class DeterministicPlanner:
         preferred_provider = _preferred_provider(facts.operator_preference)
         if preferred_provider is not None:
             return 0 if candidate.provider_ref == preferred_provider else 1
+        if candidate.provider_ref == "predicted-latency-routing":
+            return 0 if candidate.streaming_admission else 5
         if _preference_requests_prefix_cache(facts.operator_preference):
             return 0 if candidate.provider_ref in {"tiered-prefix-cache", "precise-prefix-cache-routing"} else 1
         return 0
@@ -1251,6 +1272,8 @@ class DeterministicPlanner:
 
     @staticmethod
     def _guide_priority(facts: PlanningFacts, candidate: PlannedCandidate) -> int:
+        if candidate.provider_ref == "predicted-latency-routing":
+            return 0 if candidate.streaming_admission else 5
         if candidate.prefix_routing is not None:
             return (
                 int(facts.prefill_heavy and not candidate.prefill_replicas) * 4

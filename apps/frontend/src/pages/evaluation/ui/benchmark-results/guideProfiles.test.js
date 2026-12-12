@@ -2,7 +2,7 @@ import assert from "node:assert";
 import { guideResultProfile, SUPPORTED_BENCHMARK_GUIDES } from "./guideProfiles.js";
 
 assert.deepStrictEqual(SUPPORTED_BENCHMARK_GUIDES, [
-    "optimized-baseline", "pd-disaggregation", "precise-prefix-cache-routing", "tiered-prefix-cache",
+    "optimized-baseline", "pd-disaggregation", "precise-prefix-cache-routing", "predicted-latency-routing", "predicted-latency-routing-slo", "tiered-prefix-cache",
 ]);
 for (const guide of SUPPORTED_BENCHMARK_GUIDES) {
     const profile = guideResultProfile(guide);

@@ -157,6 +157,7 @@ PROVIDER_MECHANISMS = {
     "optimized-baseline": set(),
     "pd-disaggregation": {"pd_disaggregation"},
     "precise-prefix-cache-routing": {"prefix_routing"},
+    "predicted-latency-routing": {"predicted_latency_routing"},
     "tiered-prefix-cache": {"external_kv_cache"},
 }
 RUNTIME_MECHANISMS = {"prefix_cache", "chunked_prefill"}
@@ -381,7 +382,8 @@ def manual_combinations(candidates, facts, requirements):
             not candidate.deployable
             or candidate.prefill_replicas
             or candidate.native_cpu_cache_gib
-            or candidate.provider_ref not in {"optimized-baseline", "precise-prefix-cache-routing"}
+            or candidate.provider_ref
+            not in {"optimized-baseline", "precise-prefix-cache-routing", "predicted-latency-routing"}
         ):
             continue
         # Reserve at least 75% of observed free host memory for serving and other

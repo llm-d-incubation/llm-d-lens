@@ -30,7 +30,7 @@ const confirmation = {
     agentic: 'Stateful Responses API requires a state store and changes the API contract.',
     batch: 'Choose a batch dispatch strategy and queue backend.',
     'turn-priority': 'Experimental policy requires session identity.',
-    latency: 'A calibrated latency predictor is required.',
+    latency: 'Trains an online latency predictor beside the router; use it for homogeneous pools. SLO-aware mode also needs streaming clients and permission to reject sheddable requests.',
     transfer: 'P/D requires a compatible integrated recipe and verified KV transport.',
     coordinator: 'Choose the coordinator topology and transport explicitly.',
     'wide-ep': 'Expert parallelism must come from a compatible model recipe.',
@@ -118,6 +118,7 @@ export function recommendOptimizations(catalog, draft, profile, { strictTopology
         else if (['requires-adapter', 'external-operation', 'unavailable'].includes(option.generation)) reason = option.reason;
         else if (option.selection === 'recipe' || option.selection === 'parameter') reason = 'Controlled by source parameters, not an independent switch.';
         else if (confirmation[id] && (!manual || !['transfer', 'coordinator'].includes(id))) reason = confirmation[id];
+        else if (id === 'load-routing' && current.enabledCapabilities.includes('latency')) reason = 'Predicted latency routing already scores endpoints; adding token-load scoring changes the Guide\'s validated policy. Enable it manually if needed.';
         else if (!manual && id === 'cache') reason = 'Confirm available host RAM and the cache connector before allocating an offload tier.';
         else if ((editedEngine && ['prefix', 'chunked'].includes(id)) || (editedRouter && ['affinity', 'load-routing', 'index'].includes(id)) || draft.finalConfiguration) reason = 'Preserved manually edited configuration.';
         if (reason) { decisions.push({ id, state: 'review', reason }); continue; }

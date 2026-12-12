@@ -16,7 +16,12 @@ from .manifest_facts import _invocation_tokens, _option, workload_roles
 
 def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
     """Return a new manifest; never overwrite a transport connector or import a router."""
-    if guide not in {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation"}:
+    if guide not in {
+        "optimized-baseline",
+        "precise-prefix-cache-routing",
+        "predicted-latency-routing",
+        "pd-disaggregation",
+    }:
         raise ValueError("No native CPU cache composition adapter exists for this Guide.")
     if (
         isinstance(capacity_gib, bool)

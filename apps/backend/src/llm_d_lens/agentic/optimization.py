@@ -146,7 +146,13 @@ class MeasuredOptimizer:
             for key in request.candidate_ids:
                 base = candidates[key]
                 if (
-                    base.provider_ref not in {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation"}
+                    base.provider_ref
+                    not in {
+                        "optimized-baseline",
+                        "precise-prefix-cache-routing",
+                        "predicted-latency-routing",
+                        "pd-disaggregation",
+                    }
                     or base.native_cpu_cache_gib
                 ):
                     continue
@@ -322,6 +328,8 @@ class MeasuredOptimizer:
                                 phase="confirming" if confirming else "benchmarking", repetition=repetition + 1
                             )
                             spec = request.benchmark.model_dump()
+                            if candidate.streaming_admission:
+                                spec["headers"] = candidate.streaming_admission.headers()
                             remaining = max(1, int(deadline - asyncio.get_running_loop().time()))
                             spec["wait_timeout_seconds"] = min(spec.get("wait_timeout_seconds") or remaining, remaining)
                             benchmark = await evaluate.create_run(

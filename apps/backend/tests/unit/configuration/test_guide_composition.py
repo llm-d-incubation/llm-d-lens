@@ -42,10 +42,11 @@ def donor():
     )
 
 
-def test_composition_preserves_source_and_adds_host_budget():
+@pytest.mark.parametrize("guide", ["optimized-baseline", "predicted-latency-routing"])
+def test_composition_preserves_source_and_adds_host_budget(guide):
     base = manifest()
     original = deepcopy(base)
-    result = compose_native_cpu_cache(base, donor(), guide="optimized-baseline", capacity_gib=4)
+    result = compose_native_cpu_cache(base, donor(), guide=guide, capacity_gib=4)
     assert base == original
     server = result[0]["spec"]["template"]["spec"]["containers"][0]
     assert json.loads(server["args"][-1])["kv_connector_extra_config"]["cpu_bytes_to_use"] == 4 * 1024**3

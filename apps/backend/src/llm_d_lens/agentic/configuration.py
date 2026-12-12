@@ -121,6 +121,8 @@ def build_agentic_configuration(
             variant = "native/cpu"
         content["cache"] = {"variant": variant}
         content["guideVariant"] = variant
+    elif candidate.provider_ref == "predicted-latency-routing" and candidate.streaming_admission:
+        content["guideSettings"] = {"predictedLatencyMode": "slo-aware"}
     elif candidate.provider_ref == "precise-prefix-cache-routing":
         content["router"] = {}
 

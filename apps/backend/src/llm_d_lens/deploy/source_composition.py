@@ -858,6 +858,57 @@ def router_controls(parsed: list[dict], catalog: dict, overrides: dict) -> None:
                 doc["data"][name] = dump(configs)
 
 
+PREDICTED_LATENCY_ROUTER = "guides/predicted-latency-routing/router/"
+
+
+def effective_epp_config(parsed: list[dict]) -> dict | None:
+    """The EndpointPickerConfig named by the router's --config-file argument."""
+    for doc in parsed:
+        if doc.get("kind") != "Deployment":
+            continue
+        for container in doc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
+            args = [str(arg) for arg in container.get("args") or []]
+            for index, arg in enumerate(args):
+                value = arg.partition("=")[2] if arg.startswith("--config-file=") else None
+                if value is None and arg == "--config-file" and index + 1 < len(args):
+                    value = args[index + 1]
+                if not value:
+                    continue
+                name = value.rsplit("/", 1)[-1]
+                for config_map in parsed:
+                    text = (config_map.get("data") or {}).get(name) if config_map.get("kind") == "ConfigMap" else None
+                    for config in documents(text) if isinstance(text, str) else []:
+                        if config.get("kind") == "EndpointPickerConfig":
+                            return config
+    return None
+
+
+def verify_predicted_latency_mode(parsed: list[dict], body: dict) -> None:
+    """Keep the selected latency mode and the router the final YAML starts with in agreement."""
+    paths = [layer.get("path", "") for layer in (body.get("router") or {}).get("values", [])]
+    slo = any(path == PREDICTED_LATENCY_ROUTER + "predicted-latency-slo.values.yaml" for path in paths)
+    routing_only = any(path == PREDICTED_LATENCY_ROUTER + "predicted-latency.values.yaml" for path in paths)
+    if not slo and not routing_only:
+        return
+    config = effective_epp_config(parsed)
+    if config is None:
+        raise GuideError("Predicted latency routing: the final YAML has no readable router plugin configuration.")
+    plugins = config.get("plugins", [])
+    types = {plugin.get("type") for plugin in plugins}
+    streaming = any(
+        plugin.get("type") == "predicted-latency-producer"
+        and (plugin.get("parameters") or {}).get("streamingMode") is True
+        for plugin in plugins
+    )
+    if slo and not ({"latency-slo-admitter", "slo-headroom-tier-filter"} <= types and streaming):
+        raise GuideError(
+            "SLO-aware predicted latency routing: the final YAML must keep latency-slo-admitter, "
+            "slo-headroom-tier-filter and the streaming predictor."
+        )
+    if routing_only and "latency-slo-admitter" in types:
+        raise GuideError("Routing-only predicted latency routing: the final YAML must not contain SLO admission.")
+
+
 def engine_controls(parsed: list[dict], overrides: dict, intent: dict) -> None:
     for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
@@ -1005,6 +1056,18 @@ def rendered_optimizations(parsed: list[dict], commit: str) -> dict:
             "paths": [fact["path"] for fact in evidence if "role" in fact],
             "evidence": "rendered-manifest",
             "reason": "Separate Prefill/Decode roles are evaluated from the final YAML.",
+        }
+    )
+    router_types = {plugin.get("type") for plugin in (effective_epp_config(parsed) or {}).get("plugins", [])}
+    predicted = {"predicted-latency-producer", "latency-scorer"} <= router_types
+    features.append(
+        {
+            "id": "latency",
+            "state": "configured" if predicted else "not-declared",
+            "paths": [],
+            "evidence": "rendered-manifest",
+            "reason": "The router the final YAML starts with scores endpoints by predicted latency.",
+            "mode": ("slo-aware" if "latency-slo-admitter" in router_types else "routing-only") if predicted else None,
         }
     )
     return {
@@ -1743,6 +1806,11 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         provenance.append({"path": selection["path"], "checksum": checksum(rendered["content"])})
     lap("units")
     groups.append(await render_router(catalog, body))
+    for layer in (body.get("router") or {}).get("values", []):
+        path = layer.get("path", "")
+        if path.startswith("guides/predicted-latency-routing/router/"):
+            asset = next(item for item in catalog["assets"] if item["path"] == path)
+            provenance.append({"path": path, "checksum": asset["checksum"]})
     groups.append(plan.get("documents") or [])
     lap("router")
 
@@ -1772,6 +1840,11 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
     )
 
     if overrides.get("index") is True and not has_precise_router_policy(parsed):
+        if any(
+            str(layer.get("path", "")).startswith(PREDICTED_LATENCY_ROUTER)
+            for layer in (body.get("router") or {}).get("values", [])
+        ):
+            raise GuideError("Precise prefix-cache routing cannot be added to predicted latency routing.")
         if overrides.get("prefix") is False:
             raise GuideError("Enable prefix caching before enabling precise prefix-cache routing.")
         if overrides.get("affinity") is False:
@@ -1911,6 +1984,7 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
                 except ValueError as error:
                     raise GuideError(str(error)) from error
     resource_references(parsed)
+    verify_predicted_latency_mode(parsed, body)
     facts = rendered_optimizations(parsed, catalog["commit"])
     for identifier in ("prefix", "chunked", "affinity", "load-routing", "index"):
         if identifier not in overrides:

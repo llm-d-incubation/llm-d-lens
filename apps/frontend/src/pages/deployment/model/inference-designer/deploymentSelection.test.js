@@ -35,6 +35,14 @@ test('disk selection explicitly includes its CPU dependency', () => {
     assert.deepEqual(patch.capabilityOverrides, { 'disk-cache': true, cache: true });
 });
 
+test('enabling predicted latency routing drops the precise-routing donor it cannot share a router with', () => {
+    const draft = { capabilityOverrides: { index: true, prefix: true, affinity: true } };
+    const patch = capabilityTogglePatch({ id: 'latency', enabled: false }, draft);
+    assert.deepEqual(patch.capabilityOverrides, { prefix: true, affinity: true, latency: true });
+    assert.equal(draft.capabilityOverrides.index, true);
+    assert.deepEqual(capabilityTogglePatch({ id: 'latency', enabled: true }, { capabilityOverrides: { latency: true } }).capabilityOverrides, { latency: false });
+});
+
 test('native CPU cache can be disabled and restored without adding a competing serving Guide', () => {
     const draft = { nativeCpuCacheGiB: 6, capabilityOverrides: { prefix: true }, selectedGuides: ['pd-disaggregation'] };
     const disabled = { ...draft, ...capabilityTogglePatch({ id: 'cache', enabled: true }, draft) };

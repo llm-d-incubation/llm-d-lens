@@ -16,6 +16,7 @@ displayed_sidebar: docsSidebar
 | 分开处理输入和生成输出 | **PD Disaggregation** | P/D 与加速器总量相同的聚合部署 |
 | 将重复请求路由到已有缓存的实例 | **Precise Prefix Cache Routing** | 精确路由与 **Optimized Baseline** |
 | 复用设备内存放不下的前缀缓存 | **Tiered Prefix Cache** | CPU 卸载与 **HBM-only baseline** |
+| 基于训练出的单请求延迟预测路由 | **Predicted Latency Routing** | 预测延迟路由与 **Kubernetes Service**、**Optimized Baseline** |
 
 ## 创建 Guide 配置
 
@@ -72,6 +73,33 @@ displayed_sidebar: docsSidebar
 
 配置编辑器支持 CPU 卸载，不支持文件系统卸载。
 重复前缀都能放入设备内存时，可增加前缀组数或共享前缀长度，再观察 CPU 缓存是否有帮助。
+
+## 测试预测延迟路由
+
+1. 创建 **predicted-latency-routing** 配置。**Latency routing mode** 默认为 **Routing only**；
+   选择 **SLO-aware (allow admission rejection)** 会部署该 Guide 的流式调度器，包含
+   `latency-slo-admitter` 和 SLO 余量过滤器。
+2. 使用相同模型、副本数和 TP，添加 **optimized-baseline** 和 **kubernetes-service** 作为对照——
+   该 Guide 复用的 Pod 同样暴露了 Kubernetes Service 绕行端点。
+3. 使用 **Add matrix** 设置不同输出长度的请求，让在线延迟预测器获得足够训练样本；
+   短时压测可能仍在使用冷启动的占位模型评分。
+4. 比较实测 TTFT、吞吐量和排队压力与两个对照的差异。
+
+SLO-aware 模式下，Benchmark 步骤会要求填写每请求的 **TTFT budget** 和 **TPOT budget**（毫秒），
+并在流式请求中以 `x-llm-d-slo-ttft-ms`、`x-llm-d-slo-tpot-ms` 发送。它们是请求预算，与用于评判
+结果的 P95/P99 性能目标无关。预算需要 `inference-perf` 压测工具，并使用矩阵或共享前缀负载；
+Routing-only 配置永远不会收到这些请求头。
+
+SLO-aware 模式不代表所有超预算请求都会被拒绝。只有可丢弃请求（优先级小于 0）才可能被拒绝，
+且仅当没有端点预计能满足预算、也没有空闲或冷启动端点时才会发生；普通请求按尽力而为处理。
+仅凭 HTTP 状态码无法判定是准入拒绝。
+
+延迟预测器在 router Pod 内基于实时流量在线训练。路由器暴露相关指标时，Lens 会保存该压测窗口的
+预测 TTFT/TPOT 和路由器观测到的 TTFT；缺失的序列显示为不可用，而不是 0。
+
+在 **Agentic** 和 Guide 组合中，SLO-aware 准入不会根据 P95 目标自动选择。需要显式允许并填写
+请求预算，方案才会选用 SLO-aware 路由配置。这不会启用自动扩缩容；除非你手动启用，Lens 也不会
+向该 Guide 的策略中加入 token-load 评分。
 
 ## 保持比较条件一致
 

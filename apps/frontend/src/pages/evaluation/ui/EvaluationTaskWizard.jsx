@@ -740,10 +740,15 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const sharedContext = { entrySource, cluster: clusterLoading ? {} : cluster, clusterHardware, refreshClusterHardware, cachedRuntimeImages, model: sharedModel, modelSource, modelPath: modelSource === 'auto-cache' ? storageVolumes.find((item) => item.id === storageVolumeId)?.localDisk?.hostPath || '' : modelPath, storageVolumeId, modelServer: sharedRuntime, deploymentName, imageMode, image: runtimeImage, imageTouched, imageOverride: runtimeImageOverride, buildSourceUrl, storageVolume: storageVolumes.find((item) => item.id === storageVolumeId), cacheValidation, replicas: returningIntent?.workloads?.[0]?.replicas, tensorParallelSize: returningIntent?.workloads?.[0]?.tensor_parallel_size, maxModelLen: returningIntent?.runtime?.max_model_len };
     const compatibleSavedArtifacts = artifacts.filter((item) => matchesEvaluationSetup(item, sharedContext));
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
-    const recommendedBenchmark = benchmarkFor(provider);
+    const sloAware = targetMode === 'configurations' && selectedArtifacts.some(item => artifactContent(item).guideSettings?.predictedLatencyMode === 'slo-aware');
+    const recommendedBenchmark = benchmarkFor(sloAware ? providers.get('predicted-latency-routing-slo') || provider : provider);
     const effectiveBenchmark = customBenchmark || recommendedBenchmark;
     const tests = suiteScenarios.length ? suiteScenarios : [benchmarkScenario(effectiveBenchmark, slaTargets)];
     const benchmarkErrors = [
+        ...(sloAware && tests.some(test => !test.benchmark?.headers || !Object.keys(test.benchmark.headers).length ||
+            Object.values(test.benchmark.headers).some(value => !/^[1-9][0-9]{0,9}$/.test(value) || Number(value) > 2147483647) ||
+            test.benchmark.harness !== 'inference-perf' || !(test.benchmark.matrix?.length || test.benchmark.shared_prefix))
+            ? ['SLO-aware evaluation requires a streaming inference-perf matrix or shared-prefix workload with positive request budgets.'] : []),
         ...(targetMode === 'configurations' && selectedArtifacts.length > MAX_EVALUATION_CONFIGURATIONS ? [`An Evaluation supports at most ${MAX_EVALUATION_CONFIGURATIONS} configurations. Remove configurations before continuing.`] : []),
         ...benchmarkIssues(effectiveBenchmark, slaTargets, configurationContextLimit(selectedArtifacts)),
         ...(targetMode === "configurations" ? sliceSweepIssues(selectedArtifacts, effectiveBenchmark, slaTargets) : []),
@@ -1660,6 +1665,15 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                         {selectedArtifacts.length > 1 && <section className="rounded-xl border border-slate-800 p-4"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><h3 className="text-xs font-bold">Configuration Differences <span className="text-theme-muted">(current page)</span></h3></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">Parameter</th>{artifactSummaries.map((_, index) => <th key={index}>Configuration {configurationPage.pageStart + index}</th>)}</tr></thead><tbody className="divide-y divide-slate-800"><tr><td className="py-2 text-slate-500">Guide</td>{artifactSummaries.map((item, index) => <td key={index}>{item.guide}</td>)}</tr><tr><td className="py-2 text-slate-500">Model</td>{artifactSummaries.map((item, index) => <td key={index}>{item.model}</td>)}</tr><tr><td className="py-2 text-slate-500">Topology</td>{artifactSummaries.map((item, index) => <td key={index}>{item.topology}</td>)}</tr><tr><td className="py-2 text-slate-500">Accelerators</td>{configurationPage.pagedItems.map((item, index) => <td key={index}>{configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)).gpu || '—'}</td>)}</tr></tbody></table></div></section>}
                 </div>}
 
+                {!deployOnPublish && step === 2 && sloAware && <fieldset className="grid gap-3 sm:grid-cols-2">
+                    <legend>Per-request latency budgets</legend>
+                    {['ttft', 'tpot'].map(metric => {
+                        const header = `x-llm-d-slo-${metric}-ms`;
+                        return <label key={header}>{metric.toUpperCase()} budget (ms)
+                            <input type="number" min="1" max="2147483647" step="1" value={effectiveBenchmark.headers?.[header] ?? ''} onChange={event => setCustomBenchmark({ ...effectiveBenchmark, headers: { ...effectiveBenchmark.headers, [header]: event.target.value } })} />
+                        </label>;
+                    })}
+                </fieldset>}
                 {!deployOnPublish && step === 2 && <BenchmarkInputs
                     selectedArtifacts={selectedArtifacts}
                     targetMode={targetMode}

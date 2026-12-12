@@ -88,6 +88,7 @@ from .planner import (
     OpenAIPlannerError,
     PlannedCandidate,
     PlanningFacts,
+    StreamingAdmissionBudgets,
     WorkloadProfile,
     normalize_planning_facts,
     resolve_workload_signals,
@@ -266,6 +267,14 @@ class AgenticDeploymentService:
             workload = requirements.workload
             if workload.get("concurrency") is not None and workload.get("requestRate") is not None:
                 raise ValueError("Choose concurrency or request rate, not both.")
+            ttft_slo_ms = requirements.performance_targets.get("ttftMs")
+            tpot_slo_ms = requirements.performance_targets.get("tpotMs")
+            streaming_admission = request.planning_facts.streaming_admission
+            if streaming_admission is None and ttft_slo_ms is not None and tpot_slo_ms is not None:
+                # A requested latency SLO implies SLO-aware admission; the operator does not need to opt in twice.
+                streaming_admission = StreamingAdmissionBudgets(
+                    ttft_ms=min(round(ttft_slo_ms), 2147483647), tpot_ms=min(round(tpot_slo_ms), 2147483647)
+                )
             request = request.model_copy(
                 update={
                     "planner_prompt": request.planner_prompt or f"{requirements.objective} priority.",
@@ -277,8 +286,9 @@ class AgenticDeploymentService:
                         max_num_seqs=request.max_num_seqs,
                         cpu_buffer_gib=0,
                         required_cpu_buffer_gib=0,
-                        ttft_slo_ms=requirements.performance_targets.get("ttftMs"),
-                        tpot_slo_ms=requirements.performance_targets.get("tpotMs"),
+                        ttft_slo_ms=ttft_slo_ms,
+                        tpot_slo_ms=tpot_slo_ms,
+                        streaming_admission=streaming_admission,
                         end_to_end_latency_slo_ms=requirements.performance_targets.get("e2eMs"),
                         use_case=(
                             "long-inputs"

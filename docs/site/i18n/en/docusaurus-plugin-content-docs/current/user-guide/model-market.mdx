@@ -79,6 +79,17 @@ and chooses runtime settings. In Manual, when AIC supports the model and hardwar
 checks each candidate topology against the TTFT and TPOT targets; the plan header shows whether the
 selected topology meets them. These are AIC estimates, not measurements.
 
+Under **SLA targets**, **Allow SLO-aware admission for streaming clients** is off by default. It
+is permission, not a target: it lets Predicted Latency Routing reject sheddable requests it
+cannot serve within the **Request TTFT budget** and **Request TPOT budget** you enter
+(milliseconds, both required). A P95 target never grants it, and it never enables autoscaling.
+With one accelerator, open **Predicted latency routing** in the plan's **Endpoint selection**
+stage, choose **Enable and edit parameters**, then set **SLO AWARE** to `true`. Lens rejects
+`true` unless you granted the permission, and the review lists the mode as
+"Predicted latency routing (SLO-aware: sheddable requests can be rejected)". It conflicts with
+Prefill / Decode separation because it is a complete serving Guide, and enabling it removes
+precise prefix-cache routing and the token load scorer.
+
 **Optimizations** (Manual) lists the core llm-d optimizations, all checked by default.
 Each row previews whether the plan will try to enable it and why. A checked
 optimization is enabled when the topology, hardware and pinned source support it;

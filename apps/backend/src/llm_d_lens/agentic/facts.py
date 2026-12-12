@@ -634,6 +634,7 @@ async def resolve_planning_facts(
             shared_prefix_ratio=requested.shared_prefix_ratio,
             prefill_heavy=requested.prefill_heavy,
             use_case=requested.use_case,
+            streaming_admission=requested.streaming_admission,
             ttft_slo_ms=requested.ttft_slo_ms,
             tpot_slo_ms=requested.tpot_slo_ms,
             end_to_end_latency_slo_ms=requested.end_to_end_latency_slo_ms,

@@ -26,6 +26,7 @@ export function applyRecommendedWorkload(current, provider) {
             ? recommended.shared_prefix || base.shared_prefix || null
             : null,
         workload_yaml: null,
+        ...(recommended.headers || base.headers ? { headers: recommended.headers || null } : {}),
     };
 }
 
@@ -45,6 +46,7 @@ export function configurationSummary(artifact, provider) {
     const variant = content.guideVariant || content.officialGuide?.source?.variant || "";
     return {
         guide: [provider?.label || configuration.provider_ref || configuration.type || "Configuration",
+            content.guideSettings?.predictedLatencyMode === 'slo-aware' && 'SLO-aware',
             content.guideComposition?.precisePrefixRouting && 'Precise prefix-cache routing',
             content.guideComposition?.nativeCpuCacheGiB && `CPU KV cache (${content.guideComposition.nativeCpuCacheGiB} GiB/replica)`,
         ].filter(Boolean).join(' + '),

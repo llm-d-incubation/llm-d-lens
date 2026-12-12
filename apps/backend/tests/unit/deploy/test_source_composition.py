@@ -792,6 +792,80 @@ def test_prefix_affinity_insertion_preserves_decode_profile():
     )
 
 
+def _latency_router(plugins, *, streaming=True):
+    """An EPP Deployment whose --config-file names one of two ConfigMap policies."""
+    producer = {"type": "predicted-latency-producer", "parameters": {"streamingMode": streaming}}
+    configs = {
+        "active.yaml": {"kind": "EndpointPickerConfig", "plugins": [producer, *plugins], "schedulingProfiles": []},
+        # An unused sibling policy must never decide the result.
+        "unused.yaml": {
+            "kind": "EndpointPickerConfig",
+            "plugins": [{"type": "latency-slo-admitter"}, {"type": "slo-headroom-tier-filter"}],
+            "schedulingProfiles": [],
+        },
+    }
+    container = {"name": "epp", "args": ["--config-file", "/config/active.yaml"]}
+    return [
+        {"kind": "Deployment", "spec": {"template": {"spec": {"containers": [container]}}}},
+        {"kind": "ConfigMap", "data": {name: yaml.safe_dump(config) for name, config in configs.items()}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("file", "plugins", "streaming", "rejected"),
+    [
+        (
+            "predicted-latency-slo",
+            [{"type": "latency-slo-admitter"}, {"type": "slo-headroom-tier-filter"}],
+            True,
+            False,
+        ),
+        ("predicted-latency-slo", [{"type": "slo-headroom-tier-filter"}], True, True),
+        (
+            "predicted-latency-slo",
+            [{"type": "latency-slo-admitter"}, {"type": "slo-headroom-tier-filter"}],
+            False,
+            True,
+        ),
+        ("predicted-latency", [{"type": "latency-scorer"}], False, False),
+        ("predicted-latency", [{"type": "latency-slo-admitter"}], False, True),
+    ],
+)
+def test_predicted_latency_mode_must_match_the_policy_the_router_starts_with(file, plugins, streaming, rejected):
+    body = {"router": {"values": [{"path": f"guides/predicted-latency-routing/router/{file}.values.yaml"}]}}
+    parsed = _latency_router(plugins, streaming=streaming)
+    if rejected:
+        with pytest.raises(GuideError, match="predicted latency routing"):
+            composition.verify_predicted_latency_mode(parsed, body)
+    else:
+        composition.verify_predicted_latency_mode(parsed, body)
+
+
+def test_predicted_latency_check_ignores_other_guides_and_rejects_unreadable_policy():
+    other = {"router": {"values": [{"path": "guides/optimized-baseline/router/standalone.values.yaml"}]}}
+    composition.verify_predicted_latency_mode([], other)
+    slo = {
+        "router": {"values": [{"path": "guides/predicted-latency-routing/router/predicted-latency-slo.values.yaml"}]}
+    }
+    with pytest.raises(GuideError, match="no readable router plugin configuration"):
+        composition.verify_predicted_latency_mode([], slo)
+
+
+@pytest.mark.parametrize(
+    ("plugins", "mode"),
+    [
+        ([{"type": "latency-scorer"}], "routing-only"),
+        ([{"type": "latency-scorer"}, {"type": "latency-slo-admitter"}], "slo-aware"),
+        ([{"type": "token-load-scorer"}], None),
+    ],
+)
+def test_rendered_facts_report_predicted_latency_routing_and_its_mode(plugins, mode):
+    facts = composition.rendered_optimizations(_latency_router(plugins), "a" * 40)
+    latency = next(item for item in facts["features"] if item["id"] == "latency")
+    assert latency["state"] == ("configured" if mode else "not-declared")
+    assert latency["mode"] == mode
+
+
 def test_check_target_handles_403_external_refs_prometheus_fallback_and_401(monkeypatch):
     from llm_d_lens.cluster.service import PrometheusNodeInventory
     from llm_d_lens.deploy import slice_capacity

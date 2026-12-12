@@ -81,6 +81,11 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         {number('tpotMs', 'P95 TPOT (ms)', 'No target')}
                     </div>
                     <p className="mt-2 text-xs text-theme-muted">These are requirements, not predicted results. Blank targets stay unspecified.</p>
+                    <Checkbox label="Allow SLO-aware admission for streaming clients" checked={Boolean(value.allowStreamingAdmission)} onChange={event => setValue(current => ({ ...current, allowStreamingAdmission: event.target.checked }))} />
+                    {value.allowStreamingAdmission && <div className="mt-3 grid gap-4 md:grid-cols-2">
+                        {number('requestTtftMs', 'Request TTFT budget (ms)', 'Required', 2147483647)}
+                        {number('requestTpotMs', 'Request TPOT budget (ms)', 'Required', 2147483647)}
+                    </div>}
                 </details>
                 {mode === 'manual' && <details open={Boolean(value.forbiddenFeatures?.length)}>
                     <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : 'all on'}</span></summary>

@@ -77,6 +77,12 @@ export function capabilityTogglePatch(capability, draft) {
         return { sourceMode: true, capabilityOverrides: overrides,
             nativeCpuCacheGiB: draft.nativeCpuCacheGiB ?? Number(draft.cacheCpuGiB || createBlueprint().cacheCpuGiB) };
     }
+    if (capability.id === 'latency' && !capability.enabled) {
+        // Predicted latency routing owns the router; a precise-routing donor cannot be layered onto it.
+        const overrides = { ...draft.capabilityOverrides, latency: true };
+        delete overrides.index;
+        return { sourceMode: true, capabilityOverrides: overrides };
+    }
     return { sourceMode: true, capabilityOverrides: { ...draft.capabilityOverrides, [capability.id]: !capability.enabled, ...(capability.id === 'disk-cache' && !capability.enabled ? { cache: true } : {}) } };
 }
 

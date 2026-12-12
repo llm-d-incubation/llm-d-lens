@@ -11,7 +11,7 @@ const list = value => Array.isArray(value) ? value : [];
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function topologyNodeMetrics(node, mode) {
-    if (node.id === 'index') return metricsOf(node).slice(0, 3);
+    if (node.id === 'index' || node.id === 'predictor') return metricsOf(node).slice(0, 3);
     const keys = mode === 'token' ? ['output_token_rate_tps', 'input_token_rate_tps', 'inflight_token_load'] : ['request_rate_rps', 'running_requests', 'waiting_requests'];
     const metrics = metricsOf(node);
     return keys.flatMap(key => metrics.filter(metric => metric.key === key));
@@ -81,6 +81,12 @@ export function buildResultTopology(run = {}, guideType) {
         if (!actualNodes.some(hasModelIdentity) && guideType !== 'pd-disaggregation') {
             nodes.push(logical('model-pool', 'Model serving pool', 1, { description: 'Guide architecture only. Saved namespace objects have not been mapped to this serving pool.' }));
             connect('entry', 'model-pool', 'Guide serving architecture');
+        }
+        if (['predicted-latency-routing', 'predicted-latency-routing-slo'].includes(guideType)) {
+            const router = observation.router || caseObservation.router || {};
+            const metrics = Object.fromEntries(Object.entries(router).filter(([key]) => /^(?:predicted_|actual_|training_|slo_violations_)/.test(key)));
+            nodes.push(logical('predictor', 'Latency predictor', 2, { metrics, source: observation.router ? 'observability.router' : 'case_observability.router', scope: observation.router ? run.scopeLabel || 'Saved measurement window' : caseObservation.router ? 'Case-wide snapshot' : 'No predictor samples', description: 'Router and trainer telemetry; missing series do not establish zero violations or a trained model.' }));
+            connect('predictor', 'entry', 'Predicted latency routing');
         }
         if (guideType === 'precise-prefix-cache-routing') {
             nodes.push(logical('index', 'KV index', 2, { metrics: observation.router || caseObservation.router || {}, source: observation.router ? 'observability.router' : 'case_observability.router', scope: observation.router ? run.scopeLabel || 'Saved measurement window' : caseObservation.router ? 'Case-wide snapshot' : 'Logical relationship only', description: 'Logical index component. Saved index counters do not establish per-pod event coverage.' }));

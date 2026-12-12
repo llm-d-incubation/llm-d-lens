@@ -17,6 +17,7 @@ Start with **Optimized Baseline** before testing a more specialized option.
 | Separate input processing from token generation | **PD Disaggregation** | P/D versus an aggregated deployment with the same accelerator budget |
 | Route repeated prompts to instances that cache them | **Precise Prefix Cache Routing** | Precise versus **Optimized Baseline** |
 | Reuse cached prefixes that no longer fit in device memory | **Tiered Prefix Cache** | CPU offload versus **HBM-only baseline** |
+| Route on a trained per-request latency predictor | **Predicted Latency Routing** | Predicted latency versus **Kubernetes Service** and **Optimized Baseline** |
 
 ## Create a Guide configuration
 
@@ -77,6 +78,37 @@ when deciding whether the configuration reduced repeated computation.
 The configuration editor supports CPU offload, not filesystem offload.
 If the repeated prefixes already fit in device memory, increase the prefix groups
 or shared-prefix length to test whether CPU caching helps under pressure.
+
+## Test predicted latency routing
+
+1. Create a **predicted-latency-routing** configuration. **Latency routing mode** defaults to
+   **Routing only**. Choose **SLO-aware (allow admission rejection)** to deploy the guide's
+   streaming scheduler with `latency-slo-admitter` and the SLO-headroom filter.
+2. Add **optimized-baseline** and **kubernetes-service** as comparisons using the same model,
+   replicas and TP — the guide's own pods also expose the Kubernetes Service bypass.
+3. Use **Add matrix** with varying output lengths so the online latency predictor sees enough
+   training samples; short bursts may still be scored by its cold-start placeholder model.
+4. Compare measured TTFT, throughput and queue pressure against both comparisons.
+
+In SLO-aware mode the Benchmark step asks for per-request **TTFT budget** and **TPOT budget**
+(milliseconds), sent as `x-llm-d-slo-ttft-ms` and `x-llm-d-slo-tpot-ms` on streaming requests.
+These are request budgets, separate from the P95/P99 performance targets used to judge results.
+Budgets require the `inference-perf` harness with a matrix or shared-prefix workload. Routing-only
+configurations never receive them.
+
+SLO-aware mode does not mean every over-budget request is rejected. Only sheddable requests
+(priority below 0) can be rejected, and only when no endpoint is predicted to meet the budget and
+none is idle or cold. Standard requests are served best effort. An HTTP status alone does not
+identify an admission rejection.
+
+The latency predictor trains online from live traffic inside the router pod. When the router
+exposes them, Lens saves predicted TTFT/TPOT and router-observed TTFT for the benchmark window.
+Missing series are shown as unavailable, never as zero.
+
+In **Agentic** and Guide composition, SLO-aware admission is never chosen from a P95 target. Allow
+it explicitly and enter the request budgets; the plan then selects the SLO-aware router values.
+This does not enable autoscaling, and Lens does not add token-load scoring to the Guide's policy
+unless you enable it.
 
 ## Keep comparisons fair
 

@@ -91,6 +91,26 @@ test('manual and agentic automatically enable precise routing alongside P/D disa
     }
 });
 
+test('predicted latency routing keeps its own scoring unless token-load scoring is chosen explicitly', () => {
+    const latency = { id: 'predicted-latency-routing', title: 'Predicted latency', variables: {}, steps: { deploy: {
+        worker: [{ run: 'kubectl apply -k SOURCE/guides/predicted-latency-routing/modelserver/base' }],
+        router: [{ run: 'helm upgrade --install predicted-latency-routing oci://example/llm-d-router-standalone -f SOURCE/guides/predicted-latency-routing/router/values.yaml' }],
+    } } };
+    const source = { ...catalog, guides: [...catalog.guides, latency], assets: [...catalog.assets,
+        { path: 'guides/predicted-latency-routing/modelserver/base', guide: latency.id, kind: 'kustomize' },
+        { path: 'guides/predicted-latency-routing/router/values.yaml', guide: latency.id, kind: 'values', content: 'router:\n  epp:\n    pluginsConfigFile: latency.yaml\n    pluginsCustomConfig:\n      latency.yaml: |\n        plugins:\n          - type: latency-scorer\n' },
+    ] };
+    for (const planningMode of ['manual', 'agentic']) {
+        const automatic = recommendOptimizations(source, { ...draft(), planningMode, selectedGuides: [latency.id] }, profile);
+        assert.notEqual(automatic.capabilityOverrides['load-routing'], true);
+        const decision = automatic.optimizationDecisions.find(item => item.id === 'load-routing');
+        assert.equal(decision.state, 'review');
+        assert.match(decision.reason, /already scores endpoints/);
+        const explicit = recommendOptimizations(source, { ...draft(), planningMode, selectedGuides: [latency.id], capabilityOverrides: { 'load-routing': true } }, profile);
+        assert.equal(explicit.capabilityOverrides['load-routing'], true);
+    }
+});
+
 test('slice topology keys run narrow to wide and P/D display reads DisaggregatedSet roles', () => {
     const keys = sliceTopologyKeys([{ key: 'topology.kubernetes.io/zone' }, { key: 'example.com/rack' }, { key: 'kubernetes.io/hostname' }, { key: 'team' }]);
     assert.deepEqual(keys, ['kubernetes.io/hostname', 'example.com/rack', 'topology.kubernetes.io/zone', 'team']);

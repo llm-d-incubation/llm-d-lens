@@ -1049,10 +1049,10 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const supportsPreciseComposition = canComposeGuides
         && ['optimized-baseline', 'pd-disaggregation', 'tiered-prefix-cache'].includes(selection.guide);
     const supportsCpuCacheComposition = canComposeGuides
-        && ['optimized-baseline', 'precise-prefix-cache-routing', 'pd-disaggregation'].includes(selection.guide);
+        && ['optimized-baseline', 'precise-prefix-cache-routing', 'predicted-latency-routing', 'pd-disaggregation'].includes(selection.guide);
     const pdTarget = isPd ? 'optimized-baseline' : 'pd-disaggregation';
     const pdAccelerator = guides.find(guide => guide.id === pdTarget && guide.deploymentCapability)?.accelerators?.find(accelerator => accelerator.id === selection.accelerator && accelerator.modelServers.some(server => server.id === selection.modelServer));
-    const supportsPdComposition = supportsCpuCacheComposition && Boolean(pdAccelerator);
+    const supportsPdComposition = supportsCpuCacheComposition && selection.guide !== 'predicted-latency-routing' && Boolean(pdAccelerator);
     const selectedGuideIds = new Set([selection.guide,
         supportsPreciseComposition && guideComposition.precisePrefixRouting && 'precise-prefix-cache-routing',
         supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled && 'tiered-prefix-cache',
@@ -1849,6 +1849,13 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                                 </ConfigurationField>}
                             </div>
                         )}
+                        {selection.guide === 'predicted-latency-routing' && <ConfigurationField field="predictedLatencyMode">
+                            <span className={labelClass}>Latency routing mode</span>
+                            <select aria-label="Latency routing mode" className={inputClass} value={guideSettings.predictedLatencyMode || 'routing-only'} onChange={event => setGuideSettings(current => ({ ...current, predictedLatencyMode: event.target.value }))}>
+                                <option value="routing-only">Routing only</option>
+                                <option value="slo-aware">SLO-aware (allow admission rejection)</option>
+                            </select>
+                        </ConfigurationField>}
                         {selection.guide === 'pd-disaggregation' && <div className="mt-3 grid gap-3 md:grid-cols-2">
                                 <ConfigurationField field="guideVariant"><span className={labelClass}>P/D Guide variant</span><select className={inputClass} value={guideVariant} onChange={(event) => { explicitGuideVariant.current = selection.guide; setGuideVariant(event.target.value); setGuideSettings(current => ({ routerValues: current.routerValues || '' })); }}>{guideVariants.map((variant) => <option key={variant} value={variant}>{variantLabel(variant)}</option>)}{unavailableGuideVariants.map((item) => <option key={item.id} value={item.id} disabled>{`${item.label} (unavailable)`}</option>)}</select><FieldHelp>RDMA is selected by default when the cluster advertises the profile’s RDMA device class. Set NIC count in Cache & network. Network selectors and alignment constraints come from the selected Guide.</FieldHelp></ConfigurationField>
                             </div>}

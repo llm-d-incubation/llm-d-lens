@@ -36,6 +36,20 @@ export const GUIDE_EXPLORER_PROFILES = {
         evidenceKeys: ['prefillQueue', 'decodeQueue', 'prefillGpu', 'decodeGpu', 'transferLatency', 'queue', 'transferRate', 'transferFailures', 'transferBandwidth'],
         limitations: ['Configured P/D roles do not prove the path of an individual request; handoff traces require collection.', 'Connector failures and completed transfers do not necessarily share an attempts denominator.', 'Interference needs aligned burst cohorts and token timing; cross-stage P95 comparisons do not establish causality.'],
     },
+    'predicted-latency-routing': {
+        title: 'Predicted latency routing',
+        question: 'Does routing on a trained latency predictor reduce TTFT tail without overloading an instance?',
+        description: 'Compare Kubernetes RR and Optimized Baseline under the same traffic, hardware and warm-up. Routing-only mode (SLO_AWARE=false); SLO admission and TPOT enforcement are not evaluated.',
+        evidenceKeys: ['ttft', 'throughput', 'queue'],
+        limitations: ['Short warm-up windows may still use the placeholder model.', 'Routing-only does not train TPOT or exercise SLO-aware admission.', 'Predictor telemetry requires the router and training metrics to be scraped.'],
+    },
+    'predicted-latency-routing-slo': {
+        title: 'Predicted latency routing (SLO-aware)',
+        question: 'Does SLO-aware admission and TPOT-trained routing meet requested TTFT/TPOT SLOs without overloading an instance?',
+        description: 'Compare Kubernetes RR and Optimized Baseline under the same streamed traffic, hardware and warm-up, with `x-llm-d-slo-ttft-ms` / `x-llm-d-slo-tpot-ms` request headers.',
+        evidenceKeys: ['ttft', 'throughput', 'queue'],
+        limitations: ['Short warm-up windows may still use the placeholder model.', 'HTTP status alone does not identify an admission rejection.', 'Missing router or training metrics do not establish zero violations or a trained predictor.'],
+    },
 };
 
 /** Select the evaluated candidate Guide before any comparison baseline. */
@@ -47,6 +61,7 @@ export function resolveExplorerGuide(details) {
         const record = entry.case || entry;
         const choices = [record.deployment_configuration?.provider_ref, record.configuration?.guide, record.spec?.guide, record.guide, ...array(entry.deployment_cases).map((deployment) => deployment.guide)];
         const guide = choices.find((choice) => Object.hasOwn(GUIDE_EXPLORER_PROFILES, choice));
+        if (guide === 'predicted-latency-routing' && record.deployment_configuration?.content?.guideSettings?.predictedLatencyMode === 'slo-aware') return 'predicted-latency-routing-slo';
         if (guide) return guide;
     }
     return [details?.workflow?.guide, details?.workflow?.harness].find((guide) => Object.hasOwn(GUIDE_EXPLORER_PROFILES, guide)) || 'optimized-baseline';

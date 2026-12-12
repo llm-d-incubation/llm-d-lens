@@ -40,6 +40,20 @@ test('restoring a saved plan preserves requirements, unknowns and trial limits',
     }
 });
 
+test('streaming admission permission survives saving and changing requirements, and is never inferred', () => {
+    const allowed = { ...DEFAULT_REQUIREMENTS, ttftMs: '200', allowStreamingAdmission: true, requestTtftMs: '1375', requestTpotMs: '73' };
+    const request = deploymentPlanningRequest(draft, allowed, 'session-a', 'agentic', 'provider-a');
+    assert.deepEqual(request.planning_facts.streaming_admission, { ttft_ms: 1375, tpot_ms: 73 });
+    assert.deepEqual(requirementsFromRun({ request }), allowed);
+    // A P95 target alone never grants admission.
+    const target = deploymentPlanningRequest(draft, { ...DEFAULT_REQUIREMENTS, ttftMs: '200', tpotMs: '40' }, 'session-a', 'agentic', 'provider-a');
+    assert.equal(target.planning_facts.streaming_admission, undefined);
+    assert.equal(requirementsFromRun({ request: target }).allowStreamingAdmission, undefined);
+    for (const requestTtftMs of ['', '0', '1.5', '2147483648']) {
+        assert.throws(() => deploymentPlanningRequest(draft, { ...allowed, requestTtftMs }, 'session-a', 'agentic', 'provider-a'), /budgets|positive/);
+    }
+});
+
 test('both modes leave workload traits unspecified by default', () => {
     for (const mode of ['manual', 'agentic']) {
         const request = deploymentPlanningRequest(draft, DEFAULT_REQUIREMENTS, 'session-a', mode, 'provider');

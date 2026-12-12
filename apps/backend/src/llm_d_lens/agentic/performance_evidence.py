@@ -13,6 +13,7 @@ from .benchmark_evidence import (
     CandidateConfiguration,
     composition_markers,
     historical_query_context,
+    latency_markers,
 )
 from .benchmark_store import JsonBenchmarkRecordStore
 from .planner import PerformanceScoreInput, PlannedCandidate, PlanningFacts, WeightedBenchmarkSample
@@ -54,7 +55,12 @@ class BenchmarkPerformanceEvidence:
                     prefill_tp=candidate.prefill_tensor_parallel_size,
                     prefill_replicas=candidate.prefill_replicas,
                     optimizations=(candidate.guide_variant or "",)
-                    + composition_markers(candidate.native_cpu_cache_gib, candidate.prefix_routing),
+                    + composition_markers(candidate.native_cpu_cache_gib, candidate.prefix_routing)
+                    + latency_markers(
+                        candidate.provider_ref,
+                        "slo-aware" if candidate.streaming_admission else "routing-only",
+                        candidate.streaming_admission.headers() if candidate.streaming_admission else {},
+                    ),
                 ),
             )
             candidate_records = (
