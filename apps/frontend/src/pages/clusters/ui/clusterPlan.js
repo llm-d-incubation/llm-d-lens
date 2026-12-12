@@ -254,6 +254,8 @@ function stackPlan(config) {
         ippVersion: optionalString(firstDefined(stack.ippVersion, config.ippVersion)),
         lwsVersion: optionalString(firstDefined(stack.lwsVersion, config.lwsVersion)),
         lwsEnabled: booleanOrDefault(firstDefined(stack.lwsEnabled, config.lwsEnabled), false),
+        // Automatic scaling support is always arranged: reuse a healthy existing KEDA or install one.
+        kedaEnabled: true,
         crdsEnabled: booleanOrDefault(firstDefined(stack.crdsEnabled, config.crdsEnabled), false),
         imagePrepullEnabled: booleanOrDefault(
             firstDefined(stack.imagePrepullEnabled, config.imagePrepullEnabled),

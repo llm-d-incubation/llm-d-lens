@@ -207,6 +207,49 @@ test('optimization workflow includes all decisions and direct edit/disable actio
     assert.ok(cacheButtons.every(button => button.includes('disabled=""')));
 });
 
+test('Edit plan exposes a direct automatic scaling toggle that survives apply', async (t) => {
+    const prevAct = globalThis.IS_REACT_ACT_ENVIRONMENT;
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevHtml = globalThis.HTMLElement;
+    const prevSvg = globalThis.SVGElement;
+    const { doc, win } = createTestDom();
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    globalThis.document = doc;
+    globalThis.window = win;
+    globalThis.HTMLElement = win.HTMLElement;
+    globalThis.SVGElement = win.SVGElement;
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+    const root = createRoot(container);
+    t.after(async () => {
+        await act(async () => { root.unmount(); });
+        globalThis.IS_REACT_ACT_ENVIRONMENT = prevAct;
+        if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+        if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+        if (prevHtml === undefined) delete globalThis.HTMLElement; else globalThis.HTMLElement = prevHtml;
+        if (prevSvg === undefined) delete globalThis.SVGElement; else globalThis.SVGElement = prevSvg;
+    });
+    let applied = null;
+    const requirements = { objective: 'balanced', requiredFeatures: [], forbiddenFeatures: [] };
+    await act(async () => {
+        root.render(<DeploymentPlanReview
+            candidate={{ replicas: 1, tensor_parallel_size: 1 }}
+            requirements={requirements}
+            onRequirementsChange={async (next) => { applied = next; return true; }}
+        />);
+    });
+    const findButton = (labelPattern) => findElements(doc.body, (el) => el.tagName === 'BUTTON' && labelPattern.test(el.textContent.trim()))[0] || null;
+    await act(async () => { await reactProps(findButton(/Edit plan/)).onClick?.({ preventDefault() {} }); });
+    const checkbox = findElements(doc.body, (el) => el.tagName === 'INPUT'
+        && el.parentNode?.textContent?.includes('Automatic scaling (in-flight signal)'))[0];
+    assert.ok(checkbox, 'Expected the Automatic scaling checkbox inside Edit plan');
+    assert.equal(reactProps(checkbox).checked, false);
+    await act(async () => { await reactProps(checkbox).onChange?.({ target: { checked: true } }); });
+    await act(async () => { await reactProps(findButton(/Apply and check/)).onClick?.(); });
+    assert.deepEqual(applied?.requiredFeatures, ['autoscaling']);
+});
+
 test('workload overrides display actual context and capacity without inventing traffic', async () => {
     const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
     const html = renderToStaticMarkup(<DeploymentRequirementsForm runtime={{ max_model_len: 8192 }} resourceEstimate={{ available_accelerators: 4 }} initialValue={{ concurrency: '12' }} />);

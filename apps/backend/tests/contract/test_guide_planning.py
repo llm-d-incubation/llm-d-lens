@@ -1,12 +1,47 @@
+import asyncio
 from copy import deepcopy
 
 import pytest
 import yaml
+from fastapi.responses import JSONResponse
 
 from llm_d_lens.deploy import guide_bundle
 from llm_d_lens.deploy import guide_planning as guide
 from llm_d_lens.deploy import guide_runtime as runtime
 from llm_d_lens.deploy import guide_sources as sources
+
+
+class _FakeJsonRequest:
+    """Minimal stand-in exposing only the awaited `.json()` call `prepare`/`plan` use."""
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    async def json(self):
+        return self._payload
+
+
+def test_prepare_rejects_workload_autoscaling_guides_for_evaluation():
+    request = _FakeJsonRequest(
+        {"guide": "workload-autoscaling/keda-epp", "accelerator": "nvidia-gpu", "modelServer": "vllm"}
+    )
+    response = asyncio.run(guide.prepare(request))
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 400
+    assert b"autoscal" in response.body.lower()
+
+
+def test_plan_resources_rejects_workload_autoscaling_guides_for_evaluation():
+    body = {
+        "guide": "workload-autoscaling/keda-epp",
+        "accelerator": "nvidia-gpu",
+        "modelServer": "vllm",
+        "model": "example/model",
+    }
+    response = asyncio.run(guide.plan_resources(_FakeJsonRequest(body), body))
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 400
+    assert b"autoscal" in response.body.lower()
 
 
 def deployment(name="model", replicas=1, count=1):

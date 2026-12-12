@@ -544,6 +544,58 @@ def test_managed_artifact_uses_the_selected_service_and_exact_manifest(workflow,
     assert result.content["runtime"]["storageVolumeId"] == "volume"
 
 
+def test_shared_prometheus_address_is_not_rebound_to_the_deployment_namespace(workflow, monkeypatch):
+    import yaml
+
+    import llm_d_lens.configuration.service as configuration_service
+    import llm_d_lens.monitoring.service_links as service_links
+
+    service, run, proposals = workflow
+    rendered = bundle()
+    docs = list(yaml.safe_load_all(rendered["files"][0]["content"]))
+    docs.append(
+        {
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "scaler", "namespace": "cache"},
+            "spec": {
+                "scaleTargetRef": {"name": "engine"},
+                "triggers": [
+                    {
+                        "type": "prometheus",
+                        "metadata": {
+                            "serverAddress": "http://prom.cache.svc.cluster.local:9090",
+                            "query": 'sum(inflight{namespace="cache"})',
+                        },
+                    }
+                ],
+            },
+        }
+    )
+    rendered["files"][0]["content"] = dump(docs)
+
+    async def compose(*_args, **_kwargs):
+        return rendered
+
+    monkeypatch.setattr(source, "compose", compose)
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda *_: {"namespace": "cache", "service": "prom", "port": 9090},
+    )
+    monkeypatch.setattr(
+        source.registry, "require_cluster", lambda _: SimpleNamespace(llm_d_repo_path="/fixture", llm_d_ref="pinned")
+    )
+    monkeypatch.setattr(configuration_service, "require_active_session", source.require_active_session)
+    reviewed = asyncio.run(
+        source.render_source_plan(service, run.id, source.SourcePlanRequest(revision=1, candidates=proposals[:1]), None)
+    )
+    manifest = source.source_configuration(reviewed, reviewed.configuration_plan.source_bundle, "inference:8000")
+    text = manifest.content["officialGuide"]["renderedManifest"]
+    assert "http://prom.cache.svc.cluster.local:9090" in text
+    assert 'namespace="__PRISM_NAMESPACE__"' in text
+
+
 def test_source_plan_checksum_matches_non_canonical_yaml_and_threads_namespace_and_guide_error(workflow, monkeypatch):
     from fastapi import HTTPException
 

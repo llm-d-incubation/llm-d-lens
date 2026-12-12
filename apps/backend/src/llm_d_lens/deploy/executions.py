@@ -393,6 +393,23 @@ def _manifest_disaggregated_set_slices(execution: Any | None) -> int | None:
     return None
 
 
+def _autoscaled_roles(execution: Any | None) -> set[str]:
+    """Roles (prefill/decode) a ScaledObject or HorizontalPodAutoscaler already drives."""
+    if execution is None:
+        return set()
+    from llm_d_lens.configuration.manifest_facts import workload_roles
+
+    documents = _execution_manifest_documents(execution)
+    targets = _autoscaler_target_names(documents)
+    if not targets:
+        return set()
+    return {
+        role
+        for item in workload_roles(documents)
+        if (role := _scale_role(str(item.get("role") or ""))) and str(item.get("name") or "") in targets
+    }
+
+
 def _scale_projection(serving: dict[str, Any], execution: Any | None) -> dict[str, Any] | None:
     provenance = getattr(execution, "provenance", None) or {}
     manual = provenance.get("manual_scale") if isinstance(provenance, dict) else None
@@ -427,6 +444,7 @@ def _scale_projection(serving: dict[str, Any], execution: Any | None) -> dict[st
         "decodeReplicas": decode,
         "slices": slices,
         "manual": bool(manual),
+        "autoManaged": bool(_autoscaled_roles(execution)),
     }
 
 
@@ -968,9 +986,23 @@ async def _live_disaggregated_sets(execution, names: set[str]) -> dict[str, dict
     return result
 
 
+def _autoscaler_target_names(documents: list[dict[str, Any]]) -> set[str]:
+    """Deployment/DisaggregatedSet names a ScaledObject or HorizontalPodAutoscaler already drives."""
+    targets: set[str] = set()
+    for document in documents:
+        if not isinstance(document, dict) or document.get("kind") not in {"ScaledObject", "HorizontalPodAutoscaler"}:
+            continue
+        ref = (document.get("spec") or {}).get("scaleTargetRef") or {}
+        name = ref.get("name")
+        if name:
+            targets.add(str(name))
+    return targets
+
+
 def _scale_workloads(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     from llm_d_lens.configuration.manifest_facts import workload_roles
 
+    autoscaler_targets = _autoscaler_target_names(documents)
     workloads: list[dict[str, Any]] = []
     unsupported: list[str] = []
     for item in workload_roles(documents):
@@ -988,6 +1020,9 @@ def _scale_workloads(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         role_document = item.get("role_document") or {}
         scaling = role_document.get("scaling") if isinstance(role_document, dict) else None
+        scaling_mode = (scaling or {}).get("mode", "Static") if isinstance(scaling, dict) else "Static"
+        if name in autoscaler_targets:
+            scaling_mode = "External"
         workloads.append(
             {
                 "role": role,
@@ -996,7 +1031,7 @@ def _scale_workloads(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "manifestReplicas": item.get("replicas"),
                 "roleIndex": item.get("role_index"),
                 "slices": item.get("slices", 1),
-                "scalingMode": (scaling or {}).get("mode", "Static") if isinstance(scaling, dict) else "Static",
+                "scalingMode": scaling_mode,
             }
         )
     if unsupported:

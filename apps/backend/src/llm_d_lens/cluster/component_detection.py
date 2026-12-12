@@ -1517,6 +1517,18 @@ def component_specs(plan: Any, *, cluster_id: str | None = None) -> tuple[Detect
             )
         )
     storage_satellites = _storage_satellites_spec(plan, cluster_id=cluster_id)
+    if getattr(stack, "keda_enabled", False):
+        specs.append(
+            DetectionSpec(
+                key="keda",
+                title="KEDA operator",
+                namespace=_plan_namespace(plan),
+                kind="deployment",
+                names=("keda-operator",),
+                selector=(("app.kubernetes.io/name", "keda-operator"),),
+                api_group="keda.sh",
+            )
+        )
     if storage_satellites is not None:
         specs.append(storage_satellites)
     specs.extend(_accelerator_specs(plan))

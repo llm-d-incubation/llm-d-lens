@@ -81,6 +81,7 @@ export function recommendOptimizations(catalog, draft, profile, { strictTopology
     const planFor = capabilities => deploymentSelection(catalog, guides, {
         model: draft.model, namespace: draft.sourceNamespace, accelerator: profile.upstream_variant,
         variables: draft.sourceVariables, capabilities, guideChoices: draft.guideChoices, mode: draft.sourceRouter.mode,
+        autoscalingEnabled: draft.autoscalingEnabled,
         units: draft.sourceUnits, routerValues: draft.sourceRouter.values, finalConfiguration: draft.finalConfiguration,
     });
     if (!guides.length && modelRecipe) {

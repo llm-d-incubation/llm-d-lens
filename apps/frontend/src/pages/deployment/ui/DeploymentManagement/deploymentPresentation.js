@@ -162,7 +162,7 @@ function isGatewayPod(pod) {
         || /(^|-)epp(-|$)/.test(String(pod?.name || '').toLowerCase());
 }
 
-export function derivePodStatusGroup(pods, expectedModelPods = 1) {
+export function derivePodStatusGroup(pods, expectedModelPods = 1, autoManaged = false) {
     if (!Array.isArray(pods) || pods.length === 0) return null;
     // Completed pods (for example the precise-routing calibration Job) are
     // terminal successes, not part of the deployment's running workload, so they
@@ -178,7 +178,8 @@ export function derivePodStatusGroup(pods, expectedModelPods = 1) {
     const workload = modelPods.length ? modelPods : livePods;
     const ready = workload.filter((pod) => pod.ready && !pod.deleting).length;
     if (ready === 0) return 'Failed';
-    if (ready < expected || ready < workload.length) return 'In progress';
+    // Once KEDA owns replicas, the recorded count is a stale snapshot, not a target.
+    if ((!autoManaged && ready < expected) || ready < workload.length) return 'In progress';
     return 'Ready';
 }
 
@@ -201,7 +202,7 @@ export function effectiveStatusGroup(item, pods) {
     // A Ready record is not shown as Ready until live Pods confirm it.
     if (backendGroup === 'Ready' && (pods === undefined || item?.pending)) return 'In progress';
     if (Array.isArray(pods) && pods.length === 0 && backendGroup === 'Ready') return 'Failed';
-    const podGroup = derivePodStatusGroup(pods, expectedModelPodCount(item));
+    const podGroup = derivePodStatusGroup(pods, expectedModelPodCount(item), Boolean(item?.scale?.autoManaged));
     if (!podGroup) return backendGroup;
     if (backendGroup === 'In progress' && !pods.some(isFailingPod)) return backendGroup;
     if (podGroup === 'Failed') return 'Failed';

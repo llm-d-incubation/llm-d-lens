@@ -16,6 +16,7 @@ from pathlib import Path
 import yaml
 from aiohttp import ClientError
 from kubernetes.aio.client.exceptions import ApiException
+from kubernetes.aio.config.config_exception import ConfigException
 
 from llm_d_lens.infrastructure.kubernetes import api, mutations
 from llm_d_lens.infrastructure.kubernetes.auth import CliAuthenticationRequiredError
@@ -400,6 +401,8 @@ async def execute_sdk_command(
         return CommandResult(tuple(argv), 0, stdout, "")
     except CliAuthenticationRequiredError:
         return None
+    except ConfigException:
+        return CommandResult(tuple(argv), 1, "", "Kubernetes configuration or authentication failed")
     except ApiException as error:
         reason = {
             400: "BadRequest",

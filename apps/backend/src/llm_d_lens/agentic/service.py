@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -55,7 +56,7 @@ from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_O
 from llm_d_lens.estimate_tools.aic.service import AICError, estimate
 from llm_d_lens.estimate_tools.models import BatchResult
 from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum, text_checksum
-from llm_d_lens.infrastructure.kubernetes import list_resources
+from llm_d_lens.infrastructure.kubernetes import list_resources, run_kubectl
 
 from .benchmark_evidence import BenchmarkRecord
 from .configuration import AGENTIC_RUNTIME_BACKEND, build_agentic_configuration
@@ -223,10 +224,30 @@ class AgenticDeploymentService:
             if not 1 <= request.planning_facts.max_candidates <= 10:
                 raise ValueError("Candidate limit must be between 1 and 10.")
             requirements = request.requirements
+            if "autoscaling" in requirements.required_features:
+                for api, resource in (("keda.sh/v1alpha1", "scaledobjects"), ("external.metrics.k8s.io/v1beta1", None)):
+                    error = (
+                        f"Automatic scaling requires access to {api}. Check KEDA installation and cluster permissions."
+                    )
+                    try:
+                        result = await run_kubectl(
+                            ["get", "--raw", f"/apis/{api}"], cluster_id=session.server_id, timeout=10
+                        )
+                        inventory = json.loads(result.stdout) if result.ok else None
+                    except (ValueError, OSError, TimeoutError) as exc:
+                        raise ValueError(error) from exc
+                    if not isinstance(inventory, dict) or inventory.get("groupVersion") != api:
+                        raise ValueError(error)
+                    if resource and not any(
+                        isinstance(item, dict) and item.get("name") == resource
+                        for item in inventory.get("resources") or []
+                    ):
+                        raise ValueError(error)
             selected_provider = requirements.hard_constraints.get("providerRef")
             if selected_provider is not None and selected_provider not in PROVIDER_MECHANISMS:
                 raise ValueError("Unsupported planning provider: " + selected_provider)
-            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS
+            # Autoscaling is a source Guide add-on composed client-side and checked by the composition request.
+            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS | {"autoscaling"}
             unknown_mechanisms = (
                 set(requirements.required_features) | set(requirements.forbidden_features)
             ) - known_mechanisms

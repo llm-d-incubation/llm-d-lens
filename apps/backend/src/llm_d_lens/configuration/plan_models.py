@@ -20,6 +20,11 @@ _WORKLOAD_KEYS = {
 }
 
 
+class PdBeforeAutoscaling(BaseModel):
+    feature: Literal["auto", "required", "forbidden"]
+    pinned: bool
+
+
 class DeploymentRequirements(BaseModel):
     model: str = Field(min_length=1)
     cluster_id: str | None = None
@@ -35,6 +40,7 @@ class DeploymentRequirements(BaseModel):
     performance_targets: dict[str, Any] = Field(default_factory=dict)
     required_features: list[str] = Field(default_factory=list)
     forbidden_features: list[str] = Field(default_factory=list)
+    pd_before_autoscaling: PdBeforeAutoscaling | None = None
     unknowns: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")

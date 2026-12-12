@@ -907,7 +907,9 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         return () => { active = false; };
     }, [pendingIntent, initialTarget, editorResources, selectedClusterId]);
 
-    const guides = catalog?.guides || [];
+    // Evaluation/Benchmark runs need a fixed, comparable configuration: workload
+    // autoscaling changes replica counts mid-run and would invalidate the numbers.
+    const guides = (catalog?.guides || []).filter((guide) => guide.id !== 'workload-autoscaling' && !guide.id.startsWith('workload-autoscaling/'));
     const selectedGuide = guides.find((item) => item.id === selection.guide);
     const accelerators = useMemo(() => selectedGuide?.accelerators || [], [selectedGuide]);
     const selectedAccelerator = accelerators.find((item) => item.id === selection.accelerator);

@@ -45,14 +45,26 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     });
     const selectable = new Set(rows.map(row => row.id));
     // Other optimizations are toggled in the source flow; keep turned-off ones listed so they can be re-enabled.
-    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id))
+    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id) && item.capability_id !== 'autoscaling')
         .map(item => {
             const on = ACTIVE_DECISIONS.has(item.status);
             const option = OPTIMIZATIONS.find(option => option.id === (item.catalog_id || item.capability_id));
             const toggleable = Boolean(capabilityTogglePatch({ ...option, id: option?.id || item.capability_id, enabled: on }, plan?.source_draft || {}));
             return { id: item.capability_id, label: item.label, selectable: false, toggleable, checked: on, state: on ? 'Enabled' : 'Off', tone: on ? 'success' : 'neutral', reason: item.reason, parameters: [], detail: option?.detail };
         });
-    return [...rows, ...others];
+    return [...rows, ...others, ...autoscalingRow(plan)];
+}
+
+// Opt-in Guide add-on (keda-epp, in-flight signal); toggling it rebuilds the plan because it replaces P/D.
+function autoscalingRow(plan) {
+    const draft = plan?.source_draft;
+    if (!draft) return [];
+    const enabled = draft.autoscalingEnabled === true;
+    return [{ id: 'autoscaling', label: 'Automatic scaling', selectable: false, configurable: false, toggleable: true, checked: enabled,
+        state: enabled ? 'Enabled' : 'Off', tone: enabled ? 'success' : 'neutral',
+        reason: enabled ? 'Replicas scale on in-flight requests (KEDA); Prefill / Decode separation is off.'
+            : 'Off by default. Enabling it rebuilds the plan without Prefill / Decode separation. Requires KEDA and Prometheus; in-flight signal only.',
+        parameters: enabled ? [['Signal', 'in-flight']] : [] }];
 }
 
 /** Graph identities include scope; edges are derived from resource references, never invented traffic. */

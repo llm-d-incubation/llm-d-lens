@@ -5,6 +5,17 @@ import { resolveGuidePlan, isServingSourceUnit } from './guidePlan.js';
 import { createBlueprint } from './blueprint.js';
 import { optimizationCatalog, resolveOptimizationFeatures } from '@repo/shared/inference/optimizations';
 
+export const AUTOSCALING_GUIDE_PREFIX = 'workload-autoscaling/';
+// Only the in-flight signal of keda-epp is supported for production autoscaling today.
+export const AUTOSCALING_GUIDE = 'workload-autoscaling/keda-epp';
+
+export function autoscalingPatch(draft, enabled) {
+    const selected = draft.selectedGuides || [];
+    return { autoscalingEnabled: enabled, selectedGuides: enabled
+        ? [...new Set([...selected, AUTOSCALING_GUIDE])]
+        : selected.filter(id => !id.startsWith(AUTOSCALING_GUIDE_PREFIX)) };
+}
+
 /** Keep a source-backed serving path when users clear optional selections. */
 export function deploymentSelection(catalog, guides = [], options = {}) {
     const intent = options.capabilities !== undefined ? expandCapabilityIntent(catalog, guides, options) : null;
@@ -92,7 +103,7 @@ export function selectionConflicts(catalog, draft, patch = {}) {
     return [...errors, ...deploymentSelection(catalog, next.selectedGuides, {
         model: next.model, namespace: next.sourceNamespace, variables: next.sourceVariables,
         capabilities: next.capabilityOverrides, guideChoices: next.guideChoices,
-        mode: next.sourceRouter?.mode, accelerator: next.accelerator,
+        mode: next.sourceRouter?.mode, accelerator: next.accelerator, autoscalingEnabled: next.autoscalingEnabled,
         units: next.sourceUnits, routerValues: next.sourceRouter?.values, finalConfiguration: next.finalConfiguration,
-    }).errors.filter(message => /^(Competing serving topologies:|Conflicting router releases:|Mutually exclusive source variants:|Enable prefix|Precise routing composition requires)/.test(message))];
+    }).errors.filter(message => /^(Competing serving topologies:|Conflicting router releases:|Mutually exclusive source variants:|Enable prefix|Enable automatic scaling|Only workload-autoscaling\/keda-epp|Precise routing composition requires)/.test(message))];
 }

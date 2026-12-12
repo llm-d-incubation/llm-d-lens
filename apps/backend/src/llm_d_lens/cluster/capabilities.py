@@ -42,6 +42,7 @@ EXECUTION_STEP_ORDER = (
     "crds",
     "prepull",
     "lws",
+    "keda",
     "hf-secret",
     "storage",
     "model-cache",
@@ -815,6 +816,8 @@ def units_for_plan(plan: ProvisioningPlan) -> tuple[str, ...]:
         units.add("cache.prepull")
         if stack.images_namespace_mode == "create":
             units.add("core.namespaces")
+    if stack.keda_enabled:
+        units.update(step_units(plan, "keda"))
     if stack.lws_enabled:
         units.add("stack.lws")
         units.add("core.crds")
@@ -845,6 +848,7 @@ def enabled_steps(plan: ProvisioningPlan) -> tuple[str, ...]:
         "crds": plan.stack.crds_enabled,
         "prepull": plan.stack.image_prepull_enabled,
         "lws": plan.stack.lws_enabled,
+        "keda": plan.stack.keda_enabled,
         "hf-secret": True,
         "storage": plan.storage.kind != "none",
         "model-cache": plan.model_cache.enabled,
@@ -888,6 +892,9 @@ def step_units(plan: ProvisioningPlan, step: str) -> tuple[str, ...]:
 
     if step == "crds":
         return ("core.crds",)
+
+    if step == "keda":
+        return ("core.crds", "core.rbac.cluster", "core.admission")
 
     if step == "prepull":
         units = {"cache.prepull", "core.workloads"}

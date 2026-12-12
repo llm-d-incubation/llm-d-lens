@@ -323,6 +323,40 @@ def _shared_service(monkeypatch):
     return AgenticDeploymentService()
 
 
+@pytest.mark.parametrize("broken", ["off", "keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1", None])
+def test_autoscaling_preflight_only_checks_selected_cluster_when_enabled(monkeypatch, broken):
+    import json
+
+    service = _shared_service(monkeypatch)
+    calls = []
+
+    async def discovery(command, *, cluster_id, timeout):
+        assert cluster_id == "cluster-a" and command[:2] == ["get", "--raw"]
+        api = command[2].removeprefix("/apis/")
+        calls.append(api)
+        return SimpleNamespace(
+            ok=True,
+            stdout="[]"
+            if broken == api
+            else json.dumps(
+                {
+                    "groupVersion": api,
+                    "resources": [{"name": "scaledobjects"}],
+                }
+            ),
+        )
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.run_kubectl", discovery)
+    request = _shared_request(required_features=[] if broken == "off" else ["autoscaling"])
+    if broken not in {None, "off"}:
+        with pytest.raises(ValueError, match="Automatic scaling requires access"):
+            asyncio.run(service.create(request))
+        assert calls[-1] == broken
+    else:
+        asyncio.run(service.create(request))
+        assert calls == ([] if broken == "off" else ["keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1"])
+
+
 class _FirstCandidateProvider:
     """AI ranking stub that keeps the first validated candidate."""
 

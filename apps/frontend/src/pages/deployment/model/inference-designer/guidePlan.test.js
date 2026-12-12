@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveGuidePlan, guideVariables } from './guidePlan.js';
 const base = { id: 'optimized-baseline', variables: { GUIDE_NAME: 'optimized-baseline', ACCELERATOR_TYPE: { default: 'fixture' }, MODEL_SERVER: { default: 'engine' }, INFRA_PROVIDER: { default: 'base' } }, steps: { deploy: { values: [{ run: 'export VALUES="${REPO_ROOT}/guides/${GUIDE_NAME}/router/values.yaml"' }], standalone: [{ run: 'helm install ${GUIDE_NAME} ${ROUTER_STANDALONE_CHART} -f ${REPO_ROOT}/guides/recipes/router/base.values.yaml -f ${VALUES}' }], modelserver: [{ run: 'kubectl apply -k ${REPO_ROOT}/guides/${GUIDE_NAME}/modelserver/${ACCELERATOR_TYPE}/${MODEL_SERVER}/${INFRA_PROVIDER}' }] } } };
-const catalog = { environment: { ROUTER_STANDALONE_CHART: 'oci://example.test/llm-d-router-standalone', ROUTER_CHART_VERSION: '1.2.3' }, guides: [base, { id: 'workload-autoscaling/keda-epp', variables: { SIGNAL: { default: 'queue', values: ['queue', 'saturation'] } }, steps: { deploy: { queue: [{ when: { SIGNAL: ['queue'] }, run: 'kubectl apply -k SOURCE/guides/scaling/queue' }], saturation: [{ when: { SIGNAL: ['saturation'] }, run: 'kubectl apply -k SOURCE/guides/scaling/saturation' }] } } }], assets: [{ path: 'guides/optimized-baseline/modelserver/fixture/engine/base', kind: 'kustomize' }, { path: 'guides/optimized-baseline/router/values.yaml', kind: 'values' }, { path: 'guides/recipes/router/base.values.yaml', kind: 'values' }, { path: 'guides/scaling/queue', kind: 'kustomize' }, { path: 'guides/scaling/saturation', kind: 'kustomize' }] };
+const catalog = { environment: { ROUTER_STANDALONE_CHART: 'oci://example.test/llm-d-router-standalone', ROUTER_CHART_VERSION: '1.2.3' }, guides: [base, { id: 'workload-autoscaling/keda-epp', variables: { SIGNAL: { default: 'inflight', values: ['inflight', 'queue', 'saturation'] } }, steps: { deploy: { inflight: [{ when: { SIGNAL: ['inflight'] }, run: 'kubectl apply -k SOURCE/guides/scaling/inflight' }], queue: [{ when: { SIGNAL: ['queue'] }, run: 'kubectl apply -k SOURCE/guides/scaling/queue' }], saturation: [{ when: { SIGNAL: ['saturation'] }, run: 'kubectl apply -k SOURCE/guides/scaling/saturation' }] } } }], assets: [{ path: 'guides/optimized-baseline/modelserver/fixture/engine/base', kind: 'kustomize' }, { path: 'guides/optimized-baseline/router/values.yaml', kind: 'values' }, { path: 'guides/recipes/router/base.values.yaml', kind: 'values' }, { path: 'guides/scaling/inflight', kind: 'kustomize' }, { path: 'guides/scaling/queue', kind: 'kustomize' }, { path: 'guides/scaling/saturation', kind: 'kustomize' }] };
 test('Guide closure includes serving dependency, source router layers and reasons', () => {
-    const plan = resolveGuidePlan(catalog, { guides: ['workload-autoscaling/keda-epp'] });
+    const plan = resolveGuidePlan(catalog, { guides: ['workload-autoscaling/keda-epp'], autoscalingEnabled: true });
     assert.deepEqual(plan.errors, []);
     assert.deepEqual(plan.guides, ['optimized-baseline', 'workload-autoscaling/keda-epp']);
     assert.equal(plan.units.length, 2);
@@ -14,10 +14,13 @@ test('Guide closure includes serving dependency, source router layers and reason
     assert.equal(plan.router.values[0].path, 'guides/recipes/router/base.values.yaml');
     assert.equal(plan.router.version, '1.2.3');
 });
-test('Guide variables select exactly one branch and removing the request removes dependencies', () => {
-    const plan = resolveGuidePlan(catalog, { guides: ['workload-autoscaling/keda-epp'], variables: { 'workload-autoscaling/keda-epp': { SIGNAL: 'saturation' } } });
-    assert.ok(plan.units.some(unit => unit.path.endsWith('/saturation')));
-    assert.ok(!plan.units.some(unit => unit.path.endsWith('/queue')));
+test('Autoscaling Guides are rejected until explicitly enabled', () => {
+    const plan = resolveGuidePlan(catalog, { guides: ['workload-autoscaling/keda-epp'] });
+    assert.match(plan.errors.join(' '), /Enable automatic scaling/);
+});
+test('Only the in-flight signal is supported for production autoscaling today', () => {
+    const plan = resolveGuidePlan(catalog, { guides: ['workload-autoscaling/keda-epp'], autoscalingEnabled: true, variables: { 'workload-autoscaling/keda-epp': { SIGNAL: 'saturation' } } });
+    assert.match(plan.errors.join(' '), /in-flight signal/);
     assert.deepEqual(resolveGuidePlan(catalog, { guides: [] }).units, []);
 });
 test('nested shell defaults are resolved without evaluating commands or growing self references', () => {
@@ -43,19 +46,15 @@ test('profile input resolves dependent accelerator variables before source paths
     assert.equal(values.ACCELERATOR, 'profile-choice');
 });
 
-test('all autoscaling topologies derive their serving and monitoring dependencies', () => {
+test('autoscaling topologies other than keda-epp remain unsupported for now', () => {
     const scaling = { id: 'workload-autoscaling/keda-epp-token-aware', variables: { TOPOLOGY: 'optimized-baseline' }, steps: { deploy: { apply: [{ run: 'kubectl apply -k SOURCE/guides/scaling/queue' }] } } };
-    const plan = resolveGuidePlan({ ...catalog, guides: [...catalog.guides, scaling] }, { guides: [scaling.id] });
-    assert.deepEqual(plan.errors, []);
-    assert.equal(plan.variables['optimized-baseline'].MONITORING, 'true');
-    assert.ok(plan.guides.includes('optimized-baseline'));
+    const plan = resolveGuidePlan({ ...catalog, guides: [...catalog.guides, scaling] }, { guides: [scaling.id], autoscalingEnabled: true });
+    assert.match(plan.errors.join(' '), /Only workload-autoscaling\/keda-epp/);
 });
 test('Kueue source patches resolve named existing targets without changing cluster state', () => {
     const guide = { id: 'workload-autoscaling/kueue-rebalancing', variables: { DEPLOYMENT_A: 'model-a', DEPLOYMENT_B: 'model-b' }, steps: { deploy: [{ run: "kubectl patch deployment ${DEPLOYMENT_A} ${DEPLOYMENT_B} -n ${NAMESPACE} --type=merge -p 'spec: {strategy: {rollingUpdate: {maxSurge: 0, maxUnavailable: 1}}}'" }] } };
-    const plan = resolveGuidePlan({ ...catalog, guides: [guide] }, { guides: [guide.id], namespace: 'models' });
-    assert.deepEqual(plan.errors, []);
-    assert.deepEqual(plan.workloadPatches.map(patch => patch.name), ['model-a', 'model-b']);
-    assert.equal(plan.workloadPatches[0].namespace, 'models');
+    const plan = resolveGuidePlan({ ...catalog, guides: [guide] }, { guides: [guide.id], namespace: 'models', autoscalingEnabled: true });
+    assert.match(plan.errors.join(' '), /Only workload-autoscaling\/keda-epp/);
 });
 test('cached model identity replaces source model variables and categories cannot masquerade as recipes', () => {
     const guide = { ...base, variables: { ...base.variables, MODEL: 'source/model' } };
@@ -67,12 +66,8 @@ test('cached model identity replaces source model variables and categories canno
 
 test('add-ons reuse a selected topology without requiring explicit companion selection', () => {
     const pd = { ...base, id: 'pd-disaggregation', variables: { ...base.variables, GUIDE_NAME: 'pd-disaggregation' } };
-    const scaler = { id: 'workload-autoscaling/keda-epp-token-aware', variables: { TOPOLOGY: { default: 'optimized-baseline', values: ['optimized-baseline', 'pd-disaggregation'] } }, steps: { deploy: [] } };
     const agentic = { id: 'agentic-api', variables: { BASE_GUIDE_NAME: { default: 'pd-disaggregation' } }, steps: { deploy: [] } };
-    const current = { ...catalog, guides: [base, pd, scaler, agentic] };
-    const plan = resolveGuidePlan(current, { guides: ['pd-disaggregation', scaler.id] });
-    assert.equal(plan.variables[scaler.id].TOPOLOGY, 'pd-disaggregation');
-    assert.ok(!plan.guides.includes('optimized-baseline'));
+    const current = { ...catalog, guides: [base, pd, agentic] };
     const api = resolveGuidePlan(current, { guides: ['optimized-baseline', 'agentic-api'] });
     assert.equal(api.variables['agentic-api'].BASE_GUIDE_NAME, 'optimized-baseline');
     assert.ok(!api.guides.includes('pd-disaggregation'));
@@ -83,7 +78,7 @@ test('cluster accelerator controls dependency YAML paths despite source defaults
         const guide = structuredClone(base);
         guide.steps.deploy.values.unshift({ run: 'export ACCELERATOR_TYPE="fixture"' });
         const current = { ...catalog, guides: [guide, catalog.guides[1]], assets: [...catalog.assets, { path: `guides/optimized-baseline/modelserver/${accelerator}/engine/base`, kind: 'kustomize' }] };
-        const plan = resolveGuidePlan(current, { guides: ['workload-autoscaling/keda-epp'], accelerator, variables: { 'optimized-baseline': { ACCELERATOR_TYPE: 'stale' } } });
+        const plan = resolveGuidePlan(current, { guides: ['workload-autoscaling/keda-epp'], accelerator, autoscalingEnabled: true, variables: { 'optimized-baseline': { ACCELERATOR_TYPE: 'stale' } } });
         assert.deepEqual(plan.errors, []);
         assert.equal(plan.variables['optimized-baseline'].ACCELERATOR_TYPE, accelerator);
         assert.ok(plan.units.some(unit => unit.path === `guides/optimized-baseline/modelserver/${accelerator}/engine/base`));

@@ -398,6 +398,19 @@ ServiceAccount. Runtime names are deployment-specific; creation binds ownership 
 the namespace UID and never overwrites foreign or changed objects. Namespace cleanup
 garbage-collects these exact resources and waits for their removal; incomplete
 collection is reported as cleanup failure. Other cluster-wide grants remain blocked.
+Automatic scaling support is always arranged for a cluster: Add Cluster reuses a
+healthy existing KEDA installation or installs one, with no separate opt-in. For
+an existing cluster, use **KEDA setup script** in its actions menu and run the
+downloaded script with the target cluster's administrator context. KEDA does not
+install Prometheus: the deployment's in-flight request metric must be available
+separately. Enable automatic scaling for a deployment from **Edit plan** in the
+deployment plan review. Planning checks the KEDA and external metrics APIs only
+when automatic scaling is requested; rollout checks the scaler and its HPA.
+The generated scaler targets the rendered model-server workload for the selected
+accelerator and queries the cluster's registered Prometheus when one exists. Its
+maximum replicas are lowered, with a warning, until peak demand fits the currently
+free devices and the deployment's device budget.
+
 Stopping a source deployment removes its HPA/KEDA autoscalers before scaling model
 controllers to zero; deploying the reviewed snapshot again recreates those autoscalers.
 Source-backed `/optimize` requests also supply `endpoints` keyed by candidate ID;

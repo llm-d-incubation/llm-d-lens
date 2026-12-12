@@ -491,6 +491,62 @@ def test_source_environment_preserves_literal_and_default_chart_pins(source_tree
     }
 
 
+def test_real_kustomize_renders_a_kustomize_component_asset(tmp_path, monkeypatch):
+    # kubectl's default loader rejects an absolute path in a Component's wrapper
+    # kustomization.yaml ("new root ... cannot be absolute"); render_unit must
+    # pass --load-restrictor=LoadRestrictionsNone for this synthetic wrapper.
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    root = tmp_path / "source"
+    root.mkdir()
+    shell.run_sync(["git", "-C", str(root), "init", "-q"])
+    guide = root / "guides" / "optimized-baseline"
+    component = guide / "modelserver" / "component"
+    component.mkdir(parents=True)
+    (guide / "README.md").write_text("# Optimized baseline\n", encoding="utf-8")
+    (guide / "guide.yaml").write_text(
+        yaml.safe_dump({"name": "optimized-baseline", "env": {"static": {}}}), encoding="utf-8"
+    )
+    (component / "extra-configmap.yaml").write_text(
+        yaml.safe_dump({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "extra"}, "data": {"k": "v"}}),
+        encoding="utf-8",
+    )
+    (component / "kustomization.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "kustomize.config.k8s.io/v1alpha1",
+                "kind": "Component",
+                "resources": ["extra-configmap.yaml"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    shell.run_sync(["git", "-C", str(root), "add", "."])
+    result = shell.run_sync(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ]
+    )
+    assert result.ok
+
+    async def run():
+        catalog = await catalog_module.inventory(root)
+        asset = next(item for item in catalog["assets"] if item["kind"] == "component")
+        return await composition.render_unit(root, catalog, {"path": asset["path"]})
+
+    preview = asyncio.run(run())
+    assert any(doc.get("kind") == "ConfigMap" and doc["metadata"]["name"] == "extra" for doc in preview["documents"])
+
+
 def test_real_kustomize_applies_replacement_before_feature_detection(source_tree):
     async def run():
         catalog = await catalog_module.inventory(source_tree)
@@ -2831,3 +2887,139 @@ def test_check_target_403_fallback_regressions_401_502_insufficient_gpus_and_bud
     budget_body = {**body, "deploymentIntent": {"maxDevices": 1}}
     with pytest.raises(GuideError, match="above the budget"):
         asyncio.run(composition.check_target(None, budget_body, parsed))
+
+
+def _autoscaling_catalog(guide="workload-autoscaling/keda-epp"):
+    return {"assets": [{"path": "guides/scaling/unit", "guide": guide}]}
+
+
+def _autoscaling_units():
+    return [{"path": "guides/scaling/unit"}]
+
+
+def test_validate_autoscaling_request_allows_requests_without_autoscaling_guides():
+    composition.validate_autoscaling_request(
+        [{"path": "guides/optimized-baseline/unit"}],
+        {"assets": [{"path": "guides/optimized-baseline/unit", "guide": "optimized-baseline"}]},
+        {},
+    )
+
+
+def test_validate_autoscaling_request_rejects_disabled_autoscaling():
+    with pytest.raises(GuideError, match="Automatic scaling is disabled"):
+        composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), {})
+
+
+def test_validate_autoscaling_request_rejects_unsupported_autoscaling_guide():
+    catalog = _autoscaling_catalog(guide="workload-autoscaling/keda-epp-token-aware")
+    with pytest.raises(GuideError, match="Only workload-autoscaling/keda-epp"):
+        composition.validate_autoscaling_request(_autoscaling_units(), catalog, {"autoscalingEnabled": True})
+
+
+def test_validate_autoscaling_request_rejects_non_inflight_signal():
+    body = {
+        "autoscalingEnabled": True,
+        "variables": {"workload-autoscaling/keda-epp": {"SIGNAL": "saturation"}},
+    }
+    with pytest.raises(GuideError, match="in-flight scaling signal"):
+        composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), body)
+
+
+def test_validate_autoscaling_request_allows_inflight_keda_epp():
+    composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), {"autoscalingEnabled": True})
+    composition.validate_autoscaling_request(
+        _autoscaling_units(),
+        _autoscaling_catalog(),
+        {"autoscalingEnabled": True, "variables": {"workload-autoscaling/keda-epp": {"SIGNAL": "inflight"}}},
+    )
+
+
+def _scaled_workloads(gpus=2, replicas=1, max_replicas=8):
+    decode = workload(name="optimized-baseline-rocm-vllm-decode", role="decode", replicas=replicas)
+    decode["spec"]["template"]["spec"]["containers"][0]["resources"] = {"limits": {"nvidia.com/gpu": gpus}}
+    scaled = {
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "ScaledObject",
+        "metadata": {"name": "optimized-baseline-keda-epp", "namespace": "cache"},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "missing-decode"},
+            "minReplicaCount": 1,
+            "maxReplicaCount": max_replicas,
+            "triggers": [{"type": "prometheus", "metadata": {"serverAddress": "http://default:9090"}}],
+        },
+    }
+    return [decode, scaled]
+
+
+def test_bind_autoscaling_targets_uses_rendered_workload_and_cluster_prometheus(monkeypatch):
+    from llm_d_lens.monitoring import service_links
+
+    parsed = _scaled_workloads()
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda cluster_id, kind: {"namespace": "observability", "service": "prom", "port": None},
+    )
+    composition.bind_autoscaling_targets(parsed, "cluster-a")
+    spec = parsed[1]["spec"]
+    assert spec["scaleTargetRef"] == {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "name": "optimized-baseline-rocm-vllm-decode",
+    }
+    assert spec["triggers"][0]["metadata"]["serverAddress"] == "http://prom.observability.svc.cluster.local:9090"
+
+    ambiguous = [*_scaled_workloads(), workload(name="second-decode", role="decode")]
+    with pytest.raises(GuideError, match="exactly one model-server workload"):
+        composition.bind_autoscaling_targets(ambiguous, "cluster-a")
+
+
+def test_fit_autoscalers_lowers_max_replicas_to_capacity_and_budget():
+    parsed = _scaled_workloads(replicas=8)
+    parsed[1]["spec"]["scaleTargetRef"]["name"] = "optimized-baseline-rocm-vllm-decode"
+
+    warnings = composition.fit_autoscalers(parsed, None, 10)
+    assert parsed[1]["spec"]["maxReplicaCount"] == 5
+    assert parsed[0]["spec"]["replicas"] == 5
+    assert "from 8 to 5" in warnings[0] and "budget of 10" in warnings[0]
+
+    warnings = composition.fit_autoscalers(parsed, {"nvidia.com/gpu": 6}, 10)
+    assert parsed[1]["spec"]["maxReplicaCount"] == 3
+    assert "from 5 to 3" in warnings[0] and "available devices" in warnings[0]
+    assert composition.accelerator_demand(parsed)[0] == {"nvidia.com/gpu": 6}
+
+    assert composition.fit_autoscalers(parsed, {"nvidia.com/gpu": 6}, None) == []
+    assert composition.fit_autoscalers([workload()], {}, 1) == []
+
+
+def test_check_target_sizes_autoscaling_headroom_to_free_devices(monkeypatch):
+    parsed = _scaled_workloads()
+    parsed[1]["spec"]["scaleTargetRef"]["name"] = "optimized-baseline-rocm-vllm-decode"
+    free = {"value": "4"}
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl(args, **kwargs):
+        nodes = [
+            {
+                "metadata": {"name": "gpu-node"},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "allocatable": {"nvidia.com/gpu": free["value"], "pods": "110"},
+                },
+            }
+        ]
+        return SimpleNamespace(ok=True, stdout=json.dumps({"items": nodes if args[1] == "nodes" else []}))
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    body = {"clusterId": "fixture", "clusterSessionId": "session"}
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert parsed[1]["spec"]["maxReplicaCount"] == 2
+    assert result["demand"] == {"nvidia.com/gpu": 4}
+    assert any("from 8 to 2" in warning for warning in result["warnings"])
+
+    free["value"] = "1"
+    with pytest.raises(GuideError, match="only 1 currently available"):
+        asyncio.run(composition.check_target(None, body, parsed))

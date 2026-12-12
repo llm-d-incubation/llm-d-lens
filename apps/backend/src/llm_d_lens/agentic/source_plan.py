@@ -88,6 +88,9 @@ def validate_requirements(run, bundle):
     if not requirements:
         return
     for identifier in requirements.required_features:
+        # Autoscaling has no rendered-manifest detector; validate_autoscaling_request checks its Guide set.
+        if identifier == "autoscaling":
+            continue
         if states.get(CAPABILITY_ALIASES.get(identifier, identifier)) != "configured":
             raise ValueError(f"Required optimization {identifier} is not established by the final manifest.")
     for identifier in requirements.forbidden_features:
@@ -164,10 +167,17 @@ def source_configuration(run, bundle, endpoint):
     session = require_active_session(run.request.cluster_session_id)
     cluster = registry.require_cluster(session.server_id)
     namespace = binding["namespace"]
+    from llm_d_lens.monitoring.service_links import monitoring_service_reference
+
+    prometheus = monitoring_service_reference(session.server_id, "prometheus")
+    # The shared Prometheus lives outside the deployment namespace even when it shares the planning namespace name.
+    shared_host = f"{prometheus['service']}.{prometheus['namespace']}.svc" if prometheus else None
 
     def rebind(text):
         if text == namespace:
             return "__PRISM_NAMESPACE__"
+        if shared_host and shared_host in text:
+            return text
         return (
             text.replace(f".{namespace}.svc", ".__PRISM_NAMESPACE__.svc")
             .replace(f'namespace="{namespace}"', 'namespace="__PRISM_NAMESPACE__"')

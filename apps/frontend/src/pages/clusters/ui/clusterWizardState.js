@@ -1640,6 +1640,8 @@ export function planConfigFromWizardState(state = {}) {
             ippVersion: state.ippVersion || null,
             lwsVersion: state.lwsVersion || null,
             lwsEnabled: true,
+            // Automatic scaling support is always arranged: reuse a healthy existing KEDA or install one.
+            kedaEnabled: true,
             crdsEnabled: true,
             // A reused namespace supplies the detected value; otherwise new
             // clusters pre-pull exactly when they install an accelerator.

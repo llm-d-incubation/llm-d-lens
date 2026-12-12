@@ -6,7 +6,7 @@ import CatalogModelEditor from './CatalogModelEditor';
 import ModelParametersForm from './ModelParametersForm';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { Badge, Button, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
+import { Badge, Button, Checkbox, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, Textarea, ToggleGroup } from '../../../shared/ui';
 import { cn } from '../../../shared/lib/cn';
 import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
@@ -98,6 +98,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [serving, setServing] = useState(() => defaultServing(selected));
     const [planner, setPlanner] = useState({ provider: '', prompt: '' }), [providers, setProviders] = useState([]);
     const [forbidden, setForbidden] = useState([]), [choices, setChoices] = useState([]);
+    const [autoscaling, setAutoscaling] = useState(false);
     const [previousPlans, setPreviousPlans] = useState([]);
     const [pendingCluster] = useState(() => consumePendingModelMarketCluster());
     const [hardware, setHardware] = useState(null);
@@ -175,7 +176,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     }, [selected, storage, cluster]);
     useEffect(() => { setCacheReady(false); if (isActive) checkCache(); return () => { cacheRequest.current += 1; }; }, [checkCache, isActive]);
     usePolling(checkCache, { enabled: isActive && Boolean(selected && storage && cluster), intervalMs: 10000 });
-    const choose = model => { setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); };
+    const choose = model => { setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); setAutoscaling(false); };
     const begin = event => {
         event.preventDefault(); setError('');
         if (!cacheReady) { setError('The selected model must be ready in the selected model cache.'); return; }
@@ -198,6 +199,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             initialProvider: mode === 'agentic' ? planner.provider : '',
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
+                ...(autoscaling ? { requiredFeatures: ['autoscaling'] } : {}),
                 ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden }),
             },
         });
@@ -312,6 +314,9 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     </section>}
                     <section className="border-t border-theme-border pt-5">
                     <p className="deployment-section-label">Optional settings</p>
+                    <Checkbox className="mt-3" label="Automatic scaling (in-flight signal)" checked={autoscaling}
+                        onChange={event => setAutoscaling(event.target.checked)} />
+                    <p className="ml-6 mt-1 text-xs text-theme-muted">Scales the combined-serving pool with KEDA; turns off Prefill / Decode separation. Requires KEDA and Prometheus in the cluster.</p>
                     <div className="deployment-options mt-3">
                     <details id="deployment-workload" className="deployment-workload">
                         <OptionSummary icon={<SlidersHorizontal size={15} aria-hidden="true" />} title="Workload & limits"
@@ -347,7 +352,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                             detail={forbidden.length ? `${forbidden.length} turned off` : 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
                             <p className="text-xs text-theme-muted">Checked optimizations are enabled when the topology, hardware and pinned source support them; otherwise the plan reports them as degraded with a reason. Unchecked optimizations are never enabled.</p>
-                            <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} />
+                            <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />
                         </div>
                     </details>}
                     <details id="deployment-serving" className="deployment-workload">

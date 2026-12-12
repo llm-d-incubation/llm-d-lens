@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { Badge, Button, Checkbox, Input, Panel, Select, Textarea, ToggleGroup } from '../../../shared/ui';
-import { DEFAULT_REQUIREMENTS, OPTIMIZATION_CONTROLS } from '../api/agenticDeploymentBackend';
+import { DEFAULT_REQUIREMENTS, OPTIMIZATION_CONTROLS, autoscalingRequested, withAutoscaling } from '../api/agenticDeploymentBackend';
 import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
 
@@ -9,17 +9,18 @@ import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizatio
 const PRE_PLAN_HIDDEN = new Set(['external_kv_cache']);
 
 /** Checked optimizations are attempted; unchecked ones become forbidden features. */
-export function OptimizationChecklist({ choices = [], forbidden = [], onChange, disabled = false }) {
+export function OptimizationChecklist({ choices = [], forbidden = [], onChange, disabled = false, locked = [] }) {
     const byId = new Map(choices.map(item => [item.capability_id, item]));
     return <ul className="space-y-3" aria-label="Optimizations">{OPTIMIZATION_CONTROLS.filter(([id]) => !PRE_PLAN_HIDDEN.has(id)).map(([id, label]) => {
-        const checked = !forbidden.includes(id);
+        const checked = !forbidden.includes(id) && !locked.includes(id);
         const choice = byId.get(id);
         const state = optimizationChoiceState(choice?.checked === checked ? choice : null, checked);
         return <li key={id} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
             <div className="min-w-0 flex-1">
-                <Checkbox label={label} checked={checked} disabled={disabled}
+                <Checkbox label={label} checked={checked} disabled={disabled || locked.includes(id)}
                     onChange={event => onChange(event.target.checked ? forbidden.filter(item => item !== id) : [...forbidden, id])} />
-                {choice?.checked === checked && <p className="ml-6 mt-0.5 text-xs text-theme-muted">{choice.reason}</p>}
+                {locked.includes(id) ? <p className="ml-6 mt-0.5 text-xs text-theme-muted">Off while automatic scaling is on.</p>
+                    : choice?.checked === checked && <p className="ml-6 mt-0.5 text-xs text-theme-muted">{choice.reason}</p>}
             </div>
             <Badge size="xs" tone={state.tone}>{state.label}</Badge>
         </li>;
@@ -35,6 +36,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
         <Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={value[key]} placeholder={placeholder} onChange={patch(key)} />
     </label>;
     const objectives = OPTIMIZATION_OBJECTIVES.filter(([id]) => ['balanced', 'latency', 'throughput', value.objective].includes(id));
+    const autoscaling = autoscalingRequested(value);
     return <form id="deployment-requirements" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => { event.preventDefault(); onSubmit(value); }}>
         <Panel title={mode === 'manual' ? 'Manual setup' : 'What should Agentic prioritize?'} actions={<Badge tone="info">No required parameters</Badge>}>
             <fieldset disabled={disabled} className="space-y-5">
@@ -55,6 +57,14 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         <p className="text-xs text-theme-muted">A written goal requires an AI provider. Enter numeric limits explicitly in the sections below.</p>
                     </div>
                 </details>}
+                <details open={autoscaling}>
+                    <summary className="cursor-pointer text-sm font-medium">Automatic scaling <span className="font-normal text-theme-muted">/ {autoscaling ? 'on' : 'off'}</span></summary>
+                    <div className="mt-3 space-y-2">
+                        <Checkbox label="Enable automatic scaling (in-flight signal only)" checked={autoscaling}
+                            onChange={event => setValue(current => withAutoscaling(current, event.target.checked))} />
+                        <p className="text-xs text-theme-muted">Scales the combined-serving pool with KEDA, so Prefill / Decode separation is turned off. Requires KEDA and Prometheus in the cluster.</p>
+                    </div>
+                </details>
                 <details open={hasValues(['maxAccelerators', 'concurrency', 'requestRate'])}>
                     <summary className="cursor-pointer text-sm font-medium">Resource limit and workload <span className="font-normal text-theme-muted">/ optional</span></summary>
                     <div className="mt-3 grid items-start gap-4 md:grid-cols-2">
@@ -84,7 +94,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                 </details>
                 {mode === 'manual' && <details open={Boolean(value.forbiddenFeatures?.length)}>
                     <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : 'all on'}</span></summary>
-                    <div className="mt-3"><OptimizationChecklist forbidden={value.forbiddenFeatures || []} disabled={disabled} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
+                    <div className="mt-3"><OptimizationChecklist forbidden={value.forbiddenFeatures || []} disabled={disabled} locked={autoscaling ? ['pd_disaggregation'] : []} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
                 </details>}
                 {value.providerRef && <p role="status" className="text-sm">This saved plan pins a deployment method. <Button type="button" size="xs" variant="link" onClick={() => setValue(current => ({ ...current, providerRef: '' }))}>Remove method restriction</Button></p>}
                 <div id="deployment-generate" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border pt-4">

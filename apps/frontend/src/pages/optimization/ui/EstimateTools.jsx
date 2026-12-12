@@ -943,7 +943,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             <Button disabled={disabled || busy} onClick={() => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(current.native.engineSettings)).filter(([key]) => !BATCH_SIZE_FIELDS.includes(key))), null, 2) } }))}>Clear batch sizes</Button>
         </div>}
         </details>}
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
             <Button type="button" variant="secondary" disabled={disabled || busy} onClick={() => run(true)}><Check size={14} aria-hidden="true" />Check support</Button>
             <Button type="button" disabled={disabled || busy} onClick={() => run()}><Play size={14} aria-hidden="true" />Estimate</Button>
             <Button type="button" variant="secondary" disabled={!busy} onClick={cancel}><Square size={14} aria-hidden="true" />Cancel</Button>

@@ -23,9 +23,26 @@ import {
     verifiedTargetNamespacesMap,
     verifyDeploymentBootstrap,
     verifyDeploymentCleanup,
+    withAutoscaling,
 } from './agenticDeploymentBackend.js';
 
 const draft = { model: 'test/model', clusterId: 'cluster-a', deploymentName: 'test', storageVolumeId: 'cache-a', contextLength: 40960 };
+
+test('disabling autoscaling restores P/D preferences after reloading the plan', () => {
+    for (const preferences of [{}, { forbiddenFeatures: ['pd_disaggregation'] },
+        { requiredFeatures: ['pd_disaggregation'], providerRef: 'pd-disaggregation' }]) {
+        const original = { ...defaultRequirements(), ...preferences };
+        const enabled = withAutoscaling(withAutoscaling(original, true), true);
+        const request = deploymentPlanningRequest(draft, enabled, 'session-a', 'agentic', 'provider-a');
+        assert.deepEqual(request.requirements.forbidden_features, ['pd_disaggregation']);
+        assert.deepEqual(request.requirements.required_features, ['autoscaling']);
+        assert.equal(request.requirements.hard_constraints.providerRef, undefined);
+        const disabled = withAutoscaling(requirementsFromRun({ request }), false);
+        assert.deepEqual(disabled, original);
+        assert.deepEqual(deploymentPlanningRequest(draft, disabled, 'session-a', 'agentic', 'provider-a'),
+            deploymentPlanningRequest(draft, original, 'session-a', 'agentic', 'provider-a'));
+    }
+});
 
 test('restoring a saved plan preserves requirements, unknowns and trial limits', () => {
     for (const values of [

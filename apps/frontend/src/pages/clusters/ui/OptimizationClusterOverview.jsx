@@ -859,6 +859,18 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                     Observability
                                                                 </button>
                                                                 <div className="h-px bg-slate-700/70" />
+                                                                {can('cluster:cluster:update') && !cluster.draft && <button type="button" role="menuitem"
+                                                                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-200 hover:bg-slate-800"
+                                                                    onClick={async () => {
+                                                                        setOpenActions(null);
+                                                                        try {
+                                                                            const { script } = await request(`/api/cluster/clusters/${encodeURIComponent(cluster.id)}/keda-install-script`, { method: 'POST' });
+                                                                            const url = URL.createObjectURL(new Blob([script], { type: 'text/plain' }));
+                                                                            const link = document.createElement('a');
+                                                                            link.href = url; link.download = 'install-or-check-keda.sh'; link.click();
+                                                                            setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                                                        } catch (failure) { setError(failure.message); }
+                                                                    }}><Boxes size={14} />KEDA setup script</button>}
                                                                 <button
                                                                     type="button"
                                                                     role="menuitem"

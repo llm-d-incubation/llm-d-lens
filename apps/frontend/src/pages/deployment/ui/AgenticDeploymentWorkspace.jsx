@@ -40,6 +40,7 @@ import {
     requirementsFromRun,
     streamAgenticRecommendation,
     verifyDeploymentBootstrap,
+    withAutoscaling,
 } from '../api/agenticDeploymentBackend';
 import { catalogCapability, deploymentEditorSnapshot, deploymentPlanManifest, renderDeploymentPlan, requirementCapability } from '../model/inference-designer/deploymentPlanning';
 import { deploymentCapacityContext } from '../model/inference-designer/sliceLayout';
@@ -954,6 +955,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         forbiddenFeatures: enabled ? requirements.forbiddenFeatures.filter(item => item !== id) : [...new Set([...requirements.forbiddenFeatures, id])],
     });
     const toggleRow = async (id, enabled) => {
+        if (id === 'autoscaling') return generate(withAutoscaling(requirements, enabled));
         const requirement = OPTIMIZATION_CONTROLS.some(([control]) => control === id) ? id : requirementCapability(catalogCapability(id));
         if (requirement) return toggleOptimization(requirement, enabled);
         setFlowToggle({ id: catalogCapability(id), enabled, at: Date.now() });

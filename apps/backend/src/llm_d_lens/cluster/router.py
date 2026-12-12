@@ -4040,6 +4040,42 @@ async def detect_cluster_components(cluster_id: str, request: Request) -> Compon
     )
 
 
+@router.post("/clusters/{cluster_id}/keda-install-script")
+async def cluster_keda_install_script(cluster_id: str, request: Request):
+    import shlex
+
+    from .operations import keda_chart_args
+
+    cluster = registry.require_cluster(cluster_id)
+    require_cluster_or_owner_access(current_principal(request), cluster.id, cluster.owner_user_id)
+    state = _guard().load_plan(cluster.id)
+    namespace = state.plan.lens_namespace if state else _validated_dns1123_namespace(cluster.lens_namespace)
+    if not namespace:
+        raise _plan_missing()
+    server = _kubeconfig_cluster(registry.read_kubeconfig(cluster.id))["server"]
+    install = shlex.join(("helm", "install", *keda_chart_args(namespace)))
+    script = f"""#!/usr/bin/env bash
+set -euo pipefail
+context=$(kubectl config current-context)
+server=$(kubectl config view --minify -o jsonpath='{{.clusters[0].cluster.server}}')
+[[ "$server" == {shlex.quote(server)} ]] || {{ echo 'Wrong Kubernetes context.' >&2; exit 1; }}
+get_operators() {{ kubectl get deployment -A -l app.kubernetes.io/name=keda-operator -o jsonpath='{{range .items[*]}}{{.metadata.namespace}}/{{.metadata.name}}{{"\\n"}}{{end}}'; }}
+crd=$(kubectl get crd scaledobjects.keda.sh --ignore-not-found -o name)
+if [[ -z "$crd" ]]; then
+    operators=$(get_operators)
+    metrics=$(kubectl get apiservice v1beta1.external.metrics.k8s.io --ignore-not-found -o name)
+    [[ -z "$operators$metrics" ]] || {{ echo 'An operator or external metrics provider already exists; inspect before installing KEDA.' >&2; exit 1; }}
+    {install} --kube-context "$context"
+fi
+kubectl wait crd/scaledobjects.keda.sh --for=condition=Established --timeout=60s
+kubectl wait apiservice/v1beta1.external.metrics.k8s.io --for=condition=Available --timeout=120s
+operators=$(get_operators)
+[[ -n "$operators" ]] || {{ echo 'KEDA CRD exists but the operator could not be verified; inspect the existing installation.' >&2; exit 1; }}
+while IFS=/ read -r ns name; do kubectl rollout status deployment/"$name" -n "$ns" --timeout=120s; done <<< "$operators"
+"""  # noqa: E501
+    return {"script": script}
+
+
 @router.post(
     "/clusters/{cluster_id}/permission-remediation",
     response_model=RemediationResponse,

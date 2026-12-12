@@ -1275,7 +1275,13 @@ async def test_scale_deployment_uses_safe_order_and_persists_desired_replicas(de
     assert persisted.provenance["manual_scale"]["prefillReplicas"] == 2
     assert persisted.provenance["manual_scale"]["decodeReplicas"] == 3
     assert persisted.provenance["manual_scale"]["updatedBy"] == "user-1"
-    assert context.scale == {"prefillReplicas": 2, "decodeReplicas": 3, "slices": 1, "manual": True}
+    assert context.scale == {
+        "prefillReplicas": 2,
+        "decodeReplicas": 3,
+        "slices": 1,
+        "manual": True,
+        "autoManaged": False,
+    }
     assert context.replicas == 3
 
 
@@ -1345,6 +1351,39 @@ async def test_scale_rejects_prefill_for_aggregated_deployment(deployment_store,
     with pytest.raises(executions.DeploymentScaleError) as failure:
         await executions.scale_deployment_execution("execution-ready", DeploymentScaleRequest(prefill_replicas=2))
     assert failure.value.code == "deployment_scale_unsupported"
+
+
+def _scaled_object(target_name):
+    return {
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "ScaledObject",
+        "metadata": {"name": f"{target_name}-scaler"},
+        "spec": {"scaleTargetRef": {"name": target_name}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_scale_rejects_keda_managed_deployment(deployment_store, monkeypatch, tmp_path):
+    _bind_scale_manifest(deployment_store, tmp_path, [_deployment("decode", "decode", 2), _scaled_object("decode")])
+
+    async def fake_run_kubectl(command, timeout=10, cluster_id=None):
+        return _live_get([{"metadata": {"name": "decode"}, "spec": {"replicas": 2}}])
+
+    monkeypatch.setattr(executions, "run_kubectl", fake_run_kubectl)
+
+    with pytest.raises(executions.DeploymentScaleError) as failure:
+        await executions.scale_deployment_execution("execution-ready", DeploymentScaleRequest(decode_replicas=5))
+    assert failure.value.code == "deployment_scale_unsupported"
+    assert "Externally managed roles" in str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_scale_projection_reports_auto_managed(deployment_store, monkeypatch, tmp_path):
+    _bind_scale_manifest(deployment_store, tmp_path, [_deployment("decode", "decode", 2), _scaled_object("decode")])
+
+    context = executions.get_execution_context("execution-ready")
+
+    assert context.scale["autoManaged"] is True
 
 
 @pytest.mark.asyncio
@@ -1458,6 +1497,7 @@ async def test_scale_disaggregated_set_patches_role_replicas_without_slices(depl
         "decodeReplicas": 2,
         "slices": 2,
         "manual": True,
+        "autoManaged": False,
     }
     assert context.expected_model_pods == 16
 

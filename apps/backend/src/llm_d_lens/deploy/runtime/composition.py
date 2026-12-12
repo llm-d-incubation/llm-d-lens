@@ -723,6 +723,17 @@ class RestrictedKubectlRunner:
             and command[1] == "wait"
             and command[2].startswith(("disaggregatedset/", "leaderworkerset/"))
         )
+        if (
+            len(command) == 7
+            and command[1] == "wait"
+            and command[3:5] == ["--namespace", namespace]
+            and re.fullmatch(r"--timeout=[1-9][0-9]*s", command[6])
+            and (
+                (command[2].startswith("scaledobject/") and command[5] == "--for=condition=Ready")
+                or (command[2].startswith("horizontalpodautoscaler/") and command[5] == "--for=condition=ScalingActive")
+            )
+        ):
+            return
         is_workload_patch = len(command) > 2 and command[1] == "patch" and command[2].startswith("disaggregatedset/")
         if tuple(command[1:3]) not in allowed and not (is_deployment_scale or is_workload_wait or is_workload_patch):
             raise RuntimeConfigurationError("Kubernetes command operation is outside the configured allowlist")

@@ -3,6 +3,10 @@ import { PARAMETER_FIELDS } from './capabilityCatalog.js';
 export function createBlueprint() {
     return { ...Object.fromEntries(PARAMETER_FIELDS.map(field => [field.key, ''])), schemaVersion: 'inference-blueprint.v1', clusterId: '', profileId: '', model: '', image: '',
         sourceMode: false, sourceValidate: true, sourceCommit: '', sourceNamespace: 'llm-d', sourceUnits: [], sourceVariables: {}, sourceRouter: { mode: 'standalone', release: 'llm-d', version: '', values: [] }, sourceGuides: [],
+        // Opt-in and off by default: production autoscaling only changes replica counts for
+        // live traffic, never for Evaluation/Benchmark runs. Only the in-flight signal is
+        // currently supported (see workload-autoscaling/keda-epp).
+        autoscalingEnabled: false,
         pd: false, precise: false, cache: 'none', variant: '', replicas: '1', tp: '1', prefillReplicas: '1', prefillTp: '1',
         maxModelLen: '', maxNumSeqs: '', blockSize: '', maxNumBatchedTokens: '', gpuMemoryUtilization: '', cacheCpuGiB: '16', routerSourceCommit: '', routerSourceKey: '', routerValues: '', engineOverrides: '' };
 }

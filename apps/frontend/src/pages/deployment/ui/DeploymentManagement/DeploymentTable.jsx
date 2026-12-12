@@ -83,7 +83,7 @@ function RowActions({ item, busy, connecting, canScale, onInspect, onViewPodsLog
     const canConnect = !localEndpoint && !item.pending && item.status === 'ready' && item.endpoint;
     const scaleStatus = statusGroup(item.status);
     const canScaleNow = canScale && !item.pending
-        && item.scale?.decodeReplicas != null
+        && item.scale?.decodeReplicas != null && !item.scale?.autoManaged
         && scaleStatus !== 'Cleaned' && scaleStatus !== 'In progress';
     const [open, setOpen] = useState(false);
     const [menuPosition, setMenuPosition] = useState(null);

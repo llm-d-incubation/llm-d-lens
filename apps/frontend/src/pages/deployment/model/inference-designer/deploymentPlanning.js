@@ -1,5 +1,6 @@
 import { createBlueprint, blueprintClusterProfiles } from './blueprint';
 import { compositionDefaults, compositionRequest, resolveCompositionDraft, compositionResult } from './compositionPolicy';
+import { autoscalingPatch } from './deploymentSelection';
 import { recommendOptimizations, DEFAULT_DEPLOYMENT_INTENT } from './optimizationPolicy';
 import { generateSourceBundle, loadSourceCatalog } from '../../ui/inference-designer/sourceCompositionBackend';
 import { rebaseFinalConfiguration } from './sourceParameters';
@@ -51,7 +52,9 @@ const BARE_FLAGS = new Set(['enable-auto-tool-choice', 'enable-prefix-caching', 
 export function candidateCompositionDraft(run, candidate, catalog, profile, entry, volume, { strictTopology = false } = {}) {
     const requirements = run.request.requirements;
     const overrides = {};
-    for (const id of requirements.required_features) overrides[catalogCapability(id)] = true;
+    // Autoscaling is a Guide add-on applied below, not a capability switch.
+    const autoscaling = requirements.required_features.includes('autoscaling');
+    for (const id of requirements.required_features) if (id !== 'autoscaling') overrides[catalogCapability(id)] = true;
     for (const id of requirements.forbidden_features) overrides[catalogCapability(id)] = false;
     const guide = candidate.provider_ref === 'baseline-vllm' ? 'optimized-baseline' : candidate.provider_ref;
     // CPU cache is a donor component, not a second complete serving Guide.
@@ -88,6 +91,7 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
             customParameters: run.request.vllm_arguments.map(item => ({ ...item, name: BARE_FLAGS.has(item.name) && item.value === 'false' ? `no-${item.name}` : item.name, value: BARE_FLAGS.has(item.name) && ['true', 'false'].includes(item.value) ? '' : item.value, target: 'both', kind: 'argument' })),
         },
     };
+    if (autoscaling) draft = { ...draft, ...autoscalingPatch(draft, true) };
     if (candidate.guide_variant) draft.sourceVariables[guide] = {
         ...draft.sourceVariables[guide], MODEL_SERVER: 'vllm', VARIANT: candidate.guide_variant,
     };

@@ -280,6 +280,7 @@ class StackPlan(StrictModel):
     ipp_version: str | None = Field(default=None, alias="ippVersion")
     lws_version: str | None = Field(default=None, alias="lwsVersion")
     lws_enabled: bool = Field(default=False, alias="lwsEnabled")
+    keda_enabled: bool = Field(default=False, alias="kedaEnabled")
     crds_enabled: bool = Field(default=False, alias="crdsEnabled")
     image_prepull_enabled: bool = Field(default=False, alias="imagePrepullEnabled")
     vllm_image: str | None = Field(default=None, alias="vllmImage")
@@ -1060,6 +1061,8 @@ def _canonical_json(payload: Any) -> str:
 def canonical_plan_json(plan: ProvisioningPlan) -> str:
     """Stable JSON for the full plan (the plan never contains secret values)."""
     payload = plan.model_dump(mode="json")
+    if not plan.stack.keda_enabled:
+        payload["stack"].pop("keda_enabled", None)
     monitoring = payload.get("monitoring")
     if isinstance(monitoring, dict):
         raw_auto = monitoring.pop("auto_discovered", None)

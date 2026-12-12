@@ -52,6 +52,10 @@ from .remote_deploy import RemoteError
 router = APIRouter(prefix="/api/guide-planning", include_in_schema=False)
 logger = logging.getLogger(__name__)
 
+# Evaluation/Benchmark runs must stay on a fixed, comparable configuration: workload
+# autoscaling changes replica counts mid-run and invalidates the benchmark's numbers.
+AUTOSCALING_GUIDE_PREFIX = "workload-autoscaling/"
+
 
 class GuideError(Exception):
     def __init__(self, message: str, status: int = 400):
@@ -1597,6 +1601,11 @@ async def prepare(request: Request):
     body = await request.json()
     if not all(isinstance(body.get(key), str) and body[key].strip() for key in ("guide", "accelerator", "modelServer")):
         return JSONResponse({"error": "Guide, accelerator and model server are required"}, status_code=400)
+    if str(body.get("guide") or "").startswith(AUTOSCALING_GUIDE_PREFIX):
+        return JSONResponse(
+            {"error": "Workload autoscaling Guides are not available for Evaluation/Benchmark runs."},
+            status_code=400,
+        )
     try:
         manifest = await load_manifests(request, body)
         documents = [document for document in yaml.safe_load_all(manifest["rendered"]) if isinstance(document, dict)]
@@ -1682,6 +1691,10 @@ async def plan_resources(request: Request, body: dict):
         )
         if not all((guide, accelerator, model_server, model)):
             return finish({"error": "Guide, accelerator, model server, and model are required"}, 400)
+        if guide.startswith(AUTOSCALING_GUIDE_PREFIX):
+            return finish(
+                {"error": "Workload autoscaling Guides are not available for Evaluation/Benchmark runs."}, 400
+            )
         environment = body.get("environment") or {}
         mode = environment.get("kubernetesMode")
         mode = mode if mode in {"auto", "required", "disabled"} else "auto"

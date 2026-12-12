@@ -50,6 +50,17 @@ test('candidate bridge preserves user exclusions and separates traffic from engi
     assert.equal(body.deploymentIntent.maxDevices, '4');
 });
 
+test('requested autoscaling adds the keda Guide with an explicit opt-in instead of a capability switch', () => {
+    const keda = { id: 'workload-autoscaling/keda-epp', variables: { SIGNAL: { default: 'inflight', values: ['inflight', 'queue', 'saturation'] } }, steps: { deploy: { main: [{ run: 'kubectl apply -k ${REPO_ROOT}/guides/workload-autoscaling/keda-epp' }] } } };
+    const source = { ...catalog, guides: [...catalog.guides, keda], assets: [...catalog.assets, { path: 'guides/workload-autoscaling/keda-epp', guide: keda.id, kind: 'kustomize' }] };
+    const scaled = { request: { ...run.request, requirements: { ...run.request.requirements, required_features: ['autoscaling'], forbidden_features: ['pd_disaggregation', 'prefix_cache'] } } };
+    const draft = candidateCompositionDraft(scaled, candidate, source, profile, entry, volume);
+    assert.equal(draft.autoscalingEnabled, true);
+    assert.ok(draft.selectedGuides.includes(keda.id));
+    assert.equal(draft.capabilityOverrides.scaling, undefined);
+    assert.equal(draft.sourceVariables[keda.id].SIGNAL, 'inflight');
+});
+
 test('tool calling becomes a bare source flag while its parser keeps a value', () => {
     const tools = { request: { ...run.request, vllm_arguments: [{ name: 'enable-auto-tool-choice', value: 'true' }, { name: 'tool-call-parser', value: 'hermes' }] } };
     const parameters = candidateCompositionDraft(tools, candidate, catalog, profile, entry, volume).runtimeConfiguration.customParameters;
