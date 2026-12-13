@@ -882,7 +882,8 @@ def test_resolver_uses_measured_workload_for_aic_and_normalizes_predictions(monk
     async def support(_request):
         return SimpleNamespace(supported=True, model_dump=lambda: {"supported": True})
 
-    async def aic_search(request):
+    async def aic_search(request, *, for_planning):
+        assert for_planning is True
         captured["request"] = request
         return SimpleNamespace(
             model_dump=lambda: {
@@ -941,7 +942,8 @@ def test_load_prediction_failure_is_not_silently_discarded(monkeypatch, load_tar
     async def support(request):
         return SimpleNamespace(supported=True, model_dump=lambda: {"supported": True})
 
-    async def search(request):
+    async def search(request, *, for_planning):
+        assert for_planning is True
         assert request.aic_system_name == "a100_pcie"
         assert request.aic_database_mode == "SILICON"
         if empty:

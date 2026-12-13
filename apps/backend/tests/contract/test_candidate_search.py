@@ -8,7 +8,9 @@ from llm_d_lens.estimate_tools.aic.models import AICExperimentResponse, AICSearc
 from llm_d_lens.simulation import candidate_search as candidates
 
 
-def test_aic_candidate_search_serializes_service_models(monkeypatch):
+@pytest.mark.parametrize("path", ["/api/candidate-search", "/api/candidate-search/relaxed"])
+@pytest.mark.parametrize("planning", [False, True])
+def test_aic_candidate_search_serializes_service_models(monkeypatch, path, planning):
     support = AsyncMock(
         return_value=AICSupportResponse(
             supported=True,
@@ -37,11 +39,15 @@ def test_aic_candidate_search_serializes_service_models(monkeypatch):
     monkeypatch.setattr(candidates.aic_service, "search", search)
 
     response = TestClient(app).post(
-        "/api/candidate-search",
+        path,
         json={
             "sourceIds": ["aic"],
             "workload": {"model": "Qwen/Qwen3-0.6B"},
-            "searchConfig": {"totalGpus": 4, "aicSystemName": "b60"},
+            "searchConfig": {
+                "totalGpus": 4,
+                "aicSystemName": "b60",
+                **({"usePlanningOptions": True} if planning else {}),
+            },
         },
     )
 
@@ -52,6 +58,7 @@ def test_aic_candidate_search_serializes_service_models(monkeypatch):
     assert result["totalGpus"] == 4
     support.assert_awaited_once()
     search.assert_awaited_once()
+    assert search.call_args.kwargs == ({"for_planning": True} if planning else {})
 
 
 @pytest.mark.parametrize("supported", [True, False])

@@ -93,6 +93,18 @@ These variables configure the standalone `llmd` engine CLI (`apps/lens`, package
 | `AGENTIC_OPENAI_BASE_URL` / `AGENTIC_OPENAI_API_KEY` / `AGENTIC_OPENAI_MODEL` / `AGENTIC_OPENAI_TIMEOUT_SECONDS` | Default chat model used by agentic deployment planning when no per-request provider is chosen. | `AGENTIC_OPENAI_BASE_URL`: `""`<br />`AGENTIC_OPENAI_API_KEY`: `""`<br />`AGENTIC_OPENAI_MODEL`: `""`<br />`AGENTIC_OPENAI_TIMEOUT_SECONDS`: `30` |
 | `LLM_D_BENCHMARK_ROOT` / `LLM_D_BENCH_SPECIFICATION_FILE` | Location of the `llm-d-benchmark` checkout and its specification file used to drive benchmark runs. | `LLM_D_BENCHMARK_ROOT`: `""`<br />`LLM_D_BENCH_SPECIFICATION_FILE`: `guides/optimized-baseline` for baseline/default runs; otherwise computed from the selected guide when unset |
 
+### AISimulate deployment planning
+
+Set `LENS_AISIMULATE_PLANNING_OPTIONS` on the backend to opt both Manual and Agentic planning into AISimulate search overrides. Leave it unset to preserve the default search. For local development, add the following to `.secrets.env` and restart the backend:
+
+```bash
+LENS_AISIMULATE_PLANNING_OPTIONS='{"search_space":{"agg_block_size":[16,64],"decode_max_num_seqs":[16,32],"database_mode":"HYBRID","estimation_mode":"op_level"},"goal":{"target":"pareto","pareto_objectives":["throughput","ttft"]},"sweep":{"algorithm":"bayesian","max_rounds":8,"seed":42}}'
+```
+
+Use `agg_`, `prefill_`, or `decode_` for the `block_size`, `max_num_seqs`, `max_num_batched_tokens`, and `gpu_memory_utilization` axes. Other `search_space` overrides include database and estimation modes, backend version, attention/MoE backend, speculation, and P/D KV transfer settings. `goal` also accepts `strict_sla` and `min_goodput_rps`; `sweep` also accepts `candidates_per_round`. Choose settings supported by your simulated model and hardware. Overrides do not change the plan's device budget, the hard trial cap, or the rendered deployment settings.
+
+Generate a new plan from the existing page. The planning snapshot records `planning_search_options` in the AIC search evidence when the configured search returns. These are simulation inputs, not proof of deployment performance.
+
 ## Kubernetes and networking
 
 | Variable | Description | Default |

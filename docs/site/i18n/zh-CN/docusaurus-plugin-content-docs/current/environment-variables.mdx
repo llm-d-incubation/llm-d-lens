@@ -93,6 +93,18 @@ description: 用于配置 Lens 后端、数据库、模型服务网关、智能�
 | `AGENTIC_OPENAI_BASE_URL` / `AGENTIC_OPENAI_API_KEY` / `AGENTIC_OPENAI_MODEL` / `AGENTIC_OPENAI_TIMEOUT_SECONDS` | 当某次请求未选择特定提供方时，智能体式部署规划所使用的默认聊天模型。 | `AGENTIC_OPENAI_BASE_URL`：`""`<br />`AGENTIC_OPENAI_API_KEY`：`""`<br />`AGENTIC_OPENAI_MODEL`：`""`<br />`AGENTIC_OPENAI_TIMEOUT_SECONDS`：`30` |
 | `LLM_D_BENCHMARK_ROOT` / `LLM_D_BENCH_SPECIFICATION_FILE` | 用于驱动基准测试运行的 `llm-d-benchmark` 检出目录及其规格文件的位置。 | `LLM_D_BENCHMARK_ROOT`：`""`<br />`LLM_D_BENCH_SPECIFICATION_FILE`：基线/默认运行时为 `guides/optimized-baseline`；未设置时则根据所选指南计算得出 |
 
+### AISimulate 部署规划
+
+在后端设置 `LENS_AISIMULATE_PLANNING_OPTIONS`，即可在手动和智能体规划中启用 AISimulate 搜索参数覆盖。未设置时保留默认搜索行为。本地开发时，可将以下示例加入 `.secrets.env`，然后重启后端：
+
+```bash
+LENS_AISIMULATE_PLANNING_OPTIONS='{"search_space":{"agg_block_size":[16,64],"decode_max_num_seqs":[16,32],"database_mode":"HYBRID","estimation_mode":"op_level"},"goal":{"target":"pareto","pareto_objectives":["throughput","ttft"]},"sweep":{"algorithm":"bayesian","max_rounds":8,"seed":42}}'
+```
+
+`block_size`、`max_num_seqs`、`max_num_batched_tokens` 和 `gpu_memory_utilization` 搜索轴使用 `agg_`、`prefill_` 或 `decode_` 前缀。`search_space` 还可覆盖数据库和估算模式、后端版本、注意力/MoE 后端、推测解码和 P/D KV 传输参数。`goal` 也接受 `strict_sla` 和 `min_goodput_rps`；`sweep` 也接受 `candidates_per_round`。请选择模拟目标的模型和硬件支持的设置。这些覆盖项不会改变部署计划的设备预算、搜索试验次数的硬上限或渲染出的部署设置。
+
+从现有页面生成新计划。配置的搜索返回后，可在规划快照的 AIC 搜索证据中查看 `planning_search_options`。这些是模拟输入，不代表已验证部署性能。
+
 ## Kubernetes 与网络
 
 | 变量 | 说明 | 默认值 |
