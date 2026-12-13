@@ -32,6 +32,7 @@ from llm_d_lens.capacity import (
     wrap_config,
 )
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS
+from llm_d_lens.estimate_tools.aic.service import PLANNING_SEARCH_ENV
 from llm_d_lens.hardware.registry import all_profiles
 
 from .facts import (
@@ -636,6 +637,9 @@ class AICandidateGenerator:
                             config["aicSystemName"] = next(iter(systems))
                         else:
                             config.pop("aicSystemName", None)
+                        config.pop("usePlanningOptions", None)
+                        if os.getenv(PLANNING_SEARCH_ENV, "").strip():
+                            config["usePlanningOptions"] = True
                         arguments["searchConfig"] = config
                         call = call.model_copy(update={"arguments": arguments})
                     other_calls.append(call)

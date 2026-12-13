@@ -11,17 +11,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
+import os
 from time import monotonic
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from .models import (
     AICEstimateRequest,
     AICExperimentRequest,
     AICExperimentResponse,
+    AICPlanningSearchResponse,
     AICRequest,
     AICSearchResponse,
     AICSupportResponse,
@@ -40,6 +44,71 @@ class AICError(RuntimeError):
 
 class AICPerformanceDataMissingError(AICError):
     """The native runner has no measured data for the requested geometry."""
+
+
+class AICPlanningPolicyError(AICError):
+    """Invalid server-side configuration, not an unavailable prediction."""
+
+
+PLANNING_SEARCH_ENV = "LENS_AISIMULATE_PLANNING_OPTIONS"
+_PLANNING_OPTION_KEYS = {
+    "search_space": {
+        f"{role}_{axis}"
+        for role in ("agg", "prefill", "decode")
+        for axis in ("block_size", "max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization")
+    }
+    | {
+        "database_mode",
+        "estimation_mode",
+        "backend_version",
+        "moe_backend",
+        "attention_backend",
+        "moe_kernel_source",
+        "enable_eplb",
+        "wideep_num_slots",
+        "speculation",
+        "kv_transfer_bytes_per_token",
+        "kv_transfer_bandwidth",
+        "kv_transfer_timing_mode",
+    },
+    "goal": {"target", "pareto_objectives", "strict_sla", "min_goodput_rps"},
+    "sweep": {"algorithm", "candidates_per_round", "max_rounds", "seed"},
+}
+
+
+def planning_search_options() -> dict[str, dict[str, Any]]:
+    raw = os.getenv(PLANNING_SEARCH_ENV, "").strip()
+    if not raw:
+        return {}
+    try:
+        options = json.loads(raw)
+    except ValueError as error:
+        raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} must contain a JSON object", public=True) from error
+    if (
+        not isinstance(options, dict)
+        or options.keys() - _PLANNING_OPTION_KEYS.keys()
+        or any(
+            not isinstance(values, dict) or values.keys() - _PLANNING_OPTION_KEYS[section]
+            for section, values in options.items()
+        )
+    ):
+        raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} contains unsupported sections or fields", public=True)
+    for key, value in options.get("search_space", {}).items():
+        role, _, setting = key.partition("_")
+        if role in {"agg", "prefill", "decode"} and (
+            not isinstance(value, list)
+            or not 1 <= len(value) <= 256
+            or any(vllm_settings_problem({setting: item}) for item in value)
+            or len(set(value)) != len(value)
+        ):
+            raise AICPlanningPolicyError(
+                f"{PLANNING_SEARCH_ENV} requires a list of distinct valid values for {key}", public=True
+            )
+    for key in ("max_rounds", "candidates_per_round"):
+        sweep = options.get("sweep", {})
+        if key in sweep and (type(sweep[key]) is not int or not 1 <= sweep[key] <= 256):
+            raise AICPlanningPolicyError(f"{PLANNING_SEARCH_ENV} requires {key} between 1 and 256", public=True)
+    return {section: values for section, values in options.items() if values}
 
 
 BATCH_SIZE_FIELDS = ("batch_size", "prefill_batch_size", "decode_batch_size")
@@ -241,6 +310,7 @@ def search_sync(
     workload_options: dict[str, Any] | None = None,
     goal_options: dict[str, Any] | None = None,
     sweep_options: dict[str, Any] | None = None,
+    planning_options: dict[str, dict[str, Any]] | None = None,
 ) -> AICSearchResponse:
     """Recommend only configurations evaluated by the native engine replay sweeper."""
     deadline = monotonic() + 60.0
@@ -294,7 +364,10 @@ def search_sync(
                 load_choices=choices,
                 load_integer=field == "concurrency",
             )
-        goal_overrides = {key: value for key, value in (goal_options or {}).items() if value is not None}
+        policy = planning_options or {}
+        goal_overrides = {
+            key: value for key, value in {**(goal_options or {}), **policy.get("goal", {})}.items() if value is not None
+        }
         goal_target = goal_overrides.get("target", "min_gpus" if has_load else "throughput")
         goal_config = {
             "target": goal_target,
@@ -321,24 +394,34 @@ def search_sync(
             "max_eval_seconds": 20.0,
             "seed": 42,
             **{key: value for key, value in (sweep_options or {}).items() if value is not None},
+            **policy.get("sweep", {}),
         }
-        config = SmartSearchConfig.model_validate(
-            {
-                "search_space": {
-                    "model_name": request.model_name,
-                    "hardware_sku": request.aic_system_name,
-                    "backend": [request.aic_backend_name.lower()],
-                    "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
-                    "database_mode": request.aic_database_mode.upper(),
-                    "gpu_budget": request.gpu_count,
-                    **(search_space or {}),
-                },
-                "adapters": {},
-                "workload": workload,
-                "goal": goal_config,
-                "sweep": sweep_config,
-            }
-        )
+        try:
+            config = SmartSearchConfig.model_validate(
+                {
+                    "search_space": {
+                        "model_name": request.model_name,
+                        "hardware_sku": request.aic_system_name,
+                        "backend": [request.aic_backend_name.lower()],
+                        "deployment_mode": ["agg", "disagg"] if request.gpu_count > 1 else ["agg"],
+                        "database_mode": request.aic_database_mode.upper(),
+                        "gpu_budget": request.gpu_count,
+                        **(search_space or {}),
+                        **policy.get("search_space", {}),
+                    },
+                    "adapters": {},
+                    "workload": workload,
+                    "goal": goal_config,
+                    "sweep": sweep_config,
+                }
+            )
+        except ValidationError as error:
+            if not policy:
+                raise
+            fields = ", ".join(sorted({".".join(map(str, item["loc"])) or "configuration" for item in error.errors()}))
+            raise AICPlanningPolicyError(
+                f"{PLANNING_SEARCH_ENV} is invalid for this search: {fields}", public=True
+            ) from error
         records = []
         budget_exceeded = False
 
@@ -492,14 +575,14 @@ def search_sync(
                 item["ttft_ms"],
             )
         )
-        if not configs and search_space is None:
+        if not configs and search_space is None and not policy:
             raise AICError(
                 "AISimulate engine replay found no complete configuration meeting the TTFT/TPOT SLOs "
                 f"within the {request.gpu_count}-GPU budget and {request.max_evaluations}-evaluation search limit. "
                 + ("The 60-second wall-clock budget was exhausted. " if budget_exceeded else "")
                 + "This bounded search does not prove that no feasible configuration exists."
             )
-        return AICSearchResponse(
+        response = AICSearchResponse(
             configs=configs if search_space is not None else configs[: request.max_candidates],
             chosen_mode=configs[0]["mode"] if configs else None,
             search_complete=search_space is not None and not budget_exceeded,
@@ -514,14 +597,26 @@ def search_sync(
                 else []
             ),
         )
+        if not policy:
+            return response
+        effective = config.model_dump(mode="json")
+        return AICPlanningSearchResponse(
+            **response.model_dump(),
+            planning_search_options={
+                section: {key: effective[section][key] for key in values} for section, values in policy.items()
+            },
+        )
     except AICError:
         raise
     except Exception as error:
         raise AICError(str(error)) from error
 
 
-async def search(request: AICRequest) -> AICSearchResponse:
-    return await asyncio.to_thread(search_sync, request)
+async def search(request: AICRequest, *, for_planning: bool = False) -> AICSearchResponse:
+    options = planning_search_options() if for_planning else {}
+    if not options:
+        return await asyncio.to_thread(search_sync, request)
+    return await asyncio.to_thread(search_sync, request, planning_options=options)
 
 
 def experiments_sync(request: AICExperimentRequest) -> AICExperimentResponse:

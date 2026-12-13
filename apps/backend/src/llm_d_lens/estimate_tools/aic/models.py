@@ -115,5 +115,9 @@ class AICSearchResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class AICPlanningSearchResponse(AICSearchResponse):
+    planning_search_options: dict[str, JsonValue]
+
+
 class AICExperimentResponse(BaseModel):
     experiments: list[dict[str, Any]] = Field(default_factory=list)

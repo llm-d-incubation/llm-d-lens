@@ -177,6 +177,55 @@ def test_search_without_load_target_uses_replay_throughput_objective(monkeypatch
     assert captured[0].workload.request_rate is None
 
 
+@pytest.mark.asyncio
+async def test_planning_policy_reaches_native_sweeper_only_for_planning(monkeypatch):
+    captured = sweep_stub(monkeypatch)
+    monkeypatch.setenv(
+        service.PLANNING_SEARCH_ENV,
+        '{"search_space":{"agg_block_size":[16,64],"database_mode":"HYBRID","estimation_mode":"op_level"},'
+        '"goal":{"target":"pareto","pareto_objectives":["throughput","ttft"]},'
+        '"sweep":{"algorithm":"bayesian","seed":99,"max_rounds":4}}',
+    )
+    request = service.AICRequest(model_name="model", aic_system_name="system", gpu_count=4, max_candidates=1)
+    default = await service.search(request)
+    configured = await service.search(request, for_planning=True)
+    monkeypatch.delenv(service.PLANNING_SEARCH_ENV)
+    unconfigured = await service.search(request, for_planning=True)
+
+    assert default == unconfigured
+    config = captured[1]
+    assert config.search_space.agg_block_size == [16, 64]
+    assert config.search_space.database_mode == "HYBRID"
+    assert config.search_space.estimation_mode == "op_level"
+    assert config.search_space.gpu_budget == 4
+    assert config.goal.target == "pareto"
+    assert config.goal.pareto_objectives == ["throughput", "ttft"]
+    assert config.sweep.algorithm == "bayesian"
+    assert config.sweep.seed == 99
+    assert config.sweep.max_rounds == 4
+    assert config.sweep.max_trials == request.max_evaluations
+    assert len(configured.configs) == 1
+    assert configured.model_dump()["planning_search_options"] == {
+        "search_space": {
+            "agg_block_size": [16, 64],
+            "database_mode": "HYBRID",
+            "estimation_mode": "op_level",
+        },
+        "goal": {"target": "pareto", "pareto_objectives": ["throughput", "ttft"]},
+        "sweep": {"algorithm": "bayesian", "seed": 99, "max_rounds": 4},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", ['{"search_space":{"gpu_budget":128}}', '{"sweep":{"algorithm":"unknown"}}'])
+async def test_planning_policy_rejects_invalid_options_without_searching(monkeypatch, options):
+    captured = sweep_stub(monkeypatch)
+    monkeypatch.setenv(service.PLANNING_SEARCH_ENV, options)
+    with pytest.raises(service.AICPlanningPolicyError, match=service.PLANNING_SEARCH_ENV):
+        await service.search(service.AICRequest(model_name="model", aic_system_name="system"), for_planning=True)
+    assert not captured
+
+
 @pytest.mark.parametrize("elapsed", [60.0, 61.0])
 @pytest.mark.parametrize("feasible", [True, False])
 def test_search_stops_at_wall_budget_and_keeps_completed_predictions(monkeypatch, elapsed, feasible):

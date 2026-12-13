@@ -752,12 +752,17 @@ def test_ai_generator_relaxes_only_after_empty_aic_search_and_freezes_original_t
         ("custom", 2, 2),
     ],
 )
+@pytest.mark.parametrize("configured", [False, True])
 def test_ai_generator_relaxes_no_feasible_aic_error_with_live_gpu_budget(
     monkeypatch,
     capacity_mode,
     custom_gpu_count,
     expected_budget,
+    configured,
 ):
+    from llm_d_lens.estimate_tools.aic.service import PLANNING_SEARCH_ENV
+
+    monkeypatch.setenv(PLANNING_SEARCH_ENV, '{"sweep":{"seed":99}}' if configured else "")
     calls = []
 
     class Tools:
@@ -854,6 +859,8 @@ def test_ai_generator_relaxes_no_feasible_aic_error_with_live_gpu_budget(
     assert calls[1][0] == "search_candidates"
     assert calls[1][1]["searchConfig"]["totalGpus"] == expected_budget
     assert calls[2][0] == "search_aic_with_relaxation"
+    for _, arguments in calls[1:3]:
+        assert arguments["searchConfig"].get("usePlanningOptions", False) is configured
     assert result.proposals.tool_trace[1]["result"]["candidates"] == []
     assert (
         result.proposals.tool_trace[1]["result"]["detail"]["error"]

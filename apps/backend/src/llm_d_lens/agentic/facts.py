@@ -42,7 +42,7 @@ from llm_d_lens.core.exceptions import (
 )
 from llm_d_lens.db.dao.public_benchmark_record_query import PublicBenchmarkRecordQueryDao
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICRequest
-from llm_d_lens.estimate_tools.aic.service import AICError, check_support, search
+from llm_d_lens.estimate_tools.aic.service import AICError, AICPlanningPolicyError, check_support, search
 from llm_d_lens.hardware.models import HardwareProfile
 from llm_d_lens.hardware.registry import all_profiles
 
@@ -781,9 +781,11 @@ async def _supplementary_evidence(
         )
         if support.supported:
             aic_details["reason"] = "aic_prediction_unavailable"
-            prediction = await search(request)
+            prediction = await search(request, for_planning=True)
             prediction_data = prediction.model_dump()
             if not prediction_data.get("configs"):
+                if "planning_search_options" in prediction_data:
+                    aic_details["planning_search_options"] = prediction_data["planning_search_options"]
                 raise AICError("AISimulate returned no predictions for the requested system and database mode")
             evidence.append(
                 PlanningEvidence(
@@ -797,6 +799,8 @@ async def _supplementary_evidence(
             raise ValueError(
                 "AIC does not support this model and hardware. Choose a supported source or clear the load target."
             )
+    except AICPlanningPolicyError as error:
+        raise ValueError(str(error)) from error
     except (AICError, ValueError) as error:
         # Concurrency can still size replicas from KV capacity; a request rate has no AIC-free model.
         if facts.workload_profile and facts.workload_profile.request_rate is not None:
