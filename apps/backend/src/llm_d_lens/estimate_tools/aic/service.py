@@ -422,6 +422,26 @@ async def search(request: AICRequest) -> AICSearchResponse:
     return await asyncio.to_thread(search_sync, request)
 
 
+def _first_admission_host_reuse_ratio(native_report: object) -> float | None:
+    if not isinstance(native_report, dict) or not isinstance(records := native_report.get("per_request"), list):
+        return None
+    total_input = total_reused = 0
+    for record in records:
+        if not isinstance(record, dict):
+            raise AICError("Engine replay returned an invalid per-request record")
+        if record.get("first_admit_ms") is None:
+            continue
+        reused = record.get("first_admission_host_reused_input_tokens")
+        if reused is None:
+            return None  # The runtime did not report tier attribution for every admitted request.
+        input_tokens = record.get("input_length")
+        if type(input_tokens) is not int or type(reused) is not int or not 0 <= reused <= input_tokens:
+            raise AICError("Engine replay returned invalid CPU cache reuse counts")
+        total_input += input_tokens
+        total_reused += reused
+    return total_reused / total_input if total_input else None
+
+
 def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
     """Replay one fixed deployment without analytical prediction or topology search."""
     if any(getattr(payload, name) is not None for name in BATCH_SIZE_FIELDS):
@@ -472,7 +492,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
         raise AICError(f"Requested topology requires {required_gpus} GPUs, not {payload.gpu_count}")
     try:
         from aisimulate.runner import EngineReplayRunner, EngineReplayRunnerFactory
-        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplaySpec
+        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplayOutputRequirements, ReplaySpec
         from aisimulate_core.sdk.errors import PerfDataNotAvailableError
 
         mode = "agg" if is_agg else "disagg"
@@ -598,12 +618,20 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             determinism="canonical_v1",
         )
         try:
-            report = runner.run(spec)
+            report = (
+                runner.run(spec, output_requirements=ReplayOutputRequirements(capture_per_request=True))
+                if payload.offload_bytes is not None
+                else runner.run(spec)
+            )
         except PerfDataNotAvailableError as error:
             raise AICPerformanceDataMissingError(str(error)) from error
         finally:
             runner.close()
-        metrics = report.metrics
+        metrics = dict(report.metrics)
+        if payload.offload_bytes is not None:
+            ratio = _first_admission_host_reuse_ratio(report.metadata.get("native_report"))
+            if ratio is not None:
+                metrics["first_admission_host_reuse_ratio"] = ratio
         for name in ("num_requests", "completed_requests", "num_ttft_samples", "num_tpot_samples", "duration_ms"):
             value = metrics.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -633,7 +661,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
             "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
             "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s") if metrics["duration_ms"] else None,
-            "replay_metrics": dict(metrics),
+            "replay_metrics": metrics,
         }
         if is_agg:
             prediction.update(tp=payload.tp, pp=payload.pp, dp=payload.dp, replicas=payload.replicas)

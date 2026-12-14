@@ -81,7 +81,24 @@ def estimate_request(**kwargs):
     return service.AICEstimateRequest(aic_system_name="test-system", **kwargs)
 
 
-def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch):
+@pytest.mark.parametrize(
+    ("records", "ratio"),
+    [
+        (
+            [
+                {"first_admit_ms": 0.0, "input_length": 64, "first_admission_host_reused_input_tokens": 32},
+                {"first_admit_ms": 5.0, "input_length": 192, "first_admission_host_reused_input_tokens": 0},
+                {"first_admit_ms": None, "input_length": 256},
+            ],
+            0.125,
+        ),
+        ([{"first_admit_ms": 0.0, "input_length": 64, "first_admission_host_reused_input_tokens": 0}], 0.0),
+        ([{"first_admit_ms": 0.0, "input_length": 0, "first_admission_host_reused_input_tokens": 0}], None),
+        ([{"first_admit_ms": 0.0, "input_length": 64}], None),
+        ([], None),
+    ],
+)
+def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch, records, ratio):
     from types import SimpleNamespace
 
     from aisimulate import capacity
@@ -95,7 +112,8 @@ def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch):
         def close(self):
             pass
 
-        def run(self, spec):
+        def run(self, spec, *, output_requirements):
+            assert output_requirements.capture_per_request
             captured.append(spec)
             return SimpleNamespace(
                 metrics={
@@ -108,13 +126,14 @@ def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch):
                     "mean_ttft_ms": 50.0,
                     "mean_tpot_ms": 15.0,
                     "output_throughput_tok_s": 120.0,
-                }
+                },
+                metadata={"native_report": {"per_request": records}},
             )
 
     monkeypatch.setattr("aisimulate.runner.EngineReplayRunner", FakeRunner)
     monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 163840)
 
-    service.estimate_sync(
+    result = service.estimate_sync(
         estimate_request(
             model_name="test/model",
             scenario="inference_scheduling",
@@ -128,6 +147,8 @@ def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch):
     agg_args = captured[0].backend_deployment.agg_engine_args
     assert agg_args["kv_cache_bytes_per_token"] == 163840
     assert agg_args["native_host_offload"]["num_host_blocks"] == 512
+    assert result["replay_metrics"].get("first_admission_host_reuse_ratio") == ratio
+    assert "per_request" not in result["replay_metrics"]
 
 
 def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):

@@ -362,7 +362,13 @@ async def test_estimate_sanitizes_and_surfaces_aic_replay_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_estimate_passes_offload_bytes_and_parses_prefix_reuse(monkeypatch):
+@pytest.mark.parametrize(
+    ("offload_enabled", "prefix_reuse", "first_admission"),
+    [(True, 0.65, 0.4), (True, None, 0.0), (True, 0.65, None), (False, 0.0, 0.4), (False, None, None)],
+)
+async def test_estimate_reports_prefix_reuse_independently_of_offload(
+    monkeypatch, offload_enabled, prefix_reuse, first_admission
+):
     captured = []
 
     async def fake_estimate(payload):
@@ -381,14 +387,40 @@ async def test_estimate_passes_offload_bytes_and_parses_prefix_reuse(monkeypatch
                 "num_itl_samples": 1,
                 "duration_ms": 1000.0,
                 "request_throughput_rps": 1.0,
-                "prefix_cache_reused_ratio": 0.65,
+                "first_admission_host_reuse_ratio": 0.125,
+                **({"prefix_cache_reused_ratio": prefix_reuse} if prefix_reuse is not None else {}),
+                **(
+                    {"first_admission_prefix_cache_reused_ratio": first_admission}
+                    if first_admission is not None
+                    else {}
+                ),
             },
         }
 
     monkeypatch.setattr(service, "estimate", fake_estimate)
-    result = await adapter.estimate(request(configuration={"offload": {"tiers": [{"bytes": 1073741824}]}}))
+    offload = {"tiers": [{"bytes": 1073741824}]} if offload_enabled else None
+    result = await adapter.estimate(request(configuration={"offload": offload}))
     assert result.status == "succeeded"
-    assert captured[0].offload_bytes == 1073741824
+    assert captured[0].offload_bytes == (1073741824 if offload_enabled else None)
     by_name = {metric.name: metric for metric in result.metrics}
-    assert by_name["prefix_cache_reused_ratio"].value == pytest.approx(0.65)
-    assert by_name["prefix_cache_reused_ratio"].unit == "ratio"
+    if prefix_reuse is not None:
+        metric = by_name["prefix_cache_reused_ratio"]
+        assert metric.value == pytest.approx(prefix_reuse)
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "queried_prompt_tokens")
+        assert metric.formula == "aisimulate_engine_replay_prefix_cache_reused_ratio"
+    else:
+        assert "prefix_cache_reused_ratio" not in by_name
+    if offload_enabled and first_admission is not None:
+        metric = by_name["cache_hit_rate"]
+        assert metric.value == pytest.approx(first_admission)
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "total_input_tokens")
+        assert metric.formula == "aisimulate_engine_replay_first_admission_prefix_cache_reused_ratio"
+    else:
+        assert "cache_hit_rate" not in by_name
+    if offload_enabled:
+        metric = by_name["cpu_tier_hit_rate"]
+        assert metric.value == 0.125
+        assert metric.population == "first_admission_input_tokens"
+        assert metric.formula == "aisimulate_engine_replay_first_admission_host_reuse_ratio"
+    else:
+        assert "cpu_tier_hit_rate" not in by_name

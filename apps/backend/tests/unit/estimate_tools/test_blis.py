@@ -30,7 +30,9 @@ from llm_d_lens.estimate_tools.blis.service import (
     _ExecutionLimits,
     _ExecutionResult,
     _JointSweepRequest,
+    _NativeResult,
     _parse_result,
+    _result_metrics,
     _search_disaggregated,
     _search_joint,
     _search_topologies,
@@ -1751,6 +1753,45 @@ def result_case(bundle_profile, tmp_path):
     return request, bundle_profile, directory, payload
 
 
+@pytest.mark.parametrize(
+    ("enabled", "value", "cpu_value"),
+    [(True, 0.0, 0.0), (True, 0.3, 0.12), (True, None, 0.2), (True, 0.3, None), (False, 0.3, 0.1)],
+)
+def test_result_metrics_extract_measured_cache_hit_rate_only_with_offload(result_case, enabled, value, cpu_value):
+    _, _, _, payload = result_case
+    cluster = {"cache_hit_rate_whole_run": 0.8}
+    if cpu_value is not None:
+        cluster["cpu_tier_hit_rate"] = cpu_value
+    if value is not None:
+        cluster["cache_hit_rate"] = value
+    payload["reports"]["engine"] = {"cluster": cluster}
+    native = _NativeResult.model_validate(payload)
+    metrics = {m.name: m for m in _result_metrics(native, include_cache_hit_rate=enabled)}
+    if enabled and value is not None:
+        metric = metrics["cache_hit_rate"]
+        assert metric.value == value
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "admissions")
+        assert metric.window == "simulated:first_arrival_after_warmup:last_completion"
+    else:
+        assert "cache_hit_rate" not in metrics
+    if enabled and cpu_value is not None:
+        metric = metrics["cpu_tier_hit_rate"]
+        assert metric.value == cpu_value
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "queried_prompt_tokens")
+    else:
+        assert "cpu_tier_hit_rate" not in metrics
+
+
+def test_result_metrics_prefer_cpu_hit_rate_figure_over_cluster_fallback(result_case):
+    _, _, _, payload = result_case
+    payload["frame"]["metrics"].append("cpu_tier_hit_rate")
+    payload["metrics"]["cpu_tier_hit_rate"] = {"value": 0.1, "samples": 1, "scope": "cluster"}
+    payload["reports"]["engine"] = {"cluster": {"cpu_tier_hit_rate": 0.2}}
+    native = _NativeResult.model_validate(payload)
+    metrics = _result_metrics(native, include_cache_hit_rate=True)
+    assert [metric.value for metric in metrics if metric.name == "cpu_tier_hit_rate"] == [0.1]
+
+
 def test_result_parser_preserves_native_metric_semantics_and_provenance(result_case):
     request, profile, directory, payload = result_case
     result = _parse_result(request, profile, directory, json.dumps(payload))
@@ -2433,7 +2474,9 @@ def test_scenario_engine_schema_preserves_legacy_runtime(profile):
 
 @pytest.mark.parametrize("cpu_cache_bytes", [None, 8 * 1024**3])
 def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_profile, tmp_path, cpu_cache_bytes):
-    profile = bundle_profile.model_copy(update={"disagg_enabled": True, "cpu_offload_enabled": True})
+    profile = bundle_profile.model_copy(
+        update={"disagg_enabled": True, "cpu_offload_enabled": True, "pd_cpu_offload_enabled": True}
+    )
     payload = profile.verified_request.model_dump()
     if cpu_cache_bytes is not None:
         payload["configuration"]["offload"] = {"tiers": [{"bytes": cpu_cache_bytes}]}
@@ -2446,13 +2489,13 @@ def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_
     request = EstimateRequest.model_validate(payload)
     before = request.model_dump()
     destination = tmp_path / "pd-bundle"
-    bundle = _compile_bundle(request, profile, destination)
     if cpu_cache_bytes is not None:
-        assert isinstance(bundle, Problem)
-        assert bundle.code == "pd_offload_not_supported"
-        assert request.model_dump() == before
+        unverified = profile.model_copy(update={"pd_cpu_offload_enabled": False})
+        refused = _compile_bundle(request, unverified, destination)
+        assert isinstance(refused, Problem)
+        assert refused.code == "pd_offload_not_supported"
         assert not destination.exists()
-        return
+    bundle = _compile_bundle(request, profile, destination)
     assert not isinstance(bundle, Problem)
     _, deployment = yaml.safe_load_all((destination / "inputs/scenarios/deployment.yaml").read_text())
     assert deployment.get("offload") == (
@@ -2461,7 +2504,7 @@ def test_disaggregated_bundle_preserves_roles_and_native_instance_counts(bundle_
     pools = {pool["role"]: pool for pool in deployment["pools"]}
     assert {role: pool["nodes"] for role, pool in pools.items()} == {"prefill": 2, "decode": 1}
     assert all(pool["parallel"]["tp"] == 8 for pool in pools.values())
-    assert deployment["pd_transfer"] == {"connector": "NixlConnector"}
+    assert deployment["pd_transfer"] == {"connector": "MultiConnector" if cpu_cache_bytes else "NixlConnector"}
     arguments = dict(zip(bundle.arguments[::2], bundle.arguments[1::2], strict=True))
     assert arguments["--num-instances"] == "3"
     assert arguments["--prefill-instances"] == "2"

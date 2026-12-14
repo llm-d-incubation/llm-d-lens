@@ -640,22 +640,43 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                     accounting.get("request_throughput_rps"),
                 )
             )
-        if accounting.get("prefix_cache_reused_ratio") is not None:
+        values.append(
+            (
+                "prefix_cache_reused_ratio",
+                "ratio",
+                "rate",
+                "prefix_cache_reused_ratio",
+                "queried_prompt_tokens",
+                accounting.get("prefix_cache_reused_ratio"),
+            )
+        )
+        if request.configuration.offload is not None:
+            native = "first_admission_prefix_cache_reused_ratio"
             values.append(
                 (
-                    "prefix_cache_reused_ratio",
+                    "cache_hit_rate",
                     "ratio",
                     "rate",
-                    "prefix_cache_reused_ratio",
-                    "queried_prompt_tokens",
-                    accounting.get("prefix_cache_reused_ratio"),
+                    native,
+                    "total_input_tokens",
+                    accounting.get(native),
                 )
+            )
+            native = "first_admission_host_reuse_ratio"
+            values.append(
+                ("cpu_tier_hit_rate", "ratio", "rate", native, "first_admission_input_tokens", accounting.get(native))
             )
         metrics = []
         for name, unit, statistic, native, population, value in values:
             if value is None:
                 continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (name in {"cache_hit_rate", "cpu_tier_hit_rate"} and value > 1)
+            ):
                 return Evaluation(
                     **base,
                     status="failed",

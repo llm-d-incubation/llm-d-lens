@@ -325,6 +325,35 @@ for (const [args, expected] of [
   assert.equal(readFileSync(join(root, 'events'), 'utf8'), `${expected}\n`);
 });
 
+test('local launcher reads only the two literal TLS paths', t => {
+  const { root, put, storageEnv } = setup(t);
+  const cert = 'certs/cert with $HOME.crt';
+  const key = 'certs/key=prism.key';
+  put(cert, 'test certificate');
+  put(key, 'test key');
+  const generator = 'hack/generate-self-signed-cert.sh';
+  put(generator, '#!/usr/bin/env bash\nprintf "%s\\n" "$LENS_TEST_TLS_OUTPUT"\n');
+  chmodSync(join(root, generator), 0o755);
+  const run = output => spawnSync('bash', ['-c', `
+    source hack/lens-local.sh
+    ensure_tls || exit "$?"
+    printf '%s\\n' "$TLS_CERT_FILE" "$TLS_KEY_FILE"
+  `], {
+    cwd: root, encoding: 'utf8',
+    env: { ...process.env, ...storageEnv, ENABLE_HTTPS: '1', TLS_HOST: 'localhost', LENS_TEST_TLS_OUTPUT: output },
+  });
+  const certLine = `TLS_CERT_FILE=${join(root, cert)}`;
+  const keyLine = `TLS_KEY_FILE=${join(root, key)}`;
+  const valid = run(`${keyLine}\n${certLine}`);
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(valid.stdout.trim(), `${join(root, cert)}\n${join(root, key)}`);
+  for (const invalid of [certLine, `${certLine}\n${keyLine}\nOTHER=value`, `${certLine}\n${keyLine}\n${keyLine}`]) {
+    const result = run(invalid);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /Invalid TLS certificate generator output/);
+  }
+});
+
 test('invalid registration stops restart before touching running services', t => {
   const { root, put, run } = setup(t);
   put('src/a.js', 'export const other = 1;');
