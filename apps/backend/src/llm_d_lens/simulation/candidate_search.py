@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from llm_d_lens.auth.context import require_route_permission
 from llm_d_lens.estimate_tools.aic import service as aic_service
-from llm_d_lens.estimate_tools.aic.models import AICEstimateRequest, AICExperimentRequest, AICRequest
+from llm_d_lens.estimate_tools.aic.models import AICEstimateRequest, AICRequest
 
 router = APIRouter(include_in_schema=False)
 logger = logging.getLogger(__name__)
@@ -86,7 +86,6 @@ async def aic_call(request: Request, operation: str, payload: dict) -> dict:
     model, service = {
         "support": (AICRequest, aic_service.check_support),
         "search": (AICRequest, aic_service.search),
-        "experiments": (AICExperimentRequest, aic_service.experiments),
         "estimate": (AICEstimateRequest, aic_service.estimate),
     }[operation]
     try:
@@ -247,47 +246,41 @@ async def search_candidates(request: Request, body: dict) -> dict:
         )
     if "manual" in sources:
         if manual.get("inputMode") == "yaml":
-            text = str(manual.get("yamlText") or "").strip()
-            if not text:
-                raise CandidateError("Upload an AISimulate legacy experiment YAML file first")
-            result = await aic_call(request, "experiments", {"yaml_text": text, "top_n": limit})
-            candidates.extend(
-                normalize_candidate(raw, index, "YAML Experiment")
-                for index, raw in enumerate(result.get("experiments", []))
+            raise CandidateError(
+                "AISimulate legacy experiment YAML mode is no longer supported; use manual topology fields instead."
             )
-        else:
-            if not payload["aic_system_name"]:
-                raise CandidateError("AISimulate system is required for Manual Estimate")
-            mode = str(manual.get("servingMode") or "disagg")
-            manual_payload = dict(payload, scenario="inference_scheduling" if mode == "agg" else "pd_disaggregation")
-            for key, field in (
-                ("tp", "tp"),
-                ("pp", "pp"),
-                ("replicas", "replicas"),
-                ("prefill_tp", "prefillTp"),
-                ("prefill_replicas", "prefillReplicas"),
-                ("decode_tp", "decodeTp"),
-                ("decode_replicas", "decodeReplicas"),
-            ):
-                manual_payload[key] = positive_integer(manual.get(field), 1)
-            manual_payload["gpu_count"] = (
-                manual_payload["tp"] * manual_payload["pp"] * manual_payload["replicas"]
-                if mode == "agg"
-                else manual_payload["prefill_tp"] * manual_payload["prefill_replicas"]
-                + manual_payload["decode_tp"] * manual_payload["decode_replicas"]
+        if not payload["aic_system_name"]:
+            raise CandidateError("AISimulate system is required for Manual Estimate")
+        mode = str(manual.get("servingMode") or "disagg")
+        manual_payload = dict(payload, scenario="inference_scheduling" if mode == "agg" else "pd_disaggregation")
+        for key, field in (
+            ("tp", "tp"),
+            ("pp", "pp"),
+            ("replicas", "replicas"),
+            ("prefill_tp", "prefillTp"),
+            ("prefill_replicas", "prefillReplicas"),
+            ("decode_tp", "decodeTp"),
+            ("decode_replicas", "decodeReplicas"),
+        ):
+            manual_payload[key] = positive_integer(manual.get(field), 1)
+        manual_payload["gpu_count"] = (
+            manual_payload["tp"] * manual_payload["pp"] * manual_payload["replicas"]
+            if mode == "agg"
+            else manual_payload["prefill_tp"] * manual_payload["prefill_replicas"]
+            + manual_payload["decode_tp"] * manual_payload["decode_replicas"]
+        )
+        support = await aic_call(request, "support", manual_payload)
+        if support.get("agg_supported" if mode == "agg" else "disagg_supported") is False:
+            label = "Aggregated" if mode == "agg" else "P/D disaggregated"
+            raise CandidateError(f"{label} serving is not supported for this model and hardware")
+        estimate = await aic_call(request, "estimate", manual_payload)
+        candidates.append(
+            normalize_candidate(
+                dict(estimate, name=str(manual.get("name") or "manual-estimate")),
+                0,
+                "Manual Estimate",
             )
-            support = await aic_call(request, "support", manual_payload)
-            if support.get("agg_supported" if mode == "agg" else "disagg_supported") is False:
-                label = "Aggregated" if mode == "agg" else "P/D disaggregated"
-                raise CandidateError(f"{label} serving is not supported for this model and hardware")
-            estimate = await aic_call(request, "estimate", manual_payload)
-            candidates.append(
-                normalize_candidate(
-                    dict(estimate, name=str(manual.get("name") or "manual-estimate")),
-                    0,
-                    "Manual Estimate",
-                )
-            )
+        )
     for source in sources:
         if source in SEARCH_SOURCES:
             candidates.extend(grid_candidates(source, budget, limit))

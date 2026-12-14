@@ -363,6 +363,18 @@ def provider_supports(provider: str, capability: str) -> bool:
 # ---------------------------------------------------------------------------
 
 BOOTSTRAP_MARKER_NAME = "lens-deployment-bootstrap"
+#: Version of the namespace-level bootstrap contract. Bump it when the marker's
+#: structural guarantees change; older markers then ask for a re-run instead of
+#: being silently trusted.
+BOOTSTRAP_CONTRACT_VERSION = "2"
+
+
+def pool_bootstrap_digest(namespace: str) -> str:
+    """Stable, pool-level digest: namespace + contract version, never the cluster or deployment."""
+    payload = {"contract": BOOTSTRAP_CONTRACT_VERSION, "namespace": namespace}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 DEPLOY_ROLE_NAME = "lens-deployment-operator"
 
 #: Objects cluster-wide controllers inject into every namespace. Their presence
@@ -680,20 +692,36 @@ def _protected_namespaces(cluster_id: str | None = None) -> frozenset[str]:
     return frozenset(protected)
 
 
-def _active_execution_namespaces() -> set[str]:
+def _execution_leases_namespace(execution, namespace: str, cluster_id: str | None) -> bool:
+    """Whether ``execution`` still holds ``namespace`` on ``cluster_id``.
+
+    Pool namespaces (``lens-deploy-NN``) are reused across clusters, so a
+    concurrent deployment only blocks this namespace on its own cluster. An
+    execution whose cluster is not recorded keeps blocking (fail closed).
+    """
     from llm_d_lens.deploy.contracts import DeploymentStatus
+    from llm_d_lens.deploy.executions import execution_cluster_id
+
+    if execution.namespace != namespace:
+        return False
+    if execution.status in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
+        return False
+    owner_cluster = execution_cluster_id(execution)
+    return not (cluster_id and owner_cluster is not None and owner_cluster != cluster_id)
+
+
+def _active_execution_namespaces(cluster_id: str | None = None) -> set[str]:
     from llm_d_lens.deploy.executions import _get_store
 
     store = _get_store()
     return {
         execution.namespace
         for execution in store.list_executions()
-        if execution.namespace and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+        if execution.namespace and _execution_leases_namespace(execution, execution.namespace, cluster_id)
     }
 
 
-def _ensure_namespace_not_owned(namespace: str) -> None:
-    from llm_d_lens.deploy.contracts import DeploymentStatus
+def _ensure_namespace_not_owned(namespace: str, *, cluster_id: str | None = None) -> None:
     from llm_d_lens.deploy.executions import _get_store
 
     store = _get_store()
@@ -701,8 +729,7 @@ def _ensure_namespace_not_owned(namespace: str) -> None:
         (
             execution
             for execution in store.list_executions()
-            if execution.namespace == namespace
-            and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+            if _execution_leases_namespace(execution, namespace, cluster_id)
         ),
         None,
     )
@@ -730,7 +757,7 @@ def _resolve_target_namespace_for_entry(
         )
     if target.namespace is not None and target.namespace.strip():
         validated_ns = validate_deployment_namespace(target.namespace, cluster_id=cluster_id, prefix=active_prefix)
-        _ensure_namespace_not_owned(validated_ns)
+        _ensure_namespace_not_owned(validated_ns, cluster_id=cluster_id)
         if validated_ns in existing_namespaces:
             raise DeploymentCapabilityValidationError(
                 f"duplicate target namespace {validated_ns!r}",
@@ -991,10 +1018,317 @@ def _pod_specs_from_doc(doc: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return specs
 
 
-def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
-    """Extract EPP ServiceAccounts and CRD/storage usage from a rendered manifest."""
+#: Cluster-scoped kinds that a rendered manifest can ask the deploy identity to create.
+#: Namespaces and PersistentVolumes are intentionally absent: they already have
+#: dedicated admin operations (``deploy.namespace`` / ``deploy.satellite_storage``).
+_CLUSTER_SCOPED_MANIFEST_KINDS: dict[str, tuple[str, str]] = {
+    "ClusterRole": ("rbac.authorization.k8s.io", "clusterroles"),
+    "ClusterRoleBinding": ("rbac.authorization.k8s.io", "clusterrolebindings"),
+    "ValidatingWebhookConfiguration": ("admissionregistration.k8s.io", "validatingwebhookconfigurations"),
+    "MutatingWebhookConfiguration": ("admissionregistration.k8s.io", "mutatingwebhookconfigurations"),
+    "CustomResourceDefinition": ("apiextensions.k8s.io", "customresourcedefinitions"),
+    "GatewayClass": ("gateway.networking.k8s.io", "gatewayclasses"),
+}
+
+#: Admin operation for cluster-scoped objects in the rendered manifests.
+_CLUSTER_RBAC_OPERATION_ID = "deploy.cluster-rbac"
+
+
+def _flatten_manifest_documents(documents: Sequence[Any]) -> list[Any]:
+    flat: list[Any] = []
+    for document in documents:
+        if isinstance(document, Mapping) and document.get("kind") == "List":
+            flat.extend(_flatten_manifest_documents(document.get("items") or ()))
+        else:
+            flat.append(document)
+    return flat
+
+
+def _cluster_scoped_manifest_objects(manifest: str | None) -> list[dict[str, Any]]:
+    """Return deterministic cluster-scoped resources a rendered manifest asks to create."""
     if manifest is None or not manifest.strip():
-        return {"epp_service_accounts": [], "uses_lws": False, "uses_router": False, "uses_storage": False}
+        return []
+    try:
+        documents = _flatten_manifest_documents([doc for doc in yaml.safe_load_all(manifest) if doc is not None])
+    except yaml.YAMLError as error:
+        raise DeploymentCapabilityValidationError(
+            f"manifest is not valid YAML: {error}", code="invalid_manifest"
+        ) from error
+    objects: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for document in documents:
+        if not isinstance(document, Mapping):
+            raise DeploymentCapabilityValidationError(
+                "manifest documents must be YAML mappings", code="invalid_manifest"
+            )
+        kind = str(document.get("kind") or "")
+        resource = _CLUSTER_SCOPED_MANIFEST_KINDS.get(kind)
+        if resource is None:
+            continue
+        metadata = document.get("metadata")
+        name = metadata.get("name") if isinstance(metadata, Mapping) else None
+        if not isinstance(name, str) or not name.strip():
+            raise DeploymentCapabilityValidationError(
+                f"cluster-scoped manifest resource {kind} requires an explicit metadata.name",
+                code="invalid_manifest",
+            )
+        api_version = str(document.get("apiVersion") or "")
+        key = (api_version, kind, name)
+        if key in seen:
+            continue
+        seen.add(key)
+        objects.append(
+            {
+                "apiVersion": api_version,
+                "kind": kind,
+                "name": name,
+                "apiGroup": resource[0],
+                "resource": resource[1],
+                "manifest": yaml_dumps(document, sort_keys=False),
+            }
+        )
+    return sorted(objects, key=lambda item: (item["kind"], item["name"]))
+
+
+def _cluster_scoped_objects_digest(objects: Sequence[Mapping[str, Any]]) -> str:
+    """Short digest of the cluster-scoped objects a bootstrap marker vouches for."""
+    if not objects:
+        return ""
+    payload = [
+        {
+            "apiVersion": item.get("apiVersion"),
+            "kind": item.get("kind"),
+            "name": item.get("name"),
+        }
+        for item in objects
+    ]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+_METRICS_AUTH_ROLE_RULES = {
+    ("authentication.k8s.io", "tokenreviews"),
+    ("authorization.k8s.io", "subjectaccessreviews"),
+}
+_METRICS_READER_CLUSTER_ROLE = "llm-d-prism-metrics-reader"
+_STABLE_EPP_METRICS_AUTH_ROLE = "llm-d-prism-epp-metrics-auth"
+_STABLE_EPP_METRICS_AUTH_BINDING_PREFIX = "llm-d-prism-epp-metrics-auth-"
+
+
+def _metrics_auth_role_rules(document: Mapping[str, Any]) -> set[tuple[str, str]] | None:
+    """Return the grants of an EPP metrics-auth ClusterRole, or None for any other role."""
+    if document.get("kind") != "ClusterRole":
+        return None
+    rules = document.get("rules")
+    if not isinstance(rules, list) or not rules:
+        return None
+    covered: set[tuple[str, str]] = set()
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            return None
+        verbs = rule.get("verbs")
+        if verbs == ["create"]:
+            api_groups = rule.get("apiGroups")
+            resources = rule.get("resources")
+            if not isinstance(api_groups, list) or not isinstance(resources, list) or rule.get("resourceNames"):
+                return None
+            pairs = {(str(group), str(resource)) for group in api_groups for resource in resources}
+            if not pairs or not pairs <= _METRICS_AUTH_ROLE_RULES:
+                return None
+            covered |= pairs
+            continue
+        if (
+            verbs == ["get"]
+            and rule.get("nonResourceURLs") == ["/metrics"]
+            and not rule.get("apiGroups")
+            and not rule.get("resources")
+            and not rule.get("resourceNames")
+        ):
+            covered.add(("/metrics", ""))
+            continue
+        return None
+    return covered
+
+
+def _metrics_auth_pair(
+    objects: Sequence[Mapping[str, Any]], namespace: str
+) -> tuple[set[tuple[str, str]], Mapping, Mapping] | None:
+    """Return ``(rules, role, binding)`` when the cluster-scoped set is the EPP metrics-auth pair."""
+    if len(objects) != 2:
+        return None
+    roles = [item for item in objects if item.get("kind") == "ClusterRole"]
+    bindings = [item for item in objects if item.get("kind") == "ClusterRoleBinding"]
+    if len(roles) != 1 or len(bindings) != 1:
+        return None
+    try:
+        role_doc = yaml.safe_load(str(roles[0].get("manifest") or ""))
+        binding_doc = yaml.safe_load(str(bindings[0].get("manifest") or ""))
+    except yaml.YAMLError:
+        return None
+    if not isinstance(role_doc, Mapping) or not isinstance(binding_doc, Mapping):
+        return None
+    rules = _metrics_auth_role_rules(role_doc)
+    if not rules:
+        return None
+    role_name = (role_doc.get("metadata") or {}).get("name")
+    role_ref = binding_doc.get("roleRef") or {}
+    if role_ref.get("kind") != "ClusterRole" or role_ref.get("name") != role_name:
+        return None
+    subjects = binding_doc.get("subjects")
+    if not isinstance(subjects, list) or not subjects:
+        return None
+    for subject in subjects:
+        if (
+            not isinstance(subject, Mapping)
+            or subject.get("kind") != "ServiceAccount"
+            or not isinstance(subject.get("name"), str)
+            or not subject["name"].strip()
+            or not isinstance(subject.get("namespace"), str)
+            or not subject["namespace"].strip()
+        ):
+            return None
+    return rules, role_doc, binding_doc
+
+
+def _metrics_auth_covered(
+    rules: set[tuple[str, str]],
+    *,
+    namespace: str,
+    epp_service_accounts: Sequence[str],
+    epp_coverage: Mapping[str, set[str]] | None,
+    marker: Mapping[str, Any],
+    metrics_reader_available: bool | None,
+) -> bool:
+    """Whether existing namespace-wide RBAC already grants the metrics-auth rules."""
+    if rules & _METRICS_AUTH_ROLE_RULES:
+        if epp_coverage is not None:
+            if not epp_bound_in_namespace(epp_coverage, namespace, epp_service_accounts):
+                return False
+        elif not bootstrap_marker_authorizes(
+            marker,
+            namespace=namespace,
+            epp_service_accounts=epp_service_accounts,
+            require_epp=True,
+        ):
+            return False
+    return not (("/metrics", "") in rules and metrics_reader_available is False)
+
+
+def _canonical_metrics_auth_objects(role_doc: Mapping, binding_doc: Mapping, namespace: str) -> list[dict[str, Any]]:
+    """Re-render the metrics-auth pair with names stable per namespace (not deployment)."""
+    canonical_role = dict(role_doc)
+    canonical_role["metadata"] = {**(role_doc.get("metadata") or {}), "name": _STABLE_EPP_METRICS_AUTH_ROLE}
+    binding_name = f"{_STABLE_EPP_METRICS_AUTH_BINDING_PREFIX}{namespace}"
+    canonical_binding = dict(binding_doc)
+    canonical_binding["metadata"] = {**(binding_doc.get("metadata") or {}), "name": binding_name}
+    canonical_binding["roleRef"] = {**(binding_doc.get("roleRef") or {}), "name": _STABLE_EPP_METRICS_AUTH_ROLE}
+    subjects: list[dict[str, Any]] = []
+    for subject in binding_doc.get("subjects") or ():
+        if not isinstance(subject, Mapping):
+            continue
+        copied = dict(subject)
+        if copied.get("kind") == "ServiceAccount":
+            copied["namespace"] = namespace
+        subjects.append(copied)
+    group = f"system:serviceaccounts:{namespace}"
+    if not any(item.get("kind") == "Group" and item.get("name") == group for item in subjects):
+        subjects.append({"kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": group})
+    canonical_binding["subjects"] = subjects
+    return [
+        {
+            "apiVersion": canonical_role.get("apiVersion"),
+            "kind": "ClusterRole",
+            "name": _STABLE_EPP_METRICS_AUTH_ROLE,
+            "apiGroup": "rbac.authorization.k8s.io",
+            "resource": "clusterroles",
+            "manifest": yaml_dumps(canonical_role, sort_keys=False),
+        },
+        {
+            "apiVersion": canonical_binding.get("apiVersion"),
+            "kind": "ClusterRoleBinding",
+            "name": binding_name,
+            "apiGroup": "rbac.authorization.k8s.io",
+            "resource": "clusterrolebindings",
+            "manifest": yaml_dumps(canonical_binding, sort_keys=False),
+        },
+    ]
+
+
+def _resolve_cluster_scoped_objects(
+    objects: Sequence[Mapping[str, Any]],
+    *,
+    namespace: str,
+    epp_service_accounts: Sequence[str],
+    epp_coverage: Mapping[str, set[str]] | None,
+    marker: Mapping[str, Any],
+    metrics_reader_available: bool | None,
+) -> list[dict[str, Any]]:
+    """Drop metrics-auth RBAC already covered by the stable auth-delegator binding, else canonicalize it."""
+    pair = _metrics_auth_pair(objects, namespace)
+    if pair is None:
+        return list(objects)
+    rules, role_doc, binding_doc = pair
+    if _metrics_auth_covered(
+        rules,
+        namespace=namespace,
+        epp_service_accounts=epp_service_accounts,
+        epp_coverage=epp_coverage,
+        marker=marker,
+        metrics_reader_available=metrics_reader_available,
+    ):
+        return []
+    return _canonical_metrics_auth_objects(role_doc, binding_doc, namespace)
+
+
+async def _metrics_reader_available(runner: Any, cache: list[bool | None] | None = None) -> bool | None:
+    """Whether the shared metrics-reader ClusterRole already grants ``/metrics``."""
+    if cache:
+        return cache[0]
+    try:
+        result = await runner.run(
+            ["kubectl", "get", "clusterrole", _METRICS_READER_CLUSTER_ROLE, "-o", "json"], timeout=15
+        )
+    except (FileNotFoundError, TimeoutError, OSError):
+        available: bool | None = None
+    else:
+        available = None
+        if isinstance(result, CommandResult) and result.returncode == 0:
+            try:
+                document = json.loads(result.stdout or "{}")
+            except (ValueError, AttributeError):
+                document = {}
+            rules = document.get("rules") if isinstance(document, Mapping) else None
+            if isinstance(rules, list):
+                available = any(
+                    isinstance(rule, Mapping)
+                    and rule.get("verbs") == ["get"]
+                    and rule.get("nonResourceURLs") == ["/metrics"]
+                    for rule in rules
+                )
+        elif isinstance(result, CommandResult) and "not found" in (result.stderr or "").lower():
+            # A readable cluster proves the shared role is genuinely absent.
+            available = False
+    if cache is not None:
+        cache.append(available)
+    return available
+
+
+def _render_manifest_for_target(manifest: str | None, namespace: str) -> str | None:
+    """Bind the source-plan namespace placeholder so preflight matches what the deploy applies."""
+    if manifest is None:
+        return None
+    return manifest.replace("__PRISM_NAMESPACE__", namespace)
+
+
+def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
+    """Extract EPP ServiceAccounts, cluster-scoped resources and CRD/storage usage."""
+    if manifest is None or not manifest.strip():
+        return {
+            "epp_service_accounts": [],
+            "uses_lws": False,
+            "uses_router": False,
+            "uses_storage": False,
+            "cluster_scoped_objects": [],
+        }
     try:
         documents = [doc for doc in yaml.safe_load_all(manifest) if doc is not None]
     except yaml.YAMLError as error:
@@ -1034,6 +1368,7 @@ def _parse_manifest_hints(manifest: str | None) -> dict[str, Any]:
         "uses_lws": uses_lws,
         "uses_router": uses_router,
         "uses_storage": uses_storage,
+        "cluster_scoped_objects": _cluster_scoped_manifest_objects(manifest),
     }
 
 
@@ -1464,6 +1799,8 @@ async def read_bootstrap_marker(
     marker_namespace = data.get("namespace")
     marker_status = data.get("status") if isinstance(data.get("status"), str) else ""
     bootstrap_digest = data.get("bootstrapDigest") if isinstance(data.get("bootstrapDigest"), str) else None
+    bootstrap_contract = data.get("bootstrapContract") if isinstance(data.get("bootstrapContract"), str) else None
+    pool_digest = data.get("poolBootstrapDigest") if isinstance(data.get("poolBootstrapDigest"), str) else None
     epp_auth_delegator = data.get("eppAuthDelegator") if isinstance(data.get("eppAuthDelegator"), str) else None
     epp_subject_scope = data.get("eppSubjectScope") if isinstance(data.get("eppSubjectScope"), str) else None
     prepared_request = data.get("preparedRequest") if isinstance(data.get("preparedRequest"), str) else None
@@ -1475,6 +1812,7 @@ async def read_bootstrap_marker(
         if isinstance(data.get("eppServiceAccounts"), str)
         else []
     )
+    cluster_rbac = data.get("clusterRbac") if isinstance(data.get("clusterRbac"), str) else None
     from llm_d_lens.deploy.namespace_pool import is_pool_namespace
 
     # Pool namespaces are cluster-global and shared by every Lens registration of the same cluster.
@@ -1490,6 +1828,11 @@ async def read_bootstrap_marker(
         not isinstance(marker_namespace, str) or (bool(marker_namespace) and marker_namespace != namespace)
     )
     if cluster_mismatch or namespace_mismatch:
+        stale_reason = (
+            f"The bootstrap marker belongs to namespace {marker_namespace}, not {namespace}."
+            if namespace_mismatch
+            else f"The bootstrap marker belongs to cluster {marker_cluster}, not {cluster_id}."
+        )
         return {
             "namespace": namespace,
             "name": BOOTSTRAP_MARKER_NAME,
@@ -1497,6 +1840,7 @@ async def read_bootstrap_marker(
             "status": "stale",
             "verified": False,
             "bootstrapDigest": bootstrap_digest,
+            "staleReason": stale_reason,
         }
     present = marker_status == "completed"
     return {
@@ -1507,7 +1851,10 @@ async def read_bootstrap_marker(
         "verified": present,
         "clusterId": marker_cluster if isinstance(marker_cluster, str) else None,
         "bootstrapDigest": bootstrap_digest,
+        "bootstrapContract": bootstrap_contract,
+        "poolBootstrapDigest": pool_digest,
         "eppAuthDelegator": epp_auth_delegator,
+        "clusterRbac": cluster_rbac,
         "managedNamespaceLabels": data.get("managedNamespaceLabels") or "{}",
         "eppSubjectScope": epp_subject_scope,
         "eppServiceAccounts": epp_sas,
@@ -1791,6 +2138,16 @@ def bootstrap_marker_authorizes(
 
         if not is_pool_namespace(namespace):
             return False
+    contract = marker.get("bootstrapContract")
+    if isinstance(contract, str) and contract and contract != BOOTSTRAP_CONTRACT_VERSION:
+        return False
+    marker_pool_digest = marker.get("poolBootstrapDigest")
+    if (
+        isinstance(marker_pool_digest, str)
+        and marker_pool_digest
+        and marker_pool_digest != pool_bootstrap_digest(namespace)
+    ):
+        return False
     expected_subject = (subject or "").strip()
     if expected_subject and not require_epp:
         # The marker's subject proves the requester's own RBAC. EPP auth
@@ -1837,6 +2194,8 @@ def _ssar_operation_specs(
     epp_bound: bool = False,
     epp_coverage: Mapping[str, set[str]] | None = None,
     namespace_labels: Mapping[str, str] | None = None,
+    deployment_name: str | None = None,
+    cluster_scoped_objects: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     ns_verbs = ("get", "list", "create", "update", "patch", "delete")
     ns_resources: list[tuple[str, str, tuple[str, ...]]] = [
@@ -1909,6 +2268,38 @@ def _ssar_operation_specs(
                 "title": f"Grant EPP system:auth-delegator binding for {namespace}",
                 "required": not all_epp_covered,
                 "keys": [_ssar_key("create", "rbac.authorization.k8s.io", "clusterrolebindings")],
+            }
+        )
+    if cluster_scoped_objects:
+        cluster_keys = list(
+            dict.fromkeys(
+                _ssar_key("create", str(item.get("apiGroup") or ""), str(item.get("resource") or ""))
+                for item in cluster_scoped_objects
+            )
+        )
+        cluster_scoped_digest = _cluster_scoped_objects_digest(cluster_scoped_objects)
+        cluster_scoped_applied = bool(cluster_scoped_digest) and marker.get("clusterRbac") == cluster_scoped_digest
+        rbac_only = all(
+            str(item.get("kind")) in {"ClusterRole", "ClusterRoleBinding"} for item in cluster_scoped_objects
+        )
+        label = deployment_name or namespace
+        operations.append(
+            {
+                "id": _CLUSTER_RBAC_OPERATION_ID,
+                "step": 4,
+                "title": f"Grant cluster-scoped {'RBAC' if rbac_only else 'resources'} for {label}",
+                "required": not cluster_scoped_applied,
+                "keys": cluster_keys,
+                "objects": [
+                    {
+                        "apiVersion": item.get("apiVersion"),
+                        "kind": item.get("kind"),
+                        "name": item.get("name"),
+                        "apiGroup": item.get("apiGroup"),
+                        "resource": item.get("resource"),
+                    }
+                    for item in cluster_scoped_objects
+                ],
             }
         )
     previous_labels = _marker_namespace_labels(marker)
@@ -1990,6 +2381,7 @@ def _evaluate_ssar_operations(
     for spec in op_specs:
         op_id = f"{op_id_prefix}{spec['id']}" if op_id_prefix else spec["id"]
         denied_rules = [_rule_dict(key) for key in spec["keys"] if answers.get(key) is False]
+        extra = {"objects": list(spec["objects"])} if spec.get("objects") else {}
         if spec["required"] and denied_rules:
             admin_operations.append(
                 {
@@ -1998,6 +2390,7 @@ def _evaluate_ssar_operations(
                     "title": spec["title"],
                     "executor": "admin",
                     "missing": denied_rules,
+                    **extra,
                 }
             )
             for rule in denied_rules:
@@ -2009,6 +2402,7 @@ def _evaluate_ssar_operations(
                     "step": spec["step"],
                     "title": spec["title"],
                     "executor": "user",
+                    **extra,
                 }
             )
     return admin_operations, user_operations, missing
@@ -2093,7 +2487,7 @@ async def _check_multi_target_deployment_permissions(
     prepared_specs: list[dict[str, Any]] = []
     for clean_key, target, namespace in resolved_targets:
         labels = validate_namespace_labels(target.namespace_labels)
-        manifest_hints = _parse_manifest_hints(target.manifest)
+        manifest_hints = _parse_manifest_hints(_render_manifest_for_target(target.manifest, namespace))
         uses_storage = bool(target.uses_storage or target.storage_volume_id or manifest_hints["uses_storage"])
         uses_lws = bool(target.uses_lws or manifest_hints["uses_lws"])
         uses_router = bool(target.uses_router or manifest_hints["uses_router"])
@@ -2108,6 +2502,7 @@ async def _check_multi_target_deployment_permissions(
                 "uses_lws": uses_lws,
                 "uses_router": uses_router,
                 "epp_service_accounts": epp_service_accounts,
+                "cluster_scoped_objects": manifest_hints.get("cluster_scoped_objects") or [],
             }
         )
 
@@ -2120,6 +2515,7 @@ async def _check_multi_target_deployment_permissions(
     )
 
     all_keys: list[tuple[str, ...]] = []
+    metrics_reader_cache: list[bool | None] = []
     bind_deadline = time.monotonic() + SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else None
     for entry in prepared_specs:
         namespace = entry["namespace"]
@@ -2144,6 +2540,17 @@ async def _check_multi_target_deployment_permissions(
             bind_deadline=bind_deadline,
         )
         epp_coverage = await _epp_coverage_once(epp_coverage_cache, active_runner) if entry["uses_router"] else None
+        metrics_reader_available = (
+            await _metrics_reader_available(active_runner, metrics_reader_cache) if entry["uses_router"] else None
+        )
+        entry["cluster_scoped_objects"] = _resolve_cluster_scoped_objects(
+            entry["cluster_scoped_objects"],
+            namespace=namespace,
+            epp_service_accounts=entry["epp_service_accounts"],
+            epp_coverage=epp_coverage,
+            marker=marker,
+            metrics_reader_available=metrics_reader_available,
+        )
         op_specs = _ssar_operation_specs(
             namespace=namespace,
             namespace_labels=entry["labels"],
@@ -2155,6 +2562,8 @@ async def _check_multi_target_deployment_permissions(
             epp_service_accounts=entry["epp_service_accounts"],
             satellite_storage=satellite_storage,
             epp_coverage=epp_coverage,
+            deployment_name=target.deployment_name,
+            cluster_scoped_objects=entry["cluster_scoped_objects"],
         )
         entry["ns_exists"] = ns_exists
         entry["marker"] = marker
@@ -2204,6 +2613,7 @@ async def _check_multi_target_deployment_permissions(
                 "adminOperations": t_admin_ops,
                 "userOperations": t_user_ops,
                 "missing": t_missing,
+                "clusterScopedObjects": entry["cluster_scoped_objects"],
                 "marker": entry["marker"],
             }
         )
@@ -2292,9 +2702,9 @@ async def check_deployment_permissions(
             raise DeploymentCapabilityValidationError(str(error), code="kubeconfig_egress_blocked") from error
 
     namespace = resolve_target_namespace(request)
-    _ensure_namespace_not_owned(namespace)
+    _ensure_namespace_not_owned(namespace, cluster_id=cluster_id)
     labels = validate_namespace_labels(request.namespace_labels)
-    manifest_hints = _parse_manifest_hints(request.manifest)
+    manifest_hints = _parse_manifest_hints(_render_manifest_for_target(request.manifest, namespace))
     uses_storage = bool(request.uses_storage or request.storage_volume_id or manifest_hints["uses_storage"])
     uses_lws = bool(request.uses_lws or manifest_hints["uses_lws"])
     uses_router = bool(request.uses_router or manifest_hints["uses_router"])
@@ -2326,6 +2736,15 @@ async def check_deployment_permissions(
         wait_for_bind_seconds=SATELLITE_BIND_WAIT_SECONDS if wait_for_satellite_bind else 0.0,
     )
     epp_coverage = await epp_auth_delegator_coverage(active_runner) if uses_router else None
+    metrics_reader_available = await _metrics_reader_available(active_runner) if uses_router else None
+    cluster_scoped_objects = _resolve_cluster_scoped_objects(
+        manifest_hints.get("cluster_scoped_objects") or [],
+        namespace=namespace,
+        epp_service_accounts=epp_service_accounts,
+        epp_coverage=epp_coverage,
+        marker=marker,
+        metrics_reader_available=metrics_reader_available,
+    )
     op_specs = _ssar_operation_specs(
         namespace=namespace,
         namespace_labels=labels,
@@ -2337,6 +2756,8 @@ async def check_deployment_permissions(
         epp_service_accounts=epp_service_accounts,
         satellite_storage=satellite_storage,
         epp_coverage=epp_coverage,
+        deployment_name=request.deployment_name,
+        cluster_scoped_objects=cluster_scoped_objects,
     )
 
     cluster = cluster_registry.get_cluster(request.cluster_id)
@@ -2379,6 +2800,7 @@ async def check_deployment_permissions(
         "missing": missing,
         "warnings": warnings,
         "marker": marker,
+        "clusterScopedObjects": cluster_scoped_objects,
         "eppServiceAccounts": epp_service_accounts,
         "usesStorage": uses_storage,
         "usesLws": uses_lws,
@@ -2574,6 +2996,9 @@ def _build_target_bootstrap_spec(
     create_namespace: bool = True,
     grant_rbac: bool = True,
     grant_epp: bool = True,
+    grant_cluster_rbac: bool = False,
+    cluster_scoped_objects: Sequence[Mapping[str, Any]] = (),
+    previous_cluster_rbac: str | None = None,
     previous_labels: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     validated_ns = validate_deployment_namespace(namespace, cluster_id=clean_cluster_id)
@@ -2607,9 +3032,17 @@ def _build_target_bootstrap_spec(
         "satelliteVolumeId": (satellite_storage or {}).get("volumeId"),
         "preparedRequest": clean_prepared_req,
     }
+    cluster_scoped_digest = _cluster_scoped_objects_digest(cluster_scoped_objects)
+    if cluster_scoped_objects:
+        canonical_payload["clusterRbac"] = cluster_scoped_digest
     bootstrap_digest = hashlib.sha256(
         json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    cluster_rbac_state = (
+        cluster_scoped_digest
+        if cluster_scoped_digest and (grant_cluster_rbac or previous_cluster_rbac == cluster_scoped_digest)
+        else "not_required"
+    )
 
     ns_manifest = {
         "apiVersion": "v1",
@@ -2642,9 +3075,16 @@ def _build_target_bootstrap_spec(
         and satellite_storage.get("pvcManifest")
         else None
     )
+    cluster_rbac_yaml = (
+        yaml_dumps_all([item["manifest"] for item in cluster_scoped_objects], sort_keys=False)
+        if grant_cluster_rbac and cluster_scoped_objects
+        else None
+    )
     return {
         "namespace": validated_ns,
         "bootstrapDigest": bootstrap_digest,
+        "bootstrapContract": BOOTSTRAP_CONTRACT_VERSION,
+        "poolBootstrapDigest": pool_bootstrap_digest(validated_ns),
         "validatedSas": validated_sas,
         "policyLabels": policy_labels,
         "previousLabels": validate_namespace_labels(previous_labels),
@@ -2654,6 +3094,8 @@ def _build_target_bootstrap_spec(
         "nsYaml": ns_yaml if create_namespace else None,
         "rbacYaml": rbac_yaml if grant_rbac else None,
         "eppYaml": epp_yaml,
+        "clusterRbacYaml": cluster_rbac_yaml,
+        "clusterRbac": cluster_rbac_state,
         "storageYaml": storage_yaml,
         "storageReconcile": _satellite_storage_bash(satellite_storage) if satellite_storage is not None else [],
     }
@@ -2825,9 +3267,13 @@ def _append_target_bootstrap_commands(
             f"TARGET_NAMESPACE={shlex.quote(validated_ns)}",
             f"BOOTSTRAP_DIGEST={shlex.quote(bootstrap_digest)}",
             f"BOOTSTRAP_DIGEST16={shlex.quote(bootstrap_digest[:16])}",
+            f"BOOTSTRAP_CONTRACT={shlex.quote(str(spec.get('bootstrapContract') or BOOTSTRAP_CONTRACT_VERSION))}",
+            "POOL_BOOTSTRAP_DIGEST="
+            f"{shlex.quote(str(spec.get('poolBootstrapDigest') or pool_bootstrap_digest(validated_ns)))}",
             f"EPP_AUTH_DELEGATOR={shlex.quote('applied' if uses_router else 'not_required')}",
             f"EPP_SUBJECT_SCOPE={shlex.quote('namespace_serviceaccounts' if uses_router else 'none')}",
             f"EPP_SERVICE_ACCOUNTS={shlex.quote(','.join(validated_sas))}",
+            f"CLUSTER_RBAC={shlex.quote(str(spec.get('clusterRbac') or 'not_required'))}",
             f"SATELLITE_STORAGE={shlex.quote('applied' if satellite_storage else 'not_required')}",
             f"PREPARED_REQUEST={shlex.quote(clean_prepared_req)}",
             "",
@@ -2874,6 +3320,18 @@ def _append_target_bootstrap_commands(
             ]
         )
 
+    if spec.get("clusterRbacYaml") is not None:
+        cluster_delim = _unique_heredoc_delimiter(f"LENS_CLUSTER_RBAC{delim_suffix}_EOF", spec["clusterRbacYaml"])
+        lines.extend(
+            [
+                "# Step 3b: Apply the cluster-scoped objects rendered by this deployment",
+                f"kubectl apply -f - <<'{cluster_delim}'",
+                spec["clusterRbacYaml"].rstrip("\n"),
+                cluster_delim,
+                "",
+            ]
+        )
+
     if spec["storageYaml"] is not None:
         storage_delim = _unique_heredoc_delimiter(f"LENS_STORAGE{delim_suffix}_EOF", spec["storageYaml"])
         lines.extend(
@@ -2896,12 +3354,15 @@ def _append_target_bootstrap_commands(
             '  --from-literal="clusterId=$CLUSTER_ID" \\',
             '  --from-literal="namespace=$TARGET_NAMESPACE" \\',
             '  --from-literal="bootstrapDigest=$BOOTSTRAP_DIGEST" \\',
+            '  --from-literal="bootstrapContract=$BOOTSTRAP_CONTRACT" \\',
+            '  --from-literal="poolBootstrapDigest=$POOL_BOOTSTRAP_DIGEST" \\',
             '  --from-literal="subjectKind=$SUBJECT_KIND" \\',
             '  --from-literal="subjectName=$SUBJECT_NAME" \\',
             f"  --from-literal={shlex.quote('managedNamespaceLabels=' + json.dumps(labels, sort_keys=True))} \\",
             '  --from-literal="eppAuthDelegator=$EPP_AUTH_DELEGATOR" \\',
             '  --from-literal="eppSubjectScope=$EPP_SUBJECT_SCOPE" \\',
             '  --from-literal="eppServiceAccounts=$EPP_SERVICE_ACCOUNTS" \\',
+            '  --from-literal="clusterRbac=$CLUSTER_RBAC" \\',
             '  --from-literal="satelliteStorage=$SATELLITE_STORAGE" \\',
             '  --from-literal="preparedRequest=$PREPARED_REQUEST" \\',
             '  --from-literal="status=completed" \\',
@@ -2930,6 +3391,7 @@ def _script_grants(admin_operations: Sequence[str], *, namespace_exists: bool) -
         "create_namespace": not namespace_exists,
         "grant_rbac": "deploy.rbac" in ids,
         "grant_epp": "deploy.epp_auth_delegator" in ids,
+        "grant_cluster_rbac": _CLUSTER_RBAC_OPERATION_ID in ids,
     }
 
 
@@ -2949,6 +3411,8 @@ def render_deployment_bootstrap_script(
     warnings: Sequence[str] = (),
     namespace_exists: bool = False,
     previous_labels: Mapping[str, str] | None = None,
+    cluster_scoped_objects: Sequence[Mapping[str, Any]] = (),
+    previous_cluster_rbac: str | None = None,
 ) -> dict[str, Any]:
     """Render a self-contained, idempotent bash Orchestration administrator bootstrap script for ``namespace``."""
     clean_cluster_id = _single_line_text(cluster_id, "cluster_id")
@@ -2965,6 +3429,8 @@ def render_deployment_bootstrap_script(
         uses_storage=uses_storage,
         satellite_storage=satellite_storage,
         prepared_request_id=prepared_request_id,
+        cluster_scoped_objects=cluster_scoped_objects,
+        previous_cluster_rbac=previous_cluster_rbac,
         **_script_grants(admin_operations, namespace_exists=namespace_exists),
     )
     validated_ns = spec["namespace"]
@@ -3112,6 +3578,8 @@ def _render_multi_target_bootstrap_script(
             uses_storage=bool(t_report.get("usesStorage")),
             satellite_storage=t_report.get("satelliteStorage"),
             prepared_request_id=prepared_req,
+            cluster_scoped_objects=t_report.get("clusterScopedObjects") or (),
+            previous_cluster_rbac=(t_report.get("marker") or {}).get("clusterRbac"),
             **_script_grants(
                 [str(item.get("id")) for item in t_report.get("adminOperations") or ()],
                 namespace_exists=bool(t_report.get("namespaceExists")),
@@ -3297,6 +3765,8 @@ async def generate_deployment_bootstrap_script(
         admin_operations=[item["id"] for item in report["adminOperations"]],
         warnings=report["warnings"],
         namespace_exists=bool(report.get("namespaceExists")),
+        cluster_scoped_objects=report.get("clusterScopedObjects") or (),
+        previous_cluster_rbac=(report.get("marker") or {}).get("clusterRbac"),
     )
 
 
@@ -3449,16 +3919,50 @@ def _evaluate_bootstrap_target_verification(
     extra_warnings: list[str] = []
 
     stale_marker = marker.get("status") == "stale"
-    if expected_digest is not None and marker.get("present"):
-        observed_digest = marker.get("bootstrapDigest")
-        if not isinstance(observed_digest, str) or observed_digest != expected_digest:
+    stale_reason = marker.get("staleReason") if isinstance(marker.get("staleReason"), str) else None
+    if marker.get("present"):
+        contract = marker.get("bootstrapContract")
+        pool_digest = marker.get("poolBootstrapDigest")
+        if isinstance(contract, str) and contract and contract != BOOTSTRAP_CONTRACT_VERSION:
             stale_marker = True
-            marker["status"] = "stale"
-            marker["verified"] = False
-            extra_warnings.append(
-                f"The cluster's bootstrap marker digest for {namespace} does not match the current deployment "
-                "specification; re-generate and run the latest Orchestration administrator bootstrap script."
+            stale_reason = (
+                f"The bootstrap marker for {namespace} was written by contract {contract}, "
+                f"but this Lens requires contract {BOOTSTRAP_CONTRACT_VERSION}."
             )
+        elif isinstance(pool_digest, str) and pool_digest and pool_digest != pool_bootstrap_digest(namespace):
+            stale_marker = True
+            stale_reason = f"The bootstrap marker for {namespace} does not match the current pool contract."
+        elif not pool_digest and not contract:
+            # Legacy marker written before the pool-level contract. Its full
+            # digest is per-cluster/deployment and must not decide staleness;
+            # judge the structural facts instead.
+            uses_router = bool(t_report.get("usesRouter"))
+            epp_applied = marker.get("eppAuthDelegator") == "applied"
+            epp_scope = marker.get("eppSubjectScope")
+            requested_sas = {str(item) for item in t_report.get("eppServiceAccounts") or () if str(item)}
+            recorded_sas = {str(item) for item in marker.get("eppServiceAccounts") or () if str(item)}
+            if uses_router and not epp_applied:
+                stale_marker = True
+                stale_reason = (
+                    f"The bootstrap marker for {namespace} does not record the EPP system:auth-delegator grant."
+                )
+            elif (
+                uses_router
+                and epp_applied
+                and epp_scope != "namespace_serviceaccounts"
+                and requested_sas
+                and not requested_sas <= recorded_sas
+            ):
+                stale_marker = True
+                stale_reason = (
+                    f"The bootstrap marker for {namespace} does not cover the EPP ServiceAccount(s) "
+                    f"{', '.join(sorted(requested_sas))}."
+                )
+    if stale_marker:
+        marker["status"] = "stale"
+        marker["verified"] = False
+        if stale_reason:
+            marker["staleReason"] = stale_reason
 
     marker_ok = True
     if expected_digest is not None:
@@ -3570,8 +4074,16 @@ async def _verify_multi_target_deployment_bootstrap(
         )
     elif any(item["status"] == "stale" for item in target_results):
         status = "stale"
-        stale_namespaces = ", ".join(item["namespace"] for item in target_results if item["status"] == "stale")
-        message = f"Bootstrap marker for namespace {stale_namespaces} is stale."
+        stale = [item for item in target_results if item["status"] == "stale"]
+        stale_namespaces = ", ".join(item["namespace"] for item in stale)
+        reasons = " ".join(
+            str(
+                (item.get("marker") or {}).get("staleReason")
+                or f"Bootstrap marker for namespace {item['namespace']} is stale."
+            )
+            for item in stale
+        )
+        message = f"{reasons} Re-run the pool bootstrap script for {stale_namespaces} to refresh the marker."
     elif any(item["verified"] for item in target_results):
         status = "partial"
         verified_count = sum(1 for item in target_results if item["verified"])
@@ -3645,15 +4157,7 @@ async def verify_deployment_bootstrap(
         report,
         expected_digest=cleaned_expected,
     )
-    warnings = list(report["warnings"])
-    for warning in extra_warnings:
-        if "does not match the current deployment specification" in warning:
-            warnings.append(
-                "The cluster's bootstrap marker digest does not match the current deployment specification; "
-                "re-generate and run the latest Orchestration administrator bootstrap script."
-            )
-        else:
-            warnings.append(warning)
+    warnings = [*report["warnings"], *extra_warnings]
 
     if verified:
         record_verified_namespace(
@@ -3666,7 +4170,8 @@ async def verify_deployment_bootstrap(
         )
         message = f"Deployment namespace {report['namespace']} is verified and ready."
     elif status == "stale":
-        message = f"Bootstrap marker for namespace {report['namespace']} is stale."
+        base = marker.get("staleReason") or f"Bootstrap marker for namespace {report['namespace']} is stale."
+        message = f"{base} Re-run the pool bootstrap script for {report['namespace']} to refresh the marker."
     else:
         message = (
             f"Namespace {report['namespace']} still requires Orchestration administrator bootstrap before deployment."

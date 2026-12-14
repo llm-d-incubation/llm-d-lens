@@ -215,7 +215,7 @@ test('panel restores selection and has independent result slots and no synthetic
 
 test('BLIS defaults include required controls while deadlines and execution timeout remain optional', () => {
     const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
-    assert.match(html, /BLIS[\s\S]*AISimulate/);
+    assert.match(html, /BLIS \(llm-d-supported\)/);
     assert.match(html, /aria-label="blis estimate result"/);
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /<select[^>]*aria-label="Accelerator"[^>]*>.*<option[^>]*selected="">device<\/option>/);
@@ -472,11 +472,25 @@ test('switching accelerators preserves card counts when cluster capacity is unav
     assert.deepEqual(estimateCardSelection({ mode: 'all', count: 8 }, { all: [4], available: [2] }), { mode: 'all', count: 8 });
 });
 
+test('simulator multiselect dropdown defaults to BLIS (llm-d-supported) and supports AISimulate and multi-selection', () => {
+    const defaultHtml = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(defaultHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*<\/button>/);
+    assert.doesNotMatch(defaultHtml, /\+1/);
+
+    const aisimulateHtml = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate'] } }));
+    assert.match(aisimulateHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*AISimulate.*<\/button>/);
+    assert.doesNotMatch(aisimulateHtml, /llm-d-supported/);
+
+    const bothHtml = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate', 'blis'] } }));
+    assert.match(bothHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*\+1.*<\/button>/);
+});
+
 test('all tool selections keep Cancel visible and checked tool controls enabled', () => {
     for (const tools of [['aisimulate'], ['blis'], ['aisimulate', 'blis']]) {
         const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools } }));
         assert.match(html, /<button[^>]*disabled=""[^>]*>.*?Cancel<\/button>/);
-        assert.doesNotMatch(html, /type="checkbox"[^>]*disabled=""[^>]*\/><span>(?:AISimulate|BLIS)<\/span>/);
+        assert.match(html, /<button[^>]*aria-label="Simulator"/);
+        assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*aria-label="Simulator"/);
         assert.doesNotMatch(html, /Constraints: unknown/);
     }
 });
@@ -651,4 +665,55 @@ test('CPU KV offload toggle configures offload bytes on estimate configuration',
     const htmlWithOffload = renderToStaticMarkup(<EstimateTools context={withOffload} />);
     assert.match(htmlWithOffload, /CPU KV cache \(GiB\)/);
     assert.match(htmlWithOffload, /value="16"/);
+});
+
+test('estimate outcome renders deduplicated warnings as a compact list', () => {
+    const html = renderToStaticMarkup(createElement(EstimateOutcome, {
+        tool: 'blis',
+        support: {
+            tool: 'blis',
+            status: 'supported',
+            warnings: [
+                'Experimental CPU-only integration evidence, not prediction accuracy validation',
+                'Catalog/compiler support is distinct from exact-input execution evidence',
+            ],
+        },
+        result: {
+            status: 'succeeded',
+            metrics: [],
+            warnings: [
+                'Experimental CPU-only integration evidence, not prediction accuracy validation',
+                'Catalog/compiler support is distinct from exact-input execution evidence',
+            ],
+        },
+    }));
+    assert.match(html, /<ul class="mt-2 list-disc space-y-1 pl-4 text-xs text-theme-muted"><li class="break-words">Experimental CPU-only integration evidence, not prediction accuracy validation<\/li><li class="break-words">Catalog\/compiler support is distinct from exact-input execution evidence<\/li><\/ul>/);
+});
+
+test('runtime declaration precision and quantization options reflect BLIS-only, AISimulate-only, and dual selection', () => {
+    const selectHtml = (tools, label) => {
+        const html = renderToStaticMarkup(createElement(EstimateTools, {
+            context: { ...context, model: { name: 'test/model' } },
+            initialSelection: { tools },
+        }));
+        const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return html.match(new RegExp(`<select[^>]*id="[^"]+-${escaped}"[^>]*>.*?</select>`))?.[0] || '';
+    };
+    const blisQuant = selectHtml(['blis'], 'quantization');
+    for (const option of ['fp8', 'fp8_block', 'nvfp4', 'mixed_precision', 'compressed-tensors', 'mxfp4', 'mxfp8']) {
+        assert.match(blisQuant, new RegExp(`<option value="${option}">${option}</option>`));
+    }
+    assert.doesNotMatch(blisQuant, /int8_wo|fp8_static/);
+
+    const dualQuant = selectHtml(['aisimulate', 'blis'], 'quantization');
+    for (const option of ['fp8', 'fp8_block', 'nvfp4']) {
+        assert.match(dualQuant, new RegExp(`<option value="${option}">${option}</option>`));
+    }
+    assert.doesNotMatch(dualQuant, /mxfp4|mxfp8|compressed-tensors|mixed_precision|int8_wo|fp8_static/);
+
+    const aisimulateQuant = selectHtml(['aisimulate'], 'quantization');
+    for (const option of ['int8_wo', 'fp8_static', 'fp8_block', 'nvfp4', 'w4a16_nvfp4']) {
+        assert.match(aisimulateQuant, new RegExp(`<option value="${option}">${option}</option>`));
+    }
+    assert.doesNotMatch(aisimulateQuant, /mxfp4|compressed-tensors|mixed_precision/);
 });

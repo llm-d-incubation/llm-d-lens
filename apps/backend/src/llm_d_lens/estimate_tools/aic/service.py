@@ -16,12 +16,8 @@ import math
 from time import monotonic
 from typing import Any
 
-import yaml
-
 from .models import (
     AICEstimateRequest,
-    AICExperimentRequest,
-    AICExperimentResponse,
     AICRequest,
     AICSearchResponse,
     AICSupportResponse,
@@ -104,9 +100,10 @@ class _SearchBudgetExceededError(Exception):
     pass
 
 
-def _cli():
+def _support_sdk():
     try:
-        from aisimulate.legacy_cli import cli_default, cli_exp, cli_support
+        from aisimulate.sdk.common import check_support as sdk_check_support
+        from aisimulate.sdk.utils import get_model_config_from_model_path
     except ImportError as error:
         raise AICError(
             "AISimulate is unavailable; install the project dependencies with python -m pip install -e .",
@@ -118,21 +115,7 @@ def _cli():
             "AISimulate could not initialize. Check the backend dependency installation and server logs.",
             public=True,
         ) from error
-    return cli_default, cli_exp, cli_support
-
-
-def _plain(value: Any) -> Any:
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    if hasattr(value, "item"):
-        value = value.item()
-    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
-        return None
-    return value
+    return sdk_check_support, get_model_config_from_model_path
 
 
 def _support_flags(result: Any) -> tuple[bool, bool]:
@@ -146,12 +129,17 @@ def _support_flags(result: Any) -> tuple[bool, bool]:
 
 
 def check_support_sync(request: AICRequest) -> AICSupportResponse:
-    _cli_default, _cli_exp, cli_support = _cli()
+    sdk_check_support, get_model_config_from_model_path = _support_sdk()
     try:
-        result = cli_support(
-            model_path=request.model_name,
-            system=request.aic_system_name,
-            backend=request.aic_backend_name.lower(),
+        try:
+            architecture = get_model_config_from_model_path(request.model_name)["architecture"]
+        except Exception:
+            architecture = None
+        result = sdk_check_support(
+            request.model_name,
+            request.aic_system_name,
+            request.aic_backend_name.lower(),
+            architecture=architecture,
         )
         agg_supported, disagg_supported = _support_flags(result)
     except Exception as error:
@@ -170,65 +158,6 @@ def check_support_sync(request: AICRequest) -> AICSupportResponse:
 
 async def check_support(request: AICRequest) -> AICSupportResponse:
     return await asyncio.to_thread(check_support_sync, request)
-
-
-def _candidate(mode: str, row: dict[str, Any]) -> dict[str, Any]:
-    # Native experiment keys are user-defined names, not serving modes.
-    if mode not in {"agg", "disagg"}:
-        if "(p)tp" in row and "(d)tp" in row:
-            mode = "disagg"
-        elif "tp" in row:
-            mode = "agg"
-        else:
-            raise AICError("AISimulate returned a result without a serving topology", public=True)
-    topology_fields = (
-        ("tp", "num_total_gpus") if mode == "agg" else ("(p)tp", "(d)tp", "(p)workers", "(d)workers", "num_total_gpus")
-    )
-    for field in topology_fields:
-        if row.get(field) is not None:
-            value = float(row[field])
-            if not math.isfinite(value) or not value.is_integer() or value < 1:
-                raise AICError(
-                    "AISimulate returned an invalid topology; try another model or hardware target.", public=True
-                )
-    row = _plain(dict(row))
-    scale = max(1, int(row.get("replicas_needed") or 1))
-    row["num_total_gpus"] = int(row.get("num_total_gpus") or row.get("tp") or 1) * scale
-    if row.get("tokens/s") is not None:
-        row["tokens/s"] *= scale
-    if mode == "agg":
-        tp = int(row.get("tp") or 1)
-        replicas = max(1, int(row.get("num_total_gpus") or tp) // max(tp, 1))
-        return {
-            "mode": "agg",
-            "tp": tp,
-            "replicas": replicas,
-            "num_total_gpus": int(row.get("num_total_gpus") or tp * replicas),
-            "ttft_ms": row.get("ttft"),
-            "tpot_ms": row.get("tpot"),
-            "throughput_tokens_per_sec": row.get("tokens/s"),
-        }
-    prefill_tp = int(row.get("(p)tp") or 1)
-    decode_tp = int(row.get("(d)tp") or 1)
-    return {
-        "mode": "disagg",
-        "prefill_tp": prefill_tp,
-        "prefill_replicas": int(row.get("(p)workers") or 1) * scale,
-        "decode_tp": decode_tp,
-        "decode_replicas": int(row.get("(d)workers") or 1) * scale,
-        "num_total_gpus": int(row.get("num_total_gpus") or 1),
-        "ttft_ms": row.get("ttft"),
-        "tpot_ms": row.get("tpot"),
-        "throughput_tokens_per_sec": row.get("tokens/s"),
-    }
-
-
-def _result_candidates(result: Any, limit: int) -> list[dict[str, Any]]:
-    candidates: list[dict[str, Any]] = []
-    for mode, frame in result.best_configs.items():
-        records = frame.head(limit).to_dict(orient="records")
-        candidates.extend(_plain(_candidate(mode, row)) for row in records)
-    return candidates
 
 
 def search_sync(
@@ -491,33 +420,6 @@ def search_sync(
 
 async def search(request: AICRequest) -> AICSearchResponse:
     return await asyncio.to_thread(search_sync, request)
-
-
-def experiments_sync(request: AICExperimentRequest) -> AICExperimentResponse:
-    _cli_default, cli_exp, _cli_support = _cli()
-    try:
-        parsed = yaml.safe_load(request.yaml_text)
-        if not isinstance(parsed, dict):
-            raise AICError("AISimulate experiment YAML must contain an object")
-        result = cli_exp(config=parsed, top_n=request.top_n)
-    except AICError:
-        raise
-    except Exception as error:
-        raise AICError(str(error)) from error
-    try:
-        experiments: list[dict[str, Any]] = []
-        for mode, frame in result.best_configs.items():
-            for index, row in enumerate(frame.to_dict(orient="records")):
-                item = _candidate(mode, row)
-                item.update({"name": f"{mode}-{index + 1}", "is_chosen": mode == result.chosen_exp})
-                experiments.append(_plain(item))
-        return AICExperimentResponse(experiments=experiments)
-    except Exception as error:
-        raise AICError("AISimulate returned an invalid experiment result", public=True) from error
-
-
-async def experiments(request: AICExperimentRequest) -> AICExperimentResponse:
-    return await asyncio.to_thread(experiments_sync, request)
 
 
 def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:

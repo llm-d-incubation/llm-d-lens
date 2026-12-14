@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from llm_d_lens.estimate_tools.aic import adapter, service
-from llm_d_lens.estimate_tools.aic.models import AICExperimentRequest, AICRequest, AICSupportResponse
+from llm_d_lens.estimate_tools.aic.models import AICRequest, AICSupportResponse
 from llm_d_lens.estimate_tools.models import EstimateRequest
 
 
@@ -188,17 +188,12 @@ async def test_invalid_batch_sizes_do_not_invoke_native_estimate(monkeypatch, va
 
 
 @pytest.mark.asyncio
-async def test_native_search_and_experiments_delegate_unchanged(monkeypatch):
+async def test_native_search_delegates_unchanged(monkeypatch):
     search = AsyncMock(return_value=object())
-    experiments = AsyncMock(return_value=object())
     monkeypatch.setattr(service, "search", search)
-    monkeypatch.setattr(service, "experiments", experiments)
     legacy = AICRequest(model_name="model", aic_system_name="system")
-    yaml_request = AICExperimentRequest(yaml_text="manual: {}")
     assert await adapter.search_native(legacy) is search.return_value
-    assert await adapter.experiments_native(yaml_request) is experiments.return_value
     search.assert_awaited_once_with(legacy)
-    experiments.assert_awaited_once_with(yaml_request)
 
 
 @pytest.mark.asyncio

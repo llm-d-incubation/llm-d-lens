@@ -1100,8 +1100,8 @@ Agentic 负载目标规划会直接校验 AIC 原生推荐的精确拓扑，包�
     响应标记 `execution_mode: "engine_replay"`、运行配置 `aisimulate-engine-replay-v1`、
     `evaluated_candidates` 及 `search_complete: false`。候选包含原生 `replay_metrics` 和
     `engine_configuration`，复现时需同时采用这些引擎设置和拓扑。不表示满足分位数 SLO、
-    全局最优或真实精度认证。独立命名的旧版 `/experiments` YAML API 不变，
-    estimate 和 recommend 都不会调用它。对请求速率目标，Agentic 会将失败原因传到前端错误提示区。
+    全局最优或真实精度认证。旧版 `/api/v1/aic/experiments` YAML API 已下线移除。
+    对请求速率目标，Agentic 会将失败原因传到前端错误提示区。
     AIC 无法预测并发目标时，Agentic 与 Manual 规划继续使用确定性候选，并按单副本 KV 容量和
     `max_num_seqs` 计算服务副本数；`planning_facts.objective`（`balanced`、`latency`、
     `throughput`、`cost` 或 `reliability`）取自 `requirements.objective`。
