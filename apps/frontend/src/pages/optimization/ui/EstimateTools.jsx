@@ -14,8 +14,8 @@ const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
 const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
 const VLLM_REPLAY_SETTINGS = [
-    'block_size', 'max_num_seqs', 'max_num_batched_tokens', 'max_model_len', 'num_gpu_blocks',
-    'enable_prefix_caching', 'enable_chunked_prefill', 'gpu_memory_utilization',
+    'block_size', 'max_num_seqs', 'max_num_batched_tokens', 'max_model_len',
+    'enable_prefix_caching', 'gpu_memory_utilization',
     'gemm_dtype', 'moe_dtype', 'fmha_dtype', 'kv_cache_dtype', 'comm_dtype',
     ...AISIMULATE_ONLY_SETTINGS,
 ];
@@ -24,6 +24,40 @@ const splitEngineSettings = settings => Object.fromEntries(['native', 'blis'].ma
         ? BATCH_SIZE_FIELDS.includes(key) || VLLM_REPLAY_SETTINGS.includes(key)
         : !BATCH_SIZE_FIELDS.includes(key) && !AISIMULATE_ONLY_SETTINGS.includes(key))),
 ]));
+const SHARED_VLLM_SETTINGS = new Set([
+    'block_size', 'max_num_seqs', 'max_num_batched_tokens', 'max_model_len', 'num_gpu_blocks',
+    'enable_prefix_caching', 'enable_chunked_prefill', 'gpu_memory_utilization',
+]);
+const selectSharedSettings = (settings, shared) => Object.fromEntries(
+    Object.entries(settings).filter(([key]) => SHARED_VLLM_SETTINGS.has(key) === shared),
+);
+function parseEngineSettings(text) {
+    let settings;
+    try { settings = JSON.parse(text); } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        return null;
+    }
+    return settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : null;
+}
+const sameSharedSettings = (left, right) => Object.keys(left).length === Object.keys(right).length
+    && Object.entries(left).every(([key, value]) => Object.hasOwn(right, key) && JSON.stringify(right[key]) === JSON.stringify(value));
+
+export function comparisonEngineText(baseText, edit, shared) {
+    const text = edit ?? baseText;
+    const settings = parseEngineSettings(text);
+    if (!settings || (edit != null && sameSharedSettings(selectSharedSettings(settings, true), shared))) return text;
+    return JSON.stringify({ ...selectSharedSettings(settings, false), ...shared }, null, 2);
+}
+
+export function editComparisonEngineSettings(current, key, text, defaults) {
+    const settings = parseEngineSettings(text);
+    const shared = settings && selectSharedSettings(settings, true);
+    return {
+        ...current,
+        [key]: text,
+        shared: shared && !sameSharedSettings(shared, current.shared ?? defaults) ? shared : current.shared,
+    };
+}
 const hasBatchSizes = text => {
     try { return BATCH_SIZE_FIELDS.some(key => JSON.parse(text)?.[key] != null); } catch { return false; }
 };
@@ -238,6 +272,10 @@ export function prefillEstimateSettings(settings, configuration, discovery, runt
     return Object.keys(defaults).length ? { ...defaults, ...settings } : settings;
 }
 
+export function sharedEstimateSettings(planSettings, configuration, discovery, runtimeProfile, workload) {
+    return selectSharedSettings(prefillEstimateSettings(planSettings, configuration, discovery, runtimeProfile, false, workload), true);
+}
+
 export function estimateHardwareOptions(profiles, clusterHardware, current) {
     return profiles.flatMap(profile => {
         const byKey = new Map();
@@ -333,9 +371,6 @@ export function estimateSemanticProblems(effective, selection, draft) {
         if (settings?.enable_prefix_caching === false) {
             problems.push('KV offloading requires prefix caching to be enabled.');
         }
-        if (selection.tools.includes('blis') && effective.configuration.mode === 'disagg') {
-            problems.push('BLIS does not support P/D disaggregation with CPU KV offload.');
-        }
     }
     if (!selection.tools.includes('aisimulate')) return problems;
     const vllm = effective.configuration.engine === 'vllm';
@@ -379,8 +414,8 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     if (!selection.tools.length) throw new Error('Select at least one estimate tool.');
     if (!effective.hardware.profile_id.trim() || !effective.hardware.model.trim()) throw new Error('Select an accelerator with a device model.');
     if (['nodes', 'devices_per_node'].some(key => !Number.isInteger(effective.hardware[key]) || effective.hardware[key] < 1)) throw new Error('Declare a positive whole number of nodes and devices per node.');
-    const declaredSettings = JSON.parse(draft.engineSettings);
-    if (!declaredSettings || typeof declaredSettings !== 'object' || Array.isArray(declaredSettings)) throw new Error('Engine settings must be a JSON object.');
+    const declaredSettings = parseEngineSettings(draft.engineSettings);
+    if (!declaredSettings) throw new Error(`${mode === 'native_defaults' ? 'AISimulate' : 'BLIS'} engine settings must be a JSON object.`);
     const engineSettings = declaredSettings;
     for (const key of mode === 'native_defaults' ? [] : BATCH_SIZE_FIELDS) {
         const value = engineSettings[key];
@@ -572,7 +607,10 @@ export function EstimateMetricComparison({ tools, results }) {
             {tools.map(tool => <th key={tool} scope="col" className="w-1/3 border-b border-theme-border p-2">{TOOLS.find(item => item.id === tool)?.label || tool}</th>)}
         </tr></thead>
         <tbody>{[...rows.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, row]) => <tr key={key} className="border-b border-theme-border">
-            <th scope="row" className="break-words p-2 align-top font-medium text-theme-text">{row.name}<span className="block font-normal text-theme-muted">{row.statistic}</span></th>
+            <th scope="row" className="break-words p-2 align-top font-medium text-theme-text">{row.name}<span className="block font-normal text-theme-muted">{row.statistic}</span>
+                {row.name === 'cache_hit_rate' && <span className="block font-normal text-theme-muted">Definitions differ by simulator</span>}
+                {row.name === 'cpu_tier_hit_rate' && <span className="block font-normal text-theme-muted">CPU KV cache reuse · Definitions differ by simulator</span>}
+            </th>
             {tools.map(tool => <td key={tool} className="p-2 align-top">
                 {row.byTool[tool]?.map((metric, index) => <details key={`${metric.name}-${index}`} className="text-theme-muted">
                     <summary className="cursor-pointer whitespace-nowrap font-mono text-theme-text">{metric.value} {metric.unit}</summary>
@@ -642,7 +680,7 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
     </article>;
 }
 
-export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false }) {
+export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false, alignSharedEngineSettings = false }) {
     const [selection, setSelection] = useState(initialSelection || { tools: ['blis'], runtime_profiles: {} });
     const hasBlis = selection.tools.includes('blis');
     const fieldId = useId();
@@ -678,10 +716,23 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         }, blis: initialEstimateDraft(settings.blis, router) };
     });
     const draft = drafts.blis;
+    const [comparisonEdits, setComparisonEdits] = useState({});
     const setDraft = update => setDrafts(current => ({ ...current, blis: update(current.blis) }));
     const [discovery, setDiscovery] = useState([]);
     const engine = effective.configuration.engine;
     const blisVersion = hasBlis ? blisEstimateEngineVersion(engine, discovery, selection.runtime_profiles?.blis) : null;
+    const alignSettings = alignSharedEngineSettings && engine === 'vllm' && hasBlis && selection.tools.includes('aisimulate');
+    const planSettings = context.comparisonEngineSettings ?? context.configuration.engine_settings ?? {};
+    const sharedDefaults = alignSettings ? sharedEstimateSettings(
+        planSettings, { engine, engine_version: blisVersion }, discovery, selection.runtime_profiles?.blis, draft,
+    ) : null;
+    const setComparisonEdit = (key, text) => setComparisonEdits(current => editComparisonEngineSettings(current, key, text, sharedDefaults));
+    const comparisonDraft = (key, toolDraft) => alignSettings ? {
+        ...toolDraft,
+        engineSettings: comparisonEngineText(toolDraft.engineSettings, comparisonEdits[key], comparisonEdits.shared ?? sharedDefaults),
+    } : toolDraft;
+    const blisDraft = comparisonDraft('blis', draft);
+    const nativeDraft = comparisonDraft('native', drafts.native);
     const [discoveryError, setDiscoveryError] = useState('');
     const [states, setStates] = useState({});
     const [support, setSupport] = useState([]);
@@ -712,6 +763,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     useEffect(() => {
         if (previousContext.current === contextKey) return;
         previousContext.current = contextKey;
+        setComparisonEdits({});
         setEffective(current => ({ ...current, model: { ...current.model, ...context.model }, configuration: {
             ...current.configuration, ...context.configuration, engine: estimateEngine(context.configuration.engine),
             roles: context.configuration.roles.map(role => ({ ...current.configuration.roles.find(item => item.role === role.role), ...role })),
@@ -724,7 +776,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             blis: { ...current.blis, engineSettings: JSON.stringify(settings.blis, null, 2) },
         }));
     }, [contextKey]);
-    const requestKey = JSON.stringify({ requestContext, selection, draft, nativeDraft: drafts.native, cardMode, cardCount, cardError, blisVersion });
+    const requestKey = JSON.stringify({ requestContext, selection, draft: blisDraft, nativeDraft, cardMode, cardCount, cardError, blisVersion });
     useEffect(() => {
         active.current?.abort();
         active.current = null;
@@ -772,7 +824,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     useEffect(() => () => { discoveryActive.current?.abort(); }, []);
     useEffect(() => {
         if (!pendingSupportRecheck) return;
-        if (hasBlis) {
+        if (hasBlis && !alignSettings) {
             try {
                 const settings = JSON.parse(drafts.blis.engineSettings);
                 if (prefillEstimateSettings(settings, { engine, engine_version: blisVersion }, discovery, selection.runtime_profiles?.blis, editedEngineSettings.current, drafts.blis) !== settings) {
@@ -788,7 +840,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         let requests;
         try {
             if (cardError) throw new Error(cardError);
-            requests = buildEstimateRequests(requestContext, selection, draft, drafts.native, discovery);
+            requests = buildEstimateRequests(requestContext, selection, blisDraft, nativeDraft, discovery);
         }
         catch (failure) { setError(failure.message); return; }
         setLastRequest(requests);
@@ -885,6 +937,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             <div className="min-w-0"><Label htmlFor={`${fieldId}-engine`}>Engine</Label><Select id={`${fieldId}-engine`} aria-label="Engine" value={engine} disabled={disabled || busy} onChange={event => {
                 const nextEngine = event.target.value;
                 editedEngineSettings.current = false;
+                setComparisonEdits({});
                 setEffective(current => ({ ...current, configuration: { ...current.configuration, engine: nextEngine } }));
                 setDrafts(current => ({
                     blis: { ...current.blis, engineSettings: '{}' },
@@ -945,60 +998,86 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                         </Select>
                     </div>;
                 })}
-            </div>
-            <div className="my-3 flex flex-wrap items-end gap-4">
-                <Checkbox
-                    label="Enable CPU KV offload"
-                    checked={Boolean(effective.configuration.offload)}
-                    disabled={disabled || busy}
-                    onChange={event => setEffective(current => ({
-                        ...current,
-                        configuration: {
-                            ...current.configuration,
-                            offload: event.target.checked
-                                ? {
-                                    tiers: [{ tier: 'cpu_dram', bytes: 10 * 1024 ** 3 }],
-                                    connector: 'OffloadingConnector',
-                                    spec: 'CPUOffloadingSpec',
-                                    eviction_policy: 'lru',
-                                }
-                                : null,
-                        },
-                    }))}
-                />
-                {effective.configuration.offload && <div className="w-44 min-w-0">
-                    <Label htmlFor={`${fieldId}-offloadGiB`}>CPU KV cache (GiB)</Label>
-                    <Input
-                        id={`${fieldId}-offloadGiB`}
-                        aria-label="CPU KV cache (GiB)"
-                        type="number"
-                        min="0.1"
-                        step="any"
-                        value={Math.round((effective.configuration.offload.tiers?.[0]?.bytes ?? 10 * 1024 ** 3) / 1024 ** 3 * 1000) / 1000}
-                        disabled={disabled || busy}
-                        onChange={event => {
-                            const gib = Number(event.target.value);
-                            setEffective(current => ({
+                <div className="col-span-full grid items-start gap-3 sm:grid-cols-subgrid">
+                    <div className="col-span-full">
+                        <Checkbox
+                            label="Enable CPU KV offload"
+                            checked={Boolean(effective.configuration.offload)}
+                            disabled={disabled || busy}
+                            onChange={event => setEffective(current => ({
                                 ...current,
                                 configuration: {
                                     ...current.configuration,
-                                    offload: {
-                                        tiers: [{ tier: 'cpu_dram', bytes: Number.isFinite(gib) && gib > 0 ? Math.max(1, Math.round(gib * 1024 ** 3)) : 0 }],
-                                        connector: 'OffloadingConnector',
-                                        spec: 'CPUOffloadingSpec',
-                                        eviction_policy: 'lru',
-                                    },
+                                    offload: event.target.checked
+                                        ? {
+                                            tiers: [{ tier: 'cpu_dram', bytes: 10 * 1024 ** 3 }],
+                                            connector: 'OffloadingConnector',
+                                            spec: 'CPUOffloadingSpec',
+                                            eviction_policy: 'lru',
+                                        }
+                                        : null,
                                 },
-                            }));
-                        }}
-                    />
-                </div>}
+                            }))}
+                        />
+                    </div>
+                    {effective.configuration.offload && <div className="min-w-0">
+                        <Label htmlFor={`${fieldId}-offloadGiB`}>CPU KV cache (GiB)</Label>
+                        <Input
+                            id={`${fieldId}-offloadGiB`}
+                            aria-label="CPU KV cache (GiB)"
+                            type="number"
+                            min="0.1"
+                            step="any"
+                            value={Math.round((effective.configuration.offload.tiers?.[0]?.bytes ?? 10 * 1024 ** 3) / 1024 ** 3 * 1000) / 1000}
+                            disabled={disabled || busy}
+                            onChange={event => {
+                                const gib = Number(event.target.value);
+                                setEffective(current => ({
+                                    ...current,
+                                    configuration: {
+                                        ...current.configuration,
+                                        offload: {
+                                            tiers: [{ tier: 'cpu_dram', bytes: Number.isFinite(gib) && gib > 0 ? Math.max(1, Math.round(gib * 1024 ** 3)) : 0 }],
+                                            connector: 'OffloadingConnector',
+                                            spec: 'CPUOffloadingSpec',
+                                            eviction_policy: 'lru',
+                                        },
+                                    },
+                                }));
+                            }}
+                        />
+                    </div>}
+                </div>
             </div>
             <div className="my-3 grid gap-3 sm:grid-cols-2">{effective.configuration.roles.map((role, index) => <fieldset key={role.role} className="min-w-0 border-l border-theme-border pl-3">
                 <legend className="text-xs text-theme-muted">{role.role} · TP {role.tp} · replicas {role.replicas}</legend>
                 <div className="grid grid-cols-2 gap-3">{['pp', 'dp'].map(key => <Label key={key}>{key.toUpperCase()}<Input aria-label={`${role.role} ${key.toUpperCase()}`} type="number" min="1" step="1" value={role[key] ?? 1} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, configuration: { ...current.configuration, roles: current.configuration.roles.map((item, roleIndex) => roleIndex === index ? { ...item, [key]: Number(event.target.value) } : item) } }))} /></Label>)}</div>
                 <div className="mt-3"><Checkbox label={`${role.role} expert parallel`} checked={Boolean(role.expert_parallel)} disabled={disabled || busy} onChange={event => setEffective(current => ({ ...current, configuration: { ...current.configuration, roles: current.configuration.roles.map((item, roleIndex) => roleIndex === index ? { ...item, expert_parallel: event.target.checked } : item) } }))} /></div>
             </fieldset>)}</div>
+            {alignSettings && <p className="my-3 text-theme-muted">Common vLLM settings start with the plan. Editing a common setting in either JSON updates both; tool-specific settings stay separate.</p>}
+            <div className="my-3 grid gap-3 sm:grid-cols-2">
+                {hasBlis && <Label>BLIS engine settings (JSON)<Textarea aria-label="BLIS engine settings (JSON)" rows={5} value={blisDraft.engineSettings} disabled={disabled || busy} onChange={event => {
+                    const text = event.target.value;
+                    if (alignSettings) { setComparisonEdit('blis', text); return; }
+                    editedEngineSettings.current = true;
+                    setDraft(current => ({ ...current, engineSettings: text }));
+                }} /></Label>}
+                {selection.tools.includes('aisimulate') && <div>
+                    <Label>AISimulate engine settings (JSON)<Textarea aria-label="AISimulate engine settings (JSON)" rows={5} value={nativeDraft.engineSettings} disabled={disabled || busy} onChange={event => {
+                        const text = event.target.value;
+                        if (alignSettings) { setComparisonEdit('native', text); return; }
+                        setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: text } }));
+                    }} /></Label>
+                    {hasBatchSizes(nativeDraft.engineSettings) && <div className="my-3 flex flex-wrap items-center gap-2">
+                        <span>AISimulate engine replay does not support explicit batch sizes.</span>
+                        <Button disabled={disabled || busy} onClick={() => {
+                            const text = JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(nativeDraft.engineSettings)).filter(([key]) => !BATCH_SIZE_FIELDS.includes(key))), null, 2);
+                            if (alignSettings) { setComparisonEdit('native', text); return; }
+                            setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: text } }));
+                        }}>Clear batch sizes</Button>
+                    </div>}
+                </div>}
+            </div>
         </details>
         {hasBlis && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer font-semibold">BLIS advanced workload controls</summary>
             <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -1006,19 +1085,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                 {field('Request deadline (s)', 'deadline', { type: 'number', min: 0.000001, step: 'any', placeholder: 'No deadline', help: 'Optional. Per-request simulated timeout. Blank disables request deadlines. Microsecond precision.' })}
                 {hardwareField('Fabric', 'fabric', { help: 'BLIS requires a managed fabric for multiple nodes. For a single node, this can be left blank.' })}
             </div>
-            <div className="my-3 grid gap-3 sm:grid-cols-2">
-                <Label>BLIS engine settings (JSON)<Textarea aria-label="BLIS engine settings (JSON)" rows={5} value={draft.engineSettings} disabled={disabled || busy} onChange={event => { editedEngineSettings.current = true; setDraft(current => ({ ...current, engineSettings: event.target.value })); }} /></Label>
-                {effective.configuration.mode === 'disagg' && <Label help="Declare endpoint_picker_config as a path relative to the selected BLIS runtime inputs, or supply epp_flags.">BLIS managed router settings (JSON)<Textarea aria-label="BLIS managed router settings (JSON)" rows={5} value={draft.blisRouterSettings} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, blisRouterSettings: event.target.value }))} /></Label>}
-            </div>
-        </details>}
-        {selection.tools.includes('aisimulate') && <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer font-semibold">AISimulate advanced workload controls</summary>
-            <div className="my-3 grid gap-3 sm:grid-cols-2">
-                <Label>AISimulate engine settings (JSON)<Textarea aria-label="AISimulate engine settings (JSON)" rows={5} value={drafts.native.engineSettings} disabled={disabled || busy} onChange={event => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: event.target.value } }))} /></Label>
-            </div>
-        {hasBatchSizes(drafts.native.engineSettings) && <div className="my-3 flex flex-wrap items-center gap-2 text-xs text-theme-text">
-            <span>AISimulate engine replay does not support explicit batch sizes.</span>
-            <Button disabled={disabled || busy} onClick={() => setDrafts(current => ({ ...current, native: { ...current.native, engineSettings: JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(current.native.engineSettings)).filter(([key]) => !BATCH_SIZE_FIELDS.includes(key))), null, 2) } }))}>Clear batch sizes</Button>
-        </div>}
+            {effective.configuration.mode === 'disagg' && <Label help="Declare endpoint_picker_config as a path relative to the selected BLIS runtime inputs, or supply epp_flags.">BLIS managed router settings (JSON)<Textarea aria-label="BLIS managed router settings (JSON)" rows={5} value={draft.blisRouterSettings} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, blisRouterSettings: event.target.value }))} /></Label>}
         </details>}
         <div className="flex flex-wrap gap-2">
             <Button type="button" variant="secondary" disabled={disabled || busy} onClick={() => run(true)}><Check size={14} aria-hidden="true" />Check support</Button>

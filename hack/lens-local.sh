@@ -1100,14 +1100,30 @@ ensure_tls() {
         ENABLE_HTTPS=0
         return 0
     fi
-    local cert_env
+    local cert_env line cert_file="" key_file="" valid=1
     if ! cert_env="$("$ROOT_DIR/hack/generate-self-signed-cert.sh" "$host" "$TLS_DIR")"; then
         warn "failed to generate a self-signed TLS certificate; falling back to plain HTTP."
         ENABLE_HTTPS=0
         return 0
     fi
-    eval "$cert_env"
-    export TLS_CERT_FILE TLS_KEY_FILE
+    while IFS= read -r line; do
+        case "$line" in
+            TLS_CERT_FILE=/*)
+                [[ -z "$cert_file" ]] || valid=0
+                cert_file="${line#TLS_CERT_FILE=}"
+                ;;
+            TLS_KEY_FILE=/*)
+                [[ -z "$key_file" ]] || valid=0
+                key_file="${line#TLS_KEY_FILE=}"
+                ;;
+            *) valid=0 ;;
+        esac
+    done <<< "$cert_env"
+    if [[ "$valid" != 1 || ! -f "$cert_file" || ! -r "$cert_file" || ! -f "$key_file" || ! -r "$key_file" ]]; then
+        fail "Invalid TLS certificate generator output; refusing to start with unverified TLS paths."
+        return 1
+    fi
+    export TLS_CERT_FILE="$cert_file" TLS_KEY_FILE="$key_file"
 }
 
 start_one() {
@@ -1257,7 +1273,7 @@ start_services() {
         guard_shared_data_dir_backends || return 1
         ensure_database || return 1
     fi
-    ensure_tls
+    ensure_tls || return 1
 
     # Remember what was requested so we can report any port that got shifted.
     local requested_frontend="$FRONTEND_PORT" requested_backend="$BACKEND_PORT"
