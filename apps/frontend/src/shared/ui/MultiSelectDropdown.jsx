@@ -18,7 +18,7 @@ import { Button } from './Button';
 import { Input } from './FormControls';
 import { cn } from '../lib/cn';
 
-export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel, className = '', searchable = false, searchPlaceholder = 'Search…', disabledOptions, optionDescription, optionGroup, inlineMenu = false, defaultOpen = false, variant = 'filter' }) => {
+export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel, className = '', searchable = false, searchPlaceholder = 'Search…', disabled = false, disabledOptions, optionDescription, optionGroup, inlineMenu = false, defaultOpen = false, variant = 'filter' }) => {
     const [isOpen, setIsOpen] = useState(defaultOpen);
     const [query, setQuery] = useState('');
     const containerRef = useRef(null);
@@ -66,6 +66,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
         <div className="relative" ref={containerRef}>
             <Button variant="ghost"
                 type="button"
+                disabled={disabled}
                 onClick={() => setIsOpen(!isOpen)}
                 aria-label={isField ? label : undefined}
                 aria-expanded={isOpen}
@@ -128,7 +129,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
                          <span className="text-xs">{clearLabel || `All ${label}`}</span>
                          <span className="text-[10px] text-slate-500 ml-auto font-mono">{options.length}</span>
                     </Button>
-                    
+
                     <div className="h-px bg-slate-800/30 my-1.5 mx-1" />
 
                     {visibleOptions.length === 0 && (

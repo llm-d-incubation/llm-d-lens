@@ -215,7 +215,7 @@ test('panel restores selection and has independent result slots and no synthetic
 
 test('BLIS defaults include required controls while deadlines and execution timeout remain optional', () => {
     const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
-    assert.match(html, /BLIS[\s\S]*AISimulate/);
+    assert.match(html, /BLIS \(llm-d-supported\)/);
     assert.match(html, /aria-label="blis estimate result"/);
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /<select[^>]*aria-label="Accelerator"[^>]*>.*<option[^>]*selected="">device<\/option>/);
@@ -472,11 +472,25 @@ test('switching accelerators preserves card counts when cluster capacity is unav
     assert.deepEqual(estimateCardSelection({ mode: 'all', count: 8 }, { all: [4], available: [2] }), { mode: 'all', count: 8 });
 });
 
+test('simulator multiselect dropdown defaults to BLIS (llm-d-supported) and supports AISimulate and multi-selection', () => {
+    const defaultHtml = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(defaultHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*<\/button>/);
+    assert.doesNotMatch(defaultHtml, /\+1/);
+
+    const aisimulateHtml = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate'] } }));
+    assert.match(aisimulateHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*AISimulate.*<\/button>/);
+    assert.doesNotMatch(aisimulateHtml, /llm-d-supported/);
+
+    const bothHtml = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate', 'blis'] } }));
+    assert.match(bothHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*\+1.*<\/button>/);
+});
+
 test('all tool selections keep Cancel visible and checked tool controls enabled', () => {
     for (const tools of [['aisimulate'], ['blis'], ['aisimulate', 'blis']]) {
         const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools } }));
         assert.match(html, /<button[^>]*disabled=""[^>]*>.*?Cancel<\/button>/);
-        assert.doesNotMatch(html, /type="checkbox"[^>]*disabled=""[^>]*\/><span>(?:AISimulate|BLIS)<\/span>/);
+        assert.match(html, /<button[^>]*aria-label="Simulator"/);
+        assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*aria-label="Simulator"/);
         assert.doesNotMatch(html, /Constraints: unknown/);
     }
 });
