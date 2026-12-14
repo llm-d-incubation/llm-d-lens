@@ -14,6 +14,7 @@ from llm_d_lens.capacity import ValidationParams, evaluate_capacity
 from llm_d_lens.cluster import registry
 from llm_d_lens.cluster.sessions import require_active_session
 from llm_d_lens.configuration.decision_engine import CAPABILITY_ALIASES, pd_auto_choice
+from llm_d_lens.configuration.guide_composition import has_precise_router_policy
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _option, workload_roles
 from llm_d_lens.configuration.models import RenderRequest
 from llm_d_lens.configuration.plan_models import DeploymentRequirements, OptimizationDecision
@@ -36,7 +37,7 @@ from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
 
 from .benchmark_evidence import source_recipe_identity
-from .facts import resolve_planning_facts
+from .facts import JOINT_SEARCH_ID, resolve_planning_facts
 from .models import AgenticDeploymentStatus
 
 logger = logging.getLogger(__name__)
@@ -234,7 +235,9 @@ def source_configuration(run, bundle, endpoint):
 def candidate_from_bundle(candidate, bundle):
     roles = {}
     cache_capacities = set()
-    for workload in workload_roles(bundle_documents(bundle)):
+    offloaded_roles = set()
+    parsed = bundle_documents(bundle)
+    for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
             if container.get("name") != "modelserver":
                 continue
@@ -248,6 +251,7 @@ def candidate_from_bundle(candidate, bundle):
             for child in children:
                 if child.get("kv_connector") == "OffloadingConnector":
                     cache_capacities.add(child["kv_connector_extra_config"]["cpu_bytes_to_use"] / 1024**3)
+                    offloaded_roles.add(role)
     if len(cache_capacities) > 1:
         raise ValueError("A shared deployment plan cannot represent different CPU cache capacities across roles.")
     if "decode" not in roles:
@@ -289,6 +293,15 @@ def candidate_from_bundle(candidate, bundle):
         per_request_kv_cache_gib=None,
         max_concurrent_requests=None,
     )
+    if JOINT_SEARCH_ID in candidate.evidence_ids:
+        topology_fields = ("replicas", "tensor_parallel_size", "prefill_replicas", "prefill_tensor_parallel_size")
+        if any(values[key] != getattr(candidate, key) for key in topology_fields):
+            raise ValueError("The manifest changed a topology selected by joint recommendation.")
+        if offloaded_roles != roles.keys() or values["native_cpu_cache_gib"] != candidate.native_cpu_cache_gib:
+            raise ValueError("Joint recommendation requires the planned native CPU KV cache on every serving role.")
+        if not values["prefix_routing"] or not has_precise_router_policy(parsed):
+            raise ValueError("Joint recommendation requires precise prefix-aware routing in the llm-d manifest.")
+        values["evidence_ids"] = [JOINT_SEARCH_ID]
     return type(candidate).model_validate(values)
 
 
@@ -470,7 +483,10 @@ async def render_source_plan(service, run_id, payload, request):
     if not accepted:
         raise ValueError("No composition passed: " + "; ".join(dict.fromkeys(item["reason"] for item in rejected)))
     winner = original.selected_candidate.id
-    if payload.compare and original.request.planning_mode == "manual":
+    joint = original.request.planning_mode == "manual" and any(
+        JOINT_SEARCH_ID in candidate.evidence_ids for candidate in candidates.values()
+    )
+    if payload.compare and original.request.planning_mode == "manual" and not joint:
         requirements = original.request.requirements or DeploymentRequirements(model=original.request.model)
         pd_wanted = pd_auto_choice(requirements)[0]
 
@@ -511,7 +527,7 @@ async def render_source_plan(service, run_id, payload, request):
                 "candidate_id": winner,
                 "slo_status": "unknown",
                 "slo_confidence": 0,
-                "evidence_ids": [],
+                "evidence_ids": [JOINT_SEARCH_ID] if joint else [],
                 "rationale": (
                     f"Source checks selected compatible alternative {winner}. "
                     if winner != original.selected_candidate.id

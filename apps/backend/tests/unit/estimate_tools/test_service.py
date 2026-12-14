@@ -176,7 +176,7 @@ async def test_aisimulate_recommendation_rejects_none_host_offload(monkeypatch):
 
 
 def test_search_sync_ignores_none_request_count_override(monkeypatch):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     request = adapter.legacy_request(RecommendationRequest.model_validate(recommendation_payload()))
     monkeypatch.setattr(Sweeper, "run", lambda _sweeper, config, **_options: SimpleNamespace(candidates=[]))
@@ -278,7 +278,7 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
 
 @pytest.mark.asyncio
 async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypatch):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     data = recommendation_payload()
     data.update(
@@ -756,7 +756,7 @@ async def test_aisimulate_recommendation_supports_engine_setting_search_axes(mon
 
 @pytest.mark.asyncio
 async def test_aisimulate_recommendation_forwards_goal_and_sweep_options(monkeypatch):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     data = recommendation_payload()
     data.update(

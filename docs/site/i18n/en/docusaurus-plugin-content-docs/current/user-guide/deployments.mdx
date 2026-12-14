@@ -308,10 +308,17 @@ plan from the same inputs. Neither path establishes a measured optimum.
 
 Resource limits, workload, request sizes and latency targets are collapsed optional
 sections. Both modes accept mean input/output tokens and P95 TTFT/TPOT SLA
-targets; the **Load target** switch chooses concurrency or QPS (QPS is an Agentic input). Shared-prompt and long-input hints are inferred by
+targets; the **Load target** switch chooses concurrency or QPS. Shared-prompt and long-input hints for Agentic are inferred by
 the AI from the goal and can be corrected after planning in Deployment settings. Manual also has an
 **Optimizations** checklist; unchecked items become forbidden features. Blank inputs remain unspecified;
 saved constraints remain visible when reopened.
+
+In Manual, enter **Shared input prefix (%)** (1–99), both mean token counts, a load
+target, and at least one latency target to opt into AISimulate joint recommendation.
+It searches for the fewest accelerators among evaluated configurations with CPU KV
+offload and Dynamo prefix routing already enabled. Leave the percentage blank to
+use regular planning. The rendered deployment still uses llm-d precise prefix
+routing; passing manifest checks does not verify its latency SLA.
 
 The generated plan prominently retains **Manual plan** or **Agentic plan** alongside
 the model and cluster. **Change setup** returns to the setup page; existing

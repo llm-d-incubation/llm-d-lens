@@ -961,6 +961,12 @@ ensure_venv() {
     # Administration directory provider "Test" action works in local dev.
     log "installing Python dependencies (pip install -e apps/backend[embedded-db,ldap])..."
     .venv/bin/python -m pip install --upgrade pip >/dev/null 2>&1 || true
+    if .venv/bin/python -m pip show aisimulate >/dev/null 2>&1; then
+        .venv/bin/python -m pip uninstall -y aisimulate aisim || {
+            fail "could not remove the old aisimulate distribution"
+            return 1
+        }
+    fi
     run_with_tail 5 .venv/bin/python -m pip install -e "apps/backend[embedded-db,ldap]" || {
         fail "pip install -e apps/backend[embedded-db,ldap] failed — see output above"
         return 1

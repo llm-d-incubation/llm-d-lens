@@ -58,6 +58,10 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
     const selectedGuides = [guide === 'tiered-prefix-cache' ? 'optimized-baseline' : guide];
     const userChoices = new Set(Object.keys(overrides));
     if (candidate.prefix_routing != null && overrides.affinity === undefined && (run.request.planning_mode !== 'manual' || candidate.prefix_routing)) overrides.affinity = candidate.prefix_routing;
+    if (run.request.planning_mode === 'manual' && candidate.evidence_ids?.includes('aic:dynamo-joint-search')) {
+        overrides.index = true;
+        strictTopology = true;
+    }
     if (candidate.native_cpu_cache_gib) {
         if (overrides.prefix === false || overrides.cache === false) throw new Error('CPU KV cache conflicts with a forbidden cache capability.');
         overrides.prefix = true;

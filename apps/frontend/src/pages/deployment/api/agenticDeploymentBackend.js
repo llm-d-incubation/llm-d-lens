@@ -89,6 +89,7 @@ export function requirementsFromRun(run) {
         plannerPrompt: request.planner_prompt?.replace(/^(?:balanced|throughput|latency|cost|reliability) priority\.(?: Compare at most \d+ candidates\.)?\s*/, '') || '',
         inputTokens: text(workload.inputTokens), outputTokens: text(workload.outputTokens),
         concurrency: text(workload.concurrency), requestRate: text(workload.requestRate),
+        ...(workload.sharedPrefixPercent == null ? {} : { sharedPrefixPercent: text(workload.sharedPrefixPercent) }),
         prefixReuse: workload.prefixReuse == null ? DEFAULT_REQUIREMENTS.prefixReuse : workload.prefixReuse ? 'yes' : 'no',
         useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : request.planning_facts?.use_case || DEFAULT_REQUIREMENTS.useCase,
         requiredFeatures: [...(requirements.required_features || [])],
@@ -120,7 +121,12 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (maxCandidates > 10 || maxDuration > 180) throw new Error('Search is limited to 10 candidates and 180 minutes.');
     const budget = number('maxAccelerators', true);
     const inputTokens = number('inputTokens', true), outputTokens = number('outputTokens', true);
+    const sharedPrefixPercent = mode === 'manual' ? number('sharedPrefixPercent', true) : null;
+    if (sharedPrefixPercent != null && (sharedPrefixPercent >= 100 || !inputTokens || !outputTokens || !(concurrency || requestRate))) {
+        throw new Error('Joint recommendation needs a shared prefix of 1–99%, explicit input and output tokens, and a load target.');
+    }
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
+    if (sharedPrefixPercent != null && !ttft && !tpot) throw new Error('Joint recommendation needs a TTFT or TPOT target.');
     const plannerPrompt = mode === 'agentic' ? (values.plannerPrompt || '').trim() : '';
     if (plannerPrompt.length > 1800) throw new Error('Deployment preference must be at most 1800 characters.');
     if (plannerPrompt && !aiProviderId) throw new Error('Select an AI provider to interpret your goal, or use the structured traffic and limits.');
@@ -128,7 +134,7 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     const prefillHeavy = ['long-inputs', 'summarization'].includes(values.useCase);
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
-    const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy };
+    const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy, ...(sharedPrefixPercent == null ? {} : { sharedPrefixPercent }) };
     return {
         model: draft.model, deployment_name: draft.deploymentName, description: draft.description || '',
         cluster_session_id: clusterSessionId, storage_type: 'model-cache', storage_volume_id: draft.storageVolumeId,

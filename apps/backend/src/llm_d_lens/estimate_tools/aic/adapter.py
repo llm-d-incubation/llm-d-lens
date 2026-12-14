@@ -316,7 +316,7 @@ def _validate_backend_setting(key: str, value: object, *, mode: str):
             raise ValueError("Unsupported AISimulate value for wideep_num_slots")
         return value
     if key == "speculation":
-        from aisimulate.config.engine import NgramSpeculationConfig
+        from aisim.config.engine import NgramSpeculationConfig
 
         return NgramSpeculationConfig.model_validate(value).model_dump(mode="json")
     if key == "kv_transfer_bytes_per_token":
@@ -400,7 +400,7 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
             if settings["host_offload"] is None:
                 settings.pop("host_offload")
             else:
-                from aisimulate.config.engine import HostOffloadConfig
+                from aisim.config.engine import HostOffloadConfig
 
                 if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
                     raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")

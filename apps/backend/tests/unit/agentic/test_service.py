@@ -367,6 +367,78 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
     assert restored.status == AgenticDeploymentStatus.AWAITING_APPROVAL
 
 
+def test_manual_joint_search_generates_only_simulated_topologies(monkeypatch):
+    from dataclasses import replace
+
+    from llm_d_lens.estimate_tools.aic.service import AICDynamoUnsupportedTopologyError
+
+    service = _shared_service(monkeypatch)
+    calls = []
+
+    async def resolve(_cluster, _model, requested, **kwargs):
+        assert not kwargs["include_supplementary_evidence"]
+        return ResolvedPlanningFacts(
+            facts=replace(requested, free_gpu_count=4, vram_per_gpu_gib=48, cpu_buffer_gib=64),
+            cluster_snapshot={"hardware": {"accelerators": [{"id": "nvidia", "gpuCount": 4}]}},
+        )
+
+    async def recommend(config):
+        calls.append(config)
+        assert config["router"]["policy"] == "kv_router"
+        assert config["traffic"]["load"]["concurrency"] == 4
+        assert config["optimization"]["constraints"]["max_candidate_gpus"] == 2
+        workers = config["engine"]["workers"]
+        for worker in workers.values():
+            assert worker["kv_cache"]["host_offload"]["num_host_blocks"] > 0
+        if config["engine"]["mode"] == "disaggregated":
+            raise AICDynamoUnsupportedTopologyError("Fixture has no P/D model data.")
+        worker = workers["aggregated"]
+        tp = worker["parallelism"]["preset"][0]["tensor"]
+        return {
+            "candidates": [
+                {
+                    "status": "feasible",
+                    "used_gpus": tp,
+                    "metrics": {"p95_ttft_ms": 50 if tp == 2 else 300},
+                    "prediction_config": {
+                        "router": config["router"],
+                        "engine": {
+                            "workers": {
+                                "aggregated": {
+                                    **worker,
+                                    "parallelism": {"tensor": tp, "replicas": 1},
+                                }
+                            }
+                        },
+                    },
+                }
+            ]
+        }
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
+    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
+    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
+    run = asyncio.run(
+        service.create(
+            _shared_request(
+                workload={"inputTokens": 256, "outputTokens": 16, "concurrency": 4, "sharedPrefixPercent": 50},
+                performance_targets={"ttftMs": 200},
+            )
+        )
+    )
+    assert len(calls) == 3
+    assert len(run.candidates) == 1
+    candidate = run.candidates[0]
+    assert candidate.tensor_parallel_size == 2
+    assert candidate.prefix_routing is True and candidate.native_cpu_cache_gib == 8
+    assert candidate.slo_status == "unknown"
+    assert run.selected_candidate.id == candidate.id
+    assert "aic:dynamo-joint-search" in run.decision_evidence_ids
+    evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
+    assert any(item.get("unsupported") == "Fixture has no P/D model data." for item in evidence.details["runs"])
+
+
 def test_manual_reports_when_no_candidate_passes_final_ranking(monkeypatch):
     service = _shared_service(monkeypatch)
     monkeypatch.setattr("llm_d_lens.agentic.service.rank_manual_candidates", lambda *_: [])

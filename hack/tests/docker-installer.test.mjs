@@ -1151,7 +1151,7 @@ exit 0
   assert.match(dockerfile, /--mount=type=secret,id=npm_config_registry/);
   assert.match(dockerfile, /NPM_CONFIG_CACHE=/);
   assert.match(dockerfile, /unset PIP_EXTRA_INDEX_URL/);
-  assert.match(dockerfile, /--only-binary=aisimulate/);
+  assert.match(dockerfile, /--only-binary=aisim\b/);
   assert.match(dockerfile, /tomllib/);
 
   // compose.dev.yaml contract: forwards both case proxy args and optional BuildKit secret mirrors without empty defaults.

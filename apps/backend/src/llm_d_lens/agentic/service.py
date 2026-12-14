@@ -60,9 +60,11 @@ from llm_d_lens.infrastructure.kubernetes import list_resources
 from .benchmark_evidence import BenchmarkRecord
 from .configuration import AGENTIC_RUNTIME_BACKEND, build_agentic_configuration
 from .facts import (
+    JOINT_SEARCH_ID,
     PlanningEvidence,
     PlanningHardwareSnapshot,
     ResolvedPlanningFacts,
+    manual_joint_search,
     resolve_planning_facts,
     resolve_public_rag_evidence,
     resolve_retrieval_hardware,
@@ -264,6 +266,12 @@ class AgenticDeploymentService:
                     )
                     request = request.model_copy(update={"requirements": requirements})
             workload = requirements.workload
+            shared_prefix_percent = workload.get("sharedPrefixPercent") if request.planning_mode == "manual" else None
+            shared_prefix_ratio = (
+                shared_prefix_percent / 100
+                if shared_prefix_percent is not None
+                else (None if workload.get("prefixReuse") is None else int(workload["prefixReuse"]))
+            )
             if workload.get("concurrency") is not None and workload.get("requestRate") is not None:
                 raise ValueError("Choose concurrency or request rate, not both.")
             request = request.model_copy(
@@ -285,7 +293,7 @@ class AgenticDeploymentService:
                             if workload_applicability(requirements)["pd_disaggregation"] is True
                             else "general-chat"
                         ),
-                        shared_prefix_ratio=1 if workload.get("prefixReuse") is True else 0,
+                        shared_prefix_ratio=shared_prefix_ratio or 0,
                         prefill_heavy=workload_applicability(requirements)["pd_disaggregation"] is True,
                         workload_profile=WorkloadProfile(
                             mean_input_tokens=workload.get("inputTokens"),
@@ -293,9 +301,7 @@ class AgenticDeploymentService:
                             mean_output_tokens=workload.get("outputTokens"),
                             concurrency=workload.get("concurrency"),
                             request_rate=workload.get("requestRate"),
-                            shared_prefix_ratio=None
-                            if workload.get("prefixReuse") is None
-                            else int(workload["prefixReuse"]),
+                            shared_prefix_ratio=shared_prefix_ratio,
                         ),
                     ),
                 }
@@ -328,29 +334,68 @@ class AgenticDeploymentService:
         )
         deterministic = DeterministicPlanner()
         run_id = str(uuid4())
+        requirements = request.requirements
+        joint_percent = (
+            requirements.workload.get("sharedPrefixPercent")
+            if request.planning_mode == "manual" and requirements is not None
+            else None
+        )
         with self._snapshot_store.capture_requests(run_id, "generator") as generator_requests:
-            candidates, generation, resolved = await self._generate_candidates(
-                provider,
-                session.server_id,
-                request.model,
-                planning_facts,
-                request.planner_prompt,
-                provider_requested=bool(request.ai_provider_id) and request.planning_mode == "agentic",
-                aic_load_target=True,
-                on_progress=on_progress,
-                principal_id=principal_id,
-                authorized_records=list(internal.records),
-                hardware_snapshot=hardware_snapshot,
-            )
+            if joint_percent is not None and requirements is not None:
+                await self._emit_progress(
+                    on_progress,
+                    {
+                        "phase": "generation",
+                        "status": "running",
+                        "message": "Searching with AISimulate Dynamo KV Router and CPU KV offload.",
+                    },
+                )
+                resolved = await resolve_planning_facts(
+                    session.server_id,
+                    request.model,
+                    planning_facts,
+                    hardware_snapshot=hardware_snapshot,
+                    include_supplementary_evidence=False,
+                )
+                candidates, generation, resolved = await self._generate_manual_joint(
+                    request,
+                    resolved,
+                    joint_percent,
+                )
+                await self._emit_progress(
+                    on_progress,
+                    {
+                        "phase": "generation",
+                        "status": "complete",
+                        "message": f"Joint search used G2 CPU KV offload and Dynamo KV Router from the start. "
+                        f"{len(candidates)} simulated topology candidate(s) passed initial cluster validation.",
+                    },
+                )
+            else:
+                candidates, generation, resolved = await self._generate_candidates(
+                    provider,
+                    session.server_id,
+                    request.model,
+                    planning_facts,
+                    request.planner_prompt,
+                    provider_requested=bool(request.ai_provider_id) and request.planning_mode == "agentic",
+                    aic_load_target=True,
+                    on_progress=on_progress,
+                    principal_id=principal_id,
+                    authorized_records=list(internal.records),
+                    hardware_snapshot=hardware_snapshot,
+                )
             resolved = with_public_rag_evidence(resolved, public_rag)
             resolved = self._with_cases(resolved, planning_facts, cases)
         if provider is not None and generation["fallback_reason"]:
             raise ValueError(self._ai_failure_message("candidate generation", generation["fallback_reason"]))
-        await self._emit_aic_summary(on_progress, resolved)
+        if joint_percent is None:
+            await self._emit_aic_summary(on_progress, resolved)
         if request.requirements is not None:
-            candidates = manual_combinations(candidates, resolved.facts, request.requirements)
-            if request.planning_mode == "manual":
-                request, candidates = self._apply_aic_assessment(request, candidates, resolved.facts)
+            if joint_percent is None:
+                candidates = manual_combinations(candidates, resolved.facts, request.requirements)
+                if request.planning_mode == "manual":
+                    request, candidates = self._apply_aic_assessment(request, candidates, resolved.facts)
             candidates = [
                 candidate.model_copy(
                     update={
@@ -367,6 +412,8 @@ class AgenticDeploymentService:
         valid_candidate_count = sum(candidate.deployable for candidate in candidates)
         rejected_candidates = [candidate for candidate in candidates if not candidate.deployable]
         validation_message = candidate_validation_message(candidates)
+        if joint_percent is not None:
+            validation_message += " Candidates come from joint simulation; llm-d deployment SLA is not verified."
         await self._emit_progress(
             on_progress,
             {
@@ -445,21 +492,39 @@ class AgenticDeploymentService:
             raise ValueError("no deployable Agentic candidate: " + "; ".join(decision.unmet_constraints))
         if request.planning_mode == "manual":
             manual_requirements = request.requirements or DeploymentRequirements(model=request.model)
-            ranked = rank_manual_candidates(deterministic_candidates, manual_requirements, deterministic_facts)
+            ranked = (
+                sorted(
+                    (item for item in deterministic_candidates if item.deployable), key=lambda item: item.required_gpus
+                )
+                if joint_percent is not None
+                else rank_manual_candidates(deterministic_candidates, manual_requirements, deterministic_facts)
+            )
             if not ranked:
                 raise ValueError("No Manual candidate satisfies the configured resource and performance targets.")
             # Keep recipe diversity, not three sizes of the same mechanism set.
             scored_candidates = []
             seen = set()
             for item in ranked:
-                signature = (item.provider_ref, item.prefix_routing, bool(item.native_cpu_cache_gib))
+                signature = (
+                    item.id
+                    if joint_percent is not None
+                    else (item.provider_ref, item.prefix_routing, bool(item.native_cpu_cache_gib))
+                )
                 if signature not in seen:
                     scored_candidates.append(item)
                     seen.add(signature)
+                if joint_percent is not None and len(scored_candidates) >= request.planning_facts.max_candidates:
+                    break
             decision = decision.model_copy(
                 update={
                     "candidate_id": scored_candidates[0].id,
+                    **({"evidence_ids": [JOINT_SEARCH_ID]} if joint_percent is not None else {}),
                     "rationale": (
+                        "AISimulate ranked feasible joint candidates by accelerator count with CPU offload and "
+                        "Dynamo KV Router. Separate llm-d manifest validation does not verify its SLA."
+                    )
+                    if joint_percent is not None
+                    else (
                         f"Combine applicable optimizations within current capacity. Compared {len(ranked)} "
                         f"configurations; the {manual_requirements.objective} preference chooses the topology after "
                         "capability coverage and the concurrency target. Source checks determine the final enabled set."
@@ -476,6 +541,7 @@ class AgenticDeploymentService:
         if (
             request.requirements is not None
             and request.planning_mode == "manual"
+            and joint_percent is None
             and selected.max_concurrent_requests is not None
         ):
             profile = request.planning_facts.workload_profile
@@ -488,6 +554,14 @@ class AgenticDeploymentService:
             if tokens:
                 cap = int(selected.max_concurrent_requests * request.max_model_len / min(tokens, request.max_model_len))
                 request = request.model_copy(update={"max_num_seqs": min(request.max_num_seqs, max(1, cap))})
+        metadata = self._decision_metadata(planner_name, planner_model, scored_candidate_count)
+        if joint_percent is not None:
+            metadata = metadata.model_copy(
+                update={
+                    "selection_method": "Fewest accelerators among validated joint-simulation candidates.",
+                    "score_method": "Joint simulation is not an llm-d measurement or deployment SLA.",
+                }
+            )
         run = AgenticDeploymentRun(
             id=run_id,
             status=AgenticDeploymentStatus.AWAITING_APPROVAL,
@@ -499,7 +573,7 @@ class AgenticDeploymentService:
             decision=decision,
             planning_evidence=resolved.evidence,
             decision_evidence_ids=self._decision_evidence_ids(decision_facts, selected, decision),
-            decision_metadata=self._decision_metadata(planner_name, planner_model, scored_candidate_count),
+            decision_metadata=metadata,
             planning_cluster_snapshot=resolved.cluster_snapshot,
             generator=generation["name"],
             generator_model=generation["model"],
@@ -786,6 +860,108 @@ class AgenticDeploymentService:
         ):
             return "invalid_response"
         return "provider_unavailable"
+
+    @staticmethod
+    async def _generate_manual_joint(
+        request: AgenticDeploymentCreateRequest, resolved: ResolvedPlanningFacts, prefix_percent: int
+    ) -> tuple[list[PlannedCandidate], dict[str, Any], ResolvedPlanningFacts]:
+        requirement = request.requirements
+        if requirement is None:
+            raise ValueError("Joint recommendation requires structured Manual requirements.")
+        if set(requirement.forbidden_features) & {
+            "prefix_cache",
+            "external_kv_cache",
+            "prefix_routing",
+            "prefix",
+            "cache",
+            "affinity",
+            "index",
+        }:
+            raise ValueError("Joint recommendation requires CPU KV offload, prefix caching and precise prefix routing.")
+        provider_ref = requirement.hard_constraints.get("providerRef")
+        if "pd_disaggregation" in requirement.forbidden_features or "transfer" in requirement.forbidden_features:
+            if provider_ref == "pd-disaggregation":
+                raise ValueError("Joint recommendation cannot use a forbidden P/D topology.")
+            provider_ref = provider_ref or "optimized-baseline"
+        if set(requirement.required_features) & {"pd_disaggregation", "transfer"}:
+            if provider_ref and provider_ref != "pd-disaggregation":
+                raise ValueError("Joint recommendation requires P/D, but the selected provider does not use it.")
+            provider_ref = "pd-disaggregation"
+        gpu_budget = requirement.hard_constraints.get("maxAccelerators")
+        if gpu_budget is not None:
+            resolved = resolved.model_copy(
+                update={"facts": replace(resolved.facts, free_gpu_count=min(gpu_budget, resolved.facts.free_gpu_count))}
+            )
+        evidence = await manual_joint_search(
+            resolved,
+            request.model,
+            prefix_percent,
+            max_num_seqs=request.max_num_seqs,
+            max_num_batched_tokens=request.max_num_batched_tokens,
+            provider_ref=provider_ref,
+        )
+        facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))
+        resolved = resolved.model_copy(
+            update={
+                "evidence": [*resolved.evidence, evidence],
+                "facts": facts,
+                "trace": [
+                    *(item for item in resolved.trace if item["phase"] != "aic"),
+                    {
+                        "phase": "aic",
+                        "status": "complete",
+                        "evidence_id": JOINT_SEARCH_ID,
+                        "router": "kv_router",
+                        "host_offload": "G2",
+                        "search_target": "min_gpus",
+                    },
+                ],
+            }
+        )
+        topology_fields = (
+            "provider_ref",
+            "tensor_parallel_size",
+            "replicas",
+            "prefill_tensor_parallel_size",
+            "prefill_replicas",
+        )
+        proposals, cache_sizes = [], {}
+        for row in evidence.details["candidates"]:
+            topology = {key: row[key] for key in topology_fields}
+            cache_sizes.setdefault(tuple(topology.values()), row["cache_gib"])
+            proposals.append(
+                CandidateProposal(
+                    **topology,
+                    rationale="AISimulate Dynamo joint CPU KV offload and prefix routing recommendation.",
+                    evidence_ids=[JOINT_SEARCH_ID],
+                )
+            )
+        validated = CandidateValidator().validate(facts, proposals)
+        candidates = [
+            item.model_copy(
+                update={
+                    "native_cpu_cache_gib": cache_sizes[tuple(getattr(item, key) for key in topology_fields)],
+                    "prefix_routing": True,
+                }
+            )
+            for item in validated.accepted
+        ]
+        if not candidates:
+            reasons = sorted({reason for item in validated.rejected for reason in item.rejection_reasons})
+            raise ValueError("No joint recommendation passes cluster validation: " + "; ".join(reasons))
+        return (
+            candidates,
+            {
+                "name": "deterministic",
+                "model": None,
+                "fallback_reason": None,
+                "fallback_detail": None,
+                "tool_trace": [],
+                "candidate_proposals": [proposal.model_dump() for proposal in proposals],
+                "rejected": validated.rejected,
+            },
+            resolved,
+        )
 
     async def _generate_candidates(
         self,
