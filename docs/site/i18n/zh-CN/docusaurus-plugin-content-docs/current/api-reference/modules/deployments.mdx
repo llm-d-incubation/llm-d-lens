@@ -275,6 +275,8 @@ Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、�
 保留候选也覆盖独立路由选择。选择说明公开此规则，而不宣称实测最优。
 缓存与路由组合不继承未组合拓扑的性能证据。
 
+仅新版 Manual：在 `requirements.workload.sharedPrefixPercent` 传入 1–99 的整数即可选择 Dynamo 联合搜索。同时提供 `inputTokens`、`outputTokens`、`concurrency` 或 `requestRate`（二选一）和至少一个延迟目标。`aic:dynamo-joint-search` 记录合成负载、G2 缓存、`kv_router` 和可行候选。对于 QPS，有界 `min_gpus` 搜索以目标 QPS 作为模拟有效吞吐的下限，发送负载比目标高 5%。联合搜索无结果时不会回退到普通拓扑。源码校验要求保留规划拓扑、原生 offload 和 llm-d 精确前缀路由，不将仿真指标作为部署 SLA 的证据。
+
 #### 全量 Guide 源码组合
 
 集成编辑器使用所选集群固定版本的源码，而不是五个写死的优化开关：

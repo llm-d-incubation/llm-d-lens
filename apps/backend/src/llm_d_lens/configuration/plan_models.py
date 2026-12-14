@@ -15,6 +15,7 @@ _WORKLOAD_KEYS = {
         "concurrency",
         "requestRate",
         "prefixReuse",
+        "sharedPrefixPercent",
         "prefillHeavy",
     )
 }
@@ -72,6 +73,9 @@ class DeploymentRequirements(BaseModel):
         for key in ("prefixReuse", "prefillHeavy"):
             if self.workload.get(key) is not None and not isinstance(self.workload[key], bool):
                 raise ValueError(f"{key} must be true, false or null.")
+        prefix_percent = self.workload.get("sharedPrefixPercent")
+        if prefix_percent is not None and (type(prefix_percent) is not int or not 1 <= prefix_percent <= 99):
+            raise ValueError("sharedPrefixPercent must be a whole number between 1 and 99.")
         for key in ("inputTokens", "p95InputTokens", "outputTokens", "concurrency", "requestRate"):
             value = self.workload.get(key)
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):

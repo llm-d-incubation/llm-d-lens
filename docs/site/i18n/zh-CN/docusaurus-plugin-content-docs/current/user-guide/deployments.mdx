@@ -231,7 +231,9 @@ Agentic 需要 AI 提供方，没有时 Agentic 选项不可用。AI 请求失�
 可点击 **Use Manual plan** 用相同输入生成 Manual 方案。两者都不代表已经获得实测最优解。
 
 资源限制、负载、请求长度和 SLA 目标默认收起且可选。两种模式都支持平均输入/输出 token 和 P95 TTFT/TPOT SLA 目标；
-**Load target（负载目标）**开关在并发与 QPS 之间二选一（QPS 属于 Agentic 输入）；共享提示词和长输入提示由 AI 从目标推断，规划后可在 Deployment settings 中修正。Manual 另有 **Optimizations（优化）**勾选列表，取消勾选的项会成为禁止的优化。
+**Load target（负载目标）**开关在并发与 QPS 之间二选一。Agentic 的共享提示词和长输入提示由 AI 从目标推断，规划后可在 Deployment settings 中修正。Manual 另有 **Optimizations（优化）**勾选列表，取消勾选的项会成为禁止的优化。
+
+在 Manual 中，填写 **Shared input prefix (%)（共享输入前缀比例）**（1–99）、平均输入和输出 token 数、一个负载目标及至少一个延迟目标，即可启用 AISimulate 联合推荐。搜索从一开始就启用 CPU KV offload 和 Dynamo 前缀路由，在已评估配置中寻找最省卡的方案。留空则沿用普通规划。实际部署仍使用 llm-d 精确前缀路由；清单校验通过不代表部署满足延迟 SLA。
 留空保持未指定，重新编辑时已保存的约束会展开显示。
 
 方案标题突出 **Manual plan** 或 **Agentic plan**，同时显示模型和集群。

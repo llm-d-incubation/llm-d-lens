@@ -32,7 +32,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
     const patch = key => event => setValue(current => ({ ...current, [key]: event.target.value }));
     const hasValues = keys => keys.some(key => initialValue?.[key] !== '' && initialValue?.[key] != null);
     const number = (key, label, placeholder, max) => <label className="block text-sm text-theme-text">{label}
-        <Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={value[key]} placeholder={placeholder} onChange={patch(key)} />
+        <Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={value[key] ?? ''} placeholder={placeholder} onChange={patch(key)} />
     </label>;
     const objectives = OPTIMIZATION_OBJECTIVES.filter(([id]) => ['balanced', 'latency', 'throughput', value.objective].includes(id));
     return <form id="deployment-requirements" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => { event.preventDefault(); onSubmit(value); }}>
@@ -66,13 +66,15 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                     </div>
                     <p className="mt-3 text-xs text-theme-muted">Concurrency sizes serving replicas from per-replica KV capacity; QPS requires AIC prediction support. The resource limit constrains the topology.</p>
                 </details>
-                <details open={hasValues(['inputTokens', 'outputTokens'])}>
+                <details open={hasValues(['inputTokens', 'outputTokens', 'sharedPrefixPercent'])}>
                     <summary className="cursor-pointer text-sm font-medium">Request shape <span className="font-normal text-theme-muted">/ optional size hints</span></summary>
                     <div className="mt-3 grid gap-4 md:grid-cols-2">
                         {number('inputTokens', 'Mean input tokens', 'Optional estimate')}
                         {number('outputTokens', 'Mean output tokens', 'Optional estimate')}
+                        {mode === 'manual' && number('sharedPrefixPercent', 'Shared input prefix (%)', 'Joint recommendation off', 99)}
                     </div>
                     <p className="mt-3 text-xs text-theme-muted">{mode === 'manual' ? 'With mean input and output tokens, AIC compares P/D with combined serving.' : 'The AI infers prefix reuse and prefill-heavy traffic from your goal and these token counts; correct them after planning in Deployment settings.'}</p>
+                    {mode === 'manual' && <p className="mt-2 text-xs text-theme-muted">A shared prefix of 1–99% enables joint search with CPU offload and Dynamo prefix routing. Enter both token counts, a load target, and a latency target.</p>}
                 </details>
                 <details open={hasValues(['ttftMs', 'tpotMs'])}>
                     <summary className="cursor-pointer text-sm font-medium">SLA targets <span className="font-normal text-theme-muted">/ optional P95 latency</span></summary>

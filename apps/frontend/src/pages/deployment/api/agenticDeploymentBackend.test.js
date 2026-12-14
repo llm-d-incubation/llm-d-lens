@@ -59,6 +59,16 @@ test('both modes leave workload traits unspecified by default', () => {
     }
 });
 
+test('only Manual opts into joint recommendation with explicit load, request shape and latency', () => {
+    const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
+    const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
+    assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
+    assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
+    assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, undefined);
+    assert.throws(() => deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual'), /load target/);
+    assert.throws(() => deploymentPlanningRequest(draft, { ...values, ttftMs: '' }, 'session-a', 'manual'), /TTFT or TPOT/);
+});
+
 test('Manual and Agentic send the same workload, request shape and SLA fields', () => {
     const values = { ...DEFAULT_REQUIREMENTS, objective: 'throughput', concurrency: '64', inputTokens: '2048', outputTokens: '128', requestRate: '2', ttftMs: '300', useCase: 'long-inputs', prefixReuse: 'yes' };
     const requests = ['manual', 'agentic'].map(mode => deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', mode, 'provider'));

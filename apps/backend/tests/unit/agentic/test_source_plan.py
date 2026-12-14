@@ -78,6 +78,36 @@ def bundle(features=("prefix",)):
     }
 
 
+def test_joint_candidate_rejects_changed_topology_missing_cache_and_imprecise_router(monkeypatch):
+    candidate = PlannedCandidate(
+        id="joint",
+        provider_ref="optimized-baseline",
+        replicas=1,
+        tensor_parallel_size=1,
+        required_gpus=1,
+        deployable=True,
+        max_model_len=1024,
+        gpu_memory_utilization=0.9,
+        native_cpu_cache_gib=2,
+        prefix_routing=True,
+        evidence_ids=[source.JOINT_SEARCH_ID],
+    )
+    manifest = bundle(features=("prefix", "affinity"))
+    with pytest.raises(ValueError, match="native CPU KV cache"):
+        source.candidate_from_bundle(candidate, manifest)
+    docs = source.bundle_documents(manifest)
+    cfg = {"kv_connector": "OffloadingConnector", "kv_connector_extra_config": {"cpu_bytes_to_use": 2 * 1024**3}}
+    deployment = next(doc for doc in docs if doc["kind"] == "Deployment")
+    deployment["spec"]["template"]["spec"]["containers"][0]["args"].append("--kv-transfer-config=" + json.dumps(cfg))
+    manifest["files"][0]["content"] = dump(docs)
+    with pytest.raises(ValueError, match="precise prefix-aware routing"):
+        source.candidate_from_bundle(candidate, manifest)
+    monkeypatch.setattr(source, "has_precise_router_policy", lambda _docs: True)
+    assert source.candidate_from_bundle(candidate, manifest).evidence_ids == [source.JOINT_SEARCH_ID]
+    with pytest.raises(ValueError, match="changed a topology"):
+        source.candidate_from_bundle(candidate.model_copy(update={"replicas": 2}), manifest)
+
+
 @pytest.fixture
 def workflow(monkeypatch, tmp_path):
     facts = PlanningFacts(8, 32, 4, cpu_buffer_gib=128)

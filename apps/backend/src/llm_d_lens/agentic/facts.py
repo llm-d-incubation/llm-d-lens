@@ -42,7 +42,14 @@ from llm_d_lens.core.exceptions import (
 )
 from llm_d_lens.db.dao.public_benchmark_record_query import PublicBenchmarkRecordQueryDao
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICRequest
-from llm_d_lens.estimate_tools.aic.service import AICError, AICPlanningPolicyError, check_support, search
+from llm_d_lens.estimate_tools.aic.service import (
+    AICDynamoUnsupportedTopologyError,
+    AICError,
+    AICPlanningPolicyError,
+    check_support,
+    dynamo_recommend,
+    search,
+)
 from llm_d_lens.hardware.models import HardwareProfile
 from llm_d_lens.hardware.registry import all_profiles
 
@@ -50,6 +57,7 @@ from .planner import AICCandidatePrediction, PlanningFacts, public_rag_workload,
 from .planning_requirements import NumericRequirement, enrich_planning_requirements
 
 _GIB = 1024**3
+JOINT_SEARCH_ID = "aic:dynamo-joint-search"
 logger = logging.getLogger(__name__)
 
 
@@ -733,6 +741,245 @@ def _select_gpu_capacity(requested: PlanningFacts, available_gpus: int, gpu_coun
     return requested.custom_gpu_count
 
 
+def _aic_system(hardware: dict[str, Any]) -> str:
+    profiles = {profile.id: profile for profile in all_profiles()}
+    systems = []
+    for accelerator in hardware.get("accelerators", []):
+        profile = profiles.get(accelerator.get("id"))
+        systems.append(profile.planning.aic_system_for_models(accelerator.get("models") or []) if profile else None)
+    if not systems or systems[0] is None or None in systems or len(set(systems)) != 1:
+        raise ValueError("Cluster hardware does not identify a single supported AIC system")
+    return systems[0]
+
+
+async def manual_joint_search(
+    resolved: ResolvedPlanningFacts,
+    model: str,
+    prefix_percent: int,
+    *,
+    max_num_seqs: int,
+    max_num_batched_tokens: int,
+    provider_ref: str | None,
+) -> PlanningEvidence:
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
+
+    facts = resolved.facts
+    profile = facts.workload_profile
+    if not profile or not profile.mean_input_tokens or not profile.mean_output_tokens:
+        raise ValueError("Joint recommendation requires explicit input and output token counts.")
+    if (profile.concurrency is None) == (profile.request_rate is None):
+        raise ValueError("Joint recommendation requires one concurrency or QPS target.")
+    input_tokens, output_tokens = int(profile.mean_input_tokens), int(profile.mean_output_tokens)
+    if (input_tokens, output_tokens) != (profile.mean_input_tokens, profile.mean_output_tokens):
+        raise ValueError("Joint recommendation requires whole input and output token counts.")
+    if input_tokens + output_tokens > facts.context_length or input_tokens * prefix_percent < 1600:
+        raise ValueError(
+            "Joint recommendation needs at least one 16-token shared block and a workload within context length."
+        )
+    if facts.free_gpu_count < 1:
+        raise ValueError("Joint recommendation requires available accelerators.")
+    if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
+        raise ValueError("Joint recommendation supports aggregated vLLM or P/D serving.")
+    hardware = _aic_system(resolved.cluster_snapshot.get("hardware") or {})
+    try:
+        backend_version = resolve_backend_version(hardware, "vllm")
+    except NoPerfDatabase as error:
+        raise ValueError(f"No AISimulate vLLM performance database is available for {hardware}.") from error
+    block_size = 16
+    concurrency = int(profile.concurrency) if profile.concurrency else None
+    if profile.concurrency is not None and (
+        not concurrency or concurrency != profile.concurrency or concurrency > 1024
+    ):
+        raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
+    qps = profile.request_rate
+    load = (
+        {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
+        if qps is not None
+        else {"type": "concurrency", "concurrency": concurrency}
+    )
+    budget = min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count)
+    if budget < 1:
+        raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")
+    targets = {
+        key: value
+        for key, value in {
+            "p95_ttft_ms": facts.ttft_slo_ms,
+            "p95_tpot_ms": facts.tpot_slo_ms,
+            "p95_e2e_latency_ms": facts.end_to_end_latency_slo_ms,
+        }.items()
+        if value is not None
+    }
+    if not targets:
+        raise ValueError("Joint recommendation needs at least one latency target to minimize accelerators.")
+    if facts.end_to_end_latency_slo_ms is not None:
+        native_sla = {"e2e_ms": facts.end_to_end_latency_slo_ms}
+    else:
+        native_sla = {
+            key: value
+            for key, value in {
+                "ttft_ms": facts.ttft_slo_ms,
+                "itl_ms": facts.tpot_slo_ms,
+            }.items()
+            if value is not None
+        }
+    constraints: dict[str, int | float] = {"max_candidate_gpus": facts.free_gpu_count}
+    if qps is not None:
+        constraints["min_goodput_rps"] = qps
+    modes = [
+        mode
+        for mode, provider, minimum in (
+            ("aggregated", "optimized-baseline", 1),
+            ("disaggregated", "pd-disaggregation", 2),
+        )
+        if (provider_ref is None or provider == provider_ref) and facts.free_gpu_count >= minimum
+    ]
+    configs, results = [], {}
+    try:
+        async with asyncio.timeout(240):
+            for tp in (1, 2, 4, 8):
+                if tp > facts.free_gpu_count:
+                    break
+                kv_bytes = await asyncio.to_thread(estimate_kv_bytes_per_token, model, tp_size=tp, pp_size=1)
+                host_blocks = int(budget * _GIB) // (block_size * kv_bytes * tp)
+                if not host_blocks:
+                    continue
+                cache_gib = host_blocks * block_size * kv_bytes * tp / _GIB
+                for mode in modes:
+                    roles = ["aggregated"] if mode == "aggregated" else ["prefill", "decode"]
+                    per_role = facts.free_gpu_count // tp - len(roles) + 1
+                    if per_role < 1:
+                        continue
+                    worker = {
+                        "parallelism": {
+                            "preset": [
+                                {
+                                    "replicas": replicas,
+                                    "tensor": tp,
+                                    "pipeline": 1,
+                                    "attention_data": 1,
+                                    "moe_tensor": tp,
+                                    "moe_expert": 1,
+                                }
+                                for replicas in sorted({min(x, per_role) for x in (1, 2, 4, 8, per_role)})
+                            ]
+                        },
+                        "scheduler": {"max_sequences": max_num_seqs, "max_batched_tokens": max_num_batched_tokens},
+                        "kv_cache": {
+                            "block_size": block_size,
+                            "prefix_caching": True,
+                            "bytes_per_token": kv_bytes,
+                            "capacity": {"type": "default", "memory_fraction": facts.gpu_memory_utilization},
+                            "host_offload": {
+                                "scope": "dp_rank_local",
+                                "num_host_blocks": host_blocks,
+                                "d2h_bandwidth_gbps": 32,
+                                "h2d_bandwidth_gbps": 32,
+                            },
+                        },
+                    }
+                    config = {
+                        "traffic": {
+                            "source": {
+                                "type": "synthetic-session",
+                                "new_input_tokens_per_turn": input_tokens,
+                                "output_tokens_per_turn": output_tokens,
+                                "session": {
+                                    "turns": 2,
+                                    "prefix_groups": 8,
+                                    "shared_prefix_ratio": prefix_percent / 100,
+                                },
+                            },
+                            "load": load,
+                            "stop": {"sessions": max(64, 4 * (concurrency or 1))},
+                        },
+                        "engine": {
+                            "model": model,
+                            "hardware": hardware,
+                            "backend": "vllm",
+                            "backend_version": backend_version,
+                            "mode": mode,
+                            "context_length": facts.context_length,
+                            "workers": dict.fromkeys(roles, worker),
+                        },
+                        "router": {"policy": "kv_router"},
+                        "optimization": {"target": "min_gpus", "constraints": constraints},
+                        "evaluation": {"sla": native_sla},
+                        "optimizer": {"algorithm": "random", "max_trials": 12, "parallelism": 1, "seed": 42},
+                    }
+                    logger.info(
+                        "Manual joint recommendation: mode=%s tp=%d router=kv_router G2_host_blocks=%d load=%s",
+                        mode,
+                        tp,
+                        host_blocks,
+                        load,
+                    )
+                    try:
+                        report = await dynamo_recommend(config)
+                    except AICDynamoUnsupportedTopologyError as error:
+                        configs.append({"input": config, "unsupported": str(error)})
+                        continue
+                    configs.append({"input": config, "counts": report.get("counts")})
+                    for row in report["candidates"]:
+                        if row["status"] != "feasible":
+                            continue
+                        metrics = row["metrics"]
+                        if any(metrics.get(key) is None or metrics[key] > value for key, value in targets.items()):
+                            continue
+                        prediction = row["prediction_config"]
+                        workers = prediction["engine"]["workers"]
+                        if prediction["router"]["policy"] != "kv_router" or any(
+                            workers[role]["kv_cache"]["host_offload"]["num_host_blocks"] != host_blocks
+                            for role in roles
+                        ):
+                            raise ValueError("Joint recommendation result lost its router or host cache configuration.")
+                        topology = {role: workers[role]["parallelism"]["replicas"] for role in roles}
+                        if any(workers[role]["parallelism"]["tensor"] != tp for role in roles):
+                            raise ValueError("Joint recommendation changed the pinned tensor parallelism.")
+                        key = (mode, tp, *topology.values())
+                        results.setdefault(
+                            key,
+                            {
+                                "provider_ref": "optimized-baseline" if mode == "aggregated" else "pd-disaggregation",
+                                "tensor_parallel_size": tp,
+                                "replicas": topology.get("aggregated") or topology["decode"],
+                                "prefill_tensor_parallel_size": tp if mode == "disaggregated" else None,
+                                "prefill_replicas": topology.get("prefill"),
+                                "cache_gib": cache_gib,
+                                "used_gpus": row["used_gpus"],
+                                "metrics": {
+                                    key: metrics.get(key)
+                                    for key in (
+                                        "p95_ttft_ms",
+                                        "p95_tpot_ms",
+                                        "p95_e2e_latency_ms",
+                                        "goodput_request_throughput_rps",
+                                    )
+                                },
+                            },
+                        )
+    except (TimeoutError, AICError, KeyError, TypeError) as error:
+        logger.warning("Manual joint recommendation failed: %s", error)
+        message = error.public_message if isinstance(error, AICError) else None
+        raise ValueError(message or "AISimulate Dynamo failed to return a complete joint recommendation.") from error
+    if not results:
+        if configs and all("unsupported" in config for config in configs):
+            raise ValueError("AISimulate has no supported topology for this joint search on the selected hardware.")
+        raise ValueError("No evaluated topology met the joint CPU offload and Dynamo prefix routing constraints.")
+    return PlanningEvidence(
+        id=JOINT_SEARCH_ID,
+        source="aic",
+        status="available",
+        details={
+            "runs": configs,
+            "candidates": sorted(results.values(), key=lambda row: row["used_gpus"]),
+            "simulated_p95_targets": targets,
+            "deployment_router": "llm-d EPP",
+            "deployment_slo_verified": False,
+        },
+    )
+
+
 async def _supplementary_evidence(
     model_name: str,
     facts: PlanningFacts,
@@ -742,15 +989,8 @@ async def _supplementary_evidence(
     evidence: list[PlanningEvidence] = []
     aic_details: dict[str, Any] = {"reason": "hardware_mapping_unavailable"}
     try:
-        profiles = {profile.id: profile for profile in all_profiles()}
-        systems = []
-        for accelerator in hardware.get("accelerators", []):
-            profile = profiles.get(accelerator.get("id"))
-            systems.append(profile.planning.aic_system_for_models(accelerator.get("models") or []) if profile else None)
-        if not systems or None in systems or len(set(systems)) != 1:
-            raise ValueError("Cluster hardware does not identify a single supported AIC system")
         request = AICRequest(
-            aic_system_name=systems[0],
+            aic_system_name=_aic_system(hardware),
             model_name=model_name,
             gpu_count=max(gpu_count, 1),
             mean_input_tokens=int(facts.workload_profile.mean_input_tokens)

@@ -63,6 +63,24 @@ test('CPU cache composition cannot override a forbidden prefix cache', () => {
     assert.equal(catalogCapability('tracing'), 'tracing');
 });
 
+test('joint candidates request a precise llm-d route and preserve the sized topology', () => {
+    const request = { ...run.request, requirements: { ...run.request.requirements, forbidden_features: [] } };
+    const joint = { ...candidate, prefix_routing: true, native_cpu_cache_gib: 2, evidence_ids: ['aic:dynamo-joint-search'] };
+    const precise = 'precise-prefix-cache-routing';
+    const path = `guides/${precise}/modelserver/fixture/vllm/base`;
+    const source = {
+        ...catalog,
+        guides: [...catalog.guides, { id: precise, variables: {}, steps: { deploy: { main: [{ run: `kubectl apply -k \${REPO_ROOT}/${path}` }] } } }],
+        assets: [...catalog.assets, { path, guide: precise, kind: 'kustomize' }],
+    };
+    const body = compositionRequest(candidateCompositionDraft({ request }, joint, source, profile, entry, volume), 'session');
+    assert.equal(body.guideSelection.capabilities.index, true);
+    assert.equal(body.guideSelection.capabilities.affinity, true);
+    assert.equal(body.nativeCpuCacheGiB, 2);
+    assert.equal(body.runtimeConfiguration.tp, 2);
+    assert.equal(body.runtimeConfiguration.replicas, 2);
+});
+
 test('editor requires persisted source output, not an inferred provider preset', () => {
     assert.throws(() => deploymentEditorSnapshot({ configuration_plan: {} }), /Generate/);
     const draft = candidateCompositionDraft(run, candidate, catalog, profile, entry, volume);

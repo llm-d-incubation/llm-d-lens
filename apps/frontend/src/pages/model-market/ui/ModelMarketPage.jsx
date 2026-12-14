@@ -93,7 +93,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [mode, setMode] = useState('manual'), [draft, setDraft] = useState(null);
     const [objective, setObjective] = useState('balanced');
     const [placement, setPlacement] = useState('prefer-same-node'), [placementNode, setPlacementNode] = useState('');
-    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '' });
+    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '', sharedPrefixPercent: '' });
     const [loadTarget, setLoadTarget] = useState('concurrency');
     const [serving, setServing] = useState(() => defaultServing(selected));
     const [planner, setPlanner] = useState({ provider: '', prompt: '' }), [providers, setProviders] = useState([]);
@@ -187,7 +187,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         try { vllmArguments = servingArguments(serving, selected.vllmArguments || []); }
         catch (failure) { setError(failure.message); return; }
         const defaults = standardRecommendation(selected, hardware);
-        const { contextLength, ...limits } = workload;
+        const { contextLength, sharedPrefixPercent, ...limits } = workload;
         setDraft({
             modelCatalogId: selected.id, modelCatalogVersion: selected.version, modelRevision: selected.revision, servingOverrides: { ...serving },
             model: selected.repository, modelTitle: selected.name, modelWeightGiB: selected.weightGiB || selected.sizeGiB,
@@ -198,7 +198,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             initialProvider: mode === 'agentic' ? planner.provider : '',
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
-                ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden }),
+                ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden, sharedPrefixPercent }),
             },
         });
     };
@@ -331,6 +331,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                 <div className="grid gap-4 sm:grid-cols-2">
                                     {workloadField('inputTokens', 'Mean input tokens', 'Full context')}
                                     {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
+                                    {mode === 'manual' && <div>
+                                        {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Joint recommendation off')}
+                                        <p className="mt-1 text-xs text-theme-muted">Enter 1–99 with explicit token counts, a load target, and a latency target to search with CPU KV offload and Dynamo prefix routing. The deployment uses llm-d routing, so simulated latency is not a deployment SLA.</p>
+                                    </div>}
                                 </div>
                             </WorkloadGroup>
                             <WorkloadGroup title="SLA targets" hint={mode === 'manual' ? 'AIC checks each candidate topology against the TTFT and TPOT targets; the plan shows whether the selected one meets them.' : 'Requirements, not predicted results. Blank targets stay unspecified.'}>
