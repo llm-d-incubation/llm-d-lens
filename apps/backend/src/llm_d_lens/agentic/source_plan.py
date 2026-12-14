@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from datetime import UTC, datetime
 
@@ -14,7 +15,12 @@ from llm_d_lens.capacity import ValidationParams, evaluate_capacity
 from llm_d_lens.cluster import registry
 from llm_d_lens.cluster.sessions import require_active_session
 from llm_d_lens.configuration.decision_engine import CAPABILITY_ALIASES, pd_auto_choice
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _option, workload_roles
+from llm_d_lens.configuration.manifest_facts import (
+    _invocation_tokens,
+    _option,
+    is_model_server_container,
+    workload_roles,
+)
 from llm_d_lens.configuration.models import RenderRequest
 from llm_d_lens.configuration.plan_models import DeploymentRequirements, OptimizationDecision
 from llm_d_lens.configuration.service import render_configuration
@@ -55,6 +61,23 @@ class SourcePlanRequest(BaseModel):
     revision: int = Field(ge=1)
     candidates: list[SourceProposal] = Field(min_length=1, max_length=40)
     compare: bool = False
+
+
+_ENV_REFERENCE = re.compile(r"\$\{?([A-Z][A-Z0-9_]*)\}?")
+
+
+def _option_value(container, tokens, names, label):
+    """Read a model-server option, resolving a `$NAME` reference to the container's own literal env value."""
+    value = _option(tokens, names, label)
+    match = _ENV_REFERENCE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return value
+    entries = [
+        item for item in container.get("env") or [] if isinstance(item, dict) and item.get("name") == match.group(1)
+    ]
+    if len(entries) != 1 or not isinstance(entries[0].get("value"), str):
+        raise ValueError(f"{label}: {value} must be defined once as a literal value in the container environment.")
+    return entries[0]["value"]
 
 
 def bundle_documents(bundle):
@@ -100,15 +123,15 @@ def validate_memory(run, parsed, facts):
     cache_bytes = 0
     for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             group = workload["spec"].get("leaderWorkerTemplate", {})
             if group.get("size", 1) != 1 or group.get("leaderTemplate"):
                 raise ValueError("Model-memory planning supports single-node roles without a leader.")
             tokens = _invocation_tokens(container, "deployment capacity")
 
-            def number(flag, default, convert=int, tokens=tokens):
-                value = _option(tokens, {f"--{flag}"}, "deployment capacity")
+            def number(flag, default, convert=int, tokens=tokens, container=container):
+                value = _option_value(container, tokens, {f"--{flag}"}, "deployment capacity")
                 return convert(value) if value is not None else default
 
             result = evaluate_capacity(
@@ -236,13 +259,13 @@ def candidate_from_bundle(candidate, bundle):
     cache_capacities = set()
     for workload in workload_roles(bundle_documents(bundle)):
         for container in workload["pod"].get("containers", []):
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             role = "prefill" if workload["role"] == "prefill" else "decode"
             if role in roles:
                 raise ValueError("A shared deployment plan supports one serving workload per role.")
             tokens = _invocation_tokens(container, "rendered candidate")
-            roles[role] = (workload, tokens)
+            roles[role] = (workload, tokens, container)
             connector = json.loads(_option(tokens, {"--kv-transfer-config"}, "rendered candidate") or "{}")
             children = connector.get("kv_connector_extra_config", {}).get("connectors", [connector])
             for child in children:
@@ -261,20 +284,25 @@ def candidate_from_bundle(candidate, bundle):
         raise ValueError("A shared deployment plan requires an unambiguous source recipe matching the rendered roles.")
     for role in ("prefill", "decode"):
         prefix = "prefill_" if role == "prefill" else ""
-        workload, tokens = roles.get(role, ({}, []))
+        workload, tokens, container = roles.get(role, ({}, [], {}))
         values[f"{prefix}replicas"] = int(workload["replicas"]) * int(workload["slices"]) if workload else None
         values[f"{prefix}tensor_parallel_size"] = (
-            int(_option(tokens, {"--tensor-parallel-size"}, "rendered candidate") or 1) if workload else None
+            int(_option_value(container, tokens, {"--tensor-parallel-size"}, "rendered candidate") or 1)
+            if workload
+            else None
         )
-    tokens = roles["decode"][1]
+    tokens, container = roles["decode"][1], roles["decode"][2]
     values.update(
         native_cpu_cache_gib=next(iter(cache_capacities)) if len(cache_capacities) == 1 else None,
         prefix_routing=any(
             item["id"] == "affinity" and item["state"] == "configured" for item in bundle["optimizations"]["features"]
         ),
-        max_model_len=int(_option(tokens, {"--max-model-len"}, "rendered candidate") or candidate.max_model_len),
+        max_model_len=int(
+            _option_value(container, tokens, {"--max-model-len"}, "rendered candidate") or candidate.max_model_len
+        ),
         gpu_memory_utilization=float(
-            _option(tokens, {"--gpu-memory-utilization"}, "rendered candidate") or candidate.gpu_memory_utilization
+            _option_value(container, tokens, {"--gpu-memory-utilization"}, "rendered candidate")
+            or candidate.gpu_memory_utilization
         ),
         required_gpus=sum(bundle["validation"]["hardware"]["demand"].values()),
         score=None,

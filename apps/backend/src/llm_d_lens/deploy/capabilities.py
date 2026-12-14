@@ -185,6 +185,73 @@ _PROVIDER_CAPABILITIES = {
             },
         },
     },
+    "wide-ep": {
+        "label": "Wide expert parallelism",
+        "variants": [],
+        "supports_pd": True,
+        "supports_kubernetes_service_baseline": False,
+        "evaluation": {
+            "required_baselines": ["direct-vllm"],
+            "experiment_variable": "DP/EP rank topology",
+            "default_goal": "full-evaluation",
+            "goals": [
+                {
+                    "id": "full-evaluation",
+                    "label": "Full wide-EP evaluation",
+                    "recommended": True,
+                    "description": (
+                        "Concurrent, mixed-prompt requests across DP ranks to measure expert-load balance and "
+                        "P/D isolation at this guide's validated topology (NVIDIA: DisaggregatedSet DP16/DP16; "
+                        "Intel XPU: LeaderWorkerSet TP2/TP2 with EP)."
+                    ),
+                    "scenarios": [
+                        {
+                            "id": "dp-rank-load",
+                            "name": "DP rank request distribution",
+                            "description": (
+                                "Distinct, non-shared-prefix prompts sent concurrently so no single DP rank is "
+                                "pinned by prefix-cache affinity, measuring expert/rank load balance."
+                            ),
+                            "benchmark": {
+                                "matrix": [{"isl": 1024, "osl": 256}],
+                                "concurrency_stages": [
+                                    {"concurrency": 8, "num_requests": 32},
+                                    {"concurrency": 32, "num_requests": 64},
+                                ],
+                            },
+                        },
+                    ],
+                },
+                {
+                    "id": "capacity",
+                    "label": "Capacity / SLO",
+                    "description": "Focus on the DP rank load sweep and stable serving boundary.",
+                    "scenario_ids": ["dp-rank-load"],
+                },
+            ],
+            "comparison_arms": ["aggregated", "wide-ep"],
+            "evidence": [
+                "DP rank request distribution",
+                "Expert load balance",
+                "P/D routing decisions",
+                "TTFT/ITL trade-off",
+            ],
+            "validation": [
+                "Prefill role discovery",
+                "Decode role discovery",
+                "KV transfer path",
+                "Per-rank metrics",
+            ],
+            "recommended_workload": {
+                "kind": "matrix",
+                "matrix": [{"isl": 1024, "osl": 256}],
+                "concurrency_stages": [
+                    {"concurrency": 8, "num_requests": 32},
+                    {"concurrency": 32, "num_requests": 64},
+                ],
+            },
+        },
+    },
     "tiered-prefix-cache": {
         "label": "Tiered prefix cache",
         "variants": [],

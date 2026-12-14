@@ -193,7 +193,11 @@ def configuration_snapshot(run: dict) -> tuple[DeployableConfiguration, Candidat
     if configuration.provider_ref == "source-composition":
         import yaml
 
-        from llm_d_lens.configuration.manifest_facts import vllm_argument_value, workload_roles
+        from llm_d_lens.configuration.manifest_facts import (
+            is_model_server_container,
+            vllm_argument_value,
+            workload_roles,
+        )
         from llm_d_lens.deploy.source_composition import rendered_optimizations
 
         manifest = (content.get("officialGuide") or {}).get("renderedManifest")
@@ -204,7 +208,7 @@ def configuration_snapshot(run: dict) -> tuple[DeployableConfiguration, Candidat
         parsed = list(yaml.safe_load_all(manifest))
         for workload in workload_roles(parsed):
             for container in workload["pod"].get("containers", []):
-                if container.get("name") != "modelserver":
+                if not is_model_server_container(container):
                     continue
                 role = "prefill" if workload["role"] == "prefill" else "decode"
                 if role in roles:

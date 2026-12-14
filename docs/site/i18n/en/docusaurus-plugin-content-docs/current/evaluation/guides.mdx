@@ -17,6 +17,7 @@ Start with **Optimized Baseline** before testing a more specialized option.
 | Separate input processing from token generation | **PD Disaggregation** | P/D versus an aggregated deployment with the same accelerator budget |
 | Route repeated prompts to instances that cache them | **Precise Prefix Cache Routing** | Precise versus **Optimized Baseline** |
 | Reuse cached prefixes that no longer fit in device memory | **Tiered Prefix Cache** | CPU offload versus **HBM-only baseline** |
+| Distribute experts and DP ranks across workers | **Wide Expert Parallelism** | Wide-EP versus an aggregated deployment with the same accelerator budget |
 
 ## Create a Guide configuration
 
@@ -77,6 +78,19 @@ when deciding whether the configuration reduced repeated computation.
 The configuration editor supports CPU offload, not filesystem offload.
 If the repeated prefixes already fit in device memory, increase the prefix groups
 or shared-prefix length to test whether CPU caching helps under pressure.
+
+## Test wide expert parallelism
+
+1. Create a **wide-ep** configuration at this guide's validated topology (NVIDIA: DisaggregatedSet
+   DP16/DP16; Intel XPU: LeaderWorkerSet TP2/TP2 with EP).
+2. Add an aggregated baseline using the same total accelerator budget, and keep **direct-vllm**
+   as the required comparison.
+3. Use distinct, non-shared-prefix prompts sent concurrently so no single DP rank is pinned by
+   prefix-cache affinity. Use **Add matrix** with concurrency stages (for example 8/32, then 32/64 requests).
+4. Compare per-rank expert/load balance, P/D routing decisions, and the TTFT/ITL trade-off across DP ranks.
+
+Validation checks prefill and decode role discovery, the KV transfer path and per-rank metrics
+before results are trusted.
 
 ## Keep comparisons fair
 

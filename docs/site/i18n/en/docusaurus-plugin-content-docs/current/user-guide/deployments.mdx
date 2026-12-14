@@ -360,6 +360,22 @@ The **Parameters** and **YAML** tabs edit the complete rendered configuration di
 They open instantly from the reviewed snapshot; a server render is needed only after
 the optimization selection changes.
 
+### Deploy with Wide Expert Parallelism
+
+Wide-EP is never chosen automatically; select it explicitly for a Mixture-of-Experts model:
+
+1. In **Workload & limits**, set a **Context length** that fits the Guide's fixed topology
+   (for example 4096). Resource checks reject a context whose KV cache cannot fit.
+2. Generate the plan, open **Review & deploy** → **Parameters** → **Add or remove Guides**,
+   choose **Reset to baseline**, then select **Wide Expert-Parallelism**.
+3. Choose **Apply changes and check resources**, review the YAML, then confirm.
+
+Wide-EP owns its replicas, tensor parallel size and per-Pod devices, so planner sizing and
+slice settings are not applied; only model, cache and the limits above are. The model cache
+stays read-only and the model server uses a writable scratch directory for remote-code modules.
+The Guide's accelerator-specific router values are included in the review. A Guide that
+needs a multi-node leader is rejected during resource checks.
+
 Automatic additions retain each candidate's sized serving topology. Precise cache
 indexing and flow control may replace the serving recipe because they keep the same
 role shape; the sized replicas and TP are reapplied, and generation falls back to the

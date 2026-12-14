@@ -38,7 +38,12 @@ from llm_d_lens.auth.policy import authorize
 from llm_d_lens.cluster import deployment_runtime_overrides, require_active_session, sessions
 from llm_d_lens.cluster import registry as cluster_registry
 from llm_d_lens.cluster.deployment_source import resolve_cluster_benchmark_source
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _option, workload_roles
+from llm_d_lens.configuration.manifest_facts import (
+    _invocation_tokens,
+    _option,
+    is_model_server_container,
+    workload_roles,
+)
 from llm_d_lens.configuration.service import get_configuration_artifact
 from llm_d_lens.core.exceptions import ForbiddenError
 from llm_d_lens.db.dao.evaluate_run import EvaluateRunDao
@@ -7192,10 +7197,7 @@ async def _resolve_standup_accelerator_model(
                 str((pod.get("spec") or {}).get("nodeName") or "").strip()
                 for pod in pods
                 if (pod.get("spec") or {}).get("nodeName")
-                and any(
-                    isinstance(c, Mapping) and c.get("name") == "modelserver"
-                    for c in ((pod.get("spec") or {}).get("containers") or [])
-                )
+                and any(is_model_server_container(c) for c in ((pod.get("spec") or {}).get("containers") or []))
             }
             if not model_nodes:
                 model_nodes = {
@@ -7322,7 +7324,7 @@ def _build_standup_parameters_data(
                 docs = []
             for workload in workload_roles(docs):
                 containers = workload["pod"].get("containers") or []
-                ms = next((c for c in containers if isinstance(c, Mapping) and c.get("name") == "modelserver"), None)
+                ms = next((c for c in containers if is_model_server_container(c)), None)
                 if ms is None:
                     continue
                 found_manifest = True
@@ -7346,7 +7348,7 @@ def _build_standup_parameters_data(
         for dep in deployments:
             pod_spec = _workload_pod_spec(dep)
             containers = pod_spec.get("containers") or []
-            ms = next((c for c in containers if isinstance(c, Mapping) and c.get("name") == "modelserver"), None)
+            ms = next((c for c in containers if is_model_server_container(c)), None)
             if ms is None:
                 continue
             labels = (dep.get("metadata") or {}).get("labels") or {}

@@ -4,7 +4,7 @@ import { Activity, ArrowUpRight, CheckCircle2, CircleDashed, Clock3, Layers3, Ro
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const active = new Set(['queued', 'running', 'rendering', 'deploying', 'benchmarking']);
-const guides = { 'optimized-baseline': 'Optimized baseline', 'pd-disaggregation': 'PD disaggregation', 'precise-prefix-cache-routing': 'Precise prefix routing', 'tiered-prefix-cache': 'Tiered prefix cache' };
+const guides = { 'optimized-baseline': 'Optimized baseline', 'pd-disaggregation': 'PD disaggregation', 'precise-prefix-cache-routing': 'Precise prefix routing', 'tiered-prefix-cache': 'Tiered prefix cache', 'wide-ep': 'Wide expert parallelism' };
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const number = value => new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(value);
 const unique = values => [...new Set(values.filter(Boolean))];

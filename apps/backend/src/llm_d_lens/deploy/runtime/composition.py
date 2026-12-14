@@ -39,6 +39,7 @@ from llm_d_lens.deploy.providers.optimized_baseline import (
 )
 from llm_d_lens.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
 from llm_d_lens.deploy.providers.precise_prefix_cache_routing import PrecisePrefixCacheRoutingAdapter
+from llm_d_lens.deploy.providers.wide_ep import WideEpAdapter
 from llm_d_lens.deploy.service import GuideAdapterDeploymentService
 from llm_d_lens.infrastructure.process import kubectl_cache_dir, run_sync, spawn
 from llm_d_lens.infrastructure.storage.paths import storage_path
@@ -606,6 +607,21 @@ class RestrictedKubectlRunner:
         ):
             return
         diagnostics_commands = {
+            *(
+                (
+                    "kubectl",
+                    "logs",
+                    "--namespace",
+                    namespace,
+                    "-l",
+                    f"llm-d.ai/role={role}",
+                    "-c",
+                    "vllm",
+                    "--tail=120",
+                    "--prefix=true",
+                )
+                for role in ("prefill", "decode")
+            ),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "json"),
             ("kubectl", "get", "serviceaccounts", "--namespace", namespace, "-o", "name"),
@@ -1263,6 +1279,7 @@ def build_deployment_service_from_environment(
         _build_pd_disaggregation_provider(settings),
         _build_tiered_prefix_cache_provider(settings),
         _build_precise_prefix_cache_routing_provider(settings),
+        _build_wide_ep_provider(settings),
     ]
     catalog = GuideCatalog(
         [
@@ -1436,6 +1453,29 @@ def _build_pd_disaggregation_provider(settings: RuntimeEnvironment) -> PdDisaggr
     if not guide_root.is_dir():
         guide_root = settings.manifest_root
     return PdDisaggregationAdapter(
+        runner,
+        guide_root,
+        settings.namespace_prefix,
+        settings.readiness_timeout_seconds,
+        settings.helm_path,
+        settings.kubeconfig,
+        accelerator=settings.accelerator,
+    )
+
+
+def _build_wide_ep_provider(settings: RuntimeEnvironment) -> WideEpAdapter:
+    if settings.helm_path is None:
+        raise RuntimeConfigurationError("LLM_D_BENCH_HELM_PATH is required for the wide-ep provider")
+    runner = RestrictedKubectlRunner(
+        settings.kubectl_path,
+        settings.namespace_prefix,
+        max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
+        settings.kubeconfig,
+    )
+    guide_root = settings.manifest_root / "llm-d"
+    if not guide_root.is_dir():
+        guide_root = settings.manifest_root
+    return WideEpAdapter(
         runner,
         guide_root,
         settings.namespace_prefix,

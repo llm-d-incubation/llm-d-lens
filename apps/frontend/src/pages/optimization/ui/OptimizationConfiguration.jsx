@@ -1057,12 +1057,17 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
         supportsPreciseComposition && guideComposition.precisePrefixRouting && 'precise-prefix-cache-routing',
         supportsCpuCacheComposition && guideComposition.nativeCpuCacheEnabled && 'tiered-prefix-cache',
     ].filter(Boolean));
+    // These are the only guides that ever compose onto another selection; every other guide
+    // (wide-ep, pod-snapshot, ...) is standalone-only, so its "cannot combine" state means "select
+    // it alone", not "unavailable for this accelerator/runtime".
+    const COMPOSABLE_GUIDE_IDS = ['pd-disaggregation', 'precise-prefix-cache-routing', 'tiered-prefix-cache'];
     const guideRestriction = guide => {
         if (!guide.deploymentCapability) return 'No deployment provider is available.';
         if (!selection.guide || selectedGuideIds.has(guide.id)) {
             return guide.id === selection.guide && selectedGuideIds.size > 1 && !(isPd && supportsPdComposition)
                 ? 'Remove the additional guides first, or clear the selection.' : '';
         }
+        if (!COMPOSABLE_GUIDE_IDS.includes(guide.id)) return 'This Guide only runs on its own. Clear the current selection, then select it directly.';
         if (!canComposeGuides) return 'Combining guides requires the official source and vLLM. Clear the selection to change guides.';
         if (!guide.accelerators?.some(item => item.id === selection.accelerator && item.modelServers.some(server => server.id === selection.modelServer))) return 'Unavailable for the selected accelerator and runtime.';
         if ((guide.id === 'pd-disaggregation' && supportsPdComposition)
@@ -1434,6 +1439,8 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                         editor_source: { guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath },
                         placement: { replicas: placementReplicas, ...(placementReplicas === 'same-node' && placementNodeLabel ? { nodeLabel: JSON.parse(placementNodeLabel) } : {}) },
                         configuration_validation: variantPlan.validation,
+                        ...(editedManifest === null && Number.isFinite(variantPlan.summary?.requestedAccelerators)
+                            ? { requested_accelerators: variantPlan.summary.requestedAccelerators } : {}),
                         ...(sweepGroup ? { slice_sweep: { group: sweepGroup, slices: variant.slices } } : {}),
                     } },
                     `${slug(workload.guide)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}${variant.slices ? `-s${variant.slices}` : ''}-${Date.now().toString(36)}.yaml`,
@@ -2009,13 +2016,13 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                         </div>
                     )}
 
-                    <EstimateTools key={initialArtifact?.artifact_id || 'new-configuration'}
+                    <EstimateTools key={`${initialArtifact?.artifact_id || 'new-configuration'}:${selection.guide === 'wide-ep' ? 'wide-ep' : 'default'}`}
                         clusterHardware={clusterHardware} hardwareProfiles={hardwareProfiles}
                         context={editorEstimateContext({
                             model, engine: selection.modelServer,
                             roles: selection.guide === 'pd-disaggregation'
                                 ? [{ role: 'prefill', tp: prefillTensorParallelSize, replicas: prefillReplicas }, { role: 'decode', tp: tensorParallelSize, replicas }]
-                                : [{ role: 'colocated', tp: tensorParallelSize, replicas }],
+                                : [{ role: 'colocated', tp: tensorParallelSize, replicas, ...(selection.guide === 'wide-ep' ? { expert_parallel: true } : {}) }],
                             overrides: [...runtimeControlOverrides({ maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens }, selection.modelServer), ...customRows],
                             routerValues: guideSettings.routerValues || '',
                         })}

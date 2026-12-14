@@ -16,6 +16,7 @@ displayed_sidebar: docsSidebar
 | 分开处理输入和生成输出 | **PD Disaggregation** | P/D 与加速器总量相同的聚合部署 |
 | 将重复请求路由到已有缓存的实例 | **Precise Prefix Cache Routing** | 精确路由与 **Optimized Baseline** |
 | 复用设备内存放不下的前缀缓存 | **Tiered Prefix Cache** | CPU 卸载与 **HBM-only baseline** |
+| 跨 worker 分布专家和 DP rank | **Wide Expert Parallelism** | Wide-EP 与加速器总量相同的聚合部署 |
 
 ## 创建 Guide 配置
 
@@ -72,6 +73,17 @@ displayed_sidebar: docsSidebar
 
 配置编辑器支持 CPU 卸载，不支持文件系统卸载。
 重复前缀都能放入设备内存时，可增加前缀组数或共享前缀长度，再观察 CPU 缓存是否有帮助。
+
+## 测试宽专家并行（Wide-EP）
+
+1. 按该方案已验证的拓扑创建 **wide-ep** 配置（NVIDIA：DisaggregatedSet DP16/DP16；
+   Intel XPU：LeaderWorkerSet TP2/TP2 with EP）。
+2. 添加加速器总量相同的聚合部署作为基线，并保留 **direct-vllm** 作为必需对照。
+3. 使用互不相同、不共享前缀的提示词并发发送，避免某个 DP rank 因前缀缓存亲和而被固定；
+   使用 **Add matrix** 设置并发阶段（例如先 8/32，再 32/64 请求）。
+4. 比较各 DP rank 的专家/负载均衡、P/D 路由决策，以及 TTFT/ITL 的权衡。
+
+校验会检查 Prefill 和 Decode 角色发现、KV 传输路径和各 rank 指标，确认结果可信。
 
 ## 保持比较条件一致
 

@@ -9,7 +9,7 @@ from llm_d_lens.configuration.managed_environment import (
     admin_managed_environment_names,
     is_admin_managed_environment_variable,
 )
-from llm_d_lens.configuration.manifest_facts import workload_roles
+from llm_d_lens.configuration.manifest_facts import is_model_server_container, workload_roles
 from llm_d_lens.deploy.configuration_adapter import DeploymentConfigurationPlanner
 from llm_d_lens.deploy.contracts import (
     DeploymentCase,
@@ -111,7 +111,7 @@ class DeploymentPlanService:
             documents = list(yaml.safe_load_all(manifest))
             for workload in workload_roles([document for document in documents if isinstance(document, dict)]):
                 for container in workload["pod"].get("containers", []):
-                    if container.get("name") != "modelserver":
+                    if not is_model_server_container(container):
                         continue
                     container["env"] = [
                         entry for entry in container.get("env", []) if entry["name"] not in binding.environment

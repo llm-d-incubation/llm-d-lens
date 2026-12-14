@@ -95,9 +95,15 @@ _PRECISE_ROUTING_MARKER = "precise-routing:"
 
 
 def source_recipe_identity(paths: list[str], *, has_prefill: bool) -> str | None:
-    recipes = {"optimized-baseline", "pd-disaggregation", "precise-prefix-cache-routing", "tiered-prefix-cache"}
+    recipes = {
+        "optimized-baseline",
+        "pd-disaggregation",
+        "precise-prefix-cache-routing",
+        "tiered-prefix-cache",
+        "wide-ep",
+    }
     found = {part for path in paths for part in path.split("/") if part in recipes}
-    has_base_recipe = bool(found & {"optimized-baseline", "pd-disaggregation"})
+    has_base_recipe = bool(found & {"optimized-baseline", "pd-disaggregation", "wide-ep"})
     primary = {
         part
         for path in paths
@@ -113,6 +119,8 @@ def source_recipe_identity(paths: list[str], *, has_prefill: bool) -> str | None
     if len(found) != 1:
         return None
     recipe = found.pop()
+    if recipe == "wide-ep":
+        return recipe
     return recipe if (recipe == "pd-disaggregation") == has_prefill else None
 
 

@@ -12,7 +12,15 @@ from llm_d_lens.configuration.managed_environment import (
     admin_managed_environment_error,
     is_admin_managed_environment_variable,
 )
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _shell_tokens, workload_roles
+from llm_d_lens.configuration.manifest_facts import (
+    _invocation_tokens,
+    _shell_tokens,
+    is_model_server_container,
+    mask_arithmetic,
+    model_server_command_span,
+    unmask_arithmetic,
+    workload_roles,
+)
 
 _SHELL_WORD = re.compile(r"""(?:[^\s'"\\]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\[\s\S])+""")
 DEDICATED = {"model", "model-path", "served-model-name", "tensor-parallel-size", "tensor_parallel_size", "tp_size"}
@@ -101,15 +109,22 @@ def shell_script(container: dict):
 
 def shell_words(script: str):
     _shell_tokens(script, "guide")
+    start, end = model_server_command_span(script)
+    # Placeholders keep each $((...)) expansion one word; equal lengths keep spans aligned.
+    masked = script
+    for match in reversed(list(re.finditer(r"\$\(\([^()]*\)\)", script[start:end]))):
+        left, right = start + match.start(), start + match.end()
+        masked = masked[:left] + "_" * (right - left) + masked[right:]
     words = []
-    for match in _SHELL_WORD.finditer(script):
+    for match in _SHELL_WORD.finditer(masked, start, end):
         raw = match.group().replace("\\\n", "")
         if not raw:
             continue
-        values = shlex.split(raw)
+        text, originals = mask_arithmetic(script[match.start() : match.end()].replace("\\\n", ""))
+        values = shlex.split(text)
         if len(values) != 1:
             raise ValueError("Ambiguous model-server shell argument.")
-        words.append((values[0], match.start(), match.end()))
+        words.append((unmask_arithmetic(values[0], originals), match.start(), match.end()))
     return words
 
 
@@ -167,8 +182,9 @@ def apply_runtime_overrides(container: dict, overrides: list[dict]):
                 start, end = spans[0]
                 parts[index] = text[:start] + flag + text[end:]
             else:
-                tail = text.rstrip()
-                parts[index] = tail + ("\n" if tail.endswith("\\") else " ") + " " + flag
+                end = model_server_command_span(text)[1]
+                tail = text[:end].rstrip()
+                parts[index] = tail + ("\n" if tail.endswith("\\") else " ") + " " + flag + text[end:]
         else:
             command, args = container.get("command") or [], container.get("args") or []
             for parts in (command, args):
@@ -277,7 +293,7 @@ def guide_settings_capabilities(documents: list[dict], device_class: str | None 
         container
         for workload in workload_roles(documents)
         for container in workload["pod"].get("containers", [])
-        if container.get("name") == "modelserver"
+        if is_model_server_container(container)
     ]
     cpu = bool(servers)
     for container in servers:

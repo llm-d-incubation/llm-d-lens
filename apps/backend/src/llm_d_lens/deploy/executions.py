@@ -238,7 +238,11 @@ def _isoformat(value: Any) -> Any:
 def _rendered_serving_metadata(execution) -> dict[str, Any]:
     if execution is None:
         return {}
-    from llm_d_lens.configuration.manifest_facts import vllm_argument_value, workload_roles
+    from llm_d_lens.configuration.manifest_facts import (
+        is_model_server_container,
+        vllm_argument_value,
+        workload_roles,
+    )
 
     try:
         workloads = workload_roles(_execution_manifest_documents(execution))
@@ -250,7 +254,7 @@ def _rendered_serving_metadata(execution) -> dict[str, Any]:
         if role not in {"serving", "decode", "prefill"}:
             continue
         for container in workload["pod"].get("containers") or []:
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             try:
                 values = {

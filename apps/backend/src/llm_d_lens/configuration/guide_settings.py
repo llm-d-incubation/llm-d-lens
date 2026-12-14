@@ -11,7 +11,7 @@ import yaml
 
 from llm_d_lens.infrastructure import yaml_dumps
 
-from .manifest_facts import _invocation_tokens, _option
+from .manifest_facts import _invocation_tokens, _option, is_model_server_container
 from .router_compatibility import compatible_router_values, compose_prefix_routing, configure_slice_routing
 
 
@@ -67,7 +67,7 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
         for doc in documents
         if doc.get("kind") == "Deployment"
         for container in doc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
-        if container.get("name") == "modelserver"
+        if is_model_server_container(container)
     ]
     if capacity is not None:
         if not servers:
@@ -112,6 +112,8 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
     if not {"router-base.yaml", "router-guide.yaml", "router-effective.yaml"}.issubset(layers):
         raise ValueError("Deployment bundle requires original and effective router values")
     expected = _merge(_mapping(layers["router-base.yaml"]), _mapping(layers["router-guide.yaml"]))
+    if guide == "wide-ep" and "router-accelerator.yaml" in layers:
+        _merge(expected, _mapping(layers["router-accelerator.yaml"]))
     if router_values.strip():
         _merge(expected, _mapping(router_values))
     if guide == "precise-prefix-cache-routing":

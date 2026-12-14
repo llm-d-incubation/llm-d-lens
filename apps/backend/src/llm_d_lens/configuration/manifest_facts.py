@@ -134,6 +134,16 @@ def workload_roles(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return workloads
 
 
+# Guides name this container differently (e.g. wide-ep uses ``vllm``).
+MODEL_SERVER_CONTAINER_NAMES = frozenset({"modelserver", "model-server", "vllm", "sglang"})
+
+
+def is_model_server_container(container: Any) -> bool:
+    if not isinstance(container, dict):
+        return False
+    return container.get("name") in MODEL_SERVER_CONTAINER_NAMES
+
+
 def _modelserver_containers(documents: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     result: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for workload in workload_roles(documents):
@@ -141,15 +151,85 @@ def _modelserver_containers(documents: list[dict[str, Any]]) -> list[tuple[dict[
         if not isinstance(containers, list):
             continue
         for container in containers:
-            if isinstance(container, dict) and container.get("name") == "modelserver":
+            if is_model_server_container(container):
                 result.append((workload, container))
     return result
 
 
-def _shell_tokens(script: str, deployment_name: str) -> list[str]:
-    script = script.replace("\\\r\n", "").replace("\\\n", "").strip()
-    if "\n" in script or "\r" in script:
+_MODEL_SERVER_COMMAND = re.compile(
+    r"(?m)^[ \t]*((?:exec[ \t]+)?(?:\S*/)?(?:vllm[ \t]+serve\b|python3?[ \t]+-m[ \t]+vllm\.entrypoints\.))"
+)
+_ARITHMETIC = re.compile(r"\$\(\([^()]*\)\)")
+
+
+def _command_end(script: str, start: int) -> int:
+    """Index of the first newline that ends the shell command starting at ``start``."""
+    quote = ""
+    index = start
+    while index < len(script):
+        character = script[index]
+        if quote:
+            if character == quote:
+                quote = ""
+            elif character == "\\" and quote == '"':
+                index += 1
+        elif character in "'\"":
+            quote = character
+        elif character == "\\":
+            index += 1
+        elif character == "\n":
+            return index
+        index += 1
+    return len(script)
+
+
+def model_server_command_span(script: str, deployment_name: str = "guide") -> tuple[int, int]:
+    """Locate the one model-server command in a shell script; preamble commands are left to the shell."""
+    end = _command_end(script, 0)
+    if not script[end:].strip():
+        return 0, end
+    matches = list(_MODEL_SERVER_COMMAND.finditer(script))
+    if len(matches) != 1:
         raise ValueError(f"model server {deployment_name} uses a compound shell invocation")
+    start = matches[0].start(1)
+    supported_setup = {
+        'hostname "qwen-${LWS_WORKER_INDEX:-0}"',
+        'hostname "deepseek-${LWS_WORKER_INDEX:-0}"',
+        "find /dev/shm -type f -delete",
+        "START_RANK=$(( ${LWS_WORKER_INDEX:-0} * DP_SIZE_LOCAL ))",
+    }
+    if any(
+        line and not line.startswith("#") and line not in supported_setup
+        for line in map(str.strip, script[:start].splitlines())
+    ):
+        raise ValueError(f"model server {deployment_name} uses a compound shell invocation")
+    end = _command_end(script, start)
+    if any(line.strip() and not line.strip().startswith("#") for line in script[end:].splitlines()):
+        raise ValueError(f"model server {deployment_name} uses a compound shell invocation")
+    return start, end
+
+
+def mask_arithmetic(text: str) -> tuple[str, dict[str, str]]:
+    """Hide ``$((...))`` expansions from shell lexing; callers restore them with the returned mapping."""
+    originals: dict[str, str] = {}
+
+    def placeholder(match: re.Match[str]) -> str:
+        key = f"__LENS_ARITHMETIC_{len(originals)}__"
+        originals[key] = match.group()
+        return key
+
+    return _ARITHMETIC.sub(placeholder, text), originals
+
+
+def unmask_arithmetic(value: str, originals: dict[str, str]) -> str:
+    for key, original in originals.items():
+        value = value.replace(key, original)
+    return value
+
+
+def _shell_tokens(script: str, deployment_name: str) -> list[str]:
+    start, end = model_server_command_span(script, deployment_name)
+    script, originals = mask_arithmetic(script[start:end].replace("\\\r\n", "").replace("\\\n", "").strip())
     lexer = shlex.shlex(
         script,
         posix=True,
@@ -158,7 +238,7 @@ def _shell_tokens(script: str, deployment_name: str) -> list[str]:
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
-        tokens = list(lexer)
+        tokens = [unmask_arithmetic(token, originals) for token in lexer]
     except ValueError as error:
         raise ValueError(f"model server {deployment_name} has an ambiguous shell invocation: {error}") from error
     shell_punctuation = set(";&|<>()`#")
@@ -192,9 +272,15 @@ def _invocation_tokens(container: dict[str, Any], deployment_name: str) -> list[
         raise ValueError(f"model server {deployment_name} has an ambiguous command or args field")
     combined = [*command, *args]
     if command and PurePosixPath(command[0]).name in {"sh", "bash"}:
-        if len(combined) != 3 or combined[1] not in {"-c", "-lc"}:
+        option = next((index for index, token in enumerate(combined) if token in {"-c", "-lc"}), None)
+        # Only shell flags (e.g. -euo pipefail) may precede -c; the script must be the final word.
+        if (
+            option is None
+            or option + 2 != len(combined)
+            or any(not (word.startswith("-") or word == "pipefail") for word in combined[1:option])
+        ):
             raise ValueError(f"model server {deployment_name} has an ambiguous shell invocation")
-        return _shell_tokens(combined[2], deployment_name)
+        return _shell_tokens(combined[option + 1], deployment_name)
 
     if command:
         if (
@@ -339,6 +425,21 @@ def _positive_int(value: Any, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"configuration {label} must be a positive integer")
     return value
+
+
+def manifest_tensor_parallel_size(container: dict) -> int:
+    value = vllm_argument_value(container, {"--tensor-parallel-size", "--tensor_parallel_size", "--tp_size"}, "guide")
+    if value is None:
+        return 1
+    command = container.get("command") or []
+    if value in {"$TP_SIZE", "${TP_SIZE}"} and command and PurePosixPath(command[0]).name in {"sh", "bash"}:
+        script = [*command, *(container.get("args") or [])][-1]
+        start, end = model_server_command_span(script)
+        if re.search(r"(?:^|\s)--tensor-parallel-size(?:=|\s+)" + re.escape(value) + r"(?=\s|$)", script[start:end]):
+            value = _environment(container, "guide").get("TP_SIZE") or ""
+    if not value.isascii() or not value.isdecimal() or int(value) < 1:
+        raise ValueError(f"model server guide tensor parallel size is invalid: {value!r}")
+    return int(value)
 
 
 def _environment(container: dict[str, Any], deployment_name: str) -> dict[str, str | None]:
@@ -538,29 +639,21 @@ def validate_manifest_facts(configuration_content: dict[str, Any], manifest: str
             raise ValueError(f"rendered manifest has no modelserver workload for configuration role {role}")
         if "replicaCount" in component:
             expected_replicas = _positive_int(component["replicaCount"], f"{role} replica count")
-            actual_replicas = sum(
+            replica_counts = [
                 _positive_int(workload.get("replicas", 1), f"{name} replica count")
                 for workload, _container, name, _role_name, _tokens in role_workloads
-            )
-            if actual_replicas != expected_replicas:
+            ]
+            wide_ep = isinstance(source, dict) and source.get("guide") == "wide-ep"
+            for actual_replicas in replica_counts if wide_ep else [sum(replica_counts)]:
+                if actual_replicas == expected_replicas:
+                    continue
                 raise ValueError(
                     f"modelserver {role} replica count is {actual_replicas}; configuration requires {expected_replicas}"
                 )
         if "tensorParallelSize" in component:
             expected_tp = _positive_int(component["tensorParallelSize"], f"{role} tensor parallel size")
-            for _workload, _container, name, _role_name, tokens in role_workloads:
-                actual = _argument_value(
-                    tokens,
-                    {"--tensor-parallel-size", "--tensor_parallel_size", "--tp_size"},
-                    name,
-                )
-                if actual is _MISSING:
-                    actual_tp = 1
-                else:
-                    try:
-                        actual_tp = int(str(actual))
-                    except ValueError as error:
-                        raise ValueError(f"model server {name} tensor parallel size is invalid") from error
+            for _workload, container, name, _role_name, _tokens in role_workloads:
+                actual_tp = manifest_tensor_parallel_size(container)
                 if actual_tp != expected_tp:
                     raise ValueError(
                         f"model server {name} tensor parallel size is {actual_tp}; configuration requires {expected_tp}"

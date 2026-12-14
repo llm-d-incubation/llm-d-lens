@@ -257,7 +257,7 @@ function configurationFacts(artifact, provider) {
         tp,
         prefillReplicas,
         prefillTp,
-        gpu: replicas * tp + prefillReplicas * prefillTp,
+        gpu: artifact?.deployable_configuration?.provenance?.requested_accelerators ?? replicas * tp + prefillReplicas * prefillTp,
         runtime: content.runtime?.modelServer || content.runtime?.backend || "vLLM",
         blockSize: content.customParameters?.find?.((item) => item.name === "block-size")?.value
             || content.custom_parameters?.find?.((item) => item.name === "block-size")?.value,

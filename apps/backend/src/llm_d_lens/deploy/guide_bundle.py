@@ -26,6 +26,7 @@ ROUTER_PATHS = {
     "pd-disaggregation": "pd-disaggregation.values.yaml",
     "tiered-prefix-cache": "tiered-prefix-cache-cpu.values.yaml",
     "precise-prefix-cache-routing": "precise-prefix-cache-routing.values.yaml",
+    "wide-ep": "wide-ep.values.yaml",
 }
 
 
@@ -93,6 +94,14 @@ async def build_guide_deployment_bundle(
 
     base_text, guide_text = await asyncio.gather(read_source("guides/recipes/router/base.values.yaml"), read_router())
     values = _merge(_mapping(base_text), _mapping(guide_text))
+    routing_assets = []
+    if guide == "wide-ep":
+        profile = profile_for_key(accelerator)
+        if not profile:
+            raise ValueError("Wide-EP requires a known accelerator profile for router selection.")
+        variant_text = await read_source(f"guides/wide-ep/router/{profile.upstream_variant}.values.yaml")
+        routing_assets.append(asset("router-accelerator.yaml", variant_text))
+        _merge(values, _mapping(variant_text))
     if router_values.strip():
         _merge(values, _mapping(router_values))
     if guide == "precise-prefix-cache-routing":
@@ -117,7 +126,6 @@ async def build_guide_deployment_bundle(
         epp["pluginsCustomConfig"][key] = yaml_dumps(plugins, sort_keys=False)
         if epp.get("replicas", 1) != 1:
             raise ValueError("Precise token-load routing currently requires one EPP replica.")
-    routing_assets = []
     if prefix_routing is not None:
         if not isinstance(prefix_routing, bool):
             raise ValueError("Prefix routing must be enabled or disabled.")

@@ -7,7 +7,7 @@ never inferred from an engine name or silently enabled.
 import json
 from copy import deepcopy
 
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
+from llm_d_lens.configuration.manifest_facts import _invocation_tokens, is_model_server_container, workload_roles
 
 RUNTIME_FLAG_PROBE = """import json, subprocess, sys
 result = subprocess.run(['vllm', 'serve', '--help=all'], check=True, capture_output=True, text=True)
@@ -41,7 +41,7 @@ def resolve_optimization_policy(request: dict, documents: list[dict]) -> tuple[d
     if not isinstance(overrides, list):
         raise ValueError("Runtime overrides must be a list.")
     roles = workload_roles(documents)
-    containers = [c for w in roles for c in w["pod"].get("containers", []) if c.get("name") == "modelserver"]
+    containers = [c for w in roles for c in w["pod"].get("containers", []) if is_model_server_container(c)]
     tokens = []
     for container in containers:
         try:
@@ -169,7 +169,7 @@ def resolve_optimization_policy(request: dict, documents: list[dict]) -> tuple[d
     if probed_flags:
         for role in roles:
             for server in role["pod"].get("containers", []):
-                if server.get("name") != "modelserver":
+                if not is_model_server_container(server):
                     continue
                 probe = {
                     "name": "lens-runtime-flags-check",
@@ -188,6 +188,7 @@ def resolve_optimization_policy(request: dict, documents: list[dict]) -> tuple[d
         ("pd-disaggregation", "Prefill / Decode separation"),
         ("precise-prefix-cache-routing", "Precise cache routing"),
         ("tiered-prefix-cache", "External KV cache"),
+        ("wide-ep", "Wide expert parallelism"),
     ]:
         selected = request.get("guide") == guide
         decisions.append(

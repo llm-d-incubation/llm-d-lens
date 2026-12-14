@@ -22,9 +22,10 @@ from llm_d_lens.configuration.disaggregated_set import (
     apply_disaggregated_set,
     normalize_disaggregated_set,
     validate_disaggregated_sets,
+    workload_pods,
     workload_summary,
 )
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
+from llm_d_lens.configuration.manifest_facts import _invocation_tokens, is_model_server_container, workload_roles
 from llm_d_lens.configuration.optimization_policy import resolve_optimization_policy
 from llm_d_lens.core.exceptions import DomainError
 from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
@@ -237,6 +238,8 @@ def runtime_argument(container: dict, name: str):
 
 
 def validate_manifest_capacity(documents: list[dict], budget: float, basis: str, errors: list[str]) -> float:
+    from llm_d_lens.configuration.manifest_facts import manifest_tensor_parallel_size
+
     claims = [document for document in documents if document.get("kind") in {"ResourceClaimTemplate", "ResourceClaim"}]
     demand = 0
 
@@ -244,9 +247,7 @@ def validate_manifest_capacity(documents: list[dict], budget: float, basis: str,
         resources = container.get("resources") or {}
         return accelerator_total({**(resources.get("limits") or {}), **(resources.get("requests") or {})})
 
-    for workload in workload_roles(documents):
-        document = workload["document"]
-        pod = workload["pod"]
+    def pod_demand(document, pod, effective_requests=None):
         containers = pod.get("containers", [])
         regular = sum(container_demand(container) for container in containers)
         persistent, peak = 0, 0
@@ -284,17 +285,26 @@ def validate_manifest_capacity(documents: list[dict], budget: float, basis: str,
                     ]
                 )
         model_tp = sum(
-            float(runtime_argument(container, "tensor-parallel-size") or 1)
-            for container in containers
-            if container.get("name") == "modelserver"
+            manifest_tensor_parallel_size(container) for container in containers if is_model_server_container(container)
         )
+        resource_demand = max(regular + persistent, peak, accelerator_total(effective_requests or {}))
+        return max(resource_demand + claim_demand, model_tp)
+
+    expanded = set()
+    for workload in workload_roles(documents):
+        document = workload["document"]
+        if document.get("kind") in {"DisaggregatedSet", "LeaderWorkerSet"}:
+            if id(document) not in expanded:
+                demand += sum(
+                    pod_demand(document, member["pod"], member["requests"]) for member in workload_pods([document])
+                )
+                expanded.add(id(document))
+            continue
         demand += (
             float(workload.get("replicas", 1))
             * float(workload.get("slices", 1))
-            * max(max(regular + persistent, peak) + claim_demand, model_tp)
+            * pod_demand(document, workload["pod"])
         )
-    if any(workload["document"].get("kind") == "DisaggregatedSet" for workload in workload_roles(documents)):
-        demand = accelerator_total(workload_summary(documents)["resourceRequests"])
     errors[:] = [error for error in errors if not error.startswith("Insufficient resources:")]
     if not math.isfinite(demand) or demand > budget or (budget == 0 and demand == 0):
         label = "physical" if basis == "total" else "currently available"
@@ -714,6 +724,7 @@ def plan_documents(
     uses_pvc = model_source == "auto-cache" and bool(pvc_name)
     model_argument = "/model-cache" if model_source == "shared-path" and host_path else model
     dual = requested.get("guide") == "pd-disaggregation"
+    fixed_topology = requested.get("guide") == "wide-ep"
     claims, tp_by_role, guide_by_role, planned_by_role = {}, {}, {}, {}
     guide_replicas = planned_replicas = accelerators_per_replica = cpu_per_replica = memory_per_replica = (
         nic_requests
@@ -737,7 +748,7 @@ def plan_documents(
         if document.get("kind") != "ResourceClaimTemplate":
             continue
         role = resource_role(document)
-        tp = selected_value(role, "TensorParallelSize", "tensorParallelSize")
+        tp = 0 if fixed_topology else selected_value(role, "TensorParallelSize", "tensorParallelSize")
         requests = document.get("spec", {}).get("spec", {}).get("devices", {}).get("requests", [])
         name = document.get("metadata", {}).get("name", document_index)
         if not requests:
@@ -868,7 +879,7 @@ def plan_documents(
         per_replica = cpu = memory = 0
         for container_index, container in enumerate(pod.get("containers", [])):
             container_pointer = pod_pointer + f"/containers/{container_index}"
-            if container.get("name") == "modelserver":
+            if is_model_server_container(container):
                 if resolved_model_image:
                     replace(
                         container,
@@ -910,9 +921,11 @@ def plan_documents(
                             for value in environment
                             if value.get("valueFrom", {}).get("secretKeyRef", {}).get("name") != "llm-d-hf-token"
                         ]
-                    injected = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+                    from .providers.model_cache_environment import model_cache_environment
+
+                    injected = model_cache_environment(model_source)
                     if model_source == "auto-cache":
-                        injected.update(HF_HOME="/model-cache", HF_HUB_DISABLE_XET="1")
+                        injected["HF_HUB_DISABLE_XET"] = "1"
                     for key, value in injected.items():
                         entry = next((entry for entry in environment if entry.get("name") == key), None)
                         if entry is not None:
@@ -975,6 +988,10 @@ def plan_documents(
             max(memory_per_replica, memory),
         )
         replicas = selected_value(role, "Replicas", "replicas")
+        if fixed_topology:
+            if replicas and replicas != guide_count:
+                errors.append(f"Wide-EP requires {guide_count} {role} replica(s) in the selected source topology.")
+            replicas = guide_count
         allocatable = (cluster or {}).get("allocatable") or {}
         capacity = math.inf
         if cpu > 0:
@@ -1031,11 +1048,19 @@ def plan_documents(
             role = workload["role"]
             pod_pointer = workload["pod_pointer"]
             for container_index, container in enumerate(workload["pod"].get("containers", [])):
-                if container.get("name") != "modelserver":
+                if not is_model_server_container(container):
                     continue
                 selected = [item for item in overrides if item["target"] in {"both", role if dual else "decode"}]
                 before = deepcopy(container)
                 tp = selected_value(role, "TensorParallelSize", "tensorParallelSize")
+                if fixed_topology:
+                    from llm_d_lens.configuration.manifest_facts import manifest_tensor_parallel_size
+
+                    source_tp = manifest_tensor_parallel_size(container)
+                    if tp and tp != source_tp:
+                        errors.append(f"Wide-EP requires {role} TP={source_tp} in the selected source topology.")
+                    tp_by_role[role] = tensor_parallel = source_tp
+                    tp = 0
                 if profile and tp > 0:
                     for group in ("limits", "requests"):
                         for key in container.get("resources", {}).get(group, {}):
@@ -1082,7 +1107,7 @@ def plan_documents(
     if "rdmaNicCount" in settings and not nic_requests:
         errors.append("The selected Guide has no supported RDMA NIC request.")
     if not any(
-        container.get("name") == "modelserver"
+        is_model_server_container(container)
         for workload in workloads
         for container in workload["pod"].get("containers", [])
     ):
@@ -1853,7 +1878,7 @@ async def plan_resources(request: Request, body: dict):
                 container
                 for workload in workload_roles(planned["documents"])
                 for container in workload["pod"].get("containers", [])
-                if container.get("name") == "modelserver"
+                if is_model_server_container(container)
             ]
             block_sizes = [
                 int(value) for container in servers if (value := runtime_argument(container, "block-size")) is not None

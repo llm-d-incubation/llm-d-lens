@@ -72,6 +72,63 @@ def test_single_node_disaggregated_roles_preserve_controller_and_use_requested_s
         composition.apply_runtime(parsed, runtime, "example/model")
 
 
+def test_fixed_topology_guide_keeps_source_replicas_tp_and_devices_but_applies_limits():
+    parsed = dra_workloads()
+    for document in (parsed[0], parsed[2]):
+        container = document["spec"]["template"]["spec"]["containers"][0]
+        container["args"] = ["original/model", "--tensor-parallel-size", "2", "--enable-expert-parallel"]
+        document["spec"]["replicas"] = 1
+    for claim in (parsed[1], parsed[3]):
+        claim["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"] = 2
+    runtime = {
+        "profileId": "intel-xpu",
+        "tp": 4,
+        "replicas": 3,
+        "prefillTp": 4,
+        "prefillReplicas": 3,
+        "maxModelLen": 4096,
+    }
+    assert composition.has_fixed_topology({"guideSelection": {"guides": ["wide-ep"]}})
+    assert not composition.has_fixed_topology({"guideSelection": {"guides": ["pd-disaggregation"]}})
+    composition.apply_runtime(parsed, runtime, "example/model", fixed_topology=True)
+    for document in (parsed[0], parsed[2]):
+        args = document["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert document["spec"]["replicas"] == 1
+        assert args[args.index("--tensor-parallel-size") + 1] == "2"
+        assert "--enable-expert-parallel" in args
+        assert "--max-model-len=4096" in args or args[args.index("--max-model-len") + 1] == "4096"
+    counts = [claim["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"] for claim in (parsed[1], parsed[3])]
+    assert counts == [2, 2]
+
+
+def test_placeholders_accept_only_shell_references_defined_by_their_container():
+    engine = {"name": "vllm", "env": [{"name": "TP_SIZE", "value": "2"}], "args": ["serve --tp ${TP_SIZE}"]}
+    assert list(composition.unresolved_placeholders([{"spec": {"containers": [engine]}}])) == []
+    sidecar = {"name": "sidecar", "args": ["echo ${TP_SIZE} REPLACE_MODEL_SERVER_IMAGE"]}
+    assert list(composition.unresolved_placeholders([{"spec": {"containers": [engine, sidecar]}}])) == [
+        "${TP_SIZE}",
+        "REPLACE_MODEL_SERVER_IMAGE",
+    ]
+
+
+def test_bind_model_points_hf_hub_cache_at_mounted_model_cache():
+    document = workload()
+    document["spec"]["template"]["spec"]["containers"][0]["env"] = [
+        {"name": "HF_HUB_CACHE", "value": "/var/cache/huggingface"}
+    ]
+    composition.bind_model([document], BINDING)
+    pod = document["spec"]["template"]["spec"]
+    env = {item["name"]: item["value"] for item in pod["containers"][0]["env"]}
+    assert (env["HF_HOME"], env["HF_HUB_CACHE"], env["HF_HUB_OFFLINE"]) == ("/model-cache", "/model-cache/hub", "1")
+    # The cache stays read-only; generated remote-code modules go to a writable scratch volume.
+    assert env["HF_MODULES_CACHE"] == "/hf-modules"
+    assert {"name": "lens-hf-modules", "emptyDir": {}} in pod["volumes"]
+    assert {"name": "lens-hf-modules", "mountPath": "/hf-modules"} in pod["containers"][0]["volumeMounts"]
+    assert {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True} in pod["containers"][0][
+        "volumeMounts"
+    ]
+
+
 def test_shared_definition_and_scalar_validation():
     assert len(catalog_module.DEFINITION["items"]) == 40
     original = [{"value": 1, "nested": {"text": "old"}, "flag": True}]
@@ -323,7 +380,7 @@ def test_model_binding_is_idempotent_and_preserves_user_resources():
     composition.bind_model(parsed, BINDING)
     assert parsed == once
     pod = parsed[0]["spec"]["template"]["spec"]
-    assert len(pod["volumes"]) == 1
+    assert [volume["name"] for volume in pod["volumes"]] == ["lens-model-cache", "lens-hf-modules"]
     assert pod["containers"][0]["args"][0] == "example/model"
     assert "--revision=pinned" in pod["containers"][0]["args"]
     pod["containers"][0]["volumeMounts"][0]["readOnly"] = False
@@ -2096,7 +2153,16 @@ def test_bind_model_strips_hf_secrets_across_non_modelserver_containers_and_sync
     # modelserver gets image override, /model-cache, offline env, updated kv-events topic, and stripped secrets.
     ms = pod["containers"][0]
     assert ms["image"] == "registry.internal:5000/org/vllm:override"
-    assert [item["name"] for item in ms["env"]] == ["VLLM_USE_V1", "HF_HOME", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"]
+    env = {item["name"]: item.get("value") for item in ms["env"]}
+    assert list(env) == [
+        "VLLM_USE_V1",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "HF_MODULES_CACHE",
+    ]
+    assert (env["HF_HOME"], env["HF_HUB_CACHE"]) == ("/model-cache", "/model-cache/hub")
     assert any(m["mountPath"] == "/model-cache" for m in ms["volumeMounts"])
     kv_arg_idx = ms["args"].index("--kv-events-config") + 1
     assert json.loads(ms["args"][kv_arg_idx])["topic"] == "kv@$(POD_IP):$(POD_PORT)@example/model"

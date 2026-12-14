@@ -11,7 +11,7 @@ from kubernetes.utils.quantity import parse_quantity
 from llm_d_lens.deploy.providers.guide_adapter import set_vllm_argument
 from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 
-from .manifest_facts import _invocation_tokens, _option, workload_roles
+from .manifest_facts import _invocation_tokens, _option, is_model_server_container, workload_roles
 
 
 def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
@@ -199,7 +199,7 @@ def composition_servers(documents):
         leader = workload["spec"].get("leaderWorkerTemplate", {}).get("leaderTemplate", {}).get("spec")
         if leader:
             workloads.append({**workload, "pod": leader})
-    return [(w, c) for w in workloads for c in w["pod"].get("containers", []) if c.get("name") == "modelserver"]
+    return [(w, c) for w in workloads for c in w["pod"].get("containers", []) if is_model_server_container(c)]
 
 
 def _pod_template_labels(workload: dict) -> dict[str, str]:
@@ -388,7 +388,7 @@ def compose_precise_routing(
     serving_workloads = [
         workload
         for workload in workload_roles(output)
-        if any(c.get("name") == "modelserver" for c in workload["pod"].get("containers", []))
+        if any(is_model_server_container(c) for c in workload["pod"].get("containers", []))
     ]
     render_workloads = [workload for workload in serving_workloads if workload["role"] == render_role]
     if not render_workloads:
@@ -403,7 +403,7 @@ def compose_precise_routing(
         for workload in serving_workloads
     ):
         raise ValueError("Render Service requires pod labels uniquely identifying the target model-server role.")
-    render_server = next(c for c in render_workloads[0]["pod"]["containers"] if c.get("name") == "modelserver")
+    render_server = next(c for c in render_workloads[0]["pod"]["containers"] if is_model_server_container(c))
     http_port = next(
         (
             p
@@ -656,7 +656,7 @@ def compose_precise_routing_servers(
     serving_workloads = [
         workload
         for workload in workload_roles(output)
-        if any(c.get("name") == "modelserver" for c in workload["pod"].get("containers", []))
+        if any(is_model_server_container(c) for c in workload["pod"].get("containers", []))
     ]
     render_workloads = [workload for workload in serving_workloads if workload["role"] == render_role]
     if render_workloads:
@@ -665,7 +665,7 @@ def compose_precise_routing_servers(
         selector = {k: str(raw_labels[k]) for k in preferred_keys if k in raw_labels} or {
             str(k): str(v) for k, v in raw_labels.items()
         }
-        render_server = next(c for c in render_workloads[0]["pod"]["containers"] if c.get("name") == "modelserver")
+        render_server = next(c for c in render_workloads[0]["pod"]["containers"] if is_model_server_container(c))
         http_port = next(
             (
                 p

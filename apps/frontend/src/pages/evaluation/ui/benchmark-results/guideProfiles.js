@@ -3,6 +3,7 @@ export const SUPPORTED_BENCHMARK_GUIDES = [
     "pd-disaggregation",
     "precise-prefix-cache-routing",
     "tiered-prefix-cache",
+    "wide-ep",
 ];
 
 const commonDiagnosis = [
@@ -35,6 +36,18 @@ export const GUIDE_RESULT_PROFILES = {
         deployment: ["Prefill Pool", "Decode Pool", "P:D topology", "KV Transfer Backend", "RDMA / UCX / TCP Status", "Transfer Validation", "Calibration"],
         diagnosis: [...commonDiagnosis, "Prefill-bound", "Decode-bound", "Transfer-bound", "Network / RDMA Bottleneck", "P:D Ratio Imbalance", "Prefill Interference Not Isolated", "Decode KV Pressure"],
         reportSection: "P/D Isolation & KV Transfer",
+    },
+    "wide-ep": {
+        label: "Wide Expert Parallelism",
+        primaryMetrics: ["DP Rank Request Balance", "Expert Load Balance", "ITL / TPOT P95/P99"],
+        arms: ["Aggregated Baseline", "Wide-EP (validated accelerator topology)"],
+        benefits: ["Expert/DP Parallelism Benefit", "Total Wide-EP Benefit"],
+        mechanismQuestion: "Did requests and expert activations spread evenly across DP ranks, and did Prefill/Decode separation hold under that spread load?",
+        mechanism: ["DP Rank Request Distribution", "Per-Rank Expert Load", "Per-Rank Running / Waiting Requests", "Per-Rank KV Cache Utilization", "Prefill Endpoint Distribution", "Decode Endpoint Distribution", "KV Transfer Success / Failure", "Transfer Latency P50/P95/P99", "RDMA / NIXL / MoRI-IO path", "P/D Decision Ratio"],
+        system: ["Per-Rank Accelerator Utilization", "Per-Rank Requests/s", "Per-Rank Output Tokens/s", "DP Rank Load CV", "Prefill Queue", "Decode KV Utilization", "ITL / TPOT", "P:D Balance Gap"],
+        deployment: ["Accelerator (NVIDIA/Intel XPU)", "DP/TP/EP Topology", "Prefill Pool", "Decode Pool", "KV Transfer Backend", "DRA / Extended Resource Mode"],
+        diagnosis: [...commonDiagnosis, "DP Rank Imbalance", "Expert Hotspot", "Prefill-bound", "Decode-bound", "Transfer-bound", "DRA Claim Unsatisfied"],
+        reportSection: "Wide Expert Parallelism & Rank Balance",
     },
     "precise-prefix-cache-routing": {
         label: "Precise Prefix Cache Routing",

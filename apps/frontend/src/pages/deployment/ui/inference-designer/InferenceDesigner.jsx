@@ -18,7 +18,7 @@ import { InferenceDeploymentParameters } from './InferenceDeploymentParameters';
 import { InferenceParameterField } from './InferenceParameterField';
 import { InferenceParameterInput } from './InferenceParameterInput';
 import { InferenceSliceParameters } from './InferenceSliceParameters';
-import { formatTpCapacityIssue, isDisaggregatedDraft } from '../../model/inference-designer/sliceLayout';
+import { formatTpCapacityIssue, isDisaggregatedDraft, withSourceOwnedTopology } from '../../model/inference-designer/sliceLayout';
 import './inferenceDesigner.css';
 
 const APPLY_STAGES = [[0, 'Rendering the selected Guides'], [6, 'Binding the model cache and runtime'], [14, 'Checking cluster devices and memory'], [30, 'Validating the final configuration']];
@@ -108,6 +108,8 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
         if (!automatic && patch.capabilityOverrides) patch = { ...patch, optimizationLocks: [...new Set([...(draft.optimizationLocks || []),
             ...Object.keys({ ...draft.capabilityOverrides, ...patch.capabilityOverrides }).filter(id => draft.capabilityOverrides[id] !== patch.capabilityOverrides[id])])] };
         if (patch.selectedGuides?.includes('tiered-prefix-cache')) patch = { ...patch, nativeCpuCacheGiB: undefined };
+        const sourceOwned = withSourceOwnedTopology(patch.runtimeConfiguration || draft.runtimeConfiguration, patch.selectedGuides || draft.selectedGuides);
+        if (sourceOwned !== (patch.runtimeConfiguration || draft.runtimeConfiguration)) patch = { ...patch, runtimeConfiguration: sourceOwned };
         const runtime = patch.runtimeConfiguration || draft.runtimeConfiguration;
         const transfer = patch.capabilityOverrides?.transfer;
         if (runtime && transfer === true && !runtime.prefillReplicas) patch = { ...patch, runtimeConfiguration: { ...runtime, prefillReplicas: 1, prefillTp: runtime.tp || 1 } };

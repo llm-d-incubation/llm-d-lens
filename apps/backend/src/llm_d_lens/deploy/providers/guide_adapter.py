@@ -80,7 +80,13 @@ def set_vllm_shell_argument(command: str, name: str, value: object) -> str:
     )
     if re.search(pattern, command):
         return re.sub(pattern, lambda _: replacement, command)
-    return f"{command.rstrip()} \\\n                {replacement}"
+    from llm_d_lens.configuration.manifest_facts import model_server_command_span
+
+    try:
+        end = model_server_command_span(command)[1]
+    except ValueError:
+        end = len(command)
+    return f"{command[:end].rstrip()} \\\n                {replacement}{command[end:]}"
 
 
 @dataclass(frozen=True)
