@@ -43,11 +43,6 @@ class AICRequest(BaseModel):
         return self
 
 
-class AICExperimentRequest(BaseModel):
-    yaml_text: str = Field(min_length=1)
-    top_n: int = Field(default=10, ge=1, le=50)
-
-
 class AICEstimateRequest(BaseModel):
     model_name: str = Field(min_length=1)
     scenario: Literal["inference_scheduling", "pd_disaggregation"]
@@ -117,7 +112,3 @@ class AICSearchResponse(BaseModel):
 
 class AICPlanningSearchResponse(AICSearchResponse):
     planning_search_options: dict[str, JsonValue]
-
-
-class AICExperimentResponse(BaseModel):
-    experiments: list[dict[str, Any]] = Field(default_factory=list)

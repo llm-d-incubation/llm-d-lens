@@ -10,8 +10,8 @@
 
 from fastapi import APIRouter, HTTPException
 
-from .models import AICEstimateRequest, AICExperimentRequest, AICRequest
-from .service import AICError, check_support, estimate, experiments, search
+from .models import AICEstimateRequest, AICRequest
+from .service import AICError, check_support, estimate, search
 
 router = APIRouter(prefix="/api/v1/aic", tags=["aic"])
 
@@ -48,23 +48,6 @@ async def support_endpoint(request: AICRequest):
 async def search_endpoint(request: AICRequest):
     try:
         return await search(request)
-    except AICError as error:
-        raise _bad_request(error) from error
-
-
-@router.post(
-    "/experiments",
-    summary=(
-        "Parse an AISimulate legacy experiment YAML file and return the top experiments Lens can extract from it."
-    ),
-    description=(
-        "Parse an AISimulate legacy experiment YAML file and return the top experiments Lens can extract from it."
-    ),
-    operation_id="list_aic_experiments",
-)
-async def experiments_endpoint(request: AICExperimentRequest):
-    try:
-        return await experiments(request)
     except AICError as error:
         raise _bad_request(error) from error
 

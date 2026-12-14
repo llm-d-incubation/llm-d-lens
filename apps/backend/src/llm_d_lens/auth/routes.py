@@ -241,7 +241,6 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
     RoutePermission("POST", "/api/v1/ai-providers/{provider_id}/test", "ai-provider:provider:test"),
     # --- AIC / candidate ---
     RoutePermission("POST", "/api/v1/aic/estimate", "candidate:candidate:search"),
-    RoutePermission("POST", "/api/v1/aic/experiments", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/aic/search", "candidate:candidate:search"),
     RoutePermission("POST", "/api/v1/aic/support", "candidate:candidate:search"),
     RoutePermission("GET", "/api/v1/estimate-tools", "candidate:candidate:search"),
