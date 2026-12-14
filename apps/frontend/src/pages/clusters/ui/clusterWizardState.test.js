@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ExecutionProgressDetail } from './CreateClusterWizard.jsx';
 import {
     EXECUTION_TOKEN_KEY_PREFIX,
     GATEWAY_DEFAULTS,
@@ -40,9 +43,13 @@ import {
     nextExecutionCompleted,
     operationLedgerForRun,
     operationDone,
+    operationSatisfied,
+    operationSkipped,
+    reconcileNotRequiredSkips,
     operationProgressForLedger,
     permissionPanelVisible,
     planConfigFromWizardState,
+    planExecutionRecovery,
     planFromWizardState,
     planInvalidatesRun,
     planSyncFromPermissionReport,
@@ -3294,4 +3301,292 @@ test('deletionKeepsLensNamespace detects the preexisting-namespace warning', () 
     const source = readFileSync(new URL('./OptimizationClusterOverview.jsx', import.meta.url), 'utf8');
     assert.match(source, /deletionKeepsLensNamespace\(deletePreview\)/);
     assert.match(source, /was not created by Lens, so it will be kept/);
+});
+
+test('the wizard runs user operations asynchronously and applies the polled result', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    const backend = readFileSync(new URL('./clusterPermissionBackend.js', import.meta.url), 'utf8');
+
+    assert.match(source, /background: true/);
+    assert.match(source, /await waitForExecutionOperation\(/);
+    assert.match(source, /progress\.status !== 'succeeded'/);
+    assert.match(source, /return progress\.result \|\| \{\}/);
+    assert.match(source, /result\?\.token \|\| started\?\.token \|\| token/);
+    assert.match(source, /executionProgressPollRef/);
+    assert.match(source, /wizardMountedRef\.current = false;/);
+    assert.match(source, /stopExecutionProgressPoll\(\)/);
+    assert.match(backend, /X-Lens-Async-Completion/);
+});
+
+test('the wizard re-arms the mount ref for StrictMode', () => {
+    const source = readFileSync(new URL('./CreateClusterWizard.jsx', import.meta.url), 'utf8');
+    assert.match(source, /wizardMountedRef\.current = true;/);
+});
+
+test('planExecutionRecovery decides how to resume, retry, cancel or surface a lost run', () => {
+    const running = {
+        ledger: { 'gateway.namespace': 'user_done' },
+        token: 'run-token',
+        progress: { status: 'running' },
+    };
+    assert.deepEqual(
+        planExecutionRecovery({ recovered: running, mounted: true }),
+        {
+            action: 'retry',
+            progress: { status: 'running' },
+            token: 'run-token',
+            ledger: { 'gateway.namespace': 'user_done' },
+        },
+    );
+
+    assert.deepEqual(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'succeeded', result: { token: 'done-token' } } },
+            mounted: true,
+        }),
+        {
+            action: 'resume',
+            result: { token: 'done-token' },
+            token: null,
+            ledger: null,
+        },
+    );
+
+    const failed = planExecutionRecovery({
+        recovered: { progress: { status: 'failed', error: { code: 'operation_failed' } } },
+        mounted: true,
+    });
+    assert.equal(failed.action, 'show-error');
+    assert.deepEqual(failed.error, { code: 'operation_failed' });
+
+    const transient = planExecutionRecovery({
+        recovered: { progress: null, ledger: null, token: null },
+        mounted: true,
+    });
+    assert.equal(transient.action, 'show-error');
+    assert.equal(transient.retryable, true);
+
+    const idle = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' } },
+        mounted: true,
+    });
+    assert.equal(idle.action, 'retry');
+    assert.equal(idle.revalidate, true);
+
+    assert.deepEqual(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'idle' } },
+            mounted: true,
+            idleRetried: true,
+        }),
+        { action: 'cancel', reason: 'idle' },
+    );
+
+    assert.deepEqual(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'running' }, token: 'run-token', ledger: { a: 'user_done' } },
+            mounted: true,
+            notRequired: true,
+        }),
+        { action: 'resume', token: 'run-token', ledger: { a: 'user_done' } },
+    );
+
+    assert.equal(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'idle' }, token: null },
+            mounted: true,
+            notRequired: true,
+        }).action,
+        'retry',
+    );
+    assert.equal(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'idle' }, token: null },
+            mounted: true,
+            notRequired: true,
+            idleRetried: true,
+        }).action,
+        'cancel',
+    );
+    assert.equal(
+        planExecutionRecovery({
+            recovered: { progress: { status: 'succeeded', result: {} }, token: null },
+            mounted: true,
+            notRequired: true,
+        }).action,
+        'cancel',
+    );
+
+    assert.deepEqual(
+        planExecutionRecovery({ recovered: running, mounted: false }),
+        { action: 'show-error', reason: 'unmounted', retryable: false },
+    );
+});
+
+test('not_required resumes with the token already held by the wizard', () => {
+    const decision = planExecutionRecovery({
+        recovered: { progress: { status: 'succeeded', result: {} }, token: null, ledger: {} },
+        mounted: true,
+        notRequired: true,
+        currentToken: 'held-token',
+    });
+    assert.deepEqual(decision, { action: 'resume', token: 'held-token', ledger: {} });
+
+    const idle = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' }, token: null, ledger: {} },
+        mounted: true,
+        currentToken: 'held-token',
+    });
+    assert.equal(idle.action, 'show-error');
+    assert.equal(idle.retryable, true);
+});
+
+test('not_required without a live run cancels once before a fresh check', () => {
+    const decision = planExecutionRecovery({
+        recovered: { progress: { status: 'idle' }, token: null, ledger: {} },
+        mounted: true,
+        notRequired: true,
+        idleRetried: true,
+    });
+    assert.deepEqual(decision, { action: 'cancel', reason: 'idle' });
+    // A fresh permission check lists only pending operations; the satisfied
+    // operation is gone, so the next run starts normally.
+    assert.equal(operationSatisfied({
+        ledger: {},
+        statuses: [{ key: 'gateway.manifests', state: 'pending' }],
+        operationId: 'gateway.manifests',
+    }), false);
+});
+
+test('operations already satisfied by the report or ledger are skipped', () => {
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'satisfied_detection' },
+        statuses: [],
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSatisfied({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'done' }],
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'failed' },
+        statuses: [{ key: 'hf-secret.namespace', state: 'failed' }],
+        operationId: 'hf-secret.namespace',
+    }), false);
+    // The next operation still runs.
+    assert.equal(operationSatisfied({
+        ledger: { 'hf-secret.namespace': 'satisfied_detection' },
+        statuses: [],
+        operationId: 'gateway.manifests',
+    }), false);
+});
+
+test('image progress renders pulling and ready images without error styling', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        progressItems: [
+            { label: 'vllm/vllm-openai:v0.30.0', state: 'pulling' },
+            { label: 'busybox:1.36', state: 'ready' },
+        ],
+    }));
+
+    assert.match(html, /Pulling images · 1 of 2 ready/);
+    assert.match(html, /role="progressbar"/);
+    assert.match(html, /text-sky-600/);
+    assert.doesNotMatch(html, /text-rose-600/);
+});
+
+test('failed image progress uses the error style and shows its message', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        progressItems: [
+            { label: 'vllm/vllm-openai:v0.30.0', state: 'failed', message: 'ImagePullBackOff' },
+        ],
+    }));
+
+    assert.match(html, /text-rose-600/);
+    assert.match(html, /ImagePullBackOff/);
+});
+
+test('image progress falls back to detail when structured items are absent', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        detail: 'Pulling images · 5 of 6 ready',
+    }));
+
+    assert.match(html, /Pulling images · 5 of 6 ready/);
+    assert.doesNotMatch(html, /role="progressbar"/);
+    assert.doesNotMatch(html, /text-rose-600/);
+});
+
+test('long image references are middle-truncated with the full title preserved', () => {
+    const label = 'registry.example.com/very/long/team/model-server-image:v0.30.0-cuda12';
+    const html = renderToStaticMarkup(createElement(ExecutionProgressDetail, {
+        state: 'running',
+        progressItems: [{ label, state: 'waiting' }],
+    }));
+
+    assert.ok(html.includes(`title="${label}"`));
+    assert.ok(html.includes('…'));
+    assert.ok(!html.includes(`>${label}<`));
+});
+
+test('not_required skips stay in the run and a manual recheck can clear them', () => {
+    const skips = new Set(['hf-secret.namespace']);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+        notRequiredSkips: skips,
+        operationId: 'hf-secret.namespace',
+    }), true);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'gateway.manifests', state: 'pending' }],
+        notRequiredSkips: skips,
+        operationId: 'gateway.manifests',
+    }), false);
+
+    const stillSatisfied = reconcileNotRequiredSkips(skips, {
+        userOperations: [{ id: 'gateway.manifests' }],
+    });
+    assert.equal(stillSatisfied.has('hf-secret.namespace'), true);
+
+    const requiredAgain = reconcileNotRequiredSkips(skips, {
+        userOperations: [{ id: 'hf-secret.namespace' }],
+    });
+    assert.equal(requiredAgain.has('hf-secret.namespace'), false);
+    assert.equal(operationSkipped({
+        ledger: {},
+        statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+        notRequiredSkips: requiredAgain,
+        operationId: 'hf-secret.namespace',
+    }), false);
+});
+
+test('a live token never enters the repeated not_required cancel loop', () => {
+    const ledger = { 'gateway.namespace': 'user_done' };
+    const skips = new Set();
+    const token = 'live-token';
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        const skipped = operationSkipped({
+            ledger,
+            statuses: [{ key: 'hf-secret.namespace', state: 'pending' }],
+            notRequiredSkips: skips,
+            operationId: 'hf-secret.namespace',
+        });
+        assert.equal(skipped, attempt > 0);
+        if (!skipped) {
+            const decision = planExecutionRecovery({
+                recovered: { progress: { status: 'succeeded', result: {} }, token: null, ledger },
+                mounted: true,
+                notRequired: true,
+                currentToken: token,
+            });
+            assert.deepEqual(decision, { action: 'resume', token, ledger });
+            // The backend proved the operation satisfied; the next Execute
+            // skips it instead of asking again.
+            skips.add('hf-secret.namespace');
+        }
+    }
 });

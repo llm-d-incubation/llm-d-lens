@@ -3,11 +3,13 @@ import { Check, Download, Play, Plus, Square, X } from 'lucide-react';
 import { Badge } from '../../../shared/ui/Badge';
 import { Button } from '../../../shared/ui/Button';
 import { Checkbox, Input, Label, Select, Textarea } from '../../../shared/ui/FormControls';
+import { MultiSelectDropdown } from '../../../shared/ui/MultiSelectDropdown';
 import { usePolling } from '../../../shared/lib/usePolling';
 import { profileForKey } from '@repo/shared/hardware/profiles';
 import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
 
 const TOOLS = [{ id: 'blis', label: 'BLIS' }, { id: 'aisimulate', label: 'AISimulate' }];
+const TOOL_OPTION_LABELS = { blis: 'BLIS (llm-d-supported)', aisimulate: 'AISimulate' };
 const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark:text-slate-400';
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
 const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
@@ -154,6 +156,30 @@ function canonicalEstimateModel(profile, model) {
         catch { return false; }
     });
     return matches.length === 1 ? matches[0].system.replaceAll('_', ' ') : trimmed;
+}
+
+const AISIMULATE_MODEL_OPTIONS = {
+    precision: ['bf16'],
+    quantization: ['int8_wo', 'int4_wo', 'fp8', 'fp8_static', 'sq', 'fp8_block', 'fp8_ootb', 'nvfp4', 'nvfp4_wo', 'w4a16_nvfp4'],
+};
+
+const BLIS_MODEL_OPTIONS = {
+    precision: ['bf16', 'fp16', 'fp8', 'int4', 'nvfp4', 'mxfp4'],
+    quantization: ['fp8', 'fp8_block', 'nvfp4', 'mixed_precision', 'compressed-tensors', 'mxfp4', 'mxfp8'],
+};
+
+function estimateModelOptions(tools, engine) {
+    const hasAisimulate = tools.includes('aisimulate');
+    const hasBlis = tools.includes('blis');
+    if (hasAisimulate && engine !== 'vllm') return { precision: [], quantization: [] };
+    if (hasAisimulate && hasBlis) {
+        return {
+            precision: AISIMULATE_MODEL_OPTIONS.precision.filter(item => BLIS_MODEL_OPTIONS.precision.includes(item)),
+            quantization: AISIMULATE_MODEL_OPTIONS.quantization.filter(item => BLIS_MODEL_OPTIONS.quantization.includes(item)),
+        };
+    }
+    if (hasBlis) return BLIS_MODEL_OPTIONS;
+    return AISIMULATE_MODEL_OPTIONS;
 }
 
 export function clusterEstimateHardware(hardware, profiles) {
@@ -563,6 +589,7 @@ function EstimateStatus({ tool, state, result, support, request, explicitSupport
 }
 
 export function EstimateOutcome({ tool, state, result, support, request, explicitSupportCheck = false, onBlisInstalled, showMetrics = true, showStatus = true }) {
+    const warnings = [...new Set([...(support?.warnings || []), ...(result?.warnings || [])])];
     return <article className="min-w-0 border-t border-theme-border py-3" aria-label={`${tool} estimate result`}>
         {showStatus && <EstimateStatus tool={tool} state={state} result={result} support={support} request={request} explicitSupportCheck={explicitSupportCheck} onBlisInstalled={onBlisInstalled} />}
         {result && <>
@@ -582,7 +609,9 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
                 </div>)}
             </dl>}
         </>}
-        {[...(support?.warnings || []), ...(result?.warnings || [])].map((warning, index) => <p key={index} className="mt-2 break-words text-xs text-theme-muted">{warning}</p>)}
+        {warnings.length > 0 && <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-theme-muted">
+            {warnings.map((warning, index) => <li key={index} className="break-words">{warning}</li>)}
+        </ul>}
         {result && <details className="mt-3 text-xs text-theme-muted"><summary className="cursor-pointer">Provenance and request accounting</summary>
                 <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify({
                     configuration_fingerprint: result.configuration_fingerprint, resolved_input_digest: result.resolved_input_digest,
@@ -820,7 +849,20 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     }));
     return <section className={embedded ? 'min-w-0' : 'min-w-0 border-t border-theme-border py-4'} aria-label={embedded ? 'Estimate performance' : 'Exact estimates'}>
         <div className="flex flex-wrap items-center justify-between gap-3">{!embedded && <h3 className="text-sm font-semibold text-theme-text">Exact estimates</h3>}
-            <div className="flex flex-wrap gap-4">{TOOLS.map(tool => <Checkbox key={tool.id} label={tool.label} checked={selection.tools.includes(tool.id)} disabled={disabled || busy} onChange={event => setSelection(current => selectedEstimateTools(current, tool.id, event.target.checked))} />)}</div>
+            <MultiSelectDropdown
+                variant="field"
+                label="Simulator"
+                options={TOOLS.map(tool => tool.id)}
+                selected={new Set(selection.tools)}
+                formatLabel={id => TOOL_OPTION_LABELS[id] || id}
+                clearLabel="All simulators"
+                emptyLabel="Select simulator"
+                disabled={disabled || busy}
+                className="mt-0 w-auto min-w-[14rem] rounded-lg"
+                onChange={toolId => setSelection(current => !toolId
+                    ? { ...current, tools: TOOLS.map(tool => tool.id) }
+                    : selectedEstimateTools(current, toolId, !current.tools.includes(toolId)))}
+            />
         </div>
         {discoveryError && <p role="alert" className="mt-3 break-words text-xs text-theme-muted">Tool discovery: {discoveryError}</p>}
         <div className="my-3 flex flex-wrap gap-3 text-xs text-theme-muted">{discovery.filter(item => selection.tools.includes(item.tool)).map(item => <span key={`${item.tool}-${item.runtime_profile}`}>{TOOLS.find(tool => tool.id === item.tool)?.label}: {item.available ? 'runtime available' : 'runtime unavailable'}{item.reason ? ` · ${item.reason.code}` : ''}</span>)}</div>
@@ -877,11 +919,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         </fieldset>
         <details className="my-4 text-xs text-theme-text"><summary className="cursor-pointer font-semibold">Runtime declarations</summary>
             <div className="my-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                {Object.entries({
-                    precision: ['bf16'],
-                    quantization: ['int8_wo', 'int4_wo', 'fp8', 'fp8_static', 'sq', 'fp8_block', 'fp8_ootb', 'nvfp4', 'nvfp4_wo', 'w4a16_nvfp4'],
-                }).map(([key, choices]) => {
-                    const options = selection.tools.includes('aisimulate') && engine !== 'vllm' ? [] : choices;
+                {Object.entries(estimateModelOptions(selection.tools, engine)).map(([key, options]) => {
                     const value = effective.model[key] || '';
                     const id = `${fieldId}-${key}`;
                     return <div key={key} className="min-w-0">

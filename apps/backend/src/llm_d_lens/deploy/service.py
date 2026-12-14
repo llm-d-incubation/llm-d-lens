@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -71,14 +71,18 @@ async def _occupy_pool_namespace(
     if not cluster_id or not is_pool_namespace(namespace):
         return namespace
     assert namespace is not None
+    claim_id = (request.provenance or {}).get("namespace_claim_id")
     try:
         await occupy(
-            cluster_id, namespace, draft_id=(request.provenance or {}).get("namespace_claim_id") or request.request_id
+            cluster_id,
+            namespace,
+            draft_id=claim_id or request.request_id,
+            claimed=bool(claim_id),
         )
         return namespace
     except NamespaceClaimLostError:
         policy = (request.deployment_policy.value or {}).get("namespace_policy") or {}
-        if prepared or (isinstance(policy, dict) and policy.get("exact")):
+        if prepared or claim_id or (isinstance(policy, dict) and policy.get("exact")):
             raise
     owner_user_id = (request.provenance or {}).get("_owner_user_id")
     entry = await acquire(
@@ -105,7 +109,15 @@ def _execution_storage_volume_id(execution: DeploymentExecution) -> str | None:
     return None
 
 
-async def _release_pool_namespace(execution: DeploymentExecution, *, cleaned_up: bool) -> str | None:
+async def _release_pool_namespace(
+    execution: DeploymentExecution,
+    *,
+    cleaned_up: bool,
+    manifest: str | None = None,
+    helm_releases: Sequence[str] = (),
+    cleanup_diagnostics: dict[str, Any] | None = None,
+    skip_cluster_rbac: bool = False,
+) -> str | None:
     """Delete this deployment's namespace Lease and return a warning when the namespace is not reusable."""
     from llm_d_lens.deploy.namespace_pool import is_pool_namespace, release_after_cleanup
 
@@ -113,16 +125,63 @@ async def _release_pool_namespace(execution: DeploymentExecution, *, cleaned_up:
     if not cluster_id or not is_pool_namespace(execution.namespace):
         return None
     try:
+        extra_kwargs: dict[str, Any] = {}
+        release_sig = inspect.signature(release_after_cleanup)
+        if "manifest" in release_sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in release_sig.parameters.values()
+        ):
+            extra_kwargs = {
+                "manifest": manifest,
+                "helm_releases": helm_releases,
+                "cleanup_diagnostics": cleanup_diagnostics,
+                "skip_cluster_rbac": skip_cluster_rbac,
+            }
         return await release_after_cleanup(
             cluster_id,
             str(execution.namespace),
             cleaned_up=cleaned_up,
             draft_id=(execution.provenance or {}).get("namespace_claim_id") or execution.request_id,
             exclude_execution_id=execution.execution_id,
+            **extra_kwargs,
         )
     except Exception as error:  # the deployment delete must not fail on pool bookkeeping
         logger.warning("Releasing deployment namespace %s failed: %s", execution.namespace, error)
         return f"Namespace {execution.namespace} could not be returned to the pool: {error}"
+
+
+def _record_namespace_pool_release(
+    execution: DeploymentExecution | None,
+    *,
+    namespace: str | None,
+    warning: str | None,
+) -> None:
+    """Record whether a failed deployment returned its pool namespace to the pool.
+
+    Best-effort like ``_release_pool_namespace``: a bookkeeping failure must not
+    mask the create/kill/clean outcome, so the marker is simply omitted on error.
+    """
+    try:
+        if execution is None or not namespace:
+            return
+        from llm_d_lens.deploy.namespace_pool import is_pool_namespace, pool_managed  # noqa: PLC0415
+
+        if not is_pool_namespace(namespace):
+            return
+        cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "").strip()
+        if not cluster_id or not pool_managed(cluster_id):
+            return
+        diagnostics = execution.diagnostics
+        if diagnostics is None:
+            return
+        value = dict(diagnostics.value or {})
+        value["namespace_pool"] = {
+            "namespace": namespace,
+            "released": warning is None,
+            **({"warning": warning} if warning else {}),
+        }
+        diagnostics.value = value
+    except Exception:  # noqa: BLE001 - release bookkeeping must not fail the operation
+        logger.debug("Could not record pool namespace release for %s", namespace, exc_info=True)
 
 
 def _initial_metadata(request: DeploymentCreateRequest) -> DeploymentMetadata:
@@ -871,6 +930,7 @@ class GuideAdapterDeploymentService:
                 # Readiness failed after resources existed: cleanup already ran above, so the
                 # namespace claim must not stay occupied and non-expiring.
                 warning = await _release_pool_namespace(execution, cleaned_up=bool((cleanup or {}).get("cleaned_up")))
+                _record_namespace_pool_release(execution, namespace=namespace, warning=warning)
                 if warning:
                     execution.diagnostics.value["cleanup"] = {
                         **(cleanup or {}),
@@ -918,7 +978,9 @@ class GuideAdapterDeploymentService:
                 # namespace once cleanup has run so a failed deployment never keeps an
                 # occupied, non-expiring Lease; when cleanup was incomplete the namespace
                 # is marked unavailable instead of reusable. Cancellation also releases.
-                await _release_pool_namespace(failed, cleaned_up=bool(cleanup and cleanup.get("cleaned_up")))
+                warning = await _release_pool_namespace(failed, cleaned_up=bool(cleanup and cleanup.get("cleaned_up")))
+                _record_namespace_pool_release(failed, namespace=namespace, warning=warning)
+                failed = self._store(failed)
             if isinstance(error, asyncio.CancelledError):
                 raise DeploymentCreationCancelled(failed) from error
             return failed
@@ -985,6 +1047,7 @@ class GuideAdapterDeploymentService:
                 "updated_at": datetime.now(UTC),
             }
         )
+        _record_namespace_pool_release(updated, namespace=execution.namespace, warning=warning)
         self._provider_executions.pop(execution.execution_id, None)
         return self._store(updated)
 
@@ -1037,6 +1100,40 @@ class GuideAdapterDeploymentService:
     async def clean(
         self, execution: DeploymentExecution, *, preserve_rendered_overlay: bool = False
     ) -> DeploymentExecution:
+        from llm_d_lens.deploy.executions import (  # noqa: PLC0415
+            _recorded_namespace_release,
+            _stop_execution_port_forward,
+        )
+
+        if _recorded_namespace_release(execution) is True:
+            # The failed deployment already returned this pool namespace to the
+            # pool; another claim may own it now, so never read or clean it again.
+            self._provider_executions.pop(execution.execution_id, None)
+            await _stop_execution_port_forward(execution)
+            existing_diagnostics = execution.diagnostics
+            existing_value = (
+                existing_diagnostics.value
+                if existing_diagnostics is not None and isinstance(existing_diagnostics.value, dict)
+                else {}
+            )
+            return self._store(
+                execution.model_copy(
+                    update={
+                        "status": DeploymentStatus.CLEANED,
+                        "diagnostics": VersionedPayload(
+                            schema_version="deploy-diagnostics.v1",
+                            value={
+                                **existing_value,
+                                "cleanup": {
+                                    "cleaned_up": True,
+                                    "reason": "namespace_pool_already_released",
+                                },
+                            },
+                        ),
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+            )
         provider_state = self._provider_executions.get(execution.execution_id)
         if provider_state is None and not self._has_provider_context(execution):
             # The execution failed before any cluster resource was created, so
@@ -1076,12 +1173,15 @@ class GuideAdapterDeploymentService:
         except BaseException:
             # Release the namespace Lease even when resource cleanup fails (the
             # namespace is then marked unavailable until it is empty again).
-            await _release_pool_namespace(execution, cleaned_up=False)
+            warning = await _release_pool_namespace(execution, cleaned_up=False)
+            _record_namespace_pool_release(execution, namespace=execution.namespace, warning=warning)
+            try:
+                self._store(execution.model_copy())
+            except Exception:  # noqa: BLE001 - bookkeeping must not mask the original error
+                logger.debug("Could not persist pool release marker for %s", execution.execution_id, exc_info=True)
             raise
         # Resources were cleaned (even if only partially): the old local tunnel
         # must not survive a later record-deletion failure.
-        from llm_d_lens.deploy.executions import _stop_execution_port_forward  # noqa: PLC0415
-
         await _stop_execution_port_forward(execution)
         cluster_id = str((execution.provenance or {}).get("cluster_server_id") or "") or None
         pool_namespace = False
@@ -1102,7 +1202,49 @@ class GuideAdapterDeploymentService:
                         _execution_storage_volume_id(execution),
                     ),
                 }
-        pool_warning = await _release_pool_namespace(execution, cleaned_up=bool(cleanup.get("cleaned_up", False)))
+        router_manifest = provider_execution.get("router_rendered_manifest")
+        router_release = provider_execution.get("router_release_name")
+        helm_releases = [router_release] if isinstance(router_release, str) and router_release else []
+        manifest_text = router_manifest if isinstance(router_manifest, str) else None
+        rbac_already_cleaned = False
+        if cleanup.get("cleaned_up", False) and cluster_id and execution.namespace:
+            # Deleting the deployment namespace does not delete the cluster-scoped
+            # Router EPP RBAC. Remove only objects this deployment provably owns
+            # while this deployment still holds its namespace Lease.
+            from llm_d_lens.deploy.orphans import cleanup_namespace_cluster_rbac  # noqa: PLC0415
+            from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
+
+            try:
+                cleanup = {
+                    **cleanup,
+                    "cluster_rbac": await cleanup_namespace_cluster_rbac(
+                        scoped_runner(cluster_id),
+                        execution.namespace,
+                        manifest=manifest_text,
+                        helm_releases=helm_releases,
+                    ),
+                }
+            except Exception as error:  # noqa: BLE001 - cluster RBAC cleanup must not block record deletion
+                logger.debug("Could not clean deployment cluster RBAC for %s", execution.execution_id, exc_info=True)
+                cleanup = {**cleanup, "cluster_rbac": {"deleted": [], "reason": str(error)}}
+            rbac_already_cleaned = True
+        release_diagnostics: dict[str, Any] = {}
+        release_sig = inspect.signature(_release_pool_namespace)
+        if "manifest" in release_sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in release_sig.parameters.values()
+        ):
+            pool_warning = await _release_pool_namespace(
+                execution,
+                cleaned_up=bool(cleanup.get("cleaned_up", False)),
+                manifest=manifest_text,
+                helm_releases=helm_releases,
+                cleanup_diagnostics=release_diagnostics,
+                skip_cluster_rbac=rbac_already_cleaned,
+            )
+        else:
+            pool_warning = await _release_pool_namespace(execution, cleaned_up=bool(cleanup.get("cleaned_up", False)))
+        if "cluster_rbac" in release_diagnostics:
+            cleanup = {**cleanup, "cluster_rbac": release_diagnostics["cluster_rbac"]}
         if pool_warning:
             cleanup = {**cleanup, "namespace_pool_warning": pool_warning}
         elif pool_namespace and cluster_id and not cleanup.get("cleaned_up", False):
@@ -1118,28 +1260,6 @@ class GuideAdapterDeploymentService:
                     "namespace_kept": True,
                     "namespace_pool_released": True,
                 }
-        router_manifest = provider_execution.get("router_rendered_manifest")
-        router_release = provider_execution.get("router_release_name")
-        helm_releases = [router_release] if isinstance(router_release, str) and router_release else []
-        if cleanup.get("cleaned_up", False) and cluster_id and execution.namespace:
-            # Deleting the deployment namespace does not delete the cluster-scoped
-            # Router EPP RBAC. Remove only objects this deployment provably owns.
-            from llm_d_lens.deploy.orphans import cleanup_namespace_cluster_rbac  # noqa: PLC0415
-            from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
-
-            try:
-                cleanup = {
-                    **cleanup,
-                    "cluster_rbac": await cleanup_namespace_cluster_rbac(
-                        scoped_runner(cluster_id),
-                        execution.namespace,
-                        manifest=router_manifest if isinstance(router_manifest, str) else None,
-                        helm_releases=helm_releases,
-                    ),
-                }
-            except Exception as error:  # noqa: BLE001 - cluster RBAC cleanup must not block record deletion
-                logger.debug("Could not clean deployment cluster RBAC for %s", execution.execution_id, exc_info=True)
-                cleanup = {**cleanup, "cluster_rbac": {"deleted": [], "reason": str(error)}}
         if not cleanup.get("cleaned_up", False):
             from llm_d_lens.cluster.service import _is_forbidden_output, _is_unauthorized_output
             from llm_d_lens.deploy.capabilities import DeploymentClusterAuthError, redact_kubectl_error
@@ -1254,18 +1374,18 @@ class GuideAdapterDeploymentService:
         cleanup["rendered_overlay_removed"] = overlay_removed
         status = DeploymentStatus.CLEANED if cleanup.get("cleaned_up", False) else execution.status
         self._provider_executions.pop(execution.execution_id, None)
-        return self._store(
-            execution.model_copy(
-                update={
-                    "status": status,
-                    "diagnostics": VersionedPayload(
-                        schema_version="deploy-diagnostics.v1",
-                        value={"snapshot": diagnostics, "cleanup": cleanup},
-                    ),
-                    "updated_at": datetime.now(UTC),
-                }
-            )
+        updated = execution.model_copy(
+            update={
+                "status": status,
+                "diagnostics": VersionedPayload(
+                    schema_version="deploy-diagnostics.v1",
+                    value={"snapshot": diagnostics, "cleanup": cleanup},
+                ),
+                "updated_at": datetime.now(UTC),
+            }
         )
+        _record_namespace_pool_release(updated, namespace=execution.namespace, warning=pool_warning)
+        return self._store(updated)
 
     async def get(self, execution_id: str) -> DeploymentExecution:
         try:
@@ -1360,6 +1480,18 @@ class GuideAdapterDeploymentService:
                 status = DeploymentStatus.DEPLOYING
         elif execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
             status = DeploymentStatus.FAILED
+        value: dict[str, Any] = {"snapshot": diagnostics, "readiness": readiness.reasons}
+        previous_diagnostics = execution.diagnostics
+        if (
+            status == DeploymentStatus.FAILED
+            and previous_diagnostics is not None
+            and isinstance(previous_diagnostics.value, dict)
+        ):
+            namespace_pool = previous_diagnostics.value.get("namespace_pool")
+            if isinstance(namespace_pool, dict):
+                # The release marker describes the record, not the last snapshot:
+                # a readiness refresh must not make a released pool claim look owned.
+                value["namespace_pool"] = namespace_pool
         return self._store(
             execution.model_copy(
                 update={
@@ -1367,7 +1499,7 @@ class GuideAdapterDeploymentService:
                     "endpoint": endpoint,
                     "diagnostics": VersionedPayload(
                         schema_version="deploy-diagnostics.v1",
-                        value={"snapshot": diagnostics, "readiness": readiness.reasons},
+                        value=value,
                     ),
                     "updated_at": datetime.now(UTC),
                 }
