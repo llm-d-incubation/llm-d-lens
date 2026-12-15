@@ -88,13 +88,19 @@ def validate_requirements(run, bundle):
     requirements = run.request.requirements
     if not requirements:
         return
+    has_scaler = any(doc.get("kind") == "ScaledObject" for doc in bundle_documents(bundle))
     for identifier in requirements.required_features:
-        # Autoscaling has no rendered-manifest detector; validate_autoscaling_request checks its Guide set.
         if identifier == "autoscaling":
+            if not has_scaler:
+                raise ValueError("Required optimization autoscaling is not established by the final manifest.")
             continue
         if states.get(CAPABILITY_ALIASES.get(identifier, identifier)) != "configured":
             raise ValueError(f"Required optimization {identifier} is not established by the final manifest.")
     for identifier in requirements.forbidden_features:
+        if identifier == "autoscaling":
+            if has_scaler:
+                raise ValueError("Forbidden optimization autoscaling is present in the final manifest.")
+            continue
         if states.get(CAPABILITY_ALIASES.get(identifier, identifier)) in {"configured", "mixed"}:
             raise ValueError(f"Forbidden optimization {identifier} is present in the final manifest.")
 
@@ -450,6 +456,7 @@ async def render_source_plan(service, run_id, payload, request):
                 # Frontend metadata is only a restorable editor draft, never deployment authority.
                 draft = {
                     **proposal.draft,
+                    "autoscalingEnabled": any(doc.get("kind") == "ScaledObject" for doc in parsed),
                     "clusterId": session.server_id,
                     "model": binding["model"],
                     "sourceCommit": bundle["commit"],

@@ -175,7 +175,66 @@ export const Textarea = React.forwardRef(function Textarea({ className, error, r
     );
 });
 
-export const Checkbox = React.forwardRef(function Checkbox({ className, label, ...props }, ref) {
+export const Checkbox = React.forwardRef(function Checkbox(
+    { className, label, variant = 'default', description, icon: Icon, badge, ...props },
+    ref,
+) {
+    if (variant === 'card') {
+        const checked = Boolean(props.checked);
+        const disabled = Boolean(props.disabled);
+        return (
+            <label
+                className={cn(
+                    'group relative flex cursor-pointer select-none items-start gap-3.5 rounded-xl border p-3.5 transition-all',
+                    checked
+                        ? 'border-[var(--brand-accent)] bg-[color-mix(in_srgb,var(--brand-accent)_8%,var(--bg-card))] shadow-sm ring-1 ring-[color-mix(in_srgb,var(--brand-accent)_30%,transparent)]'
+                        : 'border-theme-border bg-theme-bg/40 hover:border-[color-mix(in_srgb,var(--brand-accent)_45%,var(--border-color))] hover:bg-theme-bg/70',
+                    disabled && 'cursor-not-allowed opacity-60',
+                    className,
+                )}
+            >
+                <input
+                    ref={ref}
+                    type="checkbox"
+                    className="peer sr-only"
+                    {...props}
+                />
+                <span
+                    aria-hidden="true"
+                    className={cn(
+                        'mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--brand-accent)]/40',
+                        checked
+                            ? 'border-[var(--brand-accent)] bg-[var(--brand-accent)] text-white'
+                            : 'border-slate-300 bg-theme-card text-transparent group-hover:border-[var(--brand-accent)]/60 dark:border-slate-600',
+                    )}
+                >
+                    <Check size={13} strokeWidth={2.75} />
+                </span>
+                {Icon && (
+                    <span
+                        aria-hidden="true"
+                        className={cn(
+                            'mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-lg border transition-colors',
+                            checked
+                                ? 'border-[color-mix(in_srgb,var(--brand-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--brand-accent)_14%,transparent)] text-[var(--brand-accent)]'
+                                : 'border-theme-border bg-theme-card text-theme-muted',
+                        )}
+                    >
+                        <Icon size={15} />
+                    </span>
+                )}
+                <span className="min-w-0 flex-1 space-y-1">
+                    <span className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sm font-medium text-theme-text">{label}</span>
+                        {badge}
+                    </span>
+                    {description && (
+                        <span className="block text-xs leading-relaxed text-theme-muted">{description}</span>
+                    )}
+                </span>
+            </label>
+        );
+    }
     const box = (
         <input
             ref={ref}
