@@ -323,6 +323,58 @@ def _shared_service(monkeypatch):
     return AgenticDeploymentService()
 
 
+@pytest.mark.parametrize("broken", ["off", "keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1", None])
+def test_autoscaling_preflight_only_checks_selected_cluster_when_enabled(monkeypatch, broken):
+    import json
+
+    service = _shared_service(monkeypatch)
+    calls = []
+
+    async def discovery(command, *, cluster_id, timeout):
+        assert cluster_id == "cluster-a" and command[:2] == ["get", "--raw"]
+        api = command[2].removeprefix("/apis/")
+        calls.append(api)
+        return SimpleNamespace(
+            ok=True,
+            stdout="[]"
+            if broken == api
+            else json.dumps(
+                {
+                    "groupVersion": api,
+                    "resources": [{"name": "scaledobjects"}],
+                }
+            ),
+        )
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.run_kubectl", discovery)
+    request = _shared_request(required_features=[] if broken == "off" else ["autoscaling"])
+    if broken not in {None, "off"}:
+        with pytest.raises(ValueError, match="Automatic scaling requires access"):
+            asyncio.run(service.create(request))
+        assert calls[-1] == broken
+    else:
+        run = asyncio.run(service.create(request))
+        assert calls == ([] if broken == "off" else ["keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1"])
+        if broken is None:
+            assert {item.provider_ref for item in run.candidates} <= {"optimized-baseline", "tiered-prefix-cache"}
+            from dataclasses import replace as dc_replace
+
+            from llm_d_lens.agentic.planner import StreamingAdmissionBudgets
+
+            conflicting = request.model_copy(
+                update={
+                    "planning_facts": dc_replace(
+                        request.planning_facts, streaming_admission=StreamingAdmissionBudgets(ttft_ms=500, tpot_ms=50)
+                    )
+                }
+            )
+            with pytest.raises(ValueError, match="cannot be combined with SLO-aware streaming admission"):
+                asyncio.run(service.create(conflicting))
+        else:
+            p95_only = asyncio.run(service.create(_shared_request(performance_targets={"ttftMs": 200, "tpotMs": 40})))
+            assert p95_only.request.planning_facts.streaming_admission is None
+
+
 class _FirstCandidateProvider:
     """AI ranking stub that keeps the first validated candidate."""
 
@@ -1277,11 +1329,11 @@ def test_manual_source_comparison_reports_rejected_recipes_and_checks_the_winner
 
     winner = asyncio.run(service.compare_manual_resources(original.id, original.selected_candidate.id, render))
     # Manual retains prefix-affinity and load-aware combinations; precise KV-event routing is not offered.
-    assert len(checked) == 2
+    assert len(checked) == 3
     assert original.model_dump(mode="json") == before
     assert winner.selected_candidate.provider_ref == "optimized-baseline"
     assert winner.configuration_plan.validation["status"] == "resources_checked"
-    assert "1 passed, 1 excluded" in winner.decision.rationale
+    assert "2 passed, 1 excluded" in winner.decision.rationale
     assert len(winner.rejected_candidates) > len(original.rejected_candidates)
     decision = next(item for item in winner.configuration_plan.decisions if item.capability_id == "prefix_routing")
     assert decision.status == "resource_limited"

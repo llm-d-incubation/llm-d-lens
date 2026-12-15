@@ -690,6 +690,7 @@ def test_planners_exclude_legacy_direct_vllm_candidates_from_ranking():
         "pd-disaggregation",
         "tiered-prefix-cache",
         "precise-prefix-cache-routing",
+        "predicted-latency-routing",
     }
     optimized = next(candidate for candidate in candidates if candidate.id == "optimized-baseline-tp1-r1")
     legacy = PlannedCandidate.model_validate(
@@ -2372,6 +2373,7 @@ def test_openai_compatible_planner_sends_every_deployable_candidate(monkeypatch)
         "pd-disaggregation",
         "tiered-prefix-cache",
         "precise-prefix-cache-routing",
+        "predicted-latency-routing",
     }
     assert len(scored_candidates) == 1
 

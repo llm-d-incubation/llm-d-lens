@@ -65,7 +65,8 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
     const plan = useMemo(() => catalog ? deploymentSelection(catalog, intent.selectedGuides, {
         model: intent.model, variables: intent.sourceVariables, namespace: intent.sourceNamespace,
         capabilities: intent.capabilityOverrides, guideChoices: intent.guideChoices, mode: intent.sourceRouter.mode,
-        accelerator: intent.accelerator, units: intent.sourceUnits, routerValues: intent.sourceRouter.values,
+        accelerator: intent.accelerator, autoscalingEnabled: intent.autoscalingEnabled,
+        units: intent.sourceUnits, routerValues: intent.sourceRouter.values,
         finalConfiguration: intent.finalConfiguration,
     }) : initialDraft.sourcePlan, [catalog, intent, initialDraft.sourcePlan]);
     const draft = useMemo(() => !plan ? intent : ({ ...intent, sourcePlan: plan,
@@ -83,6 +84,7 @@ export function InferenceDesigner({ initialDraft, initialResult, clusterName, di
         const patch = capabilityTogglePatch(cap, draft, catalog);
         return [cap.id, !catalog ? 'Source catalog unavailable.'
             : cap.id === 'cache' && !cap.enabled && draft.nativeCpuCacheGiB && draft.capabilityOverrides.prefix === false ? 'Enable prefix caching before restoring CPU KV cache.'
+            : cap.id === 'latency' && !cap.enabled && draft.autoscalingEnabled ? 'Predicted latency routing cannot be combined with automatic scaling; turn off Automatic scaling first.'
             : cap.required ? 'Required by the selected configuration. Change the dependent optimization or source recipe first.'
             : cap.selection === 'recipe' || cap.selection === 'parameter' ? 'Controlled by source parameters; edit this node or its Guide in Technical details.'
                 : ['external-operation', 'requires-adapter', 'unavailable'].includes(cap.generation)

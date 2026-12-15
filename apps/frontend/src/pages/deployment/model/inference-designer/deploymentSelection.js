@@ -5,6 +5,23 @@ import { resolveGuidePlan, isServingSourceUnit } from './guidePlan.js';
 import { createBlueprint } from './blueprint.js';
 import { optimizationCatalog, resolveOptimizationFeatures } from '@repo/shared/inference/optimizations';
 
+export const AUTOSCALING_GUIDE_PREFIX = 'workload-autoscaling/';
+// Only the in-flight signal of keda-epp is supported for production autoscaling today.
+export const AUTOSCALING_GUIDE = 'workload-autoscaling/keda-epp';
+
+export function autoscalingPatch(draft, enabled) {
+    const selected = draft.selectedGuides || [];
+    if (!enabled) {
+        return { autoscalingEnabled: false, selectedGuides: selected.filter(id => !id.startsWith(AUTOSCALING_GUIDE_PREFIX)) };
+    }
+    const { latency: _latency, ...overrides } = draft.capabilityOverrides || {};
+    return {
+        autoscalingEnabled: true,
+        selectedGuides: [...new Set([...selected.filter(id => id !== 'predicted-latency-routing'), AUTOSCALING_GUIDE])],
+        ...(draft.capabilityOverrides !== undefined ? { capabilityOverrides: overrides } : {}),
+    };
+}
+
 /** Keep a source-backed serving path when users clear optional selections. */
 export function deploymentSelection(catalog, guides = [], options = {}) {
     const intent = options.capabilities !== undefined ? expandCapabilityIntent(catalog, guides, options) : null;
@@ -77,6 +94,13 @@ export function capabilityTogglePatch(capability, draft) {
         return { sourceMode: true, capabilityOverrides: overrides,
             nativeCpuCacheGiB: draft.nativeCpuCacheGiB ?? Number(draft.cacheCpuGiB || createBlueprint().cacheCpuGiB) };
     }
+    if (capability.id === 'latency' && !capability.enabled) {
+        if (draft.autoscalingEnabled) return null;
+        // Predicted latency routing owns the router; a precise-routing donor cannot be layered onto it.
+        const overrides = { ...draft.capabilityOverrides, latency: true };
+        delete overrides.index;
+        return { sourceMode: true, capabilityOverrides: overrides };
+    }
     return { sourceMode: true, capabilityOverrides: { ...draft.capabilityOverrides, [capability.id]: !capability.enabled, ...(capability.id === 'disk-cache' && !capability.enabled ? { cache: true } : {}) } };
 }
 
@@ -92,7 +116,7 @@ export function selectionConflicts(catalog, draft, patch = {}) {
     return [...errors, ...deploymentSelection(catalog, next.selectedGuides, {
         model: next.model, namespace: next.sourceNamespace, variables: next.sourceVariables,
         capabilities: next.capabilityOverrides, guideChoices: next.guideChoices,
-        mode: next.sourceRouter?.mode, accelerator: next.accelerator,
+        mode: next.sourceRouter?.mode, accelerator: next.accelerator, autoscalingEnabled: next.autoscalingEnabled,
         units: next.sourceUnits, routerValues: next.sourceRouter?.values, finalConfiguration: next.finalConfiguration,
-    }).errors.filter(message => /^(Competing serving topologies:|Conflicting router releases:|Mutually exclusive source variants:|Enable prefix|Precise routing composition requires)/.test(message))];
+    }).errors.filter(message => /^(Competing serving topologies:|Conflicting router releases:|Mutually exclusive source variants:|Enable prefix|Enable automatic scaling|Only workload-autoscaling\/keda-epp|Precise routing composition requires)/.test(message))];
 }

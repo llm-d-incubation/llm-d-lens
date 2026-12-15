@@ -38,6 +38,6 @@ export const shortCase = run => {
  const model=typeof c.model==='string'?c.model:c.model?.name;
  const replicas=d.replicaCount??c.replicas, tp=d.tensorParallelSize??c.tensor_parallel_size;
  const identity=run?.baselineType||c.routerProfile||run?.guide;
- const strategy={'affinity-only':'Prefix affinity','load-only':'Load scoring','router-neutral':'EPP neutral','router-round-robin':'EPP neutral','direct-vllm':'Direct vLLM','baseline-vllm':'Direct vLLM','kubernetes-service':'EPP bypass','optimized-baseline':'EPP full','pd-disaggregation':'P/D','tiered-prefix-cache':'Tiered cache','precise-prefix-cache-routing':'Precise index'}[identity];
+ const strategy={'affinity-only':'Prefix affinity','load-only':'Load scoring','router-neutral':'EPP neutral','router-round-robin':'EPP neutral','direct-vllm':'Direct vLLM','baseline-vllm':'Direct vLLM','kubernetes-service':'EPP bypass','optimized-baseline':'EPP full','pd-disaggregation':'P/D','tiered-prefix-cache':'Tiered cache','precise-prefix-cache-routing':'Precise index','predicted-latency-routing':'Predicted latency','predicted-latency-routing-slo':'Predicted latency (SLO-aware)'}[identity];
  return `${run?.caseName||(model||run?.caseId||'Configuration').split('/').at(-1)}${replicas!=null?` · ${replicas}R`:''}${tp!=null?` × TP${tp}`:''}${strategy?` · ${strategy}`:''}`;
 };

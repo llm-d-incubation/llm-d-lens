@@ -373,7 +373,7 @@ export default function EvaluationDashboard({ onNavigate }) {
     const selectedClusterNames = [...new Set(selectedArtifactObjects.map((artifact) => artifactDetails(artifact).cluster).filter(Boolean))];
     const selectedGuides = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provider_ref).filter(Boolean))];
     const needsKubernetesServiceComparison = selectedGuides.length === 1
-        && selectedGuides[0] === 'precise-prefix-cache-routing';
+        && ['precise-prefix-cache-routing', 'predicted-latency-routing', 'predicted-latency-routing-slo'].includes(selectedGuides[0]);
     const comparisonGuideOptions = (comparisonCatalog?.guides || []).filter((guide) => (
         guide.deploymentCapability && !selectedGuides.includes(guide.id)
     ));

@@ -53,6 +53,21 @@ def test_three_additional_guides_expose_complete_evaluation_plans() -> None:
         assert evaluation["validation"]
 
 
+def test_predicted_latency_routing_supports_kubernetes_service_baseline() -> None:
+    capability = provider_capability("predicted-latency-routing")
+    assert capability is not None
+    assert capability["supports_kubernetes_service_baseline"] is True
+    assert capability["supports_pd"] is False
+    evaluation = capability["evaluation"]
+    assert evaluation["required_baselines"] == ["kubernetes-service", "optimized-baseline"]
+    assert evaluation["recommended_workload"]["kind"] == "matrix"
+    assert evaluation["default_goal"] == "quick-check"
+    assert evaluation["goals"]
+    assert evaluation["comparison_arms"]
+    assert evaluation["evidence"]
+    assert evaluation["validation"]
+
+
 def test_routing_workload_instances_do_not_share_nested_mutable_state():
     from llm_d_lens.deploy.capabilities import shared_prefix_routing_workload
 

@@ -19,6 +19,7 @@ from llm_d_lens.agentic.benchmark_evidence import (
     ModelDescriptor,
     RuntimeFingerprint,
     composition_markers,
+    latency_markers,
     source_recipe_identity,
 )
 from llm_d_lens.db.dao.agentic_benchmark_record import BenchmarkRecordDao, BenchmarkRecordDaoError
@@ -187,6 +188,7 @@ def configuration_snapshot(run: dict) -> tuple[DeployableConfiguration, Candidat
     decode = content.get("decode") or content.get("serving") or {}
     prefill = content.get("prefill") or {}
     topology = configuration.provider_ref
+    latency_mode = (content.get("guideSettings") or {}).get("predictedLatencyMode", "routing-only")
     cpu_cache = (content.get("guideComposition") or {}).get("nativeCpuCacheGiB")
     prefix_routing = content.get("prefixRouting")
     precise_routing = False
@@ -225,6 +227,18 @@ def configuration_snapshot(run: dict) -> tuple[DeployableConfiguration, Candidat
             raise ValueError("Source evidence cannot represent different CPU cache capacities across roles")
         decode, prefill = roles.get("decode", {}), roles.get("prefill", {})
         source = (content.get("officialGuide") or {}).get("source") or {}
+        paths = source.get("files") or []
+        latency_mode = next(
+            (
+                mode
+                for suffix, mode in (
+                    ("/predicted-latency-slo.values.yaml", "slo-aware"),
+                    ("/predicted-latency.values.yaml", "routing-only"),
+                )
+                if any(path.endswith(suffix) for path in paths)
+            ),
+            "unknown",
+        )
         topology = source_recipe_identity(source.get("files") or [], has_prefill=bool(prefill))
         if topology is None:
             raise ValueError("Source evidence requires an unambiguous source recipe matching the rendered roles")
@@ -242,7 +256,8 @@ def configuration_snapshot(run: dict) -> tuple[DeployableConfiguration, Candidat
             "prefill_tp": prefill.get("tensorParallelSize"),
             "prefill_replicas": prefill.get("replicaCount"),
             "optimizations": tuple(filter(None, [content.get("guideVariant")]))
-            + composition_markers(cpu_cache, prefix_routing, precise_routing=precise_routing),
+            + composition_markers(cpu_cache, prefix_routing, precise_routing=precise_routing)
+            + latency_markers(topology, latency_mode, run.get("headers") or {}),
         },
         strict=True,
     )

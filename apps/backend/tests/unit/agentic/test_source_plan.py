@@ -1,13 +1,14 @@
 import asyncio
 import json
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from llm_d_lens.agentic import source_plan as source
 from llm_d_lens.agentic.models import AgenticCandidate, AgenticDeploymentCreateRequest, AgenticDeploymentRun
-from llm_d_lens.agentic.planner import PlannedCandidate, PlanningFacts, WorkloadProfile
+from llm_d_lens.agentic.planner import PlannedCandidate, PlanningFacts, StreamingAdmissionBudgets, WorkloadProfile
 from llm_d_lens.agentic.planning_snapshot import PlanningSnapshotStore
 from llm_d_lens.agentic.service import AgenticDeploymentService
 from llm_d_lens.configuration.decision_engine import rank_manual_candidates
@@ -270,6 +271,40 @@ def test_required_feature_failure_and_foreign_cluster_leave_original_untouched(w
         )
     assert service.get(run.id) is run
     assert run.configuration_plan.source_bundle is None
+
+
+@pytest.mark.parametrize(
+    ("mode_file", "approved", "message"),
+    [
+        ("predicted-latency.values.yaml", False, None),
+        ("predicted-latency.values.yaml", True, None),
+        ("predicted-latency-slo.values.yaml", True, None),
+        ("predicted-latency-slo.values.yaml", False, "SLO-aware admission can reject requests"),
+        ("predicted-latency-pd.values.yaml", True, "exactly one pinned router mode"),
+    ],
+)
+def test_slo_aware_latency_routing_needs_the_operators_explicit_admission_permission(
+    workflow, mode_file, approved, message
+):
+    service, run, proposals = workflow
+    if approved:
+        budgets = StreamingAdmissionBudgets(ttft_ms=1375, tpot_ms=73)
+        run.request = run.request.model_copy(
+            update={"planning_facts": replace(run.request.planning_facts, streaming_admission=budgets)}
+        )
+    proposal = proposals[0]
+    proposal["composition"]["router"] = {
+        "values": [
+            {"path": "guides/recipes/router/base.values.yaml"},
+            {"path": f"guides/predicted-latency-routing/router/{mode_file}"},
+        ]
+    }
+    request = source.SourcePlanRequest(revision=1, candidates=[proposal])
+    if message is None:
+        asyncio.run(source.render_source_plan(service, run.id, request, None))
+    else:
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(source.render_source_plan(service, run.id, request, None))
 
 
 def test_identical_source_failures_are_reported_once_without_changing_plan(workflow, monkeypatch):
@@ -572,6 +607,58 @@ def test_managed_artifact_uses_the_selected_service_and_exact_manifest(workflow,
     assert result.content["officialGuide"]["deployment"]["endpoint"]["serviceName"] == "inference"
     assert "--enable-prefix-caching" in result.content["officialGuide"]["renderedManifest"]
     assert result.content["runtime"]["storageVolumeId"] == "volume"
+
+
+def test_shared_prometheus_address_is_not_rebound_to_the_deployment_namespace(workflow, monkeypatch):
+    import yaml
+
+    import llm_d_lens.configuration.service as configuration_service
+    import llm_d_lens.monitoring.service_links as service_links
+
+    service, run, proposals = workflow
+    rendered = bundle()
+    docs = list(yaml.safe_load_all(rendered["files"][0]["content"]))
+    docs.append(
+        {
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {"name": "scaler", "namespace": "cache"},
+            "spec": {
+                "scaleTargetRef": {"name": "engine"},
+                "triggers": [
+                    {
+                        "type": "prometheus",
+                        "metadata": {
+                            "serverAddress": "http://prom.cache.svc.cluster.local:9090",
+                            "query": 'sum(inflight{namespace="cache"})',
+                        },
+                    }
+                ],
+            },
+        }
+    )
+    rendered["files"][0]["content"] = dump(docs)
+
+    async def compose(*_args, **_kwargs):
+        return rendered
+
+    monkeypatch.setattr(source, "compose", compose)
+    monkeypatch.setattr(
+        service_links,
+        "monitoring_service_reference",
+        lambda *_: {"namespace": "cache", "service": "prom", "port": 9090},
+    )
+    monkeypatch.setattr(
+        source.registry, "require_cluster", lambda _: SimpleNamespace(llm_d_repo_path="/fixture", llm_d_ref="pinned")
+    )
+    monkeypatch.setattr(configuration_service, "require_active_session", source.require_active_session)
+    reviewed = asyncio.run(
+        source.render_source_plan(service, run.id, source.SourcePlanRequest(revision=1, candidates=proposals[:1]), None)
+    )
+    manifest = source.source_configuration(reviewed, reviewed.configuration_plan.source_bundle, "inference:8000")
+    text = manifest.content["officialGuide"]["renderedManifest"]
+    assert "http://prom.cache.svc.cluster.local:9090" in text
+    assert 'namespace="__PRISM_NAMESPACE__"' in text
 
 
 def test_source_plan_checksum_matches_non_canonical_yaml_and_threads_namespace_and_guide_error(workflow, monkeypatch):

@@ -229,6 +229,11 @@ In addition to the Standard serving and active-session fields:
 - `planning_facts.max_candidates`: Agentic retained-candidate limit, 1–10.
   Manual preserves each distinct supported capability family even for a smaller limit.
   Live free resources override client-supplied hardware facts.
+- `planning_facts.streaming_admission`: optional `{ttft_ms, tpot_ms}` positive integers. It is the
+  operator's explicit permission for SLO-aware predicted latency routing to reject sheddable
+  requests; it is never inferred from `ttft_slo_ms`/`tpot_slo_ms` and cannot be combined with
+  `autoscaling` in `requirements.required_features`. Without it, a composition that
+  selects `predicted-latency-slo.values.yaml` returns `409`.
 - `execution_policy.max_total_duration_minutes`: planning deadline, 1–180.
 - `execution_policy.allow_trials`: defaults to false. Enabling it permits a later,
   separately approved `/optimize` request; it never starts testing during planning.
@@ -327,9 +332,11 @@ The default `balanced` objective and remaining ties prefer fewer accelerators. R
 diversity, including independent routing choices. Rationale exposes this policy, not a measured optimum. Cache and routing compositions
 do not inherit performance evidence from their uncomposed topology.
 
-For current Manual only, `requirements.workload.sharedPrefixPercent` (integer
-1–99) selects the joint Dynamo search. Supply `inputTokens`, `outputTokens`,
-and exactly one of `concurrency` and `requestRate`. `requirements.objective`
+In Manual, joint Dynamo search runs when `requirements.required_features` includes
+both `external_kv_cache` and `prefix_routing`, or when
+`requirements.workload.sharedPrefixPercent` is set (integer 1–99). Token counts
+and load are optional; the search uses synthetic defaults when omitted. Set
+at most one of `concurrency` and `requestRate`. `requirements.objective`
 maps `balanced` to `throughput_per_gpu`, `latency` to `e2e_latency`, and
 `throughput` to `throughput`. For these goals, latency targets are optional;
 if provided, they constrain candidate selection. The legacy `cost` and
@@ -416,6 +423,19 @@ ServiceAccount. Runtime names are deployment-specific; creation binds ownership 
 the namespace UID and never overwrites foreign or changed objects. Namespace cleanup
 garbage-collects these exact resources and waits for their removal; incomplete
 collection is reported as cleanup failure. Other cluster-wide grants remain blocked.
+Automatic scaling support is always arranged for a cluster: Add Cluster reuses a
+healthy existing KEDA installation or installs one, with no separate opt-in. For
+an existing cluster, use **KEDA setup script** in its actions menu and run the
+downloaded script with the target cluster's administrator context. KEDA does not
+install Prometheus: the deployment's in-flight request metric must be available
+separately. Enable automatic scaling for a deployment from **Edit plan** in the
+deployment plan review. Planning checks the KEDA and external metrics APIs only
+when automatic scaling is requested; rollout checks the scaler and its HPA.
+The generated scaler targets the rendered model-server workload for the selected
+accelerator and queries the cluster's registered Prometheus when one exists. Its
+maximum replicas are lowered, with a warning, until peak demand fits the currently
+free devices and the deployment's device budget.
+
 Stopping a source deployment removes its HPA/KEDA autoscalers before scaling model
 controllers to zero; deploying the reviewed snapshot again recreates those autoscalers.
 Source-backed `/optimize` requests also supply `endpoints` keyed by candidate ID;

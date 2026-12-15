@@ -35,4 +35,22 @@ export const GUIDE_FOCUS = {
         series: [['kv_restore_bytes_per_second', 'KV restore'], ['kv_offload_bytes_per_second', 'KV offload']], unit: 'bytes/s',
         workload: 'Revisit prefixes after the reusable working set exceeds HBM capacity; high occupancy by itself is insufficient.',
     },
+    'predicted-latency-routing': {
+        label: 'Predicted Latency Routing',
+        title: 'Predicted-latency scored routing',
+        objective: 'Lower TTFT tail by routing onto the server with the best predicted latency, without starving any pod (routing-only mode).',
+        primary: ['ttft', 'throughput', 'queue'],
+        supporting: ['tokenLoadCv'],
+        series: [['queue_depth', 'Waiting requests']], unit: 'requests',
+        workload: 'Compare Kubernetes RR and Optimized Baseline under varying output-length traffic, increasing concurrency.',
+    },
+    'predicted-latency-routing-slo': {
+        label: 'Predicted Latency Routing (SLO-aware)',
+        title: 'SLO-aware predicted-latency routing',
+        objective: 'Meet requested TTFT/TPOT SLOs by admitting and routing streamed requests on trained TTFT and TPOT predictions.',
+        primary: ['ttft', 'throughput', 'queue'],
+        supporting: ['tokenLoadCv'],
+        series: [['queue_depth', 'Waiting requests']], unit: 'requests',
+        workload: 'Compare Kubernetes RR and Optimized Baseline under streamed, varying output-length traffic with SLO headers.',
+    },
 };

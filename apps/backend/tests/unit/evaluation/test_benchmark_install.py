@@ -242,6 +242,17 @@ def test_benchmark_interpreter_uses_uv_when_required_python_is_missing(monkeypat
     assert router._benchmark_interpreter(tmp_path) == (None, "/usr/bin/uv")
 
 
+def test_benchmark_ready_recognizes_long_path_pip_launcher(tmp_path):
+    binary = tmp_path / "long path" / ".venv" / "bin"
+    binary.mkdir(parents=True)
+    interpreter = binary / "python"
+    interpreter.touch()
+    (binary / "llmdbenchmark").write_text(f'''#!/bin/sh\n\'\'\'exec\' "{interpreter}" "$0" "$@"\n\' \'\'\'\n''')
+    assert router._benchmark_ready(tmp_path / "long path")
+    interpreter.unlink()
+    assert not router._benchmark_ready(tmp_path / "long path")
+
+
 def test_benchmark_ready_rebuilds_an_older_python_venv(monkeypatch, tmp_path):
     (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.14"\n', encoding="utf-8")
     script = tmp_path / ".venv" / "bin" / "llmdbenchmark"

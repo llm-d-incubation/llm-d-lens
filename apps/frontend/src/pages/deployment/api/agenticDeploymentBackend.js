@@ -24,6 +24,14 @@ export function defaultRequirements(mode) {
     };
 }
 
+export const autoscalingRequested = values => (values.requiredFeatures || []).includes('autoscaling');
+
+// Autoscaling scales the combined-serving pool, so enabling it replaces P/D at planning time.
+export function withAutoscaling(values, enabled) {
+    const required = (values.requiredFeatures || []).filter(item => item !== 'autoscaling');
+    return { ...values, requiredFeatures: enabled ? [...required, 'autoscaling'] : required };
+}
+
 // The plan owns these; setting them as free-form arguments would conflict with its topology and runtime fields.
 const MANAGED_ARGUMENTS = new Set(['model', 'served-model-name', 'host', 'port', 'tensor-parallel-size', 'pipeline-parallel-size',
     'data-parallel-size', 'max-model-len', 'max-num-seqs', 'max-num-batched-tokens', 'gpu-memory-utilization']);
@@ -84,23 +92,32 @@ export function requirementsFromRun(run) {
     }
     const workload = requirements.workload || {};
     const text = value => String(value ?? '');
+    const scaling = requirements.required_features?.includes('autoscaling');
+    const prior = scaling && requirements.pd_before_autoscaling;
+    const required = [...(requirements.required_features || [])];
+    if (prior?.feature === 'required') required.unshift('pd_disaggregation');
     return {
         objective: requirements.objective,
         maxAccelerators: text(requirements.hard_constraints?.maxAccelerators),
         ttftMs: text(requirements.performance_targets?.ttftMs),
         tpotMs: text(requirements.performance_targets?.tpotMs),
-        providerRef: text(requirements.hard_constraints?.providerRef),
+        providerRef: prior?.pinned ? 'pd-disaggregation' : text(requirements.hard_constraints?.providerRef),
         plannerPrompt: request.planner_prompt?.replace(/^(?:balanced|throughput|latency|cost|reliability) priority\.(?: Compare at most \d+ candidates\.)?\s*/, '') || '',
         inputTokens: text(workload.inputTokens), outputTokens: text(workload.outputTokens),
         concurrency: text(workload.concurrency), requestRate: text(workload.requestRate),
         ...(workload.sharedPrefixPercent == null ? {} : { sharedPrefixPercent: text(workload.sharedPrefixPercent) }),
         prefixReuse: workload.prefixReuse == null ? DEFAULT_REQUIREMENTS.prefixReuse : workload.prefixReuse ? 'yes' : 'no',
         useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : request.planning_facts?.use_case || DEFAULT_REQUIREMENTS.useCase,
-        requiredFeatures: [...(requirements.required_features || [])],
-        forbiddenFeatures: [...(requirements.forbidden_features || [])],
+        requiredFeatures: required,
+        forbiddenFeatures: (requirements.forbidden_features || []).filter(item => !scaling || item !== 'pd_disaggregation' || prior?.feature === 'forbidden'),
         maxCandidates: text(request.planning_facts?.max_candidates || DEFAULT_REQUIREMENTS.maxCandidates),
         maxDuration: text(request.execution_policy?.max_total_duration_minutes || DEFAULT_REQUIREMENTS.maxDuration),
         allowTrial: Boolean(request.execution_policy?.allow_trials),
+        ...(request.planning_facts?.streaming_admission ? {
+            allowStreamingAdmission: true,
+            requestTtftMs: text(request.planning_facts.streaming_admission.ttft_ms),
+            requestTpotMs: text(request.planning_facts.streaming_admission.tpot_ms),
+        } : {}),
     };
 }
 
@@ -137,6 +154,9 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
         throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
     }
+    const scaling = autoscalingRequested(values);
+    const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
+    if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');
     const plannerPrompt = mode === 'agentic' ? (values.plannerPrompt || '').trim() : '';
     if (plannerPrompt.length > 1800) throw new Error('Deployment preference must be at most 1800 characters.');
     if (plannerPrompt && !aiProviderId) throw new Error('Select an AI provider to interpret your goal, or use the structured traffic and limits.');
@@ -145,6 +165,9 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
     const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy, ...(sharedPrefixPercent == null ? {} : { sharedPrefixPercent }) };
+    const required = values.requiredFeatures || [], forbidden = values.forbiddenFeatures || [];
+    const pinned = values.providerRef === 'pd-disaggregation';
+    const providerRef = scaling && ['pd-disaggregation', 'predicted-latency-routing', 'precise-prefix-cache-routing'].includes(values.providerRef) ? '' : values.providerRef;
     return {
         model: draft.model, deployment_name: draft.deploymentName, description: draft.description || '',
         cluster_session_id: clusterSessionId, storage_type: 'model-cache', storage_volume_id: draft.storageVolumeId,
@@ -165,6 +188,7 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
             hardware_capacity_mode: 'free', context_length: draft.contextLength,
             operator_preference: values.objective, max_candidates: mode === 'manual' ? 10 : maxCandidates,
             ttft_slo_ms: ttft, tpot_slo_ms: tpot,
+            ...(streamingAdmission ? { streaming_admission: streamingAdmission } : {}),
             use_case: values.useCase === 'unknown' ? 'general-chat' : values.useCase,
             workload_profile: {
                 mean_input_tokens: inputTokens,
@@ -174,9 +198,12 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
         },
         requirements: {
             model: draft.model, cluster_id: draft.clusterId, objective: values.objective,
-            hard_constraints: { maxAccelerators: budget, ...(values.providerRef ? { providerRef: values.providerRef } : {}) },
+            hard_constraints: { maxAccelerators: budget, ...(providerRef ? { providerRef } : {}) },
             workload, performance_targets: { ttftMs: ttft, tpotMs: tpot },
-            required_features: values.requiredFeatures || [], forbidden_features: values.forbiddenFeatures || [],
+            required_features: scaling ? required.filter(item => item !== 'pd_disaggregation') : required,
+            forbidden_features: scaling ? [...new Set([...forbidden, 'pd_disaggregation'])] : forbidden,
+            ...(scaling ? { pd_before_autoscaling: { pinned, feature: required.includes('pd_disaggregation') ? 'required'
+                : forbidden.includes('pd_disaggregation') ? 'forbidden' : 'auto' } } : {}),
             unknowns: Object.keys(workload).filter(key => workload[key] == null),
         },
     };

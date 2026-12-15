@@ -18,6 +18,7 @@ CAPABILITY_ALIASES = {
     "chunked_prefill": "chunked",
     "pd_disaggregation": "transfer",
     "prefix_routing": "affinity",
+    "predicted_latency_routing": "latency",
     "external_kv_cache": "cache",
     "autoscaling": "scaling",
     "speculative_decoding": "speculation",
@@ -157,6 +158,7 @@ PROVIDER_MECHANISMS = {
     "optimized-baseline": set(),
     "pd-disaggregation": {"pd_disaggregation"},
     "precise-prefix-cache-routing": {"prefix_routing"},
+    "predicted-latency-routing": {"predicted_latency_routing"},
     "tiered-prefix-cache": {"external_kv_cache"},
 }
 RUNTIME_MECHANISMS = {"prefix_cache", "chunked_prefill"}
@@ -383,6 +385,7 @@ def manual_combinations(candidates, facts, requirements):
                 "optimized-baseline",
                 "pd-disaggregation",
                 "precise-prefix-cache-routing",
+                "predicted-latency-routing",
             }
         ):
             continue
@@ -476,6 +479,15 @@ def candidate_requirement_errors(requirements, candidate) -> list[str]:
             identifier in {"transfer", "cache", "affinity"} and identifier not in mechanism_ids
         ):
             errors.append(f"{capability} is required but is not established by this provider configuration.")
+    if "autoscaling" in requirements.required_features and candidate.provider_ref not in {
+        "optimized-baseline",
+        "tiered-prefix-cache",
+        "baseline-vllm",
+    }:
+        errors.append(
+            "Automatic scaling requires the baseline combined-serving router and cannot be combined with "
+            f"{candidate.provider_ref}."
+        )
     if {"prefix_cache", "prefix"} & set(requirements.forbidden_features) and mechanisms & {
         "prefix_routing",
         "external_kv_cache",

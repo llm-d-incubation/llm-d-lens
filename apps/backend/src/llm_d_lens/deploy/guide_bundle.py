@@ -26,6 +26,8 @@ ROUTER_PATHS = {
     "pd-disaggregation": "pd-disaggregation.values.yaml",
     "tiered-prefix-cache": "tiered-prefix-cache-cpu.values.yaml",
     "precise-prefix-cache-routing": "precise-prefix-cache-routing.values.yaml",
+    "predicted-latency-routing": "predicted-latency.values.yaml",
+    "predicted-latency-routing-slo": "predicted-latency-slo.values.yaml",
 }
 
 
@@ -66,6 +68,7 @@ async def build_guide_deployment_bundle(
     prefix_routing=None,
     slice_routing="inherit",
     precise_routing: bool = False,
+    latency_mode: str = "routing-only",
 ) -> dict:
     if guide not in ROUTER_PATHS:
         raise ValueError("This Guide does not have a supported deployment bundle.")
@@ -80,18 +83,30 @@ async def build_guide_deployment_bundle(
         )
 
     async def read_router(selected_guide=guide):
+        directory = "predicted-latency-routing" if selected_guide == "predicted-latency-routing-slo" else selected_guide
         profile = profile_for_key(accelerator)
         topology = (profile.deployment.router_topology if profile else None) or "single-host"
         try:
-            return await read_source(f"guides/{selected_guide}/router/{topology}/{ROUTER_PATHS[selected_guide]}")
+            return await read_source(f"guides/{directory}/router/{topology}/{ROUTER_PATHS[selected_guide]}")
         except httpx.HTTPStatusError as error:
             if error.response.status_code != 404:
                 raise
-            return await read_source(f"guides/{selected_guide}/router/{ROUTER_PATHS[selected_guide]}")
+            return await read_source(f"guides/{directory}/router/{ROUTER_PATHS[selected_guide]}")
         except (OSError, ValueError):
-            return await read_source(f"guides/{selected_guide}/router/{ROUTER_PATHS[selected_guide]}")
+            return await read_source(f"guides/{directory}/router/{ROUTER_PATHS[selected_guide]}")
 
-    base_text, guide_text = await asyncio.gather(read_source("guides/recipes/router/base.values.yaml"), read_router())
+    router_source = guide
+    if guide == "predicted-latency-routing" and latency_mode == "slo-aware":
+        router_source = "predicted-latency-routing-slo"
+    elif latency_mode != "routing-only":
+        raise ValueError("Unsupported predicted latency routing mode for this Guide")
+    if guide.startswith("predicted-latency-routing") and (
+        precise_routing or prefix_routing is True or slice_routing != "inherit"
+    ):
+        raise ValueError("Predicted latency routing cannot be combined with another router policy")
+    base_text, guide_text = await asyncio.gather(
+        read_source("guides/recipes/router/base.values.yaml"), read_router(router_source)
+    )
     values = _merge(_mapping(base_text), _mapping(guide_text))
     if router_values.strip():
         _merge(values, _mapping(router_values))
@@ -158,6 +173,8 @@ async def build_guide_deployment_bundle(
         },
         "resources": [],
     }
+    if guide == "predicted-latency-routing":
+        bundle["predictedLatencyMode"] = latency_mode
     if guide == "precise-prefix-cache-routing":
         relative = "guides/precise-prefix-cache-routing/render"
         variant = "xpu-sglang" if "xpu" in accelerator.lower() else "standalone"

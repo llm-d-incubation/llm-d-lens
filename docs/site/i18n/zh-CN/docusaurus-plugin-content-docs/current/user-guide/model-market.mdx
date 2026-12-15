@@ -54,21 +54,29 @@ API 模式名仍为 `manual` 和 `agentic`。
 ## 填写需求
 
 点击 **Generate plan** 或 **Generate plan with AI**，无需选择 Guide。
-可选的 **Workload & limits** 字段全部默认未指定，且两种模式完全相同：上下文长度、加速器使用上限、
+两种模式的可选 **Workload & limits** 字段默认未指定：上下文长度、加速器使用上限、
 **Load target（负载目标）**开关在 **Concurrency（并发）**与 **QPS** 之间二选一、
-平均输入与输出 token，以及 P95 TTFT/TPOT **SLA 目标**。
+平均输入与输出 token，以及 P95 TTFT/TPOT **SLA 目标**。Manual 还可为联合搜索指定 **Shared input prefix (%)**。
 规划前不再询问是否共享提示词、是否为长输入短输出：Manual 由平均输入与输出 token 推导，
 Agentic 还会从书面目标推断；规划后可在 **Deployment settings** 中修正。
 模型上下文不代表真实请求长度。后端自动发现硬件并选择运行参数。
 Manual 中，AIC 支持当前模型与硬件时会按 TTFT 和 TPOT 目标检查每个候选拓扑，方案顶部显示所选拓扑是否满足；
 这些是 AIC 估算，不是实测结果。
 
-**Optimizations（优化）**（Manual）列出 llm-d 的核心优化，默认全部勾选。
-每一行会预览方案是否尝试启用及原因。勾选的优化在拓扑、硬件和固定源码支持时启用；
-否则方案会注明该优化未使用及原因。取消勾选即禁止该优化。
-Prefill / Decode 分离在至少有两张可用加速卡时默认开启。填写平均输入与输出 token 后，
-AIC 会比较 P/D 与合并服务的最佳预测，优先满足 SLA，其次吞吐更高；AIC 无法评估当前模型与硬件时 P/D 保持开启。
-不满足 SLA 的拓扑排在最后。源码检查阶段会在兼容的 P/D 和合并服务拓扑上自动组合精确前缀缓存路由。
+在 **SLA 目标**下，**Allow SLO-aware admission for streaming clients** 默认关闭。它是授权而不是目标：
+允许 Predicted Latency Routing 在无法满足你填写的 **Request TTFT budget** 与 **Request TPOT budget**
+（毫秒，两项必填）时拒绝可丢弃请求。P95 目标不会授予该权限，也不会启用自动扩缩容。
+只有一张加速器时，在方案的 **Endpoint selection** 阶段打开 **Predicted latency routing**，选择
+**Enable and edit parameters**，再把 **SLO AWARE** 设为 `true`。未授权时 Lens 会拒绝 `true`；
+审批页会将该模式列为 "Predicted latency routing (SLO-aware: sheddable requests can be rejected)"。
+它是完整的服务 Guide，因此与 Prefill / Decode 分离及基于 `inflight-load-producer` 指标的
+**Automatic scaling** 冲突，启用后会移除精确前缀缓存路由和 token 负载评分。
+
+**Optimizations（优化）**（Manual）默认要求 CPU KV offload 和前缀感知路由。
+Prefill / Decode 分离为自动模式：硬件和固定源码支持时，合并与分离服务均可参与比较。
+自动扩缩容仅支持合并服务。取消勾选即禁止该优化。
+默认要求在负载留空时仍会触发 AISimulate 联合搜索，此时使用合成负载。
+源码校验检查规划拓扑、offload 和精确前缀路由，不验证仿真 SLA。
 
 | 目标 | 没有实测或 AIC 证据时的拓扑偏好 |
 | --- | --- |
