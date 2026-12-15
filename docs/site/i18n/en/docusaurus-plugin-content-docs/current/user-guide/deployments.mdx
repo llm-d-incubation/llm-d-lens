@@ -11,19 +11,10 @@ New llm-d Router deployments default to a complete Standalone endpoint, even whe
 
 ## Open the deployment creation flow
 
-Manual proceeds directly to **Deployment plan**; Agentic first offers an objective,
-with all numeric parameters optional.
-No request lengths, prefix reuse or workload shape are invented. These are benefit
-hints, not compatibility gates. Agentic
-can interpret explicitly stated qualitative workload traits from a goal when an
-AI provider is selected; the interpretation is displayed and editable. Without AI,
-use structured inputs. Numeric resource and performance limits are never inferred.
-
-Manual ranks supported combinations by SLA status, then the P/D decision, then the greatest
-source-verified capability coverage, not the first Guide that renders; on equal coverage a P/D combination wins.
-Manual limits `--max-num-seqs` only when you declare request sizes; otherwise vLLM
-admits requests by free KV cache. It does not maximize resource use
-or claim a measured performance optimum. Unsupported combinations remain explicit.
+**Generate plan** prioritizes joint optimization in both Manual and Agentic.
+AI uses the optional **User preference** to score validated
+combinations without changing submitted constraints. If workload details are omitted, simulation labels
+its synthetic assumptions. Source and resource checks are not performance measurements.
 **Ready for your confirmation** is a compact conclusion; failed checks block deployment and
 provide **Retry checks**. Deployment confirmation rechecks current capacity.
 
@@ -284,60 +275,41 @@ permissions and cluster scope.
 
 To let applications call a ready deployment, [publish a model service](/tutorials/publish-a-model-service).
 
-## Configure and review Manual or Agentic plans
+## Configure and review a deployment plan
 
 The deployment setup card is shown first: cluster, deployment name, model cache and
 Pod placement. Lens preselects a ready cluster when available, generates the
 deployment name and checks the selected model cache. All four fields are edited
 directly in the card; a badge shows the model cache state. An unavailable model
 cache offers **Prepare model cache**.
-Then choose **Manual** or **Agentic** under **Planning mode**. **Workload & limits**
-is always visible and optional; placeholders show the computed defaults (model
-context length, all free accelerators, full-context KV sizing) and blank fields keep them.
-**Reset to defaults** clears every override.
-Neither mode asks for hardware specifications or a Guide before planning.
+Use **Generate plan** to search for compatible combinations of CPU KV offload and
+prefix-aware routing. The search compares combined and Prefill / Decode serving
+when resources allow. You do not need to choose a Guide. Candidates must pass
+pinned-source composition and resource checks.
 
-New Manual plans mark CPU KV offload and prefix-aware routing as **Required**.
-Prefill / Decode separation is **Automatic**, so both aggregated and disaggregated
-serving are eligible with offload and routing. Each candidate must pass the pinned-source
-and resource checks; if none qualifies, planning reports the compatibility reason.
-Existing saved plan requirements are preserved.
+Use **Switch to Agentic** at the top of the Manual form to enable AI scoring of
+compatible combinations, not a Guide. Agentic requires a configured AI provider.
+If AI planning fails, turn off the switch and regenerate without AI scoring.
+If an Agentic recommendation has performance gaps, review and acknowledge them
+for the current configuration before confirming deployment. This is separate
+from accepting any unknown deployment-preflight checks.
+The **Optimizations** checklist excludes unchecked items.
 
-**Generate plan** (Manual) enables the checked core optimizations when compatible and opens the reviewed
-configuration. **Optimize for** offers Balanced, Low latency and
-High throughput to both modes on the same entry screen: Manual uses it to choose the
-topology, and Agentic also uses
-it to rank optimizations. **Generate plan with AI** (Agentic) opens the generated plan
-directly, with no intermediate questionnaire. Keep Balanced to continue without parameters. A restored plan preserves other supported objectives.
-Agentic requires an AI provider; without one the Agentic option is disabled. If an AI
-request fails, planning stops with the reason and **Use Manual plan** builds a Manual
-plan from the same inputs. Neither path establishes a measured optimum.
-
-Resource limits, workload, request sizes and latency targets are collapsed optional
-sections. Both modes accept mean input/output tokens and P95 TTFT/TPOT SLA
-targets; the **Load target** switch chooses concurrency or QPS. Shared-prompt and long-input hints for Agentic are inferred by
-the AI from the goal and can be corrected after planning in Deployment settings. Manual also has an
-**Optimizations** checklist; unchecked items become forbidden features. With P/D set to
-**Automatic**, a supplied request shape lets AIC compare P/D with aggregated serving.
-Changing P/D to **Required** in Deployment settings excludes aggregated serving. Blank inputs remain
-unspecified; saved constraints remain visible when reopened.
-
-In Manual, enter **Shared input prefix (%)** (1–99), both mean token counts, and a
-load target to opt into AISimulate joint recommendation with CPU KV offload and
-Dynamo prefix routing. When the tensor-parallel choices share a host-cache block
-budget and AISimulate confirms the resulting KV layout, Lens runs one search per
-serving topology. Otherwise it searches tensor-parallel sizes separately. P/D
-candidates still use matching tensor parallelism for prefill and decode.
+**Workload & limits** accepts mean input/output tokens, **Shared input prefix (%)**
+(1–99), either concurrency or QPS, and optional P95 latency targets. Blank fields
+remain unspecified. Joint simulation uses labeled synthetic defaults for missing
+inputs. For the shared prefix, it uses the workload profile's ratio if no
+percentage is entered, and assumes 0% only if neither provides a value. If joint simulation is unavailable
+for the hardware or constraints, the plan explains why and uses compatible
+combinations without joint simulation.
 **Balanced** maximizes output throughput per accelerator,
 **Low latency** minimizes mean end-to-end latency, and **High throughput** maximizes
-total output throughput. P95 latency targets are optional and constrain the
-simulated candidates when supplied. Leave the percentage blank to use regular
-planning. The deployment still uses llm-d precise prefix routing; passing manifest
+total output throughput. The minimum-accelerator objective requires a fixed load
+and a latency target. The deployment still uses llm-d precise prefix routing; passing manifest
 checks does not verify its latency SLA.
 
-The generated plan prominently retains **Manual plan** or **Agentic plan** alongside
-the model and cluster. **Change setup** returns to the setup page; existing
-backend plans remain saved under their original mode and target.
+The **Deployment plan** shows the model and cluster. **Change setup** returns to the setup page,
+where you can restore a saved plan.
 The **Serving flow** shows a horizontal Request → Endpoint selection → Prefill → Decode → Response path.
 Combined serving places both compute phases inside one Model server boundary; P/D uses separate boundaries.
 Cache indexing, KV cache, compute configuration and service management connect to the stages they affect.
@@ -363,10 +335,8 @@ each candidate the server renders the pinned Guide sources with Kustomize, pulls
 templates their Helm charts, binds the model cache and checks devices and memory.
 After it finishes, **Planning log** in the plan header reopens the same timeline.
 
-Manual and Agentic are separate: a Manual plan has no Agentic entry. To use Agentic, go
-back to setup and choose it under **Planning mode**; the previous plan is kept and can be
-restored from the setup page. Recommendations still require resource checks
-and explicit deployment confirmation; no performance result is implied.
+Recommendations still require resource checks and explicit deployment confirmation;
+no performance result is implied.
 
 The **Guides** tab in **Review & deploy** contains the complete
 Guide index from the cluster's pinned llm-d revision.
@@ -394,15 +364,13 @@ The Router's narrowly scoped authentication RBAC is managed with the deployment
 namespace. Cleanup also waits for these resources to be garbage-collected; an
 ownership conflict is an error, never permission to replace an existing grant.
 
-Manual enables every compatible source optimization without using workload benefit
+The shared planner enables compatible source optimizations without using workload benefit
 as a gate, in a fixed priority: prefix caching, chunked prefill, prefix affinity,
 load routing, precise cache indexing, CPU KV cache, flow control. When two are mutually
 exclusive, the higher-priority one stays on and the other explains which optimization
 blocks it; disable that one to switch. Explicit exclusions and edits are preserved.
 External prerequisites, unresolved choices and resource checks still constrain
-generation. Agentic enables only optimizations expected to help the selected
-objective; other compatible ones remain available with that reason. Neither mode
-installs external prerequisites automatically. A compatible optimization that is off
+generation. The planner does not install external prerequisites automatically. A compatible optimization that is off
 offers **Enable and edit parameters**. **Apply changes and check resources**
 creates a new reviewed source snapshot; unapplied edits block deployment. Changing
 selections preserves unrelated final parameter edits by reconciling them with the
@@ -466,9 +434,11 @@ Guide recipe (for example the token load scorer, or the KV transport used by Pre
 separation) with a short description; they are checked, configured and counted the same way.
 Unchecking the KV transport turns off Prefill / Decode separation; other Guide optimizations are
 toggled in the source flow and applied immediately.
-Agentic plans also show **Plan**, **Alternatives** and **Benchmark tests** tabs. Alternatives compares reviewed source configurations and evidence.
+The deployment plan provides **Alternatives** when multiple candidates are retained, and **Benchmark tests**. Alternatives compares reviewed source configurations and evidence.
+If source checks replace the original recommendation with a validated alternative,
+the decision explains the source-check selection instead of carrying over the original AI rationale or its evidence.
 
-For Agentic plans, **Benchmark tests** is a separate optional view. Prepare a
+**Benchmark tests** is a separate optional view. Prepare a
 test-enabled plan there before selecting the workload and confirming tests.
 Its accelerator ceiling starts from the planning constraint or discovered capacity;
 unknown capacity requires an explicit value. Saved tests restore their recorded

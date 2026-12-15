@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from llm_d_lens.ai_providers.client import AIProviderClientError, AIToolCall, client_for
@@ -31,6 +32,7 @@ from llm_d_lens.capacity import (
     max_concurrent_requests,
     wrap_config,
 )
+from llm_d_lens.configuration.plan_models import DeploymentRequirements
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS
 from llm_d_lens.estimate_tools.aic.service import PLANNING_SEARCH_ENV
 from llm_d_lens.hardware.registry import all_profiles
@@ -268,6 +270,78 @@ class AICandidateGenerator:
     ) -> None:
         self.settings = settings
         self.tools = tools or AgenticMcpClient(principal_id=principal_id)
+
+    async def request_joint_search(
+        self,
+        facts: PlanningFacts,
+        requirements: DeploymentRequirements,
+        operator_prompt: str | None,
+        search: Callable[[], Awaitable[None]],
+    ) -> None:
+        """Dispatch a single request-scoped MCP tool against server-bound inputs."""
+        mcp = FastMCP("Agentic joint planning")
+        failure: ValueError | None = None
+
+        @mcp.tool()
+        async def search_joint_deployment() -> str:
+            """Run AISimulate joint CPU KV offload and prefix routing search using the submitted requirements."""
+            nonlocal failure
+            try:
+                await search()
+            except ValueError as error:
+                failure = error
+                return "Joint search failed."
+            return "Joint search evidence collected."
+
+        [tool] = await mcp.list_tools()
+        definition = {"name": tool.name, "description": tool.description, "input_schema": tool.inputSchema}
+        tools = self._provider_tools([definition])[:1]
+        system_prompt = (
+            "Generate a combined llm-d deployment recommendation. User preference has highest priority among "
+            "discretionary choices, after platform validity and explicit requirements. Never override the submitted "
+            "optimization target, workload, SLA, resource limits or required/forbidden mechanisms. "
+            "Prefer as many compatible optimizations together as possible; do not generate separate Guide recipes. "
+            "Use historical benchmarks as context, not as measurements of this deployment. "
+            "You must invoke search_joint_deployment exactly once with no arguments. "
+            "The server binds the validated requirements; do not invent candidates or simulation results."
+        )
+        try:
+            _, request = select_request_evidence(
+                self.settings,
+                facts,
+                lambda selected: {
+                    "system_prompt": system_prompt,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                {
+                                    "user_preference": operator_prompt,
+                                    "requirements": requirements.model_dump(mode="json"),
+                                    **public_rag_context(selected),
+                                }
+                            ),
+                        }
+                    ],
+                    "tools": tools,
+                },
+                completion_tokens=_GENERATOR_MAX_TOKENS,
+            )
+            client = client_for(
+                base_url=str(self.settings.base_url),
+                model=self.settings.model,
+                api_key=self.settings.api_key,
+                timeout_seconds=max(self.settings.timeout_seconds, 60),
+                provider_type=self.settings.provider_type,
+            )
+            turn = await client.complete_tool_turn(**request, max_tokens=_GENERATOR_MAX_TOKENS)
+        except (AIProviderClientError, ValueError) as error:
+            raise CandidateGenerationError(f"Unable to request joint search: {error}") from error
+        if len(turn.tool_calls) != 1 or turn.tool_calls[0].name != tool.name or turn.tool_calls[0].arguments:
+            raise CandidateGenerationError("AI generator must call search_joint_deployment once without arguments")
+        await mcp.call_tool(tool.name, {})
+        if failure is not None:
+            raise failure
 
     async def generate(
         self,

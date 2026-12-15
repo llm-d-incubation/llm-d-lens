@@ -200,9 +200,12 @@ the same completed run over SSE. Neither operation deploys resources.
 
 In addition to the Standard serving and active-session fields:
 
-- `planning_mode`: `manual` or `agentic` (default). Manual is the rule-based planner and never initializes an external AI planner.
-  Agentic requires a resolvable AI provider (`ai_provider_id`, or the server environment provider) and returns `422`
-  without one. If AI candidate generation or ranking fails, the request fails instead of falling back to rules.
+- `planning_mode`: `manual` or `agentic` (default). Both use the same joint planner
+  for structured `requirements`. Manual does not call an AI provider. Agentic
+  requires a resolvable provider (`ai_provider_id` or the server environment provider).
+  Its generator invokes the shared AISimulate joint search through a request-scoped MCP
+  tool, and its planner scores validated combinations. Requests without structured
+  requirements retain legacy behavior.
 - `requirements`: model and cluster identity, objective, `hard_constraints.maxAccelerators`,
   workload, performance targets, required/forbidden mechanism IDs and unknown fields.
   Legacy mechanism IDs `pd_disaggregation`, `prefix_routing`,
@@ -221,11 +224,10 @@ In addition to the Standard serving and active-session fields:
 - `requirements.performance_targets.e2eMs`: optional positive integer end-to-end
   P95 latency target in milliseconds, alongside `ttftMs` and `tpotMs`. Trial ranking
   requires every completed repetition to satisfy configured targets.
-- `planner_prompt`: optional AI goal. With an explicit `ai_provider_id`, missing
-  `prefixReuse` and `prefillHeavy` traits can be extracted from explicit statements
-  in any language. Structured values take precedence. Added traits set
-  `workload.interpretationSource=ai_goal`; interpretation failure returns `422`.
-  Numeric limits are not inferred. Manual does not call an external AI provider.
+- `planner_prompt`: optional natural-language preference. For structured Agentic
+  requests it is the highest discretionary criterion, after explicit requirements
+  and feasibility. It does not change submitted simulation parameters. AI scores
+  are relative recommendations, with evidence and tradeoff reasons, not measurements.
 - `planning_facts.max_candidates`: Agentic retained-candidate limit, 1–10.
   Manual preserves each distinct supported capability family even for a smaller limit.
   Live free resources override client-supplied hardware facts.
@@ -332,20 +334,29 @@ The default `balanced` objective and remaining ties prefer fewer accelerators. R
 diversity, including independent routing choices. Rationale exposes this policy, not a measured optimum. Cache and routing compositions
 do not inherit performance evidence from their uncomposed topology.
 
-In Manual, joint Dynamo search runs when `requirements.required_features` includes
-both `external_kv_cache` and `prefix_routing`, or when
-`requirements.workload.sharedPrefixPercent` is set (integer 1–99). Token counts
-and load are optional; the search uses synthetic defaults when omitted. Set
-at most one of `concurrency` and `requestRate`. `requirements.objective`
+For structured requirements in either mode, the planner prioritizes the joint
+Dynamo search. In Manual, `requirements.required_features` containing both
+`external_kv_cache` and `prefix_routing` also triggers it. `sharedPrefixPercent`
+(integer 1–99), `inputTokens`, `outputTokens` and one of `concurrency` or
+`requestRate` are optional for standard objectives. Omitted values use labeled
+synthetic defaults, with no shared prefix assumed. Set at most one of
+`concurrency` and `requestRate`. `requirements.objective`
 maps `balanced` to `throughput_per_gpu`, `latency` to `e2e_latency`, and
 `throughput` to `throughput`. For these goals, latency targets are optional;
 if provided, they constrain candidate selection. The legacy `cost` and
-`reliability` goals retain `min_gpus` and require at least one latency target.
+`reliability` goals retain `min_gpus` and require a fixed load and at least one latency target.
 `aic:dynamo-joint-search` records the optimization target, synthetic workload,
 G2 cache, `kv_router`, and feasible candidates. The QPS search offers 5% extra
 load and requires at least the requested rate in simulated completed requests
 (or simulated goodput when latency targets are provided).
-No joint result does not trigger a plain-topology fallback. Source validation
+If joint simulation is unavailable, the plan records why and checks compatible
+combinations without joint simulation. When an evaluated search finds no match,
+Manual reports the failure; structured Agentic requests can give a compatible
+alternative based on the available evidence. `performance_gaps` lists unmet or
+unverified targets. Approval requires reviewed source resources, their current
+checksum, and separate `acknowledge_performance_gap: true`. If no combination
+passes planning constraints, Agentic returns revision advice instead of a
+deployable plan. Source validation for joint candidates
 requires the planned topology, native offloading and precise llm-d route, and
 does not reuse simulated metrics as deployment SLA evidence.
 
@@ -566,8 +577,8 @@ the existing namespace-isolated deployment, cache preflight, readiness and clean
 
 `OpenAICompatiblePlanner.interpret_workload(goal)` returns only `prefixReuse` and
 `prefillHeavy` as booleans or null. It raises `OpenAIPlannerError` on an invalid
-response or provider failure. Shared `create` fills only previously unknown traits;
-it does not replace explicit requirements or infer resource quantities.
+response or provider failure. This helper is not called by structured `create`:
+the submitted workload is preserved and the written preference guides AI scoring.
 
 ```python
 from llm_d_lens.agentic.planner import OpenAICompatiblePlanner

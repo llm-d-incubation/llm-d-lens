@@ -175,9 +175,10 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 
 除了 Standard 服务参数和有效会话字段，还支持：
 
-- `planning_mode`：`manual` 或默认的 `agentic`。Manual 是基于规则的规划器，不初始化外部 AI 规划器。
-  Agentic 需要可用的 AI 提供方（`ai_provider_id` 或服务端环境配置的提供方），否则返回 `422`；
-  AI 候选生成或排序失败时请求直接失败，不回退到规则。
+- `planning_mode`：`manual` 或默认的 `agentic`。包含结构化 `requirements` 时，两者使用同一联合规划器。
+  Manual 不调用 AI；Agentic 需要可用的 AI 提供方（`ai_provider_id` 或服务端环境配置）。
+  Agentic 生成器通过请求级 MCP 工具触发共享 AISimulate 联合搜索，规划器对通过校验的组合打分。
+  不带结构化需求的请求保留原行为。
 - `requirements`：模型、集群、目标、`hard_constraints.maxAccelerators`、
   负载、性能目标、必须 / 禁止机制 ID 和未知字段。
   保留原机制 ID `pd_disaggregation`、`prefix_routing`、`external_kv_cache`、
@@ -192,10 +193,9 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
   与平均值 `inputTokens` 独立；省略时保持未知。
 - `requirements.performance_targets.e2eMs`：可选正整数，表示端到端 P95 延迟目标，
   单位毫秒，与 `ttftMs` 和 `tpotMs` 并列。测试排名要求每次完整重复均满足所设目标。
-- `planner_prompt`：可选 AI 目标。显式选择 `ai_provider_id` 后，可以从任意语言的明确陈述中
-  补充未知的 `prefixReuse` 和 `prefillHeavy`，结构化值优先。
-  补充后设置 `workload.interpretationSource=ai_goal`；解析失败返回 `422`。
-  数值限制不会自动推测。Manual 不调用外部 AI 提供方。
+- `planner_prompt`：可选的自然语言偏好。在结构化 Agentic 请求中，它是显式约束和可行性之外
+  优先级最高的排序因素，但不会修改提交的仿真参数。AI 分数用于相对推荐，附带证据与取舍原因，
+  不代表性能实测。
 - `planning_facts.max_candidates`：Agentic 保留候选数量上限，1–10。
   Manual 即使收到较小上限，也保留各个不同的已支持能力族。
   实际空闲资源优先于客户端提交的硬件数据。
@@ -280,7 +280,23 @@ Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、�
 保留候选也覆盖独立路由选择。选择说明公开此规则，而不宣称实测最优。
 缓存与路由组合不继承未组合拓扑的性能证据。
 
-Manual 中，`requirements.required_features` 同时包含 `external_kv_cache` 和 `prefix_routing`，或在 `requirements.workload.sharedPrefixPercent` 传入 1–99 的整数，均会触发 Dynamo 联合搜索。token 数和负载目标均可省略，搜索会使用合成默认值；`concurrency` 和 `requestRate` 最多填写一项。`requirements.objective` 中的 `balanced`、`latency`、`throughput` 分别映射到 `throughput_per_gpu`、`e2e_latency`、`throughput`。这三个目标的延迟约束可选；填写后会用于筛选候选。旧的 `cost` 和 `reliability` 仍使用 `min_gpus`，必须提供至少一个延迟目标。`aic:dynamo-joint-search` 记录优化目标、合成负载、G2 缓存、`kv_router` 和可行候选。QPS 搜索发送比目标高 5% 的负载，并要求模拟完成请求的速率不低于目标 QPS；填写延迟目标时改用模拟有效吞吐。联合搜索无结果时不会回退到普通拓扑。源码校验要求保留规划拓扑、原生 offload 和 llm-d 精确前缀路由，不将仿真指标作为部署 SLA 的证据。
+两种模式的结构化规划都会优先执行 Dynamo 联合搜索。Manual 中，`requirements.required_features`
+同时包含 `external_kv_cache` 和 `prefix_routing` 也会触发搜索。
+`sharedPrefixPercent`（1–99 的整数）、`inputTokens`、`outputTokens` 以及
+`concurrency` 或 `requestRate`（二选一）均可省略；省略时使用并标明合成默认值，
+且不假定存在共享前缀。`balanced`、`latency`、`throughput` 分别映射到
+`throughput_per_gpu`、`e2e_latency`、`throughput`；延迟约束可选，填写后用于筛选候选。
+`cost` 和 `reliability` 使用 `min_gpus`，必须提供固定负载和至少一个延迟目标。
+`aic:dynamo-joint-search` 记录优化目标、合成负载、G2 缓存、`kv_router` 和可行候选。
+QPS 搜索发送比目标高 5% 的负载，并要求模拟完成请求的速率不低于目标 QPS；
+填写延迟目标时改用模拟有效吞吐。联合仿真不可用时会记录原因并继续校验兼容组合。
+联合候选的源码校验要求保留规划拓扑、原生 offload 和 llm-d 精确前缀路由，
+不会将仿真指标作为部署 SLA 的证据。
+
+联合搜索没有匹配结果时，Manual 报告失败；结构化 Agentic 请求可以根据现有证据推荐兼容备选，
+并在 `performance_gaps` 中标明未达或未经验证的目标。部署审批仍需通过源码和资源校验，
+提交当前配置校验和，并单独提交 `acknowledge_performance_gap: true`。
+如果没有组合通过规划约束，Agentic 会提供修改建议，但不会创建可部署计划。
 
 #### 全量 Guide 源码组合
 
@@ -447,7 +463,7 @@ http_request=..., source_endpoint=...)`。`deploy.providers.configuration_manife
 
 `OpenAICompatiblePlanner.interpret_workload(goal)` 仅返回布尔或 null 类型的
 `prefixReuse` 与 `prefillHeavy`；响应无效或提供方失败时抛出 `OpenAIPlannerError`。
-共享 `create` 只补充原来未知的特征，不覆盖明确需求，也不推测资源数量。
+结构化 `create` 不调用这个辅助方法：它保留已提交的负载，只将文字偏好用于指导 AI 评分。
 
 ```python
 from llm_d_lens.agentic.planner import OpenAICompatiblePlanner

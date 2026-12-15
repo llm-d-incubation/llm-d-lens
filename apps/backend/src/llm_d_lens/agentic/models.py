@@ -66,9 +66,8 @@ class AgenticDeploymentCreateRequest(StandardKubernetesServiceRequest):
     planning_mode: Literal["manual", "agentic"] = Field(
         default="agentic",
         description=(
-            "Manual ranks source-verified combinations by SLA status, then the P/D decision, then optimization "
-            "coverage, without AI; "
-            "Agentic recommends among shared compatible combinations."
+            "Structured requests share joint optimization planning. Agentic uses AI to interpret a written goal; "
+            "Manual does not call an AI provider. Requests without structured requirements retain legacy behavior."
         ),
     )
     requirements: DeploymentRequirements | None = Field(
@@ -143,6 +142,9 @@ class AgenticApprovalRequest(BaseModel):
     prepared_plan_id: str | None = Field(default=None, description="ID of the frozen deployment plan reviewed.")
     expected_plan_digest: str | None = Field(default=None, description="Digest returned with the frozen plan.")
     acknowledge_unknown: bool = Field(default=False, description="Accept listed unknown preflight constraints.")
+    acknowledge_performance_gap: bool = Field(
+        default=False, description="Explicitly accept this recommendation's unmet or unverified performance targets."
+    )
     configuration_checksum: str = Field(
         min_length=1, description="Checksum of the exact generated configuration reviewed by the user."
     )
@@ -176,6 +178,7 @@ class AgenticDeploymentRun(BaseModel):
     candidates: list[PlannedCandidate] = Field(default_factory=list)
     candidate_evidence: tuple[CandidateEvidenceResult, ...] = ()
     decision: PlannerDecision | None = None
+    performance_gaps: list[str] = Field(default_factory=list)
     planning_evidence: list[PlanningEvidence] = Field(default_factory=list)
     decision_evidence_ids: list[str] = Field(default_factory=list)
     decision_metadata: AgenticDecisionMetadata | None = None

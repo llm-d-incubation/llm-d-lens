@@ -57,14 +57,14 @@ test('restoring a saved plan preserves requirements, unknowns and trial limits',
     }
 });
 
-test('Manual scaling keeps the joint search requirements but rules out P/D and streaming admission', () => {
+test('Manual scaling rules out P/D and streaming admission without forcing optimizations', () => {
     const manual = { ...defaultRequirements('manual'), sharedPrefixPercent: '60',
         allowStreamingAdmission: true, requestTtftMs: '500', requestTpotMs: '50' };
     const off = deploymentPlanningRequest(draft, manual, 'session-a', 'manual');
     const on = deploymentPlanningRequest(draft, withAutoscaling(manual, true), 'session-a', 'manual');
     assert.deepEqual(off.planning_facts.streaming_admission, { ttft_ms: 500, tpot_ms: 50 });
     assert.equal(on.planning_facts.streaming_admission, undefined);
-    assert.deepEqual(on.requirements.required_features, ['external_kv_cache', 'prefix_routing', 'autoscaling']);
+    assert.deepEqual(on.requirements.required_features, ['autoscaling']);
     assert.deepEqual(on.requirements.forbidden_features, ['pd_disaggregation']);
     assert.equal(on.requirements.workload.sharedPrefixPercent, 60);
 });
@@ -102,41 +102,32 @@ test('both modes leave workload traits unspecified by default', () => {
         assert.equal(request.requirements.workload.concurrency, null);
         assert.equal(request.ai_provider_id, mode === 'manual' ? null : 'provider');
         assert.equal(request.execution_policy.mode, 'approval_required');
-        assert.equal(request.planning_facts.max_candidates, mode === 'manual' ? 10 : 3);
+        assert.equal(request.planning_facts.max_candidates, 3);
     }
 });
 
-test('new Manual plans require offload and routing without pinning a topology', () => {
+test('new plans do not require individual optimizations or pin a topology', () => {
     const manual = defaultRequirements('manual');
     assert.deepEqual(defaultRequirements('agentic').requiredFeatures, []);
     const { requirements } = deploymentPlanningRequest(draft, manual, 'session-a', 'manual');
-    assert.deepEqual(requirements.required_features, ['external_kv_cache', 'prefix_routing']);
+    assert.deepEqual(requirements.required_features, []);
     assert.deepEqual(requirements.forbidden_features, []);
     assert.equal(requirements.hard_constraints.providerRef, undefined);
 });
 
-test('Manual joint recommendation accepts default workload values', () => {
+test('both planning modes preserve shared-prefix inputs and validate accelerator objectives', () => {
     const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
     assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
-    assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, undefined);
+    assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, 60);
+    assert.equal(deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual').requirements.workload.requestRate, null);
+    assert.throws(() => deploymentPlanningRequest(draft, { ...values, objective: 'cost', requestRate: '' }, 'session-a', 'manual'), /requires a concurrency or QPS target/);
     const defaultWorkloadValues = defaultRequirements('manual');
     const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
     assert.equal(defaultWorkloadRequest.requirements.workload.inputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
-    assert.deepEqual(defaultWorkloadRequest.requirements.required_features, ['external_kv_cache', 'prefix_routing']);
-    assert.throws(
-        () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective: 'cost' }, 'session-a', 'manual'),
-        /TTFT or TPOT target/,
-    );
-    assert.doesNotThrow(() => deploymentPlanningRequest(
-        draft,
-        { ...defaultWorkloadValues, objective: 'cost', requiredFeatures: [] },
-        'session-a',
-        'manual',
-    ));
     for (const objective of ['balanced', 'latency', 'throughput']) {
         const requestWithoutSla = deploymentPlanningRequest(draft, { ...values, objective, ttftMs: '' }, 'session-a', 'manual');
         assert.equal(requestWithoutSla.requirements.workload.sharedPrefixPercent, 60);
@@ -184,6 +175,15 @@ test('notes do not become intent and natural language requires an AI provider', 
     assert.throws(() => deploymentPlanningRequest(target, values, 'session-a', 'agentic'), /Select an AI provider/);
     const request = deploymentPlanningRequest(target, values, 'session-a', 'agentic', 'ai');
     assert.equal(request.planner_prompt, values.plannerPrompt);
+    const manual = deploymentPlanningRequest(target, values, 'session-a', 'manual', 'ai');
+    assert.equal(manual.planning_mode, 'manual');
+    assert.equal(manual.ai_provider_id, null);
+    assert.equal(manual.planner_prompt, null);
+    const noPreference = deploymentPlanningRequest(target, DEFAULT_REQUIREMENTS, 'session-a', 'agentic', 'ai');
+    assert.equal(noPreference.planning_mode, 'agentic');
+    assert.equal(noPreference.ai_provider_id, 'ai');
+    assert.equal(noPreference.planner_prompt, null);
+    assert.deepEqual(manual.requirements, request.requirements);
     assert.equal(requirementsFromRun({ request }).plannerPrompt, values.plannerPrompt);
     assert.equal(requirementsFromRun({ request: { ...request, planner_prompt: 'balanced priority.' } }).plannerPrompt, '');
 });
@@ -194,7 +194,7 @@ test('cleared values and unspecified traits remain unspecified', () => {
     assert.equal(request.requirements.workload.inputTokens, null);
     assert.equal(request.requirements.workload.prefixReuse, null);
     assert.equal(request.requirements.workload.prefillHeavy, null);
-    assert.deepEqual(requirementsFromRun({ request }), { ...values, maxCandidates: '10' });
+    assert.deepEqual(requirementsFromRun({ request }), values);
 });
 
 test('legacy plans without structured requirements restore editable defaults', () => {

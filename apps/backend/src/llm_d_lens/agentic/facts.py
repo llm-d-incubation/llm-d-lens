@@ -43,6 +43,7 @@ from llm_d_lens.core.exceptions import (
 from llm_d_lens.db.dao.public_benchmark_record_query import PublicBenchmarkRecordQueryDao
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICRequest
 from llm_d_lens.estimate_tools.aic.service import (
+    AICDynamoRuntimeMissingError,
     AICDynamoUnsupportedTopologyError,
     AICError,
     AICPlanningPolicyError,
@@ -58,9 +59,16 @@ from .planning_requirements import NumericRequirement, enrich_planning_requireme
 
 _GIB = 1024**3
 _MIN_SHARED_PREFIX_TOKENS = 16
-_DEFAULT_SHARED_PREFIX_RATIO = 0.5
 JOINT_SEARCH_ID = "aic:dynamo-joint-search"
 logger = logging.getLogger(__name__)
+
+
+class JointSearchUnavailableError(ValueError):
+    """Cluster resources or simulator support cannot establish a joint search."""
+
+
+class JointSearchNoMatchError(ValueError):
+    """The joint search ran but no evaluated result met the targets."""
 
 
 class PlanningEvidence(BaseModel):
@@ -764,63 +772,32 @@ async def manual_joint_search(
     max_num_batched_tokens: int,
     provider_ref: str | None,
 ) -> PlanningEvidence:
-    from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
-
     facts = resolved.facts
     profile = facts.workload_profile
-    input_value = profile.mean_input_tokens if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
-    output_value = profile.mean_output_tokens if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
-    input_tokens, output_tokens = int(input_value), int(output_value)
-    if (input_tokens, output_tokens) != (input_value, output_value):
+    given_input = profile.mean_input_tokens if profile else None
+    given_output = profile.mean_output_tokens if profile else None
+    given_concurrency = profile.concurrency if profile else None
+    qps = profile.request_rate if profile else None
+    if given_concurrency is not None and qps is not None:
+        raise ValueError("Choose concurrency or request rate, not both.")
+    if any(value is not None and int(value) != value for value in (given_input, given_output)):
         raise ValueError("Joint recommendation requires whole input and output token counts.")
-    input_is_default = not profile or not profile.mean_input_tokens
-    output_is_default = not profile or not profile.mean_output_tokens
-    if input_tokens + output_tokens > facts.context_length:
-        if input_is_default and output_is_default:
-            output_tokens = min(output_tokens, max(1, facts.context_length // 5))
-            input_tokens = min(input_tokens, max(1, facts.context_length - output_tokens))
-        elif input_is_default:
-            input_tokens = max(1, facts.context_length - output_tokens)
-        elif output_is_default:
-            output_tokens = max(1, facts.context_length - input_tokens)
+    output_tokens = int(given_output or min(128, max(1, (facts.context_length - (given_input or 0)) // 2)))
+    input_tokens = int(given_input or min(1024, max(1, facts.context_length - output_tokens)))
     if input_tokens + output_tokens > facts.context_length:
         raise ValueError("Joint recommendation workload exceeds the model context length.")
+    profile_prefix_ratio = profile.shared_prefix_ratio if profile else None
+    uses_default_prefix = prefix_percent is None and profile_prefix_ratio is None
     if prefix_percent is not None:
         shared_prefix_ratio = prefix_percent / 100
-    elif profile and profile.shared_prefix_ratio is not None:
-        shared_prefix_ratio = profile.shared_prefix_ratio
+    elif profile_prefix_ratio is not None:
+        shared_prefix_ratio = profile_prefix_ratio
     else:
-        shared_prefix_ratio = min(1.0, max(_DEFAULT_SHARED_PREFIX_RATIO, _MIN_SHARED_PREFIX_TOKENS / input_tokens))
+        shared_prefix_ratio = 0.0
     if not 0 <= shared_prefix_ratio <= 1:
         raise ValueError("Joint recommendation shared-prefix ratio must be between 0 and 1.")
     if shared_prefix_ratio > 0 and input_tokens * shared_prefix_ratio < _MIN_SHARED_PREFIX_TOKENS:
         raise ValueError("Joint recommendation needs at least one 16-token shared block.")
-    if facts.free_gpu_count < 1:
-        raise ValueError("Joint recommendation requires available accelerators.")
-    if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
-        raise ValueError("Joint recommendation supports aggregated vLLM or P/D serving.")
-    hardware = _aic_system(resolved.cluster_snapshot.get("hardware") or {})
-    try:
-        backend_version = resolve_backend_version(hardware, "vllm")
-    except NoPerfDatabase as error:
-        raise ValueError(f"No AISimulate vLLM performance database is available for {hardware}.") from error
-    block_size = 16
-    concurrency_value = profile.concurrency if profile else None
-    qps = profile.request_rate if profile else None
-    if concurrency_value is not None and qps is not None:
-        raise ValueError("Joint recommendation requires either concurrency or QPS, not both.")
-    concurrency = int(concurrency_value) if concurrency_value else 1
-    if concurrency_value is not None and (not concurrency or concurrency != concurrency_value or concurrency > 1024):
-        raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
-    load = (
-        {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
-        if qps is not None
-        else {"type": "concurrency", "concurrency": concurrency}
-    )
-    budget = min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count)
-    if budget < 1:
-        raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")
     targets = {
         key: value
         for key, value in {
@@ -837,8 +814,43 @@ async def manual_joint_search(
         "cost": "min_gpus",
         "reliability": "min_gpus",
     }[facts.objective]
-    if optimization_target == "min_gpus" and not targets:
-        raise ValueError("Joint recommendation needs at least one latency target to minimize accelerators.")
+    if optimization_target == "min_gpus" and (not targets or (given_concurrency is None and qps is None)):
+        raise ValueError("Minimizing accelerators requires fixed concurrency or QPS and a latency target.")
+    if facts.free_gpu_count < 1:
+        raise JointSearchUnavailableError("Joint recommendation requires available accelerators.")
+    if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
+        raise ValueError("Joint recommendation supports aggregated vLLM or P/D serving.")
+    try:
+        hardware = _aic_system(resolved.cluster_snapshot.get("hardware") or {})
+    except ValueError as error:
+        raise JointSearchUnavailableError(str(error)) from error
+    try:
+        from aisim.capacity import estimate_kv_bytes_per_token
+        from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
+    except ModuleNotFoundError as error:
+        if error.name != "aisim":
+            raise
+        raise JointSearchUnavailableError("AISimulate is not installed.") from error
+    try:
+        backend_version = resolve_backend_version(hardware, "vllm")
+    except NoPerfDatabase as error:
+        raise JointSearchUnavailableError(
+            f"No AISimulate vLLM performance database is available for {hardware}."
+        ) from error
+    block_size = 16
+    concurrency = int(given_concurrency) if given_concurrency is not None else min(10, max_num_seqs)
+    if given_concurrency is not None and (not concurrency or concurrency != given_concurrency or concurrency > 1024):
+        raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
+    load = (
+        {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
+        if qps is not None
+        else {"type": "concurrency", "concurrency": concurrency}
+    )
+    budget = min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count)
+    if budget < 1:
+        raise JointSearchUnavailableError(
+            "Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica."
+        )
     if facts.end_to_end_latency_slo_ms is not None:
         native_sla = {"e2e_ms": facts.end_to_end_latency_slo_ms}
     else:
@@ -928,7 +940,7 @@ async def manual_joint_search(
                 "optimizer": {"algorithm": "random", "max_trials": 15 if merged else 12, "parallelism": 1, "seed": 42},
             }
             logger.info(
-                "Manual joint recommendation: mode=%s tp=%s router=kv_router G2_host_blocks=%d load=%s target=%s",
+                "Joint recommendation: mode=%s tp=%s router=kv_router G2_host_blocks=%d load=%s target=%s",
                 mode,
                 tensor_choices,
                 host_blocks,
@@ -1006,7 +1018,7 @@ async def manual_joint_search(
                 return runs, list(results.values())
             reason = runs[-1].get("unsupported") or runs[-1].get("fallback_reason") or "No eligible merged candidate."
             runs[-1]["fallback_reason"] = reason
-            logger.info("Manual joint recommendation: mode=%s falling back to pinned TP: %s", mode, reason)
+            logger.info("Joint recommendation: mode=%s falling back to pinned TP: %s", mode, reason)
         for tp in tps:
             await recommend([tp])
         return runs, list(results.values())
@@ -1030,16 +1042,22 @@ async def manual_joint_search(
                     task.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+    except AICDynamoRuntimeMissingError as error:
+        raise JointSearchUnavailableError(str(error)) from error
     except (TimeoutError, AICError, KeyError, TypeError) as error:
-        logger.warning("Manual joint recommendation failed: %s", error)
+        logger.warning("Joint recommendation failed: %s", error)
         message = error.public_message if isinstance(error, AICError) else None
         raise ValueError(message or "AISimulate Dynamo failed to return a complete joint recommendation.") from error
     configs = [attempt for attempts, _ in outcomes for attempt in attempts]
     results = [candidate for _, candidates in outcomes for candidate in candidates]
     if not results:
         if configs and all("unsupported" in config for config in configs):
-            raise ValueError("AISimulate has no supported topology for this joint search on the selected hardware.")
-        raise ValueError("No evaluated topology met the joint CPU offload and Dynamo prefix routing constraints.")
+            raise JointSearchUnavailableError(
+                "AISimulate has no supported topology for this joint search on the selected hardware."
+            )
+        raise JointSearchNoMatchError(
+            "No evaluated topology met the joint CPU offload and Dynamo prefix routing constraints."
+        )
     return PlanningEvidence(
         id=JOINT_SEARCH_ID,
         source="aic",
@@ -1049,6 +1067,16 @@ async def manual_joint_search(
             "candidates": sorted(results, key=lambda row: (-row["optimization_score"], row["used_gpus"])),
             "optimization_target": optimization_target,
             "simulated_p95_targets": targets,
+            "synthetic_defaults": {
+                key: value
+                for key, value, missing in (
+                    ("input_tokens", input_tokens, given_input is None),
+                    ("output_tokens", output_tokens, given_output is None),
+                    ("shared_prefix_percent", 0, uses_default_prefix),
+                    ("concurrency", concurrency, given_concurrency is None and qps is None),
+                )
+                if missing
+            },
             "deployment_router": "llm-d EPP",
             "deployment_slo_verified": False,
         },

@@ -11,7 +11,12 @@ import pytest
 from pydantic import ValidationError
 
 from llm_d_lens.agentic.configuration import planning_resource_request
-from llm_d_lens.agentic.facts import PlanningEvidence, ResolvedPlanningFacts, manual_joint_search
+from llm_d_lens.agentic.facts import (
+    JointSearchNoMatchError,
+    PlanningEvidence,
+    ResolvedPlanningFacts,
+    manual_joint_search,
+)
 from llm_d_lens.agentic.generator import CandidateProposal
 from llm_d_lens.agentic.historical_candidate_seeds import HistoricalCandidateSeed
 from llm_d_lens.agentic.models import (
@@ -29,7 +34,8 @@ from llm_d_lens.agentic.planner import (
     WorkloadProfile,
 )
 from llm_d_lens.agentic.planning_snapshot import PlanningSnapshotStore
-from llm_d_lens.agentic.service import AgenticDeploymentService
+from llm_d_lens.agentic.service import AgenticDeploymentService, AICLoadTargetNoMatchError
+from llm_d_lens.ai_providers.client import AIToolCall, AIToolTurn
 
 _ORIGINAL_VALIDATE_MODEL_CACHE = AgenticDeploymentService._validate_model_cache
 
@@ -462,10 +468,13 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
             {},
             ["external_kv_cache", "prefix_routing"],
         ),
+        ("balanced", "throughput_per_gpu", {}, {}, {"prefixReuse": True}, []),
+        ("balanced", "throughput_per_gpu", {}, {}, {"prefixReuse": False}, []),
     ],
 )
-def test_manual_joint_search_ranks_simulated_topologies(
-    monkeypatch, objective, target, load, sla, workload, required_features
+@pytest.mark.parametrize("mode", ["manual", "agentic"])
+def test_joint_search_ranks_simulated_topologies(
+    monkeypatch, objective, target, load, sla, workload, required_features, mode
 ):
     from dataclasses import replace
 
@@ -473,6 +482,7 @@ def test_manual_joint_search_ranks_simulated_topologies(
 
     service = _shared_service(monkeypatch)
     calls = []
+    ai_calls = _structured_ai_provider(monkeypatch, prefer_last=True) if mode == "agentic" else []
 
     async def resolve(_cluster, _model, requested, **kwargs):
         assert not kwargs["include_supplementary_evidence"]
@@ -489,13 +499,18 @@ def test_manual_joint_search_ranks_simulated_topologies(
             if "concurrency" in load
             else {"type": "constant_rate", "sessions_per_second": load["requestRate"] * 1.05 / 2}
             if "requestRate" in load
-            else {"type": "concurrency", "concurrency": 1}
+            else {"type": "concurrency", "concurrency": 10}
         )
         assert config["traffic"]["load"] == expected_load
         source = config["traffic"]["source"]
-        assert source["new_input_tokens_per_turn"] == workload.get("inputTokens", 4000)
-        assert source["output_tokens_per_turn"] == workload.get("outputTokens", 1000)
-        assert source["session"]["shared_prefix_ratio"] == workload.get("sharedPrefixPercent", 50) / 100
+        assert source["new_input_tokens_per_turn"] == workload.get("inputTokens", 1024)
+        assert source["output_tokens_per_turn"] == workload.get("outputTokens", 128)
+        expected_prefix_ratio = (
+            workload["sharedPrefixPercent"] / 100
+            if "sharedPrefixPercent" in workload
+            else int(workload.get("prefixReuse", False))
+        )
+        assert source["session"]["shared_prefix_ratio"] == expected_prefix_ratio
         assert config["optimization"] == {"target": target, "constraints": {"max_candidate_gpus": 2}}
         if sla:
             assert config["evaluation"] == {"sla": {"ttft_ms": 200}}
@@ -541,23 +556,35 @@ def test_manual_joint_search_ranks_simulated_topologies(
     run = asyncio.run(
         service.create(
             _shared_request(
+                mode=mode,
                 objective=objective,
                 workload=workload,
                 required_features=required_features,
                 performance_targets=sla,
-            )
+            ).model_copy(update={"planner_prompt": "Prefer a smaller topology"} if mode == "agentic" else {})
         )
     )
     assert len(calls) == 3
-    assert [item.tensor_parallel_size for item in run.candidates] == ([2, 1] if objective == "balanced" else [2])
+    expected = [2, 1] if objective == "balanced" else [2]
+    if mode == "agentic":
+        expected.reverse()
+        assert [phase for phase, _ in ai_calls] == ["generation", "scoring"]
+        assert run.generator == "ai-mcp"
+        assert run.planner == "openai-compatible"
+        assert run.decision.rationale == "Joint simulation supports the winner; other combinations trade resources."
+    assert [item.tensor_parallel_size for item in run.candidates] == expected
     candidate = run.candidates[0]
-    assert candidate.tensor_parallel_size == 2
+    assert candidate.tensor_parallel_size == expected[0]
     assert candidate.prefix_routing is True and candidate.native_cpu_cache_gib == 8
     assert candidate.slo_status == "unknown"
     assert run.selected_candidate.id == candidate.id
     assert "aic:dynamo-joint-search" in run.decision_evidence_ids
     evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
     assert evidence.details["optimization_target"] == target
+    expected_defaults = {} if load else {"input_tokens": 1024, "output_tokens": 128, "concurrency": 10}
+    if "sharedPrefixPercent" not in workload and "prefixReuse" not in workload:
+        expected_defaults["shared_prefix_percent"] = 0
+    assert evidence.details["synthetic_defaults"] == expected_defaults
     assert target in run.decision_metadata.selection_method
     assert any(item.get("unsupported") == "Fixture has no P/D model data." for item in evidence.details["runs"])
 
@@ -582,15 +609,17 @@ def test_manual_joint_search_keeps_every_pd_preset_within_gpu_budget(monkeypatch
     monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
     monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
-    with pytest.raises(ValueError, match="AISimulate has no supported topology"):
-        asyncio.run(
-            service.create(
-                _shared_request(
-                    hard_constraints={"maxAccelerators": 8},
-                    workload={"inputTokens": 1024, "outputTokens": 256, "sharedPrefixPercent": 50, "concurrency": 32},
-                )
+    run = asyncio.run(
+        service.create(
+            _shared_request(
+                hard_constraints={"maxAccelerators": 8},
+                workload={"inputTokens": 1024, "outputTokens": 256, "sharedPrefixPercent": 50, "concurrency": 32},
             )
         )
+    )
+    evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
+    assert evidence.status == "unavailable"
+    assert "no supported topology" in evidence.details["reason"]
 
     pd_configs = [config for config in calls if config["engine"]["mode"] == "disaggregated"]
     assert pd_configs
@@ -692,7 +721,7 @@ def test_manual_joint_search_merges_tp_per_mode_and_checks_auto_geometry(monkeyp
 def test_manual_reports_when_no_candidate_passes_final_ranking(monkeypatch):
     service = _shared_service(monkeypatch)
     monkeypatch.setattr("llm_d_lens.agentic.service.rank_manual_candidates", lambda *_: [])
-    with pytest.raises(ValueError, match="No Manual candidate satisfies"):
+    with pytest.raises(ValueError, match="No compatible combination satisfies"):
         asyncio.run(service.create(_shared_request()))
 
 
@@ -701,7 +730,7 @@ def test_manual_selects_applicable_mechanism_and_enforces_required_budget(monkey
     run = asyncio.run(service.create(_shared_request(workload={"prefillHeavy": True})))
     assert run.selected_candidate.provider_ref == "pd-disaggregation"
     assert set(run.configuration_plan.selected_capabilities) == {"pd_disaggregation", "prefix_routing"}
-    with pytest.raises(ValueError, match="no deployable"):
+    with pytest.raises(ValueError, match="No compatible combination"):
         asyncio.run(
             service.create(
                 _shared_request(
@@ -739,7 +768,11 @@ def test_manual_compares_combinations_with_explicit_objective_and_bounded_cache(
         return resolved
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    request = _shared_request(objective=objective, workload={"prefillHeavy": True, "prefixReuse": True})
+    request = _shared_request(
+        objective=objective,
+        workload={"prefillHeavy": True, "prefixReuse": True, **({"concurrency": 4} if objective == "cost" else {})},
+        performance_targets={"ttftMs": 200} if objective == "cost" else {},
+    )
     run = asyncio.run(service.create(request))
     assert run.selected_candidate.provider_ref == provider
     assert run.selected_candidate.native_cpu_cache_gib is not None
@@ -822,28 +855,46 @@ def test_explicit_request_lengths_can_establish_workload_shape_without_a_preset(
     assert run.request.requirements.workload.get("prefillHeavy") is None
 
 
-def test_agentic_goal_fills_unknown_traits_but_preserves_explicit_requirements(monkeypatch):
-    service = _shared_service(monkeypatch)
+def _structured_ai_provider(monkeypatch, *, prefer_last=False, arguments=None):
     provider = OpenAICompatiblePlanner("https://example.test", "test")
     monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", lambda _id: provider)
+    calls = []
 
-    async def interpret(goal):
-        assert goal == "Repeated long documents with short answers"
-        return {"prefixReuse": True, "prefillHeavy": True}
+    async def generation(*, system_prompt, messages, tools, **_kwargs):
+        assert "highest priority" in system_prompt
+        assert [tool["function"]["name"] for tool in tools] == ["search_joint_deployment"]
+        calls.append(("generation", json.loads(messages[0]["content"])))
+        return AIToolTurn(
+            tool_calls=[AIToolCall(id="joint", name="search_joint_deployment", arguments=arguments or {})]
+        )
 
-    async def recommend(facts, candidates, **_kwargs):
-        planner = DeterministicPlanner()
-        return planner.decide(facts, candidates), planner.score(facts, candidates)
+    async def scoring(*, system_prompt, user_content, **_kwargs):
+        assert "highest-priority scoring criterion" in system_prompt
+        assert "not individual Guides" in system_prompt
+        context = json.loads(user_content.split("Planning context (JSON):\n")[1].split("\n\nDeployment use case")[0])
+        calls.append(("scoring", context))
+        ids = [candidate["id"] for candidate in context["valid_candidates"]]
+        winner = ids[-1] if prefer_last else ids[0]
+        return json.dumps(
+            {
+                "candidate_id": winner,
+                "candidate_ids": ids,
+                "scores": {identifier: 0.9 if identifier == winner else 0.4 for identifier in ids},
+                "confidence": 0.8,
+                "rationale": "Joint simulation supports the winner; other combinations trade resources.",
+            }
+        )
 
-    generate = service._generate_candidates
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.generator.client_for", lambda **_: SimpleNamespace(complete_tool_turn=generation)
+    )
+    monkeypatch.setattr("llm_d_lens.agentic.planner.client_for", lambda **_: SimpleNamespace(complete=scoring))
+    return calls
 
-    async def generate_locally(_provider, *args, **kwargs):
-        kwargs["provider_requested"] = False
-        return await generate(None, *args, **kwargs)
 
-    monkeypatch.setattr(provider, "interpret_workload", interpret)
-    monkeypatch.setattr(provider, "recommend", recommend)
-    monkeypatch.setattr(service, "_generate_candidates", generate_locally)
+def test_agentic_preference_is_prompt_input_not_a_workload_override(monkeypatch):
+    service = _shared_service(monkeypatch)
+    calls = _structured_ai_provider(monkeypatch)
     request = _shared_request(mode="agentic", workload={"prefixReuse": False})
     request = request.model_copy(
         update={
@@ -852,13 +903,117 @@ def test_agentic_goal_fills_unknown_traits_but_preserves_explicit_requirements(m
         }
     )
     run = asyncio.run(service.create(request))
-    assert run.request.requirements.workload == {
-        "prefixReuse": False,
-        "prefillHeavy": True,
-        "interpretationSource": "ai_goal",
-    }
+    assert run.request.requirements.workload == {"prefixReuse": False}
+    assert calls[0][1]["user_preference"] == request.planner_prompt
+    assert calls[0][1]["requirements"]["workload"] == {"prefixReuse": False}
+    assert calls[1][1]["combination_planning"]["joint_search_status"] == "unavailable"
     assert run.request.requirements.hard_constraints == {"maxAccelerators": 2}
     assert all(item.provider_ref != "precise-prefix-cache-routing" for item in run.candidates)
+
+
+def test_agentic_mcp_cannot_override_bound_search_inputs(monkeypatch):
+    service = _shared_service(monkeypatch)
+    calls = _structured_ai_provider(monkeypatch, arguments={"optimization": {"target": "min_gpus"}})
+
+    async def unexpected_search(*_args, **_kwargs):
+        pytest.fail("search must not run with an invalid MCP call")
+
+    monkeypatch.setattr(service, "_generate_joint", unexpected_search)
+    with pytest.raises(ValueError, match="once without arguments"):
+        asyncio.run(service.create(_shared_request(mode="agentic")))
+    assert [phase for phase, _ in calls] == ["generation"]
+
+
+def test_agentic_search_miss_scores_compatible_candidates_and_requires_acknowledgement(monkeypatch):
+    service = _shared_service(monkeypatch)
+    calls = _structured_ai_provider(monkeypatch)
+
+    async def no_feasible_combination(*_args, **_kwargs):
+        raise JointSearchNoMatchError("No equivalent topology met the requested latency.")
+
+    generate = service._generate_candidates
+
+    async def fallback(*args, aic_load_target, **kwargs):
+        if aic_load_target:
+            raise AICLoadTargetNoMatchError("Ordinary AIC could not meet the requested load.")
+        return await generate(*args, aic_load_target=False, **kwargs)
+
+    monkeypatch.setattr(service, "_generate_joint", no_feasible_combination)
+    monkeypatch.setattr(service, "_generate_candidates", fallback)
+    run = asyncio.run(service.create(_shared_request(mode="agentic", performance_targets={"ttftMs": 50})))
+    assert [phase for phase, _ in calls] == ["generation", "scoring"]
+    context = calls[-1][1]["combination_planning"]
+    assert context["joint_search_status"] == "no_match"
+    assert context["requirements"]["performance_targets"] == {"ttftMs": 50}
+    assert context["performance_gaps"] == run.performance_gaps
+    assert "Ordinary AIC could not meet the requested load." in run.performance_gaps
+    assert all(candidate.deployable and candidate.required_gpus <= 2 for candidate in run.candidates)
+
+    with pytest.raises(ValueError, match="Review and validate the source"):
+        asyncio.run(service.approve(run.id))
+    run.configuration_plan.source_bundle = {"files": []}
+    run.configuration_plan.validation["status"] = "resources_checked"
+    run.configuration_plan.endpoints = [{"value": "test"}]
+    checksum = run.configuration_plan.configuration["checksum"]
+    approval = SimpleNamespace(configuration_checksum=checksum, acknowledge_performance_gap=False)
+    with pytest.raises(ValueError, match="Explicitly acknowledge"):
+        asyncio.run(service.approve(run.id, source_endpoint="test", approval=approval))
+
+    async def approve_source(_service, candidate, **kwargs):
+        assert kwargs["approval"].acknowledge_performance_gap
+        return candidate
+
+    monkeypatch.setattr("llm_d_lens.agentic.source_plan.approve_source_plan", approve_source)
+    approval.acknowledge_performance_gap = True
+    approval.configuration_checksum = "stale"
+    with pytest.raises(ValueError, match="current reviewed configuration"):
+        asyncio.run(service.approve(run.id, source_endpoint="test", approval=approval))
+    approval.configuration_checksum = checksum
+    assert asyncio.run(service.approve(run.id, source_endpoint="test", approval=approval)) is run
+
+
+def test_agentic_no_compatible_combination_returns_advice_without_a_deployable_run(monkeypatch):
+    service = _shared_service(monkeypatch)
+    _structured_ai_provider(monkeypatch)
+
+    async def no_feasible_combination(*_args, **_kwargs):
+        raise JointSearchNoMatchError("No equivalent topology met the requested latency.")
+
+    async def advice(_self, _facts, context):
+        assert context["requirements"]["hard_constraints"]["maxAccelerators"] == 2
+        assert "No equivalent topology met the requested latency." in context["findings"]
+        return "Try relaxing the latency target, then replan."
+
+    generate = service._generate_candidates
+
+    async def no_compatible_candidates(*args, **kwargs):
+        _, generation, resolved = await generate(*args, **kwargs)
+        return [], generation, resolved
+
+    monkeypatch.setattr(service, "_generate_joint", no_feasible_combination)
+    monkeypatch.setattr(service, "_generate_candidates", no_compatible_candidates)
+    monkeypatch.setattr(OpenAICompatiblePlanner, "advise_no_combination", advice)
+    with pytest.raises(ValueError, match="Try relaxing the latency target, then replan"):
+        asyncio.run(service.create(_shared_request(mode="agentic", performance_targets={"ttftMs": 50})))
+    assert not service.list()
+
+
+@pytest.mark.parametrize("mode", ["agentic", "manual"])
+def test_unexpected_search_error_does_not_call_fallback_or_planner(monkeypatch, mode):
+    service = _shared_service(monkeypatch)
+    calls = _structured_ai_provider(monkeypatch)
+
+    async def no_feasible_combination(*_args, **_kwargs):
+        raise ValueError("No evaluated topology met the joint constraints.")
+
+    async def unexpected_fallback(*_args, **_kwargs):
+        pytest.fail("an evaluated search failure must not trigger fallback")
+
+    monkeypatch.setattr(service, "_generate_joint", no_feasible_combination)
+    monkeypatch.setattr(service, "_generate_candidates", unexpected_fallback)
+    with pytest.raises(ValueError, match="No evaluated topology met the joint constraints"):
+        asyncio.run(service.create(_shared_request(mode=mode)))
+    assert [phase for phase, _ in calls] == (["generation"] if mode == "agentic" else [])
 
 
 def test_disabled_engine_cache_excludes_dependent_optimizations(monkeypatch):
@@ -885,7 +1040,7 @@ def test_agentic_plans_required_pd_and_cpu_offload_for_source_validation(monkeyp
         return resolved
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", lambda _id: _FirstCandidateProvider())
+    _structured_ai_provider(monkeypatch)
     run = asyncio.run(
         service.create(
             _shared_request(
@@ -1081,7 +1236,7 @@ def test_manual_cache_rounds_down_and_never_uses_client_host_memory(monkeypatch)
     request = _shared_request(workload={"prefixReuse": True})
     request.planning_facts = replace(request.planning_facts, cpu_buffer_gib=9999)
     run = asyncio.run(service.create(request))
-    assert observed == [0]
+    assert observed and all(value == 0 for value in observed)
     assert all(item.native_cpu_cache_gib is None for item in run.candidates)
 
 
@@ -3502,7 +3657,7 @@ def test_explicit_provider_is_a_hard_constraint_without_fallback(monkeypatch):
         for candidate in run.rejected_candidates
         for reason in candidate.rejection_reasons
     )
-    with pytest.raises(ValueError, match="no deployable"):
+    with pytest.raises(ValueError, match="No compatible combination"):
         asyncio.run(
             service.create(
                 _shared_request(

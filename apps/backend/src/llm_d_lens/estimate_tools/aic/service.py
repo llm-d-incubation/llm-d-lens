@@ -56,6 +56,10 @@ class AICDynamoUnsupportedTopologyError(AICError):
     """The Dynamo CLI rejected the requested topology before starting replay."""
 
 
+class AICDynamoRuntimeMissingError(AICError):
+    """The isolated Dynamo interpreter is missing."""
+
+
 PLANNING_SEARCH_ENV = "LENS_AISIMULATE_PLANNING_OPTIONS"
 _PLANNING_OPTION_KEYS = {
     "search_space": {
@@ -625,12 +629,11 @@ async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
                 )
             raise AICError("AISimulate Dynamo did not write a recommendation ledger.", public=True)
         except FileNotFoundError as error:
-            message = (
-                "The isolated AISimulate Dynamo runtime is not installed."
-                if error.filename == python
-                else "AISimulate Dynamo did not write a recommendation ledger."
-            )
-            raise AICError(message, public=True) from error
+            if error.filename == python:
+                raise AICDynamoRuntimeMissingError(
+                    "The isolated AISimulate Dynamo runtime is not installed.", public=True
+                ) from error
+            raise AICError("AISimulate Dynamo did not write a recommendation ledger.", public=True) from error
         except TimeoutError as error:
             raise AICError("AISimulate Dynamo joint search timed out.", public=True) from error
         except (OSError, ValueError) as error:
