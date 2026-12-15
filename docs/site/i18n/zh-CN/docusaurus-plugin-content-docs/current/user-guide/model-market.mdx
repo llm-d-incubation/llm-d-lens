@@ -72,10 +72,12 @@ Manual 中，AIC 支持当前模型与硬件时会按 TTFT 和 TPOT 目标检查
 它是完整的服务 Guide，因此与 Prefill / Decode 分离及基于 `inflight-load-producer` 指标的
 **Automatic scaling** 冲突，启用后会移除精确前缀缓存路由和 token 负载评分。
 
-**Optimizations（优化）**（Manual）默认要求 CPU KV offload 和前缀感知路由。
-Prefill / Decode 分离为自动模式：硬件和固定源码支持时，合并与分离服务均可参与比较。
-自动扩缩容仅支持合并服务。取消勾选即禁止该优化。
-默认要求在负载留空时仍会触发 AISimulate 联合搜索，此时使用合成负载。
+**Optimizations（优化）**（Manual）默认勾选 CPU KV offload 和前缀感知路由作为自动优化，而非硬性要求；
+是否应用由源码与资源兼容性检查决定。Prefill / Decode 分离为自动模式：硬件和固定源码支持时，
+合并与分离服务均可参与比较。自动扩缩容仅支持合并服务。取消勾选即禁止该优化。
+Manual 默认使用 AISimulate 联合搜索，评估 CPU KV offload 与前缀感知路由可用的开关组合；
+未填写的负载使用合成默认值。取消勾选其中一项只会移除对应搜索维度；两项都取消（或关闭引擎前缀缓存）
+才会退出联合搜索并使用常规 Manual 候选规划。填写 **Shared input prefix (%)** 可设置工作负载的共享前缀比例。
 源码校验检查规划拓扑、offload 和精确前缀路由，不验证仿真 SLA。
 
 | 目标 | 没有实测或 AIC 证据时的拓扑偏好 |

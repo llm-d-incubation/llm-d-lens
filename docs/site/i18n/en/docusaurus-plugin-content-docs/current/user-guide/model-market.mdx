@@ -91,13 +91,18 @@ Prefill / Decode separation and in-flight **Automatic scaling** (which reads the
 `inflight-load-producer` metric), and enabling it removes precise prefix-cache routing and the token
 load scorer.
 
-**Optimizations** (Manual) requires CPU KV offload and prefix-aware routing by default.
+**Optimizations** (Manual) starts CPU KV offload and prefix-aware routing selected
+as automatic optimizations, not hard requirements; source and resource checks decide
+whether they are applied.
 Prefill / Decode separation is automatic: both combined and split serving can be
 compared, subject to hardware and pinned source support. Automatic scaling limits
 the plan to combined serving. Unchecking an optimization forbids it.
-The default requirements trigger joint AISimulate search even when workload inputs
-are blank; the search then uses a synthetic workload. Source validation checks the
-planned topology, offload and precise prefix routing, not the simulated SLA.
+Manual planning runs joint AISimulate search by default, evaluating the available
+on/off combinations of CPU KV offload and prefix-aware routing even when workload
+inputs are blank; the search then uses a synthetic workload. Unchecking one removes
+only that search dimension; unchecking both (or engine prefix caching) returns to
+regular Manual candidate planning. Source validation checks the planned topology,
+offload and precise prefix routing, not the simulated SLA.
 
 | Goal | Topology preference when no measured or AIC evidence exists |
 | --- | --- |

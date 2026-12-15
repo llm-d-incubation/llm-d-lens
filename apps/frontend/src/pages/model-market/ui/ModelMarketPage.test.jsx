@@ -140,8 +140,8 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.match(html, /<button[^>]*disabled=""[^>]*title="Add an AI provider to use Agentic planning."/);
     assert.match(html, /Planning mode/);
     assert.match(html, /Workload &amp; limits/);
-    assert.match(html, /id="deployment-optimizations"[\s\S]*2 required/);
-    assert.match(html, /CPU KV offload and prefix-aware routing are required by default for both combined and split serving/);
+    assert.match(html, /id="deployment-optimizations"[\s\S]*Core llm-d optimizations on/);
+    assert.match(html, /CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements/);
     assert.match(html, /id="deployment-workload"[\s\S]*Automatic scaling \(in-flight signal\)[\s\S]*id="deployment-optimizations"/);
     assert.doesNotMatch(html.slice(0, html.indexOf('id="deployment-workload"')), /Automatic scaling/);
     assert.match(html, /id="deployment-objective"[\s\S]*Optimize for[\s\S]*>Low latency<[\s\S]*>High throughput</);

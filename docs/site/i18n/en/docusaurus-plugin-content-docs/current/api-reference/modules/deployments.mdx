@@ -322,31 +322,36 @@ and `null` preserves legacy provider routing. Generated configuration carries
 The saved bundle retains `router-prefix-source.yaml` and validates effective
 values against that source, preserving P/D handlers and decode profiles.
 
-Manual always enumerates every registered provider topology, even with a concurrency
-target; AIC load-target recommendations are Agentic only. Manual excludes known SLO
-misses, then ranks mechanism coverage first, then whether replicas admit the concurrency
-target, then the objective:
+Regular Manual candidate planning enumerates every registered provider topology, even
+with a concurrency target; AIC load-target recommendations are Agentic-only there.
+Manual's separate joint Dynamo path uses AISimulate as described below. Manual excludes
+known SLO misses, then ranks mechanism coverage first, then whether replicas admit the
+concurrency target, then the objective:
 throughput prefers P/D then prefix routing; latency prefers prefix routing;
 cost prefers fewer accelerators; reliability prefers multiple serving replicas.
 The default `balanced` objective and remaining ties prefer fewer accelerators. Retained alternatives favor recipe/cache
 diversity, including independent routing choices. Rationale exposes this policy, not a measured optimum. Cache and routing compositions
 do not inherit performance evidence from their uncomposed topology.
 
-In Manual, joint Dynamo search runs when `requirements.required_features` includes
-both `external_kv_cache` and `prefix_routing`, or when
-`requirements.workload.sharedPrefixPercent` is set (integer 1–99). Token counts
-and load are optional; the search uses synthetic defaults when omitted. Set
-at most one of `concurrency` and `requestRate`. `requirements.objective`
+In Manual, joint Dynamo search runs by default when neither
+`external_kv_cache` nor `prefix_routing` is listed in
+`requirements.forbidden_features`, and `prefix_cache` is allowed. The search
+evaluates available on/off combinations of CPU KV offload and prefix routing;
+forbidding one feature leaves the other dimension active. Forbidding both (or
+the prerequisite `prefix_cache`) uses regular Manual candidate planning.
+`requirements.workload.sharedPrefixPercent` is an optional integer from 1–99 that sets the workload's shared-prefix ratio.
+Token counts and load are optional; the search uses synthetic defaults when
+omitted. Set at most one of `concurrency` and `requestRate`. `requirements.objective`
 maps `balanced` to `throughput_per_gpu`, `latency` to `e2e_latency`, and
 `throughput` to `throughput`. For these goals, latency targets are optional;
 if provided, they constrain candidate selection. The legacy `cost` and
 `reliability` goals retain `min_gpus` and require at least one latency target.
 `aic:dynamo-joint-search` records the optimization target, synthetic workload,
-G2 cache, `kv_router`, and feasible candidates. The QPS search offers 5% extra
+enabled search dimensions, and feasible candidates. The QPS search offers 5% extra
 load and requires at least the requested rate in simulated completed requests
 (or simulated goodput when latency targets are provided).
 No joint result does not trigger a plain-topology fallback. Source validation
-requires the planned topology, native offloading and precise llm-d route, and
+requires the planned topology and only the candidate's selected offload/routing features, and
 does not reuse simulated metrics as deployment SLA evidence.
 
 #### Full Guide source composition
@@ -1154,7 +1159,7 @@ For P/D, put common settings at the top level of `engine_settings` and use
 flag to select pure EP. `cp_size` (prefill context parallelism) and `dcp_size`
 (decode context parallelism) are available for vLLM and SGLang where the native
 model and layout support them. DCP divides TP and does not add GPUs. For vLLM
-native G2 offload, set `host_offload: {"num_host_blocks": 1024}` and the matching
+native G2 host-memory (CPU) offload, set `host_offload: {"num_host_blocks": 1024}` and the matching
 `kv_cache_bytes_per_token` in the same effective role settings. The generic
 byte-based `configuration.offload` is not converted to a native block count.
 

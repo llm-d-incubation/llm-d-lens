@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Database, HardDrive, Layers, Network, Rocket, Search, Server, SlidersHorizontal, Sparkles, Tag, Wrench } from 'lucide-react';
 import { MODELS, defaultServing, filterCatalogModels } from '@repo/shared/catalog';
 import { useModelCatalog } from '../../../shared/lib/useModelCatalog';
@@ -12,7 +12,7 @@ import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { listStorageVolumes } from '../../storage';
 import { listModelCacheEntries } from '../../model-cache';
-import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, defaultRequirements, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
+import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
 import { useAuth } from '../../auth';
 import { listAIProviders } from '../../ai-providers';
 import { consumePendingModelMarketCluster } from '../model/transfer';
@@ -99,7 +99,6 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [serving, setServing] = useState(() => defaultServing(selected));
     const [planner, setPlanner] = useState({ provider: '', prompt: '' }), [providers, setProviders] = useState([]);
     const [forbidden, setForbidden] = useState([]), [choices, setChoices] = useState([]);
-    const requiredFeatures = useMemo(() => defaultRequirements(mode).requiredFeatures.filter(id => !forbidden.includes(id)), [mode, forbidden]);
     const [autoscaling, setAutoscaling] = useState(false);
     const [workloadInitiallyOpen, setWorkloadInitiallyOpen] = useState(false);
     const [previousPlans, setPreviousPlans] = useState([]);
@@ -145,11 +144,11 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             previewOptimizations({
                 model: selected.repository, objective, maxAccelerators: workload.maxAccelerators,
                 inputTokens: workload.inputTokens, outputTokens: workload.outputTokens,
-                requiredFeatures, forbiddenFeatures: forbidden, availableAccelerators: hardware?.usableGpuCount,
+                forbiddenFeatures: forbidden, availableAccelerators: hardware?.usableGpuCount,
             }).then(items => { if (active) setChoices(items); }).catch(() => { if (active) setChoices([]); });
         }, 300);
         return () => { active = false; clearTimeout(timer); };
-    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, requiredFeatures, forbidden, hardware?.usableGpuCount]);
+    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, forbidden, hardware?.usableGpuCount]);
     usePolling(loadClusters, { enabled: isActive });
     useEffect(() => {
         let active = true;
@@ -237,7 +236,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             initialProvider: mode === 'agentic' ? planner.provider : '',
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
-                requiredFeatures: autoscaling ? [...requiredFeatures, 'autoscaling'] : requiredFeatures,
+                requiredFeatures: autoscaling ? ['autoscaling'] : [],
                 ...(!autoscaling && allowAdmission ? { allowStreamingAdmission: true, requestTtftMs, requestTpotMs } : {}),
                 ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden, sharedPrefixPercent }),
             },
@@ -386,7 +385,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
                                     {mode === 'manual' && <div>
                                         {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Automatic')}
-                                        <p className="mt-1 text-xs text-theme-muted">Optional: enter 1–99 to override the shared prefix used in joint search. The default CPU KV offload and prefix-aware routing requirements enable joint search even when the workload is blank. Simulated latency is not a deployment SLA.</p>
+                                        <p className="mt-1 text-xs text-theme-muted">Optional: enter 1–99 to request joint search with CPU KV offload and prefix-aware routing; blank workload fields use synthetic defaults. Simulated latency is not a deployment SLA.</p>
                                     </div>}
                                 </div>
                             </WorkloadGroup>
@@ -407,10 +406,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     </details>
                     {mode === 'manual' && <details id="deployment-optimizations" className="deployment-workload">
                         <OptionSummary icon={<Layers size={15} aria-hidden="true" />} title="Optimizations"
-                            detail={[requiredFeatures.length ? `${requiredFeatures.length} required` : null, forbidden.length ? `${forbidden.length} turned off` : null].filter(Boolean).join(' · ') || 'Core llm-d optimizations on'} />
+                            detail={[forbidden.length ? `${forbidden.length} turned off` : null].filter(Boolean).join(' · ') || 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
-                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing are required by default for both combined and split serving. Other checked optimizations are enabled when compatible. Unchecked optimizations are excluded.</p>
-                            <OptimizationChecklist choices={choices} required={requiredFeatures} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />
+                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements. Source and resource checks determine whether they are applied. Other checked optimizations follow the same compatibility checks; unchecked optimizations are excluded.</p>
+                            <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />
                         </div>
                     </details>}
                     <details id="deployment-serving" className="deployment-workload">

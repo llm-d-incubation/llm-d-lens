@@ -297,10 +297,12 @@ context length, all free accelerators, full-context KV sizing) and blank fields 
 **Reset to defaults** clears every override.
 Neither mode asks for hardware specifications or a Guide before planning.
 
-New Manual plans mark CPU KV offload and prefix-aware routing as **Required**.
-Prefill / Decode separation is **Automatic**, so both aggregated and disaggregated
-serving are eligible with offload and routing. Each candidate must pass the pinned-source
-and resource checks; if none qualifies, planning reports the compatibility reason.
+Manual starts with CPU KV offload and prefix-aware routing selected as automatic
+optimizations, not as **Required** capabilities. The planner tries them when the
+selected topology, hardware, pinned source and resource checks support them; it can
+choose a candidate without either optimization when they are incompatible.
+Prefill / Decode separation is also **Automatic**, so aggregated and disaggregated
+serving remain eligible. Unchecking an optimization explicitly excludes it.
 Existing saved plan requirements are preserved.
 
 **Generate plan** (Manual) enables the checked core optimizations when compatible and opens the reviewed
@@ -322,9 +324,10 @@ the AI from the goal and can be corrected after planning in Deployment settings.
 Changing P/D to **Required** in Deployment settings excludes aggregated serving. Blank inputs remain
 unspecified; saved constraints remain visible when reopened.
 
-In Manual, enter **Shared input prefix (%)** (1–99), both mean token counts, and a
-load target to opt into AISimulate joint recommendation with CPU KV offload and
-Dynamo prefix routing. When the tensor-parallel choices share a host-cache block
+In Manual, enter **Shared input prefix (%)** (1–99) to opt into AISimulate joint
+recommendation with CPU KV offload and Dynamo prefix routing. Blank workload
+fields use synthetic defaults; supplied mean token counts and a load target refine
+the search. When the tensor-parallel choices share a host-cache block
 budget and AISimulate confirms the resulting KV layout, Lens runs one search per
 serving topology. Otherwise it searches tensor-parallel sizes separately. P/D
 candidates still use matching tensor parallelism for prefill and decode.
