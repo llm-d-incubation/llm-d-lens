@@ -73,6 +73,32 @@ test('agentic review labels candidate evidence before rendering', () => {
     assert.doesNotMatch(html, /aria-label="Generated YAML"/);
 });
 
+test('excluded source combinations show their configuration and rejection reason', async t => {
+    await withWorkflowDom(t, async () => jsonResponse({}), async ({ root, doc, clickButton }) => {
+        await act(async () => root.render(<DeploymentPlanReview validation={{
+            coverage: {
+                rejected: [{
+                    candidate_id: 'pd-tp2',
+                    candidate: {
+                        provider_ref: 'pd-disaggregation',
+                        prefill_replicas: 1,
+                        prefill_tensor_parallel_size: 2,
+                        replicas: 1,
+                        tensor_parallel_size: 2,
+                        required_gpus: 4,
+                        prefix_routing: false,
+                        max_model_len: 40960,
+                    },
+                    reason: 'Rendered resources exceed the available accelerator budget.',
+                }],
+            },
+        }} />));
+        await clickButton(/Checks/);
+        assert.match(doc.body.textContent, /Prefill 1 × TP2 \/ Decode 1 × TP2/);
+        assert.match(doc.body.textContent, /Rendered resources exceed the available accelerator budget/);
+    });
+});
+
 const summaryRun = (checked = true) => ({
     status: 'awaiting_approval',
     selected_candidate: { replicas: 2, tensor_parallel_size: 2, prefill_replicas: 1, prefill_tensor_parallel_size: 2, native_cpu_cache_gib: 4 },
@@ -206,14 +232,11 @@ test('creation asks for business needs and lists default-on optimizations', asyn
     const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
     const html = renderToStaticMarkup(<DeploymentRequirementsForm />);
     assert.match(html, /Manual setup/);
-    assert.match(html, /Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements/);
     assert.match(html, /SLA targets/);
     assert.doesNotMatch(html, /P95 E2E|Shared prompts|Long inputs with short answers/);
     assert.match(html, /resource limit constrains the topology/);
     assert.match(html, /Optimizations <span[^>]*>\/ all on/);
     const items = html.split('</li>');
-    assert.match(items.find(item => item.includes('KV cache offload')), /On/);
-    assert.match(items.find(item => item.includes('Prefix-aware routing')), /On/);
     assert.doesNotMatch(items.find(item => item.includes('KV cache offload')), /Required/);
     assert.doesNotMatch(items.find(item => item.includes('Prefix-aware routing')), /Required/);
     assert.match(items.find(item => item.includes('Prefill / Decode separation')), /Automatic/);

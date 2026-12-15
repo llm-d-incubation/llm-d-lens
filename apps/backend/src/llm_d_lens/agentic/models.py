@@ -167,6 +167,11 @@ class AgenticDecisionMetadata(BaseModel):
     score_method: str
 
 
+class AgenticCandidateExclusion(BaseModel):
+    candidate: PlannedCandidate
+    reason: str
+
+
 class AgenticDeploymentRun(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
     status: AgenticDeploymentStatus
@@ -193,6 +198,7 @@ class AgenticDeploymentRun(BaseModel):
     planning_trace: list[dict[str, object]] = Field(default_factory=list)
     generator_candidate_proposals: list[dict[str, object]] = Field(default_factory=list)
     rejected_candidates: list[PlannedCandidate] = Field(default_factory=list)
+    excluded_candidates: list[AgenticCandidateExclusion] = Field(default_factory=list)
     planner: str = "deterministic"
     planner_fallback_reason: str | None = None
     planning_snapshot_id: str | None = None

@@ -523,6 +523,10 @@ def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_ch
         assert "Source" in result.decision_metadata.selection_method
         assert "first recommendation failed" in result.configuration_plan.validation["warnings"][-1]
         assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate_id"] == "a"
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate"]["replicas"] == 1
+        assert result.configuration_plan.validation["coverage"]["rejected"][0]["candidate"]["provider_ref"] == (
+            "optimized-baseline"
+        )
     else:
         assert result.selected_candidate.id == "a"
         assert result.decision.rationale == run.decision.rationale

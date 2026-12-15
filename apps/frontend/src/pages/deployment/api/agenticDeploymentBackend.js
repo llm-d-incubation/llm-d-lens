@@ -78,6 +78,39 @@ export function candidateLabel(candidate) {
     return parts.join(' + ');
 }
 
+export function candidateConfigurationSummary(candidate) {
+    const topology = candidate.prefill_replicas != null
+        ? `Prefill ${candidate.prefill_replicas} × TP${candidate.prefill_tensor_parallel_size || 1} / Decode ${candidate.replicas} × TP${candidate.tensor_parallel_size}`
+        : `Serving ${candidate.replicas} × TP${candidate.tensor_parallel_size}`;
+    let prefixRouting;
+    if (candidate.prefix_routing == null) {
+        prefixRouting = candidate.provider_ref === 'precise-prefix-cache-routing'
+            ? 'Prefix routing enabled'
+            : 'Prefix routing inherited';
+    } else {
+        prefixRouting = `Prefix routing ${candidate.prefix_routing ? 'enabled' : 'disabled'}`;
+    }
+    const cpuCache = candidate.native_cpu_cache_gib == null
+        ? 'CPU KV cache disabled'
+        : `CPU KV cache ${candidate.native_cpu_cache_gib} GiB`;
+    return [
+        candidate.provider_ref,
+        topology,
+        `${candidate.required_gpus} accelerators`,
+        prefixRouting,
+        cpuCache,
+        `Context ${candidate.max_model_len}`,
+    ].join(' · ');
+}
+
+export function displayedPlanCandidates(candidates = [], selectedId) {
+    const selected = candidates.find(candidate => candidate.id === selectedId);
+    const ordered = selected
+        ? [selected, ...candidates.filter(candidate => candidate.id !== selectedId)]
+        : candidates;
+    return ordered.slice(0, 3);
+}
+
 export function requirementsFromRun(run) {
     const request = run?.request || {};
     const requirements = request.requirements;
