@@ -1133,7 +1133,6 @@ def test_manual_plans_required_pd_and_cpu_offload_for_source_validation(monkeypa
     cache = next(item for item in run.configuration_plan.decisions if item.capability_id == "external_kv_cache")
     assert cache.status == "unknown"
 
-
 def test_manual_throughput_keeps_pd_and_aggregated_cache_candidates(monkeypatch):
     from llm_d_lens.agentic.models import AgenticCandidateSelectionRequest
 

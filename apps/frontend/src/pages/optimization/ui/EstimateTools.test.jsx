@@ -5,10 +5,57 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import EstimateTools, { buildEstimateRequest, buildEstimateRequests, clusterEstimateHardware, editorEstimateContext, estimateCardCapacities, estimateCardSelection, estimateCardTopology, estimateHardwareOptions, estimateSemanticProblems, EstimateOutcome, prefillEstimateHardware, prefillEstimateSettings, selectedEstimateTools } from './EstimateTools.jsx';
 import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from './OptimizationWorkspace/configurationBackend.js';
 import { loadClusterOverview } from './OptimizationWorkspace/clusterBackend.js';
-import { canRunEstimate, EstimateMetricComparison } from './EstimateTools.jsx';
+import { canRunEstimate, comparisonEngineText, editComparisonEngineSettings, EstimateMetricComparison, sharedEstimateSettings } from './EstimateTools.jsx';
 
 const context = { model: { name: 'test/model' }, hardware: { profile_id: 'test', model: 'device', nodes: 2, devices_per_node: 4 }, configuration: { mode: 'agg', engine: 'vllm', roles: [{ role: 'colocated', tp: 4, pp: 2, replicas: 1 }] } };
 const draft = { engineSettings: '{}', distribution: 'constant', inputTokens: '128', outputTokens: '32', prefixTokens: 0, includesPrefix: true, loadMode: 'rate', load: '2', seed: '42', numRequests: '8', horizon: '60', deadline: '30', timeout: '120' };
+
+test('Manual dual vLLM estimates submit the same shared settings without leaking tool-specific settings', () => {
+    const selection = { tools: ['blis', 'aisimulate'] };
+    const shared = { block_size: 32, max_num_seqs: 24, enable_prefix_caching: false };
+    const effective = { ...context, comparisonEngineSettings: shared };
+    const form = renderToStaticMarkup(<EstimateTools context={effective} initialSelection={selection} alignSharedEngineSettings />);
+    const declarations = form.match(/>Runtime declarations<\/summary>(.*?)<\/details>/s)?.[1];
+    assert.ok(declarations);
+    for (const label of ['BLIS', 'AISimulate']) {
+        assert.match(declarations, new RegExp(`aria-label="${label} engine settings \\(JSON\\)"[^>]*>[^<]*&quot;block_size&quot;: 32`));
+    }
+    assert.doesNotMatch(form, /Shared vLLM engine settings/);
+    for (const tool of selection.tools) {
+        const single = renderToStaticMarkup(<EstimateTools context={effective} initialSelection={{ tools: [tool] }} alignSharedEngineSettings />);
+        assert.doesNotMatch(single, /&quot;block_size&quot;/);
+    }
+    const other = renderToStaticMarkup(<EstimateTools context={effective} initialSelection={selection} />);
+    assert.doesNotMatch(other, /&quot;block_size&quot;/);
+
+    const blisDraft = { ...draft, engineSettings: '{"async_scheduling":true}' };
+    const nativeDraft = { engineSettings: '{"cp_size":1}' };
+    const profile = { tool: 'blis', available: true, runtime_profile: 'managed', approved_inputs: [{
+        configuration: { engine: 'vllm', engine_version: '0.34', engine_settings: {
+            block_size: 16, max_num_seqs: 64, max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9,
+            max_model_len: 262144, async_scheduling: true,
+        } },
+    }] };
+    const resolved = sharedEstimateSettings(shared, { engine: 'vllm', engine_version: '0.34' }, [profile], 'managed', draft);
+    assert.deepEqual(resolved, { ...shared, max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9, max_model_len: 160 });
+    const comparisonRequests = edits => buildEstimateRequests(effective, selection, {
+        ...blisDraft, engineSettings: comparisonEngineText(blisDraft.engineSettings, edits.blis, edits.shared ?? resolved),
+    }, {
+        engineSettings: comparisonEngineText(nativeDraft.engineSettings, edits.native, edits.shared ?? resolved),
+    }, [profile]);
+    const requests = comparisonRequests({});
+    assert.deepEqual(requests.blis.configuration.engine_settings, { ...resolved, async_scheduling: true });
+    assert.deepEqual(requests.aisimulate.configuration.engine_settings, { ...resolved, cp_size: 1 });
+    const fromBlis = editComparisonEngineSettings({}, 'blis', JSON.stringify({ ...resolved, block_size: 64, async_scheduling: false }), resolved);
+    const fromAIC = editComparisonEngineSettings(fromBlis, 'native', JSON.stringify({ ...fromBlis.shared, max_num_seqs: 12, cp_size: 2 }), resolved);
+    const edited = comparisonRequests(fromAIC);
+    assert.deepEqual(edited.blis.configuration.engine_settings, { ...resolved, block_size: 64, max_num_seqs: 12, async_scheduling: false });
+    assert.deepEqual(edited.aisimulate.configuration.engine_settings, { ...resolved, block_size: 64, max_num_seqs: 12, cp_size: 2 });
+    const invalid = editComparisonEngineSettings(fromAIC, 'native', '{', resolved);
+    assert.equal(invalid.shared, fromAIC.shared);
+    assert.throws(() => comparisonRequests(invalid), /AISimulate engine settings must be a JSON object/);
+    assert.deepEqual(buildEstimateRequests(effective, { tools: ['blis'] }, blisDraft).blis.configuration.engine_settings, { async_scheduling: true });
+});
 
 test('matched BLIS without prior execution evidence can run only when native exact is enabled', () => {
     const outcome = { tool: 'blis', status: 'unknown', available: true, matching: 'matched', capabilities: [{ operation: 'native_exact', enabled: true }] };
@@ -86,7 +133,7 @@ test('replay preserves shared prefixes and runtime settings while projecting BLI
     assert.deepEqual(request.configuration.engine_settings, { max_model_len: 4096 });
     assert.deepEqual(request.configuration.router_settings, {});
     assert.equal(request.configuration.pod_placement, undefined);
-    assert.equal(request.configuration.offload, undefined);
+    assert.deepEqual(request.configuration.offload, deployment.configuration.offload);
     assert.deepEqual(blis.configuration.offload, deployment.configuration.offload);
     assert.equal(deployment.configuration.pod_placement, 'spread');
     assert.deepEqual(request.configuration.roles, deployment.configuration.roles);
@@ -249,7 +296,7 @@ test('AISimulate-only exposes the shared workload without a duplicate topology o
     }
     assert.doesNotMatch(html, /Mean (input|output) tokens|Effective model and topology|BLIS advanced workload controls|BLIS runtime declarations/);
     assert.match(html, /Workload<\/legend>(?:(?!<\/fieldset>)[\s\S])*Randomize token lengths/);
-    assert.doesNotMatch(html, /AISimulate advanced workload controls<\/summary>(?:(?!<\/details>)[\s\S])*Randomize token lengths/);
+    assert.doesNotMatch(html, /Runtime declarations<\/summary>(?:(?!<\/details>)[\s\S])*Randomize token lengths/);
     assert.doesNotMatch(html, /aria-label="Minimum length ratio"/);
 });
 
@@ -404,7 +451,7 @@ test('dual selection uses native AISimulate inputs and preserves BLIS declaratio
     const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: selection }));
     assert.match(html, /Common inputs/);
     assert.match(html, /BLIS advanced workload controls/);
-    assert.match(html, /AISimulate advanced workload controls/);
+    assert.match(html, /aria-label="AISimulate engine settings \(JSON\)"/);
     assert.equal(html.match(/aria-label="Simulation duration \(s\)"/g)?.length, 1);
     assert.doesNotMatch(html, /aria-label="(?:Virtual time limit \(s\)|Random seed)"/);
     assert.doesNotMatch(html, /AISimulate hardware system ID/);
@@ -613,6 +660,35 @@ test('dual comparison shows BLIS Result v1 per-request legacy ITL under TPOT', (
     assert.match(rows.find(row => row.includes('>itl_p90_ms<')), /Not reported.*6 ms/);
 });
 
+test('dual comparison keeps AISimulate prefix reuse separate from cache hit rates', () => {
+    const metric = { name: 'cache_hit_rate', unit: 'ratio', statistic: 'rate', window: 'measured' };
+    const prefix = { ...metric, name: 'prefix_cache_reused_ratio', value: 0.65, formula: 'aisimulate_engine_replay_prefix_cache_reused_ratio', population: 'queried_prompt_tokens' };
+    for (const offloadEnabled of [false, true]) {
+        const aisMetrics = [prefix];
+        const blisMetrics = [];
+        if (offloadEnabled) {
+            aisMetrics.push({ ...metric, value: 0.4, formula: 'aisimulate_engine_replay_first_admission_prefix_cache_reused_ratio', population: 'total_input_tokens' });
+            aisMetrics.push({ ...metric, name: 'cpu_tier_hit_rate', value: 0.125, formula: 'aisimulate_engine_replay_first_admission_host_reuse_ratio', population: 'first_admission_input_tokens' });
+            blisMetrics.push({ ...metric, value: 0, formula: 'cache_hit_rate', population: 'admissions' });
+            blisMetrics.push({ ...metric, name: 'cpu_tier_hit_rate', value: 0, formula: 'cpu_tier_hit_rate', population: 'queried_prompt_tokens' });
+        }
+        const html = renderToStaticMarkup(createElement(EstimateMetricComparison, {
+            tools: ['aisimulate', 'blis'],
+            results: [{ tool: 'aisimulate', metrics: aisMetrics }, { tool: 'blis', metrics: blisMetrics }],
+        }));
+        const rows = html.split('</tr>');
+        assert.match(rows.find(row => row.includes('>prefix_cache_reused_ratio<')), /0\.65 ratio.*Not reported/);
+        const hitRows = rows.filter(row => row.includes('>cache_hit_rate<'));
+        const cpuRows = rows.filter(row => row.includes('>cpu_tier_hit_rate<'));
+        assert.equal(hitRows.length, offloadEnabled ? 1 : 0);
+        assert.equal(cpuRows.length, offloadEnabled ? 1 : 0);
+        if (offloadEnabled) {
+            assert.match(hitRows[0], /Definitions differ by simulator.*0\.4 ratio.*first_admission_prefix_cache_reused_ratio.*total_input_tokens.*0 ratio.*admissions/);
+            assert.match(cpuRows[0], /CPU KV cache reuse.*0\.125 ratio.*first_admission_host_reuse_ratio.*first_admission_input_tokens.*0 ratio.*queried_prompt_tokens/);
+        }
+    }
+});
+
 test('planning overview skips telemetry and preserves cancellation', async (testContext) => {
     const calls = [];
     testContext.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -643,6 +719,63 @@ test('transport preserves abort signal, selected tools and saved artifact identi
     assert.deepEqual(JSON.parse(calls[1].options.body).tools, ['blis']);
     assert.equal(calls[2].url, '/api/v1/estimate-tools/configurations/saved%2Fid/estimate');
     assert.equal(calls.length, 3);
+});
+
+test('CPU KV offload toggle configures offload bytes on estimate configuration', () => {
+    const htmlWithoutOffload = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(htmlWithoutOffload, /Enable CPU KV offload/);
+    assert.doesNotMatch(htmlWithoutOffload, /CPU KV cache \(GiB\)/);
+
+    const withOffload = {
+        ...context,
+        configuration: {
+            ...context.configuration,
+            offload: {
+                tiers: [{ tier: 'cpu_dram', bytes: 16 * 1024 ** 3 }],
+                connector: 'OffloadingConnector',
+                spec: 'CPUOffloadingSpec',
+                eviction_policy: 'lru',
+            },
+        },
+    };
+    const htmlWithOffload = renderToStaticMarkup(createElement(EstimateTools, { context: withOffload }));
+    assert.match(htmlWithOffload, /CPU KV cache \(GiB\)/);
+    assert.match(htmlWithOffload, /value="16"/);
+
+    assert.deepEqual(
+        estimateSemanticProblems(
+            { ...context, configuration: { ...context.configuration, mode: 'disagg', offload: { tiers: [{ tier: 'cpu_dram', bytes: 0 }] } } },
+            { tools: ['blis'] },
+            { ...draft, engineSettings: JSON.stringify({ enable_prefix_caching: false }) },
+        ),
+        [
+            'CPU KV cache size must be greater than zero.',
+            'KV offloading requires prefix caching to be enabled.',
+        ],
+    );
+    assert.deepEqual(
+        estimateSemanticProblems(
+            {
+                ...context,
+                configuration: {
+                    ...context.configuration,
+                    mode: 'disagg',
+                    offload: { tiers: [{ tier: 'cpu_dram', bytes: 16 * 1024 ** 3 }] },
+                },
+            },
+            { tools: ['blis'] },
+            draft,
+        ),
+        [],
+    );
+    assert.throws(
+        () => buildEstimateRequest(
+            { ...context, configuration: { ...context.configuration, offload: { tiers: [{ tier: 'cpu_dram', bytes: 0 }] } } },
+            { tools: ['blis'] },
+            draft,
+        ),
+        /CPU KV cache size must be greater than zero/,
+    );
 });
 
 test('estimate outcome renders deduplicated warnings as a compact list', () => {

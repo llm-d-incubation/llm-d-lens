@@ -54,6 +54,8 @@ const InferenceDesigner = lazy(() => import('./inference-designer/InferenceDesig
 
 export function manualPlanEstimateContext(run) {
     const candidate = run.selected_candidate;
+    const source = run.configuration_plan?.source_draft;
+    const runtime = source?.runtimeConfiguration;
     const roles = candidate.prefill_replicas
         ? [{ role: 'prefill', tp: candidate.prefill_tensor_parallel_size, replicas: candidate.prefill_replicas },
             { role: 'decode', tp: candidate.tensor_parallel_size, replicas: candidate.replicas }]
@@ -64,12 +66,33 @@ export function manualPlanEstimateContext(run) {
             .filter(name => run.request[name] != null)
             .map(name => ({ kind: 'argument', name, value: String(run.request[name]) })),
     });
-    context.configuration.offload = !candidate.prefill_replicas && candidate.provider_ref !== 'pd-disaggregation' && candidate.native_cpu_cache_gib != null ? {
+    const fields = {
+        block_size: 'blockSize', max_model_len: 'maxModelLen', max_num_seqs: 'maxNumSeqs',
+        max_num_batched_tokens: 'maxNumBatchedTokens', gpu_memory_utilization: 'gpuMemoryUtilization',
+    };
+    const declared = Object.entries(fields).flatMap(([name, key]) => {
+        const value = runtime?.[key] ?? source?.[key];
+        return value != null && value !== '' ? [{ kind: 'argument', name, value: String(value) }] : [];
+    });
+    const custom = (runtime?.customParameters ?? source?.customParameters ?? []).flatMap(row => {
+        if (row.kind !== 'argument' || (row.target && row.target !== 'both' && !(row.target === 'decode' && !candidate.prefill_replicas))) return [];
+        const name = row.name?.replace(/^--/, '').replaceAll('-', '_');
+        if (name === 'no_enable_prefix_caching') return [{ kind: 'argument', name: 'enable_prefix_caching', value: 'false' }];
+        if (name === 'enable_prefix_caching' || (Object.hasOwn(fields, name) && row.value != null && row.value !== '')) {
+            return [{ kind: 'argument', name, value: String(row.value ?? '') }];
+        }
+        return [];
+    });
+    context.comparisonEngineSettings = {
+        ...context.configuration.engine_settings,
+        ...editorEstimateContext({ model: context.model.name, engine: 'vllm', roles, overrides: [...declared, ...custom] }).configuration.engine_settings,
+    };
+    context.configuration.offload = candidate.native_cpu_cache_gib != null ? {
         tiers: [{ tier: 'cpu_dram', bytes: Math.floor(candidate.native_cpu_cache_gib * 1024 ** 3) }],
         connector: 'OffloadingConnector', spec: 'CPUOffloadingSpec', eviction_policy: 'lru',
     } : null;
     if (candidate.prefill_replicas) {
-        context.configuration.pod_placement = run.configuration_plan?.source_draft?.runtimeConfiguration?.podPlacement
+        context.configuration.pod_placement = runtime?.podPlacement
             ?? run.request.placement_replicas ?? 'prefer-same-node';
     }
     return context;
@@ -95,7 +118,7 @@ export function ManualPlanEstimates({ run, clusterId, disabled = false }) {
         <Panel title="Estimate configuration">
             <div className="space-y-3">
                 {hardwareError && <FormError message={`Unable to load estimate hardware: ${hardwareError}`} />}
-                <EstimateTools key={`${run.id}:${clusterId}`} embedded context={manualPlanEstimateContext(run)} clusterHardware={hardware} hardwareProfiles={hardwareProfiles} disabled={disabled} />
+                <EstimateTools key={`${run.id}:${clusterId}`} embedded alignSharedEngineSettings context={manualPlanEstimateContext(run)} clusterHardware={hardware} hardwareProfiles={hardwareProfiles} disabled={disabled} />
             </div>
         </Panel>
     </details>;
