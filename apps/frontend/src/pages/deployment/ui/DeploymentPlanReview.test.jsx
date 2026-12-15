@@ -152,30 +152,57 @@ test('review exposes reasons and preserves technical views without making them t
     assert.doesNotMatch(html, /<button[^>]*>3D explorer<\/button>/);
 });
 
-test('goal-based planning requires an AI provider and keeps saved goals visible', async () => {
-    const { DeploymentRequirementsForm, PlanningProviderSelect } = await import('./DeploymentRequirementsForm.jsx');
-    const html = renderToStaticMarkup(<DeploymentRequirementsForm mode="agentic" />);
-    assert.match(html, /Agentic does not use rule-based fallbacks/);
-    assert.match(html, /<details><summary[^>]*>Describe a goal/);
-    const restored = renderToStaticMarkup(<DeploymentRequirementsForm mode="agentic" initialValue={{ plannerPrompt: 'Analyze documents' }} />);
-    assert.match(restored, /<details open=""><summary[^>]*>Describe a goal/);
-    assert.match(restored, /Analyze documents/);
-    const select = renderToStaticMarkup(<PlanningProviderSelect provider="" providers={[{ id: 'p', name: 'Provider' }]} onChange={() => {}} />);
-    assert.doesNotMatch(select, /Rule-based/);
-    assert.match(select, /required=""/);
+test('switching planners keeps structured inputs and only sends AI settings in Agentic', async t => {
+    const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
+    let items = [];
+    let loads = 0;
+    await withWorkflowDom(t, async url => {
+        assert.equal(url, '/api/v1/ai-providers');
+        loads++;
+        return jsonResponse({ items });
+    }, async ({ root, doc, win, findButton }) => {
+        const submits = [];
+        await act(async () => root.render(<AuthContext.Provider value={{ canView: () => true }}>
+            <DeploymentRequirementsForm initialValue={{ objective: 'latency', maxAccelerators: '4', ttftMs: '200', inputTokens: '1024' }} onSubmit={(...args) => submits.push(args)} />
+        </AuthContext.Provider>));
+        const find = predicate => findElements(doc.body, predicate)[0];
+        const toggle = checked => act(async () => reactProps(find(el => el.getAttribute('role') === 'switch')).onChange({ target: { checked } }));
+        const submit = () => act(async () => reactProps(find(el => el.tagName === 'FORM')).onSubmit({ preventDefault() {} }));
+        assert.equal(loads, 0);
+        assert.equal(find(el => el.tagName === 'TEXTAREA'), undefined);
+        await toggle(true);
+        assert.equal(loads, 1);
+        assert.ok(find(el => el.getAttribute('href') === '?view=ai-providers'));
+        assert.equal(reactProps(findButton(/^Generate plan$/)).disabled, true);
+        await submit();
+        assert.equal(submits.length, 0);
+        items = [{ id: 'p', name: 'Provider' }];
+        await act(async () => win.dispatch({ type: 'focus' }));
+        assert.equal(reactProps(findButton(/^Generate plan$/)).disabled, false);
+        await act(async () => reactProps(find(el => el.tagName === 'TEXTAREA')).onChange({ target: { value: 'Prefer stable serving' } }));
+        await submit();
+        await toggle(false);
+        await submit();
+        assert.deepEqual(submits[0].slice(1), ['agentic', 'p']);
+        assert.deepEqual(submits[1].slice(1), ['manual', '']);
+        assert.equal(submits[0][0].plannerPrompt, 'Prefer stable serving');
+        assert.deepEqual(submits[1][0], { ...submits[0][0], plannerPrompt: '' });
+        await toggle(true);
+        assert.equal(reactProps(find(el => el.tagName === 'TEXTAREA')).value, 'Prefer stable serving');
+    });
 });
 test('creation asks for business needs and lists default-on optimizations', async () => {
     const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
     const html = renderToStaticMarkup(<DeploymentRequirementsForm />);
-    assert.match(html, /Manual setup/);
-    assert.match(html, /New Manual plans require CPU KV offload and prefix-aware routing by default/);
+    assert.match(html, /Deployment setup/);
+    assert.match(html, /prefers compatible combinations of CPU KV offload and prefix-aware routing/);
     assert.match(html, /SLA targets/);
     assert.doesNotMatch(html, /P95 E2E|Shared prompts|Long inputs with short answers/);
     assert.match(html, /resource limit constrains the topology/);
-    assert.match(html, /Optimizations <span[^>]*>\/ 2 required/);
+    assert.match(html, /Optimizations <span[^>]*>\/ all on/);
     const items = html.split('</li>');
-    assert.match(items.find(item => item.includes('KV cache offload')), /Required/);
-    assert.match(items.find(item => item.includes('Prefix-aware routing')), /Required/);
+    assert.doesNotMatch(items.find(item => item.includes('KV cache offload')), /Required/);
+    assert.doesNotMatch(items.find(item => item.includes('Prefix-aware routing')), /Required/);
     assert.match(items.find(item => item.includes('Prefill / Decode separation')), /Automatic/);
     assert.equal((html.match(/type="checkbox"[^>]*checked=""/g) || []).length, 5);
     assert.doesNotMatch(html, /placeholder="Unknown"/);
@@ -982,8 +1009,8 @@ test('DeploymentWorkflow deploy passes checked namespace to approve and opens ad
     );
 });
 
-test('DeploymentWorkflow executeApprove auto-confirms prepared plan when preflight status is pass', async (t) => {
-    const planRun = makeRestoredPlanRun();
+test('DeploymentWorkflow requires gap acknowledgment and auto-confirms only after preflight passes', async (t) => {
+    const planRun = { ...makeRestoredPlanRun(), performance_gaps: ['P95 TTFT is not verified.'] };
     const approvePayloads = [];
     const startedRuns = [];
     await withWorkflowDom(
@@ -1021,7 +1048,7 @@ test('DeploymentWorkflow executeApprove auto-confirms prepared plan when preflig
             }
             throw new Error(`Unexpected fetch: ${url}`);
         },
-        async ({ root, clickButton }) => {
+        async ({ root, doc, findButton, clickButton }) => {
             await act(async () => {
                 root.render(
                     <AuthContext.Provider value={{ can: () => true }}>
@@ -1035,16 +1062,24 @@ test('DeploymentWorkflow executeApprove auto-confirms prepared plan when preflig
                 );
             });
             await clickButton(/Review & deploy/);
+            assert.equal(reactProps(findButton(/^Confirm deployment$/)).disabled, true);
+            assert.equal(approvePayloads.length, 0);
+            const checkbox = findElements(doc.body, element => element.tagName === 'INPUT'
+                && element.parentNode?.textContent.includes('I acknowledge these performance gaps'))[0];
+            assert.ok(checkbox);
+            await act(async () => reactProps(checkbox).onChange({ target: { checked: true } }));
             await clickButton(/^Confirm deployment$/);
 
             assert.equal(approvePayloads.length, 2);
             assert.deepEqual(approvePayloads[0], {
                 configuration_checksum: 'checksum-1',
+                acknowledge_performance_gap: true,
                 endpoint: 'inference-gateway:80',
                 namespace: 'lens-deploy-13',
             });
             assert.deepEqual(approvePayloads[1], {
                 configuration_checksum: 'checksum-1',
+                acknowledge_performance_gap: true,
                 endpoint: 'inference-gateway:80',
                 namespace: 'lens-deploy-13',
                 prepared_plan_id: 'prep-pass-1',

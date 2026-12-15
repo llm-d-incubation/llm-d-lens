@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Circle, Cpu, Download, HardDrive, Info, Layers, Maximize2, Rocket, ScrollText, Server, ShieldCheck, SlidersHorizontal, Sparkles } from 'lucide-react';
-import { Badge, Button, EmptyState, LoadingState, Modal, ModulePage, Panel, Select, Spinner, SummaryStrip, WorkspaceHeader } from '../../../shared/ui';
+import { AlertTriangle, ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Circle, Cpu, Download, HardDrive, Info, Layers, Maximize2, Rocket, ScrollText, Server, ShieldCheck, Sparkles } from 'lucide-react';
+import { Badge, Button, Checkbox, EmptyState, LoadingState, Modal, ModulePage, Panel, Select, Spinner, SummaryStrip, WorkspaceHeader } from '../../../shared/ui';
 import { downloadBlob } from '../../../shared/lib/download';
 import { cn } from '../../../shared/lib/cn';
 import { FormError } from '../../../shared/ui/FormError';
@@ -13,8 +13,7 @@ import { useAuth } from '../../auth';
 import { getLocalDeploymentRun } from '../../optimization';
 import { DeploymentPodsLogsModal } from './DeploymentManagement/DeploymentPodsLogsModal';
 import { formatTimestamp } from '../../../shared/lib/formatTimestamp';
-import { listAIProviders } from '../../ai-providers';
-import { DeploymentRequirementsForm, PlanningProviderSelect } from './DeploymentRequirementsForm';
+import { DeploymentRequirementsForm } from './DeploymentRequirementsForm';
 import { DeploymentPermissionHandoff, DeploymentPlanReview, NamespacePoolHandoff } from './DeploymentPlanReview';
 import { MeasuredOptimizationControls } from './MeasuredOptimizationControls';
 import { OptimizationTable } from './OptimizationTable';
@@ -453,14 +452,16 @@ function useNamespaceClaim(clusterId, enabled, { onReallocated } = {}) {
     return { claim, pool, claimError, expandPool, reclaim, retry: acquire, setPool };
 }
 
-export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, onBack, onDeploymentStarted, onSwitchToManual, onRestorePlan, restoreLabel = 'Return to previous plan' }) {
+export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedded = false, onBack, onDeploymentStarted, onRestorePlan, restoreLabel = 'Return to previous plan' }) {
     const { can } = useAuth();
     const permitted = can('deployment:run:create');
-    const [run, setRun] = useState(null), [requirements, setRequirements] = useState(() => ({ ...defaultRequirements(mode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
+    const [run, setRun] = useState(null), [requirements, setRequirements] = useState(() => ({ ...defaultRequirements(initialMode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
+    const [attempt, setAttempt] = useState(null);
+    const mode = run?.request?.planning_mode || attempt?.mode || initialMode;
+    const provider = run?.request?.ai_provider_id ?? attempt?.provider ?? draft?.initialProvider ?? '';
     const [busy, setBusy] = useState(false), [building, setBuilding] = useState(false), [error, setError] = useState(''), [events, setEvents] = useState([]);
     const [applyNotice, setApplyNotice] = useNotice(5000);
     const [reviewTab, setReviewTab] = useState('summary'), [logOpen, setLogOpen] = useState(false);
-    const [providers, setProviders] = useState([]), [provider, setProvider] = useState(draft?.initialProvider || '');
     const [focus, setFocus] = useState('');
     const [restoring, setRestoring] = useState(true), [approval, setApproval] = useState(null);
     const [editing, setEditing] = useState(false);
@@ -479,7 +480,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const requestVersion = useRef(0);
     const abort = useRef(null), mounted = useRef(true);
     const autoStarted = useRef(null);
-    const key = `lens-deployment-plan:${mode}:${draft?.clusterId}:${draft?.model}:${draft?.deploymentName}:${draft?.storageVolumeId}${draft?.initialObjective ? `:${draft.initialObjective}` : ''}${draft?.planningAttemptId ? `:${draft.planningAttemptId}` : ''}`;
+    const key = `lens-deployment-plan:${initialMode}:${draft?.clusterId}:${draft?.model}:${draft?.deploymentName}:${draft?.storageVolumeId}${draft?.initialObjective ? `:${draft.initialObjective}` : ''}${draft?.planningAttemptId ? `:${draft.planningAttemptId}` : ''}`;
     useEffect(() => {
         mounted.current = true;
         return () => { mounted.current = false; abort.current?.abort(); };
@@ -488,13 +489,12 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         let active = true;
         requestVersion.current += 1; abort.current?.abort();
         setRun(null); setDeploymentRun(null); setLogsDeployment(null); setApproval(null); setAdminHandoff(null); setEndpoint(''); setRestoring(true); setBusy(false); setError(''); setEvents([]); setChangingRequirements(false);
-        setRequirements({ ...defaultRequirements(mode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }); setProvider(draft?.initialProvider || '');
+        setRequirements({ ...defaultRequirements(initialMode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }); setAttempt(null);
         const id = draft?.resumeRunId || sessionStorage.getItem(key);
         if (!id) { setRestoring(false); return undefined; }
         api(`/api/agentic-deployments/${encodeURIComponent(id)}`).then(value => {
             if (active) {
                 setRequirements(requirementsFromRun(value));
-                setProvider(value.request.ai_provider_id || '');
                 setRun(value);
                 setEndpoint(defaultInferenceEndpoint(value.configuration_plan?.endpoints || []));
                 setWorkspaceView(value.deployment_run_id ? 'execution' : value.status === 'optimizing' ? 'trials' : 'review');
@@ -502,14 +502,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         }).catch(failure => { if (active) setError(`Unable to restore the saved plan: ${failure.message}`); })
             .finally(() => { if (active) setRestoring(false); });
         return () => { active = false; };
-    }, [key, draft?.contextLength, draft?.initialObjective, draft?.initialRequirements, draft?.initialProvider, draft?.resumeRunId, mode]);
-    useEffect(() => {
-        if (mode !== 'agentic') return undefined;
-        let active = true;
-        listAIProviders().then(items => { if (active) { setProviders(items); setProvider(current => current || items[0]?.id || ''); } })
-            .catch(failure => { if (active) setError(`Unable to load AI providers: ${failure.message}`); });
-        return () => { active = false; };
-    }, [mode]);
+    }, [key, draft?.contextLength, draft?.initialObjective, draft?.initialRequirements, draft?.resumeRunId, initialMode]);
     const accept = (value, keepReview = false) => {
         if (!mounted.current) return;
         const nextChecksum = value.configuration_plan?.configuration?.checksum;
@@ -540,8 +533,9 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             }
         } catch (failure) { if (mounted.current && version === requestVersion.current) setError(failure.message); }
     }, { enabled: Boolean(run) && !busy && !trialBusy, intervalMs: active ? 5000 : 15000, immediate: true });
-    const generate = async value => {
+    const generate = async (value, planningMode = mode, aiProvider = provider) => {
         const version = ++requestVersion.current;
+        if (!run) { setRequirements(value); setAttempt({ mode: planningMode, provider: aiProvider }); }
         setBusy(true); setBuilding(true); setError(''); setApproval(null); setEvents([]);
         const controller = new AbortController();
         abort.current = controller;
@@ -550,7 +544,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             const payload = deploymentPlanningRequest(run ? {
                 ...draft, contextLength: run.request.max_model_len, gpuMemoryUtilization: run.request.gpu_memory_utilization,
                 maxNumSeqs: run.request.max_num_seqs, maxNumBatchedTokens: run.request.max_num_batched_tokens,
-            } : draft, value, session.sessionId || session.session_id, mode, provider);
+            } : draft, value, session.sessionId || session.session_id, planningMode, aiProvider);
             let result;
             await streamAgenticRecommendation(payload, (type, data) => {
                 if (type === 'progress' && mounted.current && version === requestVersion.current) setEvents(current => [...current.slice(-79), { ...data, at: Date.now() }]);
@@ -578,8 +572,8 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             return false;
         } finally { if (mounted.current && version === requestVersion.current) { setBusy(false); setBuilding(false); abort.current = null; } }
     };
-    const autoGenerate = mode === 'manual' || Boolean(draft?.initialObjective);
-    const startPlanning = useEffectEvent(() => generate({ ...defaultRequirements(mode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
+    const autoGenerate = initialMode === 'manual' || Boolean(draft?.initialObjective);
+    const startPlanning = useEffectEvent(() => generate({ ...defaultRequirements(initialMode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }, initialMode, draft?.initialProvider));
     useEffect(() => {
         if (autoGenerate && !restoring && !run && !error && permitted && autoStarted.current !== key) {
             autoStarted.current = key;
@@ -729,6 +723,9 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         return seed;
     };
     const executeApprove = async (targetNamespace = '', activeVersion = requestVersion.current) => {
+        if (hasPerformanceGaps && !canApprovePerformanceGaps) {
+            throw new Error('Validate the source configuration and acknowledge its performance gaps before deploying.');
+        }
         const normalizedNamespace = typeof targetNamespace === 'string' ? targetNamespace.trim() : '';
         // Only the claim that locked this exact namespace proves ownership; a restored plan may use another one.
         const claimId = namespace.claim?.claimId && namespace.claim.namespace === normalizedNamespace
@@ -736,6 +733,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             : null;
         const basePayload = {
             configuration_checksum: approval.checksum,
+            ...(hasPerformanceGaps ? { acknowledge_performance_gap: performanceGapAcknowledged } : {}),
             ...(plan?.source_bundle ? { endpoint } : {}),
             ...(normalizedNamespace ? { namespace: normalizedNamespace } : {}),
             ...(claimId ? { namespace_claim_id: claimId } : {}),
@@ -757,6 +755,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                 runId: result.id,
                 checksum: approval.checksum,
                 prepared,
+                performanceGapAcknowledged: prev?.performanceGapAcknowledged,
                 ...(frozenNamespace || prev?.namespace ? { namespace: frozenNamespace || prev.namespace } : {}),
             }));
             try {
@@ -784,6 +783,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                 runId: result.id,
                 checksum: approval.checksum,
                 prepared,
+                performanceGapAcknowledged: prev?.performanceGapAcknowledged,
                 ...(frozenNamespace || prev?.namespace ? { namespace: frozenNamespace || prev.namespace } : {}),
             }));
             setAdminHandoff(null);
@@ -964,6 +964,17 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const plan = run?.configuration_plan;
     const manifest = deploymentPlanManifest(plan);
     const checked = Boolean(manifest) && plan?.validation?.status === 'resources_checked';
+    const performanceGaps = run?.performance_gaps || [];
+    const hasPerformanceGaps = performanceGaps.length > 0;
+    const performanceGapAcknowledged = Boolean(approval?.performanceGapAcknowledged
+        && approval.runId === run?.id && approval.checksum === plan?.configuration?.checksum);
+    const canReviewPerformanceGaps = Boolean(checked && plan?.source_bundle);
+    const canApprovePerformanceGaps = canReviewPerformanceGaps && performanceGapAcknowledged;
+    const performanceGapNotice = hasPerformanceGaps && <section className="space-y-2 rounded-lg border border-theme-border p-3 text-sm" aria-label="Performance gaps">
+        <p className="font-semibold"><Badge tone="warning">Performance gaps</Badge></p>
+        <p>Source and resource checks do not confirm that this plan meets its performance targets.</p>
+        <ul className="list-disc space-y-1 pl-5">{performanceGaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul>
+    </section>;
     const cleanupRequired = ['interrupted', 'cleanup_failed'].includes(run?.optimization?.status);
     const locked = busy || trialBusy || cleanupRequired || active || !permitted || (run && run.status !== 'awaiting_approval');
     const reviewBlocked = !run ? '' : !permitted ? 'Deployment permission required.'
@@ -978,6 +989,14 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const preflightStatus = frozenPlan?.preflight?.status;
     const preflightHeading = deploymentPreflightHeading(preflightStatus, Boolean(run?.deployment_run_id));
     const summary = run && <>
+        {performanceGapNotice}
+        {hasPerformanceGaps && <Checkbox
+            label="I acknowledge these performance gaps for the current configuration."
+            checked={performanceGapAcknowledged} disabled={locked || editing || !canReviewPerformanceGaps}
+            onChange={event => {
+                const acknowledged = event.target.checked;
+                setApproval(current => current ? { ...current, performanceGapAcknowledged: acknowledged } : current);
+            }} />}
         {frozenPlan && <section className="space-y-2 text-sm">
             <strong>{preflightHeading}</strong>
             {preflightStatus === 'unknown' && <ul className="list-disc pl-5">{frozenPlan.preflight.unmodeled?.map(reason => <li key={reason}>{reason}</li>)}</ul>}
@@ -991,7 +1010,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             deploymentRun={deploymentRun}
             busy={busy}
             locked={locked || approval?.checksum !== plan?.configuration?.checksum}
-            deployBlocked={Boolean(frozenPlan) && !['unknown', 'pass'].includes(preflightStatus)}
+            deployBlocked={(hasPerformanceGaps && !canApprovePerformanceGaps) || (Boolean(frozenPlan) && !['unknown', 'pass'].includes(preflightStatus))}
             editing={editing}
             cleanupRequired={cleanupRequired}
             error={error}
@@ -1025,7 +1044,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     </div>;
     const content = <section className="space-y-5">
         <WorkspaceHeader title={draft.modelTitle || draft.model?.split('/').at(-1) || 'New deployment'} icon={<Box size={20} />}
-            badge={<Badge tone={mode === 'manual' ? 'info' : 'violet'} size="md">{mode === 'manual' ? <SlidersHorizontal size={12} /> : <Sparkles size={12} />}{mode === 'manual' ? 'Manual' : 'Agentic'} plan</Badge>}
+            badge={<Badge tone="info" size="md"><Layers size={12} />Deployment plan</Badge>}
             subtitle={<><Server size={12} aria-hidden="true" /><span className="truncate">{draft.clusterName || draft.clusterId}</span>{draft.deploymentName && <><span aria-hidden="true">·</span><span className="truncate font-mono">{draft.deploymentName}</span></>}{(approval?.prepared?.cases?.[0]?.namespace || claimedNamespace) && <><span aria-hidden="true">·</span><span className="truncate font-mono" title="Deployment namespace locked for this configuration">{approval?.prepared?.cases?.[0]?.namespace || claimedNamespace}</span></>}</>}
             backAction={onBack && <Button variant="ghost" size="sm" aria-label="Change setup" title={trialBusy ? 'Benchmark tests are starting; wait before leaving.' : 'Change setup'} disabled={trialBusy || (busy && Boolean(approval))} onClick={() => { if (editing && !window.confirm('Discard unapplied changes and return to setup?')) return; onBack(run?.deployment_run_id ? null : run); }}><ArrowLeft size={16} /></Button>}
             actions={<>{onRestorePlan && !run?.deployment_run_id && <Button variant="secondary" size="sm" disabled={trialBusy || (busy && Boolean(approval))} onClick={() => { if (editing && !window.confirm('Discard unapplied changes?')) return; onRestorePlan(run); }}><ArrowLeft size={14} />{restoreLabel}</Button>}
@@ -1041,7 +1060,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             { icon: Sparkles, tone: 'violet', label: 'Optimizations', value: `${enabled.length} enabled`, detail: mode === 'manual' ? 'Compatible defaults' : `Objective: ${requirements.objective}` },
             { icon: editing ? AlertTriangle : checked ? ShieldCheck : AlertTriangle, tone: editing || !checked ? 'warning' : 'success', label: 'Status', value: editing ? 'Unapplied changes' : checked ? 'Ready to deploy' : 'Checks pending', detail: slaSummary(run) },
         ]} />}
-        {error && <div className="space-y-2"><p className="text-sm font-semibold text-theme-text">{run?.deployment_run_id ? 'Deployment update needs attention' : run ? 'Your saved plan is preserved' : 'Unable to prepare the deployment plan'}</p><FormError message={error} /><p className="text-sm text-theme-muted">{run?.deployment_run_id ? 'The deployment may still be running. Check its execution status before taking further action.' : run ? 'Review the message, retry resource checks or adjust the workload and limits. No deployment starts without confirmation.' : 'Check the target and inputs, then build the plan again.'}</p>{mode === 'agentic' && onSwitchToManual && !run?.deployment_run_id && <Button variant="secondary" disabled={busy} onClick={onSwitchToManual}><SlidersHorizontal size={14} />Use Manual plan</Button>}</div>}
+        {error && <div className="space-y-2"><p className="text-sm font-semibold text-theme-text">{run?.deployment_run_id ? 'Deployment update needs attention' : run ? 'Your saved plan is preserved' : 'Unable to prepare the deployment plan'}</p><FormError message={error} /><p className="text-sm text-theme-muted">{run?.deployment_run_id ? 'The deployment may still be running. Check its execution status before taking further action.' : run ? 'Review the message, retry resource checks or adjust the workload and limits. No deployment starts without confirmation.' : 'Check the target and inputs, then build the plan again.'}</p></div>}
         {namespace.claimError && <FormError message={namespace.claimError} />}
         {namespace.claim?.warnings?.length > 0 && !run?.deployment_run_id && <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-theme-muted"><AlertTriangle size={14} aria-hidden="true" />{namespace.claim.warnings.join(' ')}<Button size="xs" variant="secondary" onClick={namespace.expandPool}>Expand pool</Button></div>}
         {namespace.pool && !run?.deployment_run_id && <NamespacePoolHandoff
@@ -1051,21 +1070,24 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
             onVerified={async () => { if (await namespace.retry()) setError(''); }}
         />}
         {!permitted && <EmptyState title="Deployment permission required" message="Ask an administrator for deployment-create access to this cluster." />}
-        {restoring ? <LoadingState label="Restoring deployment plan" /> : ((!run && ((!autoGenerate && mode === 'agentic') || (!busy && error))) || changingRequirements) && <DeploymentRequirementsForm mode={mode} initialValue={requirements} runtime={run?.request} resourceEstimate={plan?.resource_estimate} onSubmit={generate} disabled={busy || !permitted} aiProviderConfigured={Boolean(provider)}>
-            <PlanningProviderSelect provider={provider} providers={providers} onChange={setProvider} />
-        </DeploymentRequirementsForm>}
-        {changingRequirements && <Button variant="secondary" disabled={busy} onClick={() => { setRequirements(requirementsFromRun(run)); setProvider(run.request.ai_provider_id || ''); setChangingRequirements(false); }}>Keep existing plan</Button>}
+        {restoring ? <LoadingState label="Restoring deployment plan" /> : ((!run && (!autoGenerate || (!busy && error))) || changingRequirements) && <DeploymentRequirementsForm mode={mode} initialProvider={provider} initialValue={requirements} runtime={run?.request} resourceEstimate={plan?.resource_estimate} onSubmit={generate} disabled={busy || !permitted} />}
+        {changingRequirements && <Button variant="secondary" disabled={busy} onClick={() => { setRequirements(requirementsFromRun(run)); setChangingRequirements(false); }}>Keep existing plan</Button>}
         {building && <PlanningProgress events={events} onCancel={!run ? () => abort.current?.abort() : undefined} />}
         <Modal isOpen={logOpen} onClose={() => setLogOpen(false)} title="Planning log" subtitle="Select a step to see what ran and what it reported." size="xl"><PlanningTimeline events={events} /></Modal>
         {run && !changingRequirements && !building && <>
-            {mode === 'manual' && run.planning_evidence?.some(item => item.id === 'aic:dynamo-joint-search') && <p role="status" className="text-sm text-theme-muted">AISimulate searched with CPU KV offload and Dynamo KV Router. Resource checks validate the corresponding llm-d configuration, not its latency SLA.</p>}
+            {performanceGapNotice}
+            {run.planning_evidence?.filter(item => item.id === 'aic:dynamo-joint-search').map(item => <p key={item.id} role="status" className="text-sm text-theme-muted">
+                {item.status === 'available' ? <>AISimulate searched with CPU KV offload and Dynamo KV Router. Resource checks validate the corresponding llm-d configuration, not its latency SLA.
+                    {Object.entries(item.details?.synthetic_defaults || {}).map(([key, value]) => ` ${key.replaceAll('_', ' ')}: ${value}${key === 'shared_prefix_percent' ? '%' : ''} (assumed).`)}
+                </> : <>Joint simulation unavailable: {item.details?.reason} This plan uses compatible combinations without joint simulation.</>}
+            </p>)}
             {run.request.requirements?.workload?.interpretationSource === 'ai_goal' && <p className="text-sm text-theme-muted">AI workload interpretation: shared prompts {run.request.requirements.workload.prefixReuse == null ? 'unknown' : run.request.requirements.workload.prefixReuse ? 'yes' : 'no'}; long inputs with short answers {run.request.requirements.workload.prefillHeavy == null ? 'unknown' : run.request.requirements.workload.prefillHeavy ? 'yes' : 'no'}. Correct these in Deployment settings.</p>}
             {cleanupRequired && <Panel title="Test resources require cleanup"><p role="alert" className="text-sm">Resolve the interrupted or failed cleanup in Real benchmark tests before revising or deploying this plan.</p><Button className="mt-3" variant="secondary" disabled={busy || trialBusy || editing} onClick={() => setWorkspaceView('trials')}>Open test cleanup</Button></Panel>}
             {(() => {
                 const views = [
                     ["review", run.deployment_run_id ? 'Submitted plan' : 'Plan', ''],
-                    ...(mode === 'agentic' && !run.deployment_run_id && run.candidates.length > 1 ? [["compare", `Alternatives (${run.candidates.length})`, 'Other plans the recommender produced; compare their resources and evidence and switch to one.']] : []),
-                    ...(mode === 'agentic' && (!run.deployment_run_id || run.optimization) ? [["trials", 'Benchmark tests', 'Optional: temporarily deploy candidates and measure them on the cluster to pick a winner.']] : []),
+                    ...(!run.deployment_run_id && run.candidates.length > 1 ? [["compare", `Alternatives (${run.candidates.length})`, 'Other plans the recommender produced; compare their resources and evidence and switch to one.']] : []),
+                    ...((!run.deployment_run_id || run.optimization) ? [["trials", 'Benchmark tests', 'Optional: temporarily deploy candidates and measure them on the cluster to pick a winner.']] : []),
                     ...(run.deployment_run_id ? [["execution", 'Deployment execution', 'Live component status of the submitted deployment.']] : [])];
                 const blocked = editing ? 'Apply or discard your changes first.' : busy || trialBusy ? 'Wait for the current update to finish.' : '';
                 if (views.length === 1) return null;
@@ -1134,15 +1156,15 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
                     <p className="mt-3 text-xs text-theme-muted">States are reported by Deploy and refreshed automatically. Readiness does not establish workload performance. Open the deployment to monitor metrics or run Evaluate.</p>
                 </> : <LoadingState label="Reading deployment execution" />}
             </Panel>}
-            {mode === 'agentic' && workspaceView === 'trials' && !run.request.execution_policy.allow_trials && !run.optimization && <Panel title="Optional benchmark tests">
+            {workspaceView === 'trials' && !run.request.execution_policy.allow_trials && !run.optimization && <Panel title="Optional benchmark tests">
                 <p className="text-sm text-theme-muted">Prepare a test-enabled plan, then choose the workload and resource budget. Tests require a separate confirmation before using cluster resources.</p>
                 <Button className="mt-3" disabled={locked || editing} onClick={async () => { if (await generate({ ...requirements, allowTrial: true })) setWorkspaceView('trials'); }}>Prepare benchmark plan</Button>
             </Panel>}
-            {mode === 'agentic' && (run.request.execution_policy.allow_trials || run.optimization) && <div hidden={workspaceView !== 'trials'}><MeasuredOptimizationControls key={run.id} onBusyChange={setTrialBusy} run={run} onUpdate={value => { requestVersion.current += 1; accept(value); }} onReview={choose} onCheckCandidates={async () => { try { await renderSource({ compare: true }); } catch { /* Workflow reports source errors. */ } }} disabled={busy || !permitted || editing} /></div>}
+            {(run.request.execution_policy.allow_trials || run.optimization) && <div hidden={workspaceView !== 'trials'}><MeasuredOptimizationControls key={run.id} onBusyChange={setTrialBusy} run={run} onUpdate={value => { requestVersion.current += 1; accept(value); }} onReview={choose} onCheckCandidates={async () => { try { await renderSource({ compare: true }); } catch { /* Workflow reports source errors. */ } }} disabled={busy || !permitted || editing} /></div>}
             </div>
 
             </div>
-            {mode === 'manual' && !run.deployment_run_id && workspaceView === 'review' && <ManualPlanEstimates run={run} clusterId={draft.clusterId} disabled={locked || editing} />}
+            {!run.deployment_run_id && workspaceView === 'review' && <ManualPlanEstimates run={run} clusterId={draft.clusterId} disabled={locked || editing} />}
         </>}
         <Modal isOpen={Boolean(approval) && !sourceReview} onClose={() => { setApproval(null); setAdminHandoff(null); }} closeOnBackdrop={!busy && !adminHandoff?.verifying && !adminHandoff?.generating} closeOnEscape={!busy && !adminHandoff?.verifying && !adminHandoff?.generating} title="Review & deploy" size="xxl" footer={reviewFooter}>
             {run && <div className="space-y-4">
@@ -1158,6 +1180,6 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     return embedded ? content : <ModulePage>{content}</ModulePage>;
 }
 
-export default function AgenticDeploymentWorkspace(props) {
-    return <DeploymentWorkflow {...props} mode="agentic" />;
+export default function AgenticDeploymentWorkspace({ mode = 'agentic', ...props }) {
+    return <DeploymentWorkflow {...props} mode={mode} />;
 }

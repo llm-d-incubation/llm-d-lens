@@ -439,6 +439,7 @@ def rank_manual_candidates(candidates, requirements, facts=None):
             preference = (candidate.required_gpus,)
         return (
             candidate.slo_status == "not_satisfied",
+            not {"external_kv_cache", "prefix_routing"}.issubset(mechanisms),
             int(("pd_disaggregation" in mechanisms) != pd_wanted),
             -len(mechanisms & desired),
             unmet_load(facts, candidate) if facts is not None else 0,

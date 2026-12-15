@@ -519,10 +519,13 @@ async def render_source_plan(service, run_id, payload, request):
     if not accepted:
         raise ValueError("No composition passed: " + "; ".join(dict.fromkeys(item["reason"] for item in rejected)))
     winner = original.selected_candidate.id
-    joint = original.request.planning_mode == "manual" and any(
-        JOINT_SEARCH_ID in candidate.evidence_ids for candidate in candidates.values()
-    )
-    if payload.compare and original.request.planning_mode == "manual" and not joint:
+    joint = any(JOINT_SEARCH_ID in candidate.evidence_ids for candidate in candidates.values())
+    if (
+        payload.compare
+        and original.request.requirements is not None
+        and not joint
+        and original.planner != "openai-compatible"
+    ):
         requirements = original.request.requirements or DeploymentRequirements(model=original.request.model)
         pd_wanted = pd_auto_choice(requirements)[0]
 
@@ -531,15 +534,21 @@ async def render_source_plan(service, run_id, payload, request):
                 workload["role"] == "prefill" for workload in workload_roles(bundle_documents(accepted[key]["bundle"]))
             )
 
+        def features(key):
+            return {
+                item["id"]
+                for item in accepted[key]["bundle"]["optimizations"]["features"]
+                if item["state"] == "configured"
+            }
+
         # Candidate order already encodes the objective tie-breaker; P/D Auto outranks coverage.
         winner = max(
             (key for key in candidates if key in accepted),
             key=lambda key: (
                 candidates[key].slo_status != "not_satisfied",
+                {"cache", "affinity"}.issubset(features(key)),
                 has_prefill(key) == pd_wanted,
-                sum(
-                    feature["state"] == "configured" for feature in accepted[key]["bundle"]["optimizations"]["features"]
-                ),
+                len(features(key)),
                 has_prefill(key),
             ),
         )
@@ -556,20 +565,41 @@ async def render_source_plan(service, run_id, payload, request):
         for identifier, record in accepted.items()
     }
     run.candidates = [updated.get(candidate.id, candidate) for candidate in run.candidates]
-    run.selected_candidate = service._agentic_candidate(updated[winner])
+    selected = updated[winner]
+    run.selected_candidate = service._agentic_candidate(selected)
+    if winner != original.selected_candidate.id:
+        run.decision_evidence_ids = list(selected.evidence_ids)
+        if run.decision_metadata is not None:
+            run.decision_metadata = run.decision_metadata.model_copy(
+                update={
+                    "selection_method": "Source checks selected a compatible alternative.",
+                    "score_method": "No new model score was assigned during source checks.",
+                }
+            )
     if run.decision is not None:
+        if winner != original.selected_candidate.id:
+            decision_update = {
+                "confidence": 0,
+                "rationale": f"Source checks selected compatible alternative {winner}. "
+                "Workload performance remains unverified.",
+                "evidence_ids": list(selected.evidence_ids),
+                "reference_material_ids": [],
+                "unmet_constraints": [],
+            }
+        else:
+            ai_evidence = run.decision.evidence_ids if original.planner == "openai-compatible" else []
+            decision_update = {"evidence_ids": list(dict.fromkeys([*ai_evidence, *selected.evidence_ids]))}
         run.decision = run.decision.model_copy(
             update={
+                **decision_update,
                 "candidate_id": winner,
+                "fallback_candidate_ids": [
+                    identifier
+                    for identifier in run.decision.fallback_candidate_ids
+                    if identifier != winner and identifier in accepted
+                ],
                 "slo_status": "unknown",
                 "slo_confidence": 0,
-                "evidence_ids": [JOINT_SEARCH_ID] if joint else [],
-                "rationale": (
-                    f"Source checks selected compatible alternative {winner}. "
-                    if winner != original.selected_candidate.id
-                    else ""
-                )
-                + run.decision.rationale,
             }
         )
     run.revision += 1
@@ -577,7 +607,7 @@ async def render_source_plan(service, run_id, payload, request):
     run.optimization = None
     run.configuration_plan.source_candidates = accepted
     apply_source_record(run, accepted[winner], rejected=rejected)
-    if original.request.planning_mode == "agentic" and winner != original.selected_candidate.id:
+    if original.selected_candidate.id not in accepted:
         run.configuration_plan.validation["warnings"].append(
             "The first recommendation failed source checks; a validated alternative was selected. "
             "Inspect the excluded combinations and re-evaluate performance."

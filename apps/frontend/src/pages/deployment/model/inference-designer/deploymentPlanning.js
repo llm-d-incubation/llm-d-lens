@@ -61,8 +61,8 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
     // CPU cache is a donor component, not a second complete serving Guide.
     const selectedGuides = [guide === 'tiered-prefix-cache' ? 'optimized-baseline' : guide];
     const userChoices = new Set(Object.keys(overrides));
-    if (candidate.prefix_routing != null && overrides.affinity === undefined && (run.request.planning_mode !== 'manual' || candidate.prefix_routing)) overrides.affinity = candidate.prefix_routing;
-    if (run.request.planning_mode === 'manual' && candidate.evidence_ids?.includes('aic:dynamo-joint-search')) {
+    if (candidate.prefix_routing && overrides.affinity === undefined) overrides.affinity = true;
+    if (candidate.evidence_ids?.includes('aic:dynamo-joint-search')) {
         overrides.index = true;
         strictTopology = true;
     }
@@ -79,7 +79,7 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
         sourceCommit: catalog.commit, sourceNamespace: volume.namespace || volume.dynamicPvc?.namespace || volume.localDisk?.namespace || volume.nfs?.namespace || 'lens-system',
         sourceVariables: compositionDefaults(catalog), selectedGuides, capabilityOverrides: overrides, guideChoices: {},
         candidateCapabilities: Object.keys(overrides).filter(id => !userChoices.has(id)),
-        planningMode: run.request.planning_mode,
+        planningMode: 'manual',
         nativeCpuCacheGiB: candidate.native_cpu_cache_gib ?? undefined,
         deploymentIntent: { ...DEFAULT_DEPLOYMENT_INTENT, objective: requirements.objective,
             scenario: requirements.workload.prefillHeavy ? 'agent' : 'chat',

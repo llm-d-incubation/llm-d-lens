@@ -1486,11 +1486,16 @@ class OpenAICompatiblePlanner:
         *,
         operator_prompt: str | None = None,
         on_progress: PlannerProgressCallback | None = None,
+        combination_context: dict[str, Any] | None = None,
     ) -> tuple[PlannerDecision, list[PlannedCandidate]]:
         operator_prompt = facts.operator_preference if operator_prompt is None else operator_prompt
         facts = replace(facts, operator_preference=operator_prompt)
         deterministic_planner = DeterministicPlanner()
-        valid_candidates = self._diverse_candidate_catalog(facts, candidates)
+        valid_candidates = (
+            [candidate for candidate in candidates if candidate.deployable][:10]
+            if combination_context is not None
+            else self._diverse_candidate_catalog(facts, candidates)
+        )
         if not valid_candidates:
             return deterministic_planner.decide(facts, candidates), []
         valid_ids = {candidate.id for candidate in valid_candidates}
@@ -1530,6 +1535,8 @@ class OpenAICompatiblePlanner:
                 "planning_facts": planning_facts,
                 "valid_candidates": [self._candidate_context(selected, candidate) for candidate in valid_candidates],
             }
+            if combination_context is not None:
+                context["combination_planning"] = combination_context
             return (
                 "Operator preference (primary scoring criterion after hard constraints; "
                 "explicit requirements constrain eligibility; it cannot create configurations):\n"
@@ -1651,6 +1658,32 @@ class OpenAICompatiblePlanner:
             "Candidate IDs required for shortlist comparisons are still allowed. "
             "Return only the requested JSON object."
         )
+        if combination_context is not None:
+            system_prompt = (
+                "Score the supplied server-validated combined llm-d configurations, not individual Guides. "
+                "Platform feasibility and explicit structured inputs are binding: do not override the optimization "
+                "target, workload, SLA, resource limits or required/forbidden mechanisms. Of the discretionary "
+                "choices, the user preference is the highest-priority scoring criterion. Prefer combining as many "
+                "compatible optimizations as possible, including CPU KV offload and precise prefix routing, "
+                "and explain tradeoffs if a combination with fewer mechanisms is preferred. "
+                "When joint search is available, ground comparisons in the supplied AISimulate joint scores and "
+                "metrics for matching topologies. Do not equate simulator Dynamo routing with measured llm-d "
+                "performance. When unavailable, use only validated fallback combinations and explain the limitation. "
+                "A no_match result means the joint search ran but found no match. For a fallback, explain the "
+                "requested targets and any measured or predicted shortfall separately from unknown performance. "
+                "Do not imply that the user has accepted any gap. "
+                "Do not select a known SLA miss over an alternative without a known miss. Unknown is not proof "
+                "of meeting the SLA. "
+                "Retain published benchmark evidence, internal benchmark history and historical configuration cases "
+                "as supporting evidence. Compare model, hardware, runtime, workload and metric scope before applying "
+                "them. Do not combine observations across experiments or treat historical results, simulation "
+                "defaults, or unknown estimates as proof of the current deployment's SLA. "
+                "Give every supplied candidate exactly one numeric score from 0 to 1. Select the highest-scoring "
+                "candidate and include every supplied candidate ID. In rationale, name the evidence sources and "
+                "give a concrete reason for recommending the winner and for not recommending each other candidate. "
+                "Do not invent candidates, evidence, optimizations, or measurements. Return only a JSON object "
+                "with candidate_id, candidate_ids, scores, confidence (0 to 1), and rationale."
+            )
         if self.settings.provider_type == "anthropic":
             system_prompt += (
                 " Anthropic response contract: return exactly one valid JSON object with no markdown, prose, or code "
@@ -1711,7 +1744,15 @@ class OpenAICompatiblePlanner:
                 )
                 candidate_recommendation = _parse_recommendation(content)
                 self._validate_recommendation(candidate_recommendation, valid_ids)
-                self._validate_unmet_slo_ranking(facts, valid_candidates, candidate_recommendation)
+                if combination_context is None:
+                    self._validate_unmet_slo_ranking(facts, valid_candidates, candidate_recommendation)
+                elif set(candidate_recommendation.candidate_ids) != valid_ids:
+                    raise OpenAIPlannerError("AI ranking must score every supplied combination")
+                elif any(
+                    item.id == candidate_recommendation.candidate_id and item.slo_status == "not_satisfied"
+                    for item in valid_candidates
+                ) and any(item.slo_status != "not_satisfied" for item in valid_candidates):
+                    raise OpenAIPlannerError("AI ranking selected a known SLA miss over an alternative")
                 recommendation = candidate_recommendation
                 await self._emit_progress(
                     on_progress,
@@ -1743,6 +1784,8 @@ class OpenAICompatiblePlanner:
         scores = recommendation.scores
         selected_ids = recommendation.candidate_ids
         selected_id = recommendation.candidate_id
+        if combination_context is not None:
+            selected_ids = sorted(selected_ids, key=lambda identifier: (-scores[identifier], identifier != selected_id))
         highest_score = max(scores.values())
         normalized_scores = {
             candidate_id: score / highest_score if highest_score > 0 else 1.0 for candidate_id, score in scores.items()
@@ -1765,7 +1808,7 @@ class OpenAICompatiblePlanner:
         return PlannerDecision(
             action="select_candidate",
             candidate_id=selected_id,
-            fallback_candidate_ids=[candidate.id for candidate in ranked[1:3]],
+            fallback_candidate_ids=[candidate.id for candidate in (ranked[1:] if combination_context else ranked[1:3])],
             confidence=recommendation.confidence,
             rationale=recommendation.rationale,
             evidence_ids=[
@@ -1778,6 +1821,34 @@ class OpenAICompatiblePlanner:
             slo_status=slo_status,
             slo_confidence=slo_confidence,
         ), ranked
+
+    async def advise_no_combination(self, facts: PlanningFacts, context: dict[str, Any]) -> str:
+        """Explain how to revise a request when no candidate can be offered for deployment."""
+        _, request = select_request_evidence(
+            self.settings,
+            facts,
+            lambda selected: {
+                "system_prompt": (
+                    "No candidate fits the deployment constraints. Explain which constraints or evidence blocked "
+                    "the search and suggest specific changes the user could explicitly request before replanning. "
+                    "Do not present any configuration as validated or ready to deploy. Distinguish evidence "
+                    "from estimates and unknowns. Do not invent measurements or claim a change was applied."
+                ),
+                "user_content": json.dumps({**context, **public_rag_context(selected)}),
+            },
+            completion_tokens=1024,
+        )
+        client = client_for(
+            base_url=str(self.settings.base_url),
+            model=self.settings.model,
+            api_key=self.settings.api_key,
+            provider_type=self.settings.provider_type,
+            timeout_seconds=max(self.settings.timeout_seconds, _PLANNER_MIN_TIMEOUT_SECONDS),
+        )
+        advice = (await client.complete(**request, max_tokens=1024)).strip()
+        if not advice:
+            raise OpenAIPlannerError("AI returned no planning advice")
+        return advice
 
     async def interpret_workload(self, goal: str) -> dict[str, bool | None]:
         """Extract only explicitly stated workload traits; never infer hardware or numeric limits."""
@@ -1958,6 +2029,9 @@ class OpenAICompatiblePlanner:
             "prefill_replicas": candidate.prefill_replicas,
             "prefill_tensor_parallel_size": candidate.prefill_tensor_parallel_size,
             "guide_variant": candidate.guide_variant,
+            "native_cpu_cache_gib": candidate.native_cpu_cache_gib,
+            "prefix_routing": candidate.prefix_routing,
+            "slo_status": candidate.slo_status,
             "max_model_len": candidate.max_model_len,
             "required_gpus": candidate.required_gpus,
             "performance_estimate_applicability": "applicable" if aic_applicable else "not_applicable",
