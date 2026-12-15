@@ -297,6 +297,203 @@ _PROVIDER_CAPABILITIES = {
             "full_workload": {"kind": "shared-prefix", "shared_prefix": shared_prefix_routing_workload(full=True)},
         },
     },
+    "predicted-latency-routing": {
+        "label": "Predicted latency routing",
+        "variants": [],
+        "supports_pd": False,
+        "supports_kubernetes_service_baseline": True,
+        # Routing-only mode (SLO_AWARE=false); the guide's SLO-aware admission mode is not
+        # yet supported here.
+        "evaluation": {
+            "required_baselines": ["kubernetes-service", "optimized-baseline"],
+            "experiment_variable": "routing policy",
+            "default_goal": "quick-check",
+            "goals": [
+                {
+                    "id": "quick-check",
+                    "label": "Lightweight routing check",
+                    "recommended": True,
+                    "description": (
+                        "Small varying-output-length workload to warm up the latency predictor and validate routing."
+                    ),
+                    "scenarios": [
+                        {
+                            "id": "quick-latency",
+                            "name": "Lightweight predicted-latency check",
+                            "benchmark": {
+                                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 128}],
+                                "concurrency_stages": [{"concurrency": 2, "num_requests": 20}],
+                            },
+                        }
+                    ],
+                },
+                {
+                    "id": "full-evaluation",
+                    "label": "Full predicted-latency evaluation",
+                    "recommended": False,
+                    "description": (
+                        "Kubernetes RR, Optimized Baseline, and predicted-latency routing (routing-only mode) under "
+                        "varying output-length traffic at increasing concurrency."
+                    ),
+                    "scenarios": [
+                        {
+                            "id": "varying-output-length",
+                            "name": "Predicted-latency routing performance",
+                            "description": (
+                                "Increase request rate for traffic with varying output lengths and compare "
+                                "predicted-latency routing with Kubernetes round-robin and the Optimized Baseline."
+                            ),
+                            "benchmark": {
+                                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 64}, {"isl": 256, "osl": 128}],
+                                "concurrency_stages": [
+                                    {"concurrency": 1, "num_requests": 16},
+                                    {"concurrency": 8, "num_requests": 32},
+                                ],
+                            },
+                        },
+                    ],
+                },
+                {
+                    "id": "guide-reproduction",
+                    "label": "Guide reproduction",
+                    "description": (
+                        "Compare Kubernetes RR and Optimized Baseline with predicted-latency routing on the guide "
+                        "workload."
+                    ),
+                    "scenario_ids": ["varying-output-length"],
+                },
+            ],
+            "comparison_arms": ["kubernetes-service", "optimized-baseline", "predicted-latency-routing"],
+            "evidence": [
+                "Predicted vs. actual TTFT",
+                "TTFT tail",
+                "Throughput and queue pressure",
+                "Predictor sidecar readiness",
+            ],
+            "validation": [
+                "Model/tokenizer identity",
+                "Training/prediction sidecar readiness",
+                "Predicted-latency metric activity",
+            ],
+            "recommended_workload": {
+                "kind": "matrix",
+                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 128}],
+                "concurrency_stages": [{"concurrency": 2, "num_requests": 20}],
+            },
+            "full_workload": {
+                "kind": "matrix",
+                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 64}, {"isl": 256, "osl": 128}],
+                "concurrency_stages": [
+                    {"concurrency": 1, "num_requests": 16},
+                    {"concurrency": 8, "num_requests": 32},
+                ],
+            },
+        },
+    },
+    "predicted-latency-routing-slo": {
+        "label": "Predicted latency routing (SLO-aware)",
+        "variants": [],
+        "supports_pd": False,
+        "supports_kubernetes_service_baseline": True,
+        # SLO-aware mode (SLO_AWARE=true): enforces `x-llm-d-slo-ttft-ms` / `x-llm-d-slo-tpot-ms`
+        # and trains on streamed TPOT. Sheddable-priority requests the predictor cannot admit are
+        # expected to be rejected at admission -- this is not surfaced separately from other
+        # request failures yet, so a non-zero admission-rejection rate still lowers the reported
+        # success rate.
+        "evaluation": {
+            "required_baselines": ["kubernetes-service", "optimized-baseline"],
+            "experiment_variable": "routing policy",
+            "default_goal": "quick-check",
+            "goals": [
+                {
+                    "id": "quick-check",
+                    "label": "Lightweight SLO-aware check",
+                    "recommended": True,
+                    "description": (
+                        "Small varying-output-length streamed workload with request SLO headers to warm up the "
+                        "latency predictor and validate SLO-aware admission."
+                    ),
+                    "scenarios": [
+                        {
+                            "id": "quick-latency-slo",
+                            "name": "Lightweight SLO-aware check",
+                            "benchmark": {
+                                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 128}],
+                                "concurrency_stages": [{"concurrency": 2, "num_requests": 20}],
+                                "headers": {"x-llm-d-slo-ttft-ms": "2000", "x-llm-d-slo-tpot-ms": "100"},
+                            },
+                        }
+                    ],
+                },
+                {
+                    "id": "full-evaluation",
+                    "label": "Full SLO-aware evaluation",
+                    "recommended": False,
+                    "description": (
+                        "Kubernetes RR, Optimized Baseline, and SLO-aware predicted-latency routing under "
+                        "varying output-length traffic with request SLO headers at increasing concurrency."
+                    ),
+                    "scenarios": [
+                        {
+                            "id": "varying-output-length-slo",
+                            "name": "SLO-aware predicted-latency routing performance",
+                            "description": (
+                                "Increase request rate for traffic with varying output lengths, sending "
+                                "`x-llm-d-slo-ttft-ms` / `x-llm-d-slo-tpot-ms` headers, and compare SLO-aware "
+                                "predicted-latency routing with Kubernetes round-robin and the Optimized Baseline."
+                            ),
+                            "benchmark": {
+                                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 64}, {"isl": 256, "osl": 128}],
+                                "concurrency_stages": [
+                                    {"concurrency": 1, "num_requests": 16},
+                                    {"concurrency": 8, "num_requests": 32},
+                                ],
+                                "headers": {"x-llm-d-slo-ttft-ms": "2000", "x-llm-d-slo-tpot-ms": "100"},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "id": "guide-reproduction",
+                    "label": "Guide reproduction",
+                    "description": (
+                        "Compare Kubernetes RR and Optimized Baseline with SLO-aware predicted-latency routing on "
+                        "the guide workload."
+                    ),
+                    "scenario_ids": ["varying-output-length-slo"],
+                },
+            ],
+            "comparison_arms": ["kubernetes-service", "optimized-baseline", "predicted-latency-routing-slo"],
+            "evidence": [
+                "Predicted vs. actual TTFT",
+                "Predicted vs. actual TPOT",
+                "SLO violation rate",
+                "Throughput and queue pressure",
+                "Predictor sidecar readiness",
+            ],
+            "validation": [
+                "Model/tokenizer identity",
+                "Training/prediction sidecar readiness",
+                "Predicted-latency metric activity",
+                "SLO header delivery (streamed requests)",
+            ],
+            "recommended_workload": {
+                "kind": "matrix",
+                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 128}],
+                "concurrency_stages": [{"concurrency": 2, "num_requests": 20}],
+                "headers": {"x-llm-d-slo-ttft-ms": "2000", "x-llm-d-slo-tpot-ms": "100"},
+            },
+            "full_workload": {
+                "kind": "matrix",
+                "matrix": [{"isl": 256, "osl": 16}, {"isl": 256, "osl": 64}, {"isl": 256, "osl": 128}],
+                "concurrency_stages": [
+                    {"concurrency": 1, "num_requests": 16},
+                    {"concurrency": 8, "num_requests": 32},
+                ],
+                "headers": {"x-llm-d-slo-ttft-ms": "2000", "x-llm-d-slo-tpot-ms": "100"},
+            },
+        },
+    },
 }
 
 

@@ -75,6 +75,10 @@ class HelmKustomizeGuideDescriptor:
     #: Static data plane the guide declares: "llm-d-router" routes non-evaluation
     #: deployments through the shared Gateway; "external" leaves the provider alone.
     data_plane_kind: str = "external"
+    #: Plain Kubernetes Service bypassing the router, for Evaluate's `kubernetes-service`
+    #: baseline. Empty when the guide does not expose one (the default).
+    baseline_service: str = ""
+    baseline_port: int = 0
     log_selector: str = "llm-d.ai/role=decode"
     log_container: str = "modelserver"
 
@@ -186,7 +190,18 @@ class HelmKustomizeGuideAdapter:
             values_checksum=stable_hash(
                 {"values": [path.read_text(encoding="utf-8") for path in self._descriptor.router_values]}
             ),
-            deployment_contract={"data_plane_kind": self._descriptor.data_plane_kind},
+            deployment_contract={
+                "data_plane_kind": self._descriptor.data_plane_kind,
+                "readinessDeployments": [
+                    document["metadata"]["name"]
+                    for document in documents
+                    if document.get("kind") == "Deployment"
+                    and any(
+                        item.get("name") == "modelserver"
+                        for item in document.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+                    )
+                ],
+            },
         )
 
     def _data_plane_kind(self) -> str:
@@ -291,9 +306,17 @@ class HelmKustomizeGuideAdapter:
             **reproducibility,
         }
 
+    def _workload_names(self, artifact):
+        if artifact is not None and "readinessDeployments" in artifact.deployment_contract:
+            names = artifact.deployment_contract["readinessDeployments"]
+            if not isinstance(names, list) or not names or not all(isinstance(name, str) and name for name in names):
+                raise ValueError("Deployment artifact contains no valid workload names")
+            return names
+        return self._descriptor.readiness_deployments
+
     async def readiness(self, execution):
         namespace = execution["namespace"]
-        for deployment in self._descriptor.readiness_deployments:
+        for deployment in self._workload_names(execution.get("_artifact")):
             status, stdout, stderr = await self._runner(
                 [
                     "kubectl",
@@ -310,6 +333,10 @@ class HelmKustomizeGuideAdapter:
         execution["endpoint_url"] = (
             f"http://{self._descriptor.endpoint_service}.{namespace}.svc:{self._descriptor.endpoint_port}"
         )
+        if self._descriptor.baseline_service:
+            execution["baseline_endpoint_url"] = (
+                f"http://{self._descriptor.baseline_service}.{namespace}.svc:{self._descriptor.baseline_port}"
+            )
         return ValidationResult(True)
 
     async def diagnostics(self, execution):
@@ -347,7 +374,7 @@ class HelmKustomizeGuideAdapter:
     async def stop(self, execution, artifact):
         outputs = []
         stopped = True
-        for deployment in self._descriptor.readiness_deployments:
+        for deployment in self._workload_names(artifact):
             status, stdout, stderr = await self._runner(
                 [
                     "kubectl",

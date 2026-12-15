@@ -450,10 +450,16 @@ async def test_benchmark_runtime_requires_cluster_source(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_benchmark_runtime_uses_cluster_checkout(tmp_path):
+async def test_benchmark_runtime_uses_cluster_checkout(tmp_path, monkeypatch):
+    import sys
+
     executable = tmp_path / ".venv" / "bin" / "llmdbenchmark"
     executable.parent.mkdir(parents=True)
-    executable.write_text("#!/bin/sh\n")
+    interpreter = executable.with_name("python")
+    interpreter.symlink_to(sys.executable)
+    executable.write_text(f"#!{interpreter}\n", encoding="utf-8")
+    executable.chmod(0o755)
+    monkeypatch.setattr(router, "_install_benchmark_checkout", lambda *_: pytest.fail("unexpected benchmark reinstall"))
     template = tmp_path / "config/templates/jinja/20_harness_pod.yaml.j2"
     template.parent.mkdir(parents=True)
     template.write_text("{{ harness_command }}\n", encoding="utf-8")

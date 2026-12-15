@@ -440,7 +440,7 @@ async def test_lifecycle_mounts_cache_applies_exact_resources_and_cleans_only_ma
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, "readiness", "autoscaler", "controller"])
+@pytest.mark.parametrize("failure", [None, "readiness", "metrics", "autoscaler", "controller"])
 async def test_controller_lifecycle_stops_autoscaling_before_model_roles(monkeypatch, tmp_path, failure):
     documents = [
         {"kind": "LeaderWorkerSet", "metadata": {"name": "decode"}},
@@ -449,7 +449,11 @@ async def test_controller_lifecycle_stops_autoscaling_before_model_roles(monkeyp
             "metadata": {"name": "pd"},
             "spec": {"roles": [{"spec": {"replicas": 2}}, {"spec": {}}]},
         },
-        {"kind": "ScaledObject", "metadata": {"name": "scale"}},
+        {
+            "kind": "ScaledObject",
+            "metadata": {"name": "scale"},
+            "spec": {"advanced": {"horizontalPodAutoscalerConfig": {"name": "custom-hpa"}}},
+        },
         {"kind": "HorizontalPodAutoscaler", "metadata": {"name": "hpa"}},
     ]
     path = tmp_path / "controllers.yaml"
@@ -463,6 +467,11 @@ async def test_controller_lifecycle_stops_autoscaling_before_model_roles(monkeyp
     async def command(argv):
         failed = (
             (failure == "readiness" and argv[1] == "wait")
+            or (
+                failure == "metrics"
+                and argv[2] == "horizontalpodautoscaler/custom-hpa"
+                and "--for=condition=ScalingActive" in argv
+            )
             or (failure == "autoscaler" and argv[1] == "delete")
             or (failure == "controller" and argv[1] == "patch")
         )
@@ -470,7 +479,7 @@ async def test_controller_lifecycle_stops_autoscaling_before_model_roles(monkeyp
 
     runner = AsyncMock(side_effect=command)
     adapter = SourceCompositionAdapter(runner, "llmd-", 30)
-    assert (await adapter.readiness(execution)).accepted is (failure != "readiness")
+    assert (await adapter.readiness(execution)).accepted is (failure not in {"readiness", "metrics"})
     result = await adapter.stop(execution, artifact)
     assert result["stopped"] is (failure not in {"autoscaler", "controller"})
     commands = [call.args[0] for call in runner.await_args_list]

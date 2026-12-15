@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 import yaml
@@ -131,7 +132,7 @@ class SharedPrefixWorkloadSpec(BaseModel):
     )
     prefix_buckets: list[PrefixBucket] | None = Field(
         default=None,
-        max_length=20,
+        max_length=2,
         description="Optional weighted prefix-length buckets when mixing short and long shared contexts.",
     )
 
@@ -237,6 +238,14 @@ class BenchmarkSpec(BaseModel):
         pattern=r"^[a-z0-9][a-z0-9_-]*$",
         description="Optional scenario archetype identifier (for example 'chat', 'coding', 'rag', 'reasoning').",
     )
+    headers: dict[str, str] | None = Field(
+        default=None,
+        max_length=20,
+        description=(
+            "Request budgets for generated streaming workloads: x-llm-d-slo-ttft-ms and/or "
+            "x-llm-d-slo-tpot-ms, each an integer from 1 to 2147483647 ms."
+        ),
+    )
     api_type: Literal["completion", "chat"] = Field(
         default="completion",
         description="OpenAI endpoint family targeted by generated synthetic or public-dataset requests.",
@@ -323,8 +332,22 @@ class BenchmarkSpec(BaseModel):
         description="Optional adaptive ramp configuration to locate maximum SLO-compliant load or peak throughput.",
     )
 
+    @field_validator("headers")
+    @classmethod
+    def static_headers_are_well_formed(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        for name, header_value in value.items():
+            if name not in {"x-llm-d-slo-ttft-ms", "x-llm-d-slo-tpot-ms"}:
+                raise ValueError("Only lowercase TTFT and TPOT request budget headers are supported")
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", header_value) or int(header_value) > 2147483647:
+                raise ValueError(f"{name} must be an integer from 1 to 2147483647 ms")
+        return value
+
     @model_validator(mode="after")
     def exclusive_workload_generators(self) -> BenchmarkSpec:
+        if self.headers and (self.harness != "inference-perf" or not (self.matrix or self.shared_prefix)):
+            raise ValueError("Request budgets require an inference-perf matrix or shared-prefix workload")
         generators = (
             int(bool(self.matrix))
             + int(self.shared_prefix is not None)

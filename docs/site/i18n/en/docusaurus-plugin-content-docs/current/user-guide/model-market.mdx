@@ -67,10 +67,10 @@ initial deployment inputs.
 ## Enter requirements
 
 Use **Generate plan** or **Generate plan with AI**; there is no Guide selector.
-The optional **Workload & limits** fields start unspecified and are the same in both
+The optional **Workload & limits** fields start unspecified in both
 modes: the context length, an accelerator usage ceiling, a **Load target** that
 switches between **Concurrency** and **QPS** (one value only), mean input and output tokens,
-and P95 TTFT/TPOT **SLA targets**. Shared prompts and
+and P95 TTFT/TPOT **SLA targets**. Manual also accepts an optional **Shared input prefix (%)** for joint search. Shared prompts and
 prefill-heavy traffic are not asked up front: Manual derives prefill-heaviness from the
 mean input and output tokens, and Agentic also infers both from the written goal. You
 can correct them after planning under **Deployment settings**.
@@ -79,16 +79,25 @@ and chooses runtime settings. In Manual, when AIC supports the model and hardwar
 checks each candidate topology against the TTFT and TPOT targets; the plan header shows whether the
 selected topology meets them. These are AIC estimates, not measurements.
 
-**Optimizations** (Manual) lists the core llm-d optimizations, all checked by default.
-Each row previews whether the plan will try to enable it and why. A checked
-optimization is enabled when the topology, hardware and pinned source support it;
-otherwise the plan notes that it is not used, with the reason. Unchecking one forbids
-it. Prefill / Decode separation is on by default with at least two usable accelerators.
-With mean input and output tokens, AIC compares its best P/D and combined-serving
-predictions, preferring the one that meets the SLA and then higher throughput; when AIC
-cannot evaluate the model and hardware, P/D stays on. Topologies that miss the SLA are
-ranked last. Compatible precise prefix-cache routing is composed automatically onto
-P/D and combined serving topologies during source checks.
+Under **SLA targets**, **Allow SLO-aware admission for streaming clients** is off by default. It
+is permission, not a target: it lets Predicted Latency Routing reject sheddable requests it
+cannot serve within the **Request TTFT budget** and **Request TPOT budget** you enter
+(milliseconds, both required). A P95 target never grants it, and it never enables autoscaling.
+With one accelerator, open **Predicted latency routing** in the plan's **Endpoint selection**
+stage, choose **Enable and edit parameters**, then set **SLO AWARE** to `true`. Lens rejects
+`true` unless you granted the permission, and the review lists the mode as
+"Predicted latency routing (SLO-aware: sheddable requests can be rejected)". It conflicts with
+Prefill / Decode separation and in-flight **Automatic scaling** (which reads the baseline router's
+`inflight-load-producer` metric), and enabling it removes precise prefix-cache routing and the token
+load scorer.
+
+**Optimizations** (Manual) requires CPU KV offload and prefix-aware routing by default.
+Prefill / Decode separation is automatic: both combined and split serving can be
+compared, subject to hardware and pinned source support. Automatic scaling limits
+the plan to combined serving. Unchecking an optimization forbids it.
+The default requirements trigger joint AISimulate search even when workload inputs
+are blank; the search then uses a synthetic workload. Source validation checks the
+planned topology, offload and precise prefix routing, not the simulated SLA.
 
 | Goal | Topology preference when no measured or AIC evidence exists |
 | --- | --- |

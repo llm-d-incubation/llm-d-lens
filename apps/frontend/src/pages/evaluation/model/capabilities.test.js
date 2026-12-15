@@ -10,6 +10,13 @@ test('one saved P/D configuration identifies both composed optimizations', () =>
     assert.equal(configurationSummary(artifact).guide, 'pd-disaggregation + Precise prefix-cache routing + CPU KV cache (8 GiB/replica)');
 });
 
+test('SLO recommendations carry budgets and switching guides clears them', () => {
+    const headers = { 'x-llm-d-slo-tpot-ms': '73' };
+    const slo = applyRecommendedWorkload({}, { evaluation: { recommended_workload: { kind: 'matrix', headers } } });
+    assert.deepEqual(slo.headers, headers);
+    assert.equal(applyRecommendedWorkload(slo, {}).headers, null);
+});
+
 test("guide defaults are read from capability metadata", () => {
     const provider = {
         variants: ["base", "cpu"],

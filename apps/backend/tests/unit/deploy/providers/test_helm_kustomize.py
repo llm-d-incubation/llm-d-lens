@@ -15,6 +15,25 @@ def _asset(name: str, content: str) -> dict[str, str]:
     return {"name": name, "content": content, "checksum": f"sha256:{hashlib.sha256(content.encode()).hexdigest()}"}
 
 
+@pytest.mark.asyncio
+async def test_readiness_and_stop_use_the_rendered_deployment_name():
+    adapter = HelmKustomizeGuideAdapter.__new__(HelmKustomizeGuideAdapter)
+    adapter._descriptor = SimpleNamespace(
+        readiness_deployments=("descriptor-decode",), endpoint_service="router", endpoint_port=80, baseline_service=None
+    )
+    adapter._runner = AsyncMock(return_value=(0, "ok", ""))
+    adapter._timeout = 10
+    artifact = GuideDeploymentArtifact(
+        "predicted-latency-routing", "hash", deployment_contract={"readinessDeployments": ["rendered-decode"]}
+    )
+    execution = {"namespace": "lens-deploy-01", "_artifact": artifact}
+    assert (await adapter.readiness(execution)).accepted
+    assert (await adapter.stop(execution, artifact))["stopped"]
+    assert [
+        next(arg for arg in call.args[0] if arg.startswith("deployment/")) for call in adapter._runner.await_args_list
+    ] == ["deployment/rendered-decode"] * 2
+
+
 @pytest.mark.parametrize(
     "requested, entries, expected",
     [
@@ -80,7 +99,15 @@ async def test_render_resolves_selected_storage_volume(monkeypatch, tmp_path: Pa
     import llm_d_lens.deploy.providers.helm_kustomize as helm
 
     process = Mock(returncode=0)
-    process.communicate = AsyncMock(return_value=(yaml.safe_dump({"kind": "ConfigMap"}).encode(), b""))
+    documents = [
+        {
+            "kind": "Deployment",
+            "metadata": {"name": name},
+            "spec": {"template": {"spec": {"containers": [{"name": container}]}}},
+        }
+        for name, container in [("actual-decode", "modelserver"), ("auxiliary", "router")]
+    ]
+    process.communicate = AsyncMock(return_value=(yaml.safe_dump_all(documents).encode(), b""))
     monkeypatch.setattr(helm, "spawn", AsyncMock(return_value=process))
     mount = {"volume_source": {"persistentVolumeClaim": {"claimName": "cache-pvc"}}, "read_only": False}
     resolve = AsyncMock(return_value=mount)
@@ -99,7 +126,8 @@ async def test_render_resolves_selected_storage_volume(monkeypatch, tmp_path: Pa
         "_deployment_namespace": "llmd-run",
     }
 
-    await adapter.render(adapter._definition, overrides)
+    artifact = await adapter.render(adapter._definition, overrides)
+    assert artifact.deployment_contract["readinessDeployments"] == ["actual-decode"]
 
     resolve.assert_awaited_once_with(overrides["runtime"], cluster_id="cluster-id", namespace="llmd-run")
     assert adapter._patch_documents.call_args.args[1]["resolved_mount"] == mount

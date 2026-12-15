@@ -1,25 +1,26 @@
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { Badge, Button, Checkbox, Input, Panel, Select, Textarea, ToggleGroup } from '../../../shared/ui';
-import { defaultRequirements, OPTIMIZATION_CONTROLS } from '../api/agenticDeploymentBackend';
+import { defaultRequirements, OPTIMIZATION_CONTROLS, autoscalingRequested, withAutoscaling } from '../api/agenticDeploymentBackend';
 import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
 
 /** Checked optimizations are attempted; unchecked ones become forbidden features. */
-export function OptimizationChecklist({ choices = [], required = [], forbidden = [], onChange, disabled = false }) {
+export function OptimizationChecklist({ choices = [], required = [], forbidden = [], onChange, disabled = false, locked = [] }) {
     const byId = new Map(choices.map(item => [item.capability_id, item]));
     return <ul className="space-y-3" aria-label="Optimizations">{OPTIMIZATION_CONTROLS.map(([id, label]) => {
-        const checked = !forbidden.includes(id);
+        const checked = !forbidden.includes(id) && !locked.includes(id);
         const choice = byId.get(id);
         const currentChoice = choice?.checked === checked ? choice : null;
-        const state = required.includes(id) ? { tone: 'info', label: 'Required' }
+        const state = checked && required.includes(id) ? { tone: 'info', label: 'Required' }
             : checked && id === 'pd_disaggregation' && !currentChoice ? { tone: 'neutral', label: 'Automatic' }
                 : optimizationChoiceState(currentChoice, checked);
         return <li key={id} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
             <div className="min-w-0 flex-1">
-                <Checkbox label={label} checked={checked} disabled={disabled}
+                <Checkbox label={label} checked={checked} disabled={disabled || locked.includes(id)}
                     onChange={event => onChange(event.target.checked ? forbidden.filter(item => item !== id) : [...forbidden, id])} />
-                {choice?.checked === checked && <p className="ml-6 mt-0.5 text-xs text-theme-muted">{choice.reason}</p>}
+                {locked.includes(id) ? <p className="ml-6 mt-0.5 text-xs text-theme-muted">Off while automatic scaling is on.</p>
+                    : choice?.checked === checked && <p className="ml-6 mt-0.5 text-xs text-theme-muted">{choice.reason}</p>}
             </div>
             <Badge size="xs" tone={state.tone}>{state.label}</Badge>
         </li>;
@@ -39,6 +40,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
         value.requiredFeatures?.length ? `${value.requiredFeatures.length} required` : null,
         value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : null,
     ].filter(Boolean).join(' · ') || 'all on';
+    const autoscaling = autoscalingRequested(value);
     return <form id="deployment-requirements" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => { event.preventDefault(); onSubmit(value); }}>
         <Panel title={mode === 'manual' ? 'Manual setup' : 'What should Agentic prioritize?'} actions={<Badge tone="info">No required parameters</Badge>}>
             <fieldset disabled={disabled} className="space-y-5">
@@ -59,6 +61,14 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         <p className="text-xs text-theme-muted">A written goal requires an AI provider. Enter numeric limits explicitly in the sections below.</p>
                     </div>
                 </details>}
+                <details open={autoscaling}>
+                    <summary className="cursor-pointer text-sm font-medium">Automatic scaling <span className="font-normal text-theme-muted">/ {autoscaling ? 'on' : 'off'}</span></summary>
+                    <div className="mt-3 space-y-2">
+                        <Checkbox label="Enable automatic scaling (in-flight signal only)" checked={autoscaling}
+                            onChange={event => setValue(current => withAutoscaling(current, event.target.checked))} />
+                        <p className="text-xs text-theme-muted">Scales the combined-serving pool with KEDA, so Prefill / Decode separation and predicted latency routing are turned off. Requires KEDA and Prometheus in the cluster.</p>
+                    </div>
+                </details>
                 <details open={hasValues(['maxAccelerators', 'concurrency', 'requestRate'])}>
                     <summary className="cursor-pointer text-sm font-medium">Resource limit and workload <span className="font-normal text-theme-muted">/ optional</span></summary>
                     <div className="mt-3 grid items-start gap-4 md:grid-cols-2">
@@ -75,10 +85,10 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                     <div className="mt-3 grid gap-4 md:grid-cols-2">
                         {number('inputTokens', 'Mean input tokens', 'Optional estimate')}
                         {number('outputTokens', 'Mean output tokens', 'Optional estimate')}
-                        {mode === 'manual' && number('sharedPrefixPercent', 'Shared input prefix (%)', 'Joint recommendation off', 99)}
+                        {mode === 'manual' && number('sharedPrefixPercent', 'Shared input prefix (%)', 'Automatic', 99)}
                     </div>
-                    <p className="mt-3 text-xs text-theme-muted">{mode === 'manual' ? 'With mean input and output tokens, AIC compares P/D with combined serving.' : 'The AI infers prefix reuse and prefill-heavy traffic from your goal and these token counts; correct them after planning in Deployment settings.'}</p>
-                    {mode === 'manual' && <p className="mt-2 text-xs text-theme-muted">A shared prefix of 1–99%, both token counts, and a load target enable joint search with CPU offload and Dynamo prefix routing. Balanced prioritizes throughput per accelerator, Low latency prioritizes end-to-end latency, and High throughput prioritizes total throughput. Latency targets are optional for these three goals.</p>}
+                    <p className="mt-3 text-xs text-theme-muted">{mode === 'manual' ? (autoscaling ? 'With automatic scaling, AIC only evaluates combined serving.' : 'When both topologies are allowed, AIC compares P/D with combined serving.') : 'The AI infers prefix reuse and prefill-heavy traffic from your goal and these token counts; correct them after planning in Deployment settings.'}</p>
+                    {mode === 'manual' && <p className="mt-2 text-xs text-theme-muted">Requiring CPU KV offload and prefix-aware routing enables joint search with synthetic defaults for blank workload fields. Enter 1–99% to override the shared prefix. Balanced prioritizes throughput per accelerator, Low latency prioritizes end-to-end latency, and High throughput prioritizes total throughput.</p>}
                 </details>
                 <details open={hasValues(['ttftMs', 'tpotMs'])}>
                     <summary className="cursor-pointer text-sm font-medium">SLA targets <span className="font-normal text-theme-muted">/ optional P95 latency</span></summary>
@@ -87,10 +97,16 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         {number('tpotMs', 'P95 TPOT (ms)', 'No target')}
                     </div>
                     <p className="mt-2 text-xs text-theme-muted">These are requirements, not predicted results. Blank targets stay unspecified.</p>
+                    <Checkbox label="Allow SLO-aware admission for streaming clients" checked={!autoscaling && Boolean(value.allowStreamingAdmission)} disabled={autoscaling} onChange={event => setValue(current => ({ ...current, allowStreamingAdmission: event.target.checked }))} />
+                    {autoscaling && <p className="mt-1 text-xs text-theme-muted">Off while automatic scaling is on; in-flight scaling uses the baseline router.</p>}
+                    {!autoscaling && value.allowStreamingAdmission && <div className="mt-3 grid gap-4 md:grid-cols-2">
+                        {number('requestTtftMs', 'Request TTFT budget (ms)', 'Required', 2147483647)}
+                        {number('requestTpotMs', 'Request TPOT budget (ms)', 'Required', 2147483647)}
+                    </div>}
                 </details>
                 {mode === 'manual' && <details open={Boolean(value.forbiddenFeatures?.length || value.requiredFeatures?.length)}>
                     <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {optimizationSummary}</span></summary>
-                    <div className="mt-3"><OptimizationChecklist required={value.requiredFeatures || []} forbidden={value.forbiddenFeatures || []} disabled={disabled} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
+                    <div className="mt-3"><OptimizationChecklist required={value.requiredFeatures || []} forbidden={value.forbiddenFeatures || []} disabled={disabled} locked={autoscaling ? ['pd_disaggregation'] : []} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
                 </details>}
                 {value.providerRef && <p role="status" className="text-sm">This saved plan pins a deployment method. <Button type="button" size="xs" variant="link" onClick={() => setValue(current => ({ ...current, providerRef: '' }))}>Remove method restriction</Button></p>}
                 <div id="deployment-generate" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border pt-4">
