@@ -6,6 +6,21 @@ import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from './AgenticPlanningControls';
 
+export function AutoscalingControl({ checked = false, onChange, disabled = false, className }) {
+    return (
+        <Checkbox
+            variant="card"
+            className={className}
+            label="Automatic scaling (in-flight signal)"
+            description="Scales the combined-serving pool with KEDA on in-flight requests; turns off Prefill / Decode separation and predicted latency routing. Requires KEDA and Prometheus in the cluster."
+            badge={<Badge size="xs" tone={checked ? 'info' : 'neutral'}>{checked ? 'KEDA · On' : 'Off'}</Badge>}
+            checked={checked}
+            disabled={disabled}
+            onChange={event => onChange?.(event.target.checked, event)}
+        />
+    );
+}
+
 /** Checked optimizations are attempted; unchecked ones become forbidden features. */
 export function OptimizationChecklist({ choices = [], required = [], forbidden = [], onChange, disabled = false, locked = [] }) {
     const byId = new Map(choices.map(item => [item.capability_id, item]));
@@ -63,24 +78,20 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                     {runtime?.max_model_len && resourceEstimate?.available_accelerators != null ? ' · ' : ''}
                     {resourceEstimate?.available_accelerators != null ? `${resourceEstimate.available_accelerators} accelerators available` : ''}
                 </p>}
-                <details open={autoscaling}>
-                    <summary className="cursor-pointer text-sm font-medium">Automatic scaling <span className="font-normal text-theme-muted">/ {autoscaling ? 'on' : 'off'}</span></summary>
-                    <div className="mt-3 space-y-2">
-                        <Checkbox label="Enable automatic scaling (in-flight signal only)" checked={autoscaling}
-                            onChange={event => setValue(current => withAutoscaling(current, event.target.checked))} />
-                        <p className="text-xs text-theme-muted">Scales the combined-serving pool with KEDA, so Prefill / Decode separation and predicted latency routing are turned off. Requires KEDA and Prometheus in the cluster.</p>
-                    </div>
-                </details>
-                <details open={hasValues(['maxAccelerators', 'concurrency', 'requestRate'])}>
-                    <summary className="cursor-pointer text-sm font-medium">Resource limit and workload <span className="font-normal text-theme-muted">/ optional</span></summary>
-                    <div className="mt-3 grid items-start gap-4 md:grid-cols-2">
-                        {number('maxAccelerators', 'Accelerator limit', 'Use available capacity')}
-                        <div className="text-sm text-theme-text">
-                            <div className="flex flex-wrap items-center justify-between gap-2"><span>Load target</span><ToggleGroup size="xs" value={loadTarget} options={[{ value: 'concurrency', label: 'Concurrency' }, { value: 'requestRate', label: 'QPS' }]} onChange={target => { setLoadTarget(target); setValue(current => ({ ...current, concurrency: '', requestRate: '' })); }} /></div>
-                            <Input className="mt-1.5" type="number" aria-label={loadTarget === 'concurrency' ? 'Concurrent requests' : 'Request rate (QPS)'} min={loadTarget === 'requestRate' ? '0.01' : '1'} step={loadTarget === 'requestRate' ? 'any' : '1'} value={value[loadTarget]} placeholder="Not set" onChange={patch(loadTarget)} />
+                <details open={Boolean(autoscalingRequested(initialValue || {}) || hasValues(['maxAccelerators', 'concurrency', 'requestRate']))}>
+                    <summary className="cursor-pointer text-sm font-medium">Workload &amp; limits <span className="font-normal text-theme-muted">/ {autoscaling ? 'auto-scaling on' : 'optional'}</span></summary>
+                    <div className="mt-3 space-y-4">
+                        <AutoscalingControl checked={autoscaling} disabled={disabled}
+                            onChange={checked => setValue(current => withAutoscaling(current, checked))} />
+                        <div className="grid items-start gap-4 md:grid-cols-2">
+                            {number('maxAccelerators', 'Accelerator limit', 'Use available capacity')}
+                            <div className="text-sm text-theme-text">
+                                <div className="flex flex-wrap items-center justify-between gap-2"><span>Load target</span><ToggleGroup size="xs" value={loadTarget} options={[{ value: 'concurrency', label: 'Concurrency' }, { value: 'requestRate', label: 'QPS' }]} onChange={target => { setLoadTarget(target); setValue(current => ({ ...current, concurrency: '', requestRate: '' })); }} /></div>
+                                <Input className="mt-1.5" type="number" aria-label={loadTarget === 'concurrency' ? 'Concurrent requests' : 'Request rate (QPS)'} min={loadTarget === 'requestRate' ? '0.01' : '1'} step={loadTarget === 'requestRate' ? 'any' : '1'} value={value[loadTarget]} placeholder="Not set" onChange={patch(loadTarget)} />
+                            </div>
                         </div>
+                        <p className="text-xs text-theme-muted">Concurrency sizes serving replicas from per-replica KV capacity; QPS requires AIC prediction support. The resource limit constrains the topology.</p>
                     </div>
-                    <p className="mt-3 text-xs text-theme-muted">Concurrency sizes serving replicas from per-replica KV capacity; QPS requires AIC prediction support. The resource limit constrains the topology.</p>
                 </details>
                 <details open={hasValues(['inputTokens', 'outputTokens', 'sharedPrefixPercent'])}>
                     <summary className="cursor-pointer text-sm font-medium">Request shape <span className="font-normal text-theme-muted">/ optional size hints</span></summary>

@@ -1684,6 +1684,44 @@ def test_guide_planning_image_priority_and_override_preservation():
         )
 
 
+def test_compose_falls_back_to_profile_image_without_cluster_image(source_tree, monkeypatch):
+    seen = []
+
+    async def authorized(request, body):
+        return source_tree, await catalog_module.inventory(source_tree)
+
+    async def binding(request, body):
+        return BINDING
+
+    async def render(root, catalog, selection):
+        seen.append(selection["runtimeImage"])
+        raise GuideError("stop")
+
+    monkeypatch.setattr(composition, "authorized_inventory", authorized)
+    monkeypatch.setattr(composition, "model_binding", binding)
+    monkeypatch.setattr(composition, "render_unit", render)
+    monkeypatch.setattr(composition, "resolve_cluster_vllm_image", lambda _cid: None)
+
+    async def run():
+        catalog = await catalog_module.inventory(source_tree)
+        with pytest.raises(GuideError, match="stop"):
+            await composition.compose(
+                None,
+                {
+                    "commit": catalog["commit"],
+                    "clusterId": "fixture",
+                    "namespace": "cache",
+                    "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+                    "guideSelection": {"accelerator": "gpu"},
+                    "validateCluster": False,
+                },
+            )
+
+    asyncio.run(run())
+    assert seen == [composition.runtime_image(accelerator="gpu")]
+    assert seen[0]
+
+
 def test_compose_inherits_cluster_vllm_image_and_respects_explicit_override(source_tree, monkeypatch):
     async def authorized(request, body):
         return source_tree, await catalog_module.inventory(source_tree)
@@ -2979,6 +3017,36 @@ def test_validate_autoscaling_request_allows_requests_without_autoscaling_guides
     )
 
 
+def test_validate_autoscaling_request_rejects_enabled_flag_without_autoscaling_unit():
+    with pytest.raises(GuideError, match="workload-autoscaling/keda-epp must be included"):
+        composition.validate_autoscaling_request(
+            [{"path": "guides/optimized-baseline/unit"}],
+            {"assets": [{"path": "guides/optimized-baseline/unit", "guide": "optimized-baseline"}]},
+            {"autoscalingEnabled": True},
+        )
+
+
+def test_validate_autoscaling_request_rejects_pd_disaggregation():
+    pd_catalog = {
+        "assets": [
+            {"path": "guides/pd/unit", "guide": "pd-disaggregation"},
+            {"path": "guides/scaling/unit", "guide": "workload-autoscaling/keda-epp"},
+        ]
+    }
+    with pytest.raises(GuideError, match="Prefill / Decode separation"):
+        composition.validate_autoscaling_request(
+            [{"path": "guides/pd/unit"}, {"path": "guides/scaling/unit"}],
+            pd_catalog,
+            {"autoscalingEnabled": True},
+        )
+    with pytest.raises(GuideError, match="Prefill / Decode separation"):
+        composition.validate_autoscaling_request(
+            _autoscaling_units(),
+            _autoscaling_catalog(),
+            {"autoscalingEnabled": True, "guideSelection": {"capabilities": {"transfer": True}}},
+        )
+
+
 def test_validate_autoscaling_request_rejects_disabled_autoscaling():
     with pytest.raises(GuideError, match="Automatic scaling is disabled"):
         composition.validate_autoscaling_request(_autoscaling_units(), _autoscaling_catalog(), {})
@@ -3057,6 +3125,34 @@ def test_bind_autoscaling_targets_uses_rendered_workload_and_cluster_prometheus(
     ambiguous = [*_scaled_workloads(), workload(name="second-decode", role="decode")]
     with pytest.raises(GuideError, match="exactly one model-server workload"):
         composition.bind_autoscaling_targets(ambiguous, "cluster-a")
+
+    disaggregated = {
+        "apiVersion": "llmd.ai/v1alpha1",
+        "kind": "DisaggregatedSet",
+        "metadata": {"name": "pd-serving", "namespace": "cache"},
+        "spec": {
+            "roles": [
+                {
+                    "name": "decode",
+                    "spec": {
+                        "replicas": 1,
+                        "leaderWorkerTemplate": {
+                            "workerTemplate": {"spec": {"containers": [{"name": "modelserver", "image": "vllm:test"}]}}
+                        },
+                    },
+                }
+            ]
+        },
+    }
+    epp_router = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "llm-d-epp", "namespace": "cache"},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "epp", "image": "epp:test"}]}}},
+    }
+    pd_with_router = [disaggregated, epp_router, deepcopy(_scaled_workloads()[1])]
+    with pytest.raises(GuideError, match="exactly one model-server workload"):
+        composition.bind_autoscaling_targets(pd_with_router, "cluster-a")
 
 
 def test_fit_autoscalers_lowers_max_replicas_to_capacity_and_budget():

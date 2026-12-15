@@ -17,7 +17,7 @@ import { DeploymentRequirementsForm } from './DeploymentRequirementsForm';
 import { DeploymentPermissionHandoff, DeploymentPlanReview, NamespacePoolHandoff } from './DeploymentPlanReview';
 import { MeasuredOptimizationControls } from './MeasuredOptimizationControls';
 import { OptimizationTable } from './OptimizationTable';
-import { optimizationRows } from '../model/deploymentPlan';
+import { isPlanAutoscalingEnabled, optimizationRows } from '../model/deploymentPlan';
 import {
     candidateEvidence,
     candidateLabel,
@@ -273,12 +273,13 @@ export function DeploymentSummary({
     const candidate = run.selected_candidate;
     const resources = plan?.resource_estimate || {};
     const runtime = plan?.source_draft?.runtimeConfiguration;
+    const autoscalingOn = isPlanAutoscalingEnabled(plan, run);
     const required = resources.accelerators ?? (candidate ? candidate.replicas * candidate.tensor_parallel_size + (candidate.prefill_replicas || 0) * (candidate.prefill_tensor_parallel_size || 0) : null);
     const tone = submitted ? ready ? 'success' : needsAttention ? 'danger' : 'info' : cleanupRequired ? 'danger' : checked && !editing ? 'success' : 'warning';
     const HeroIcon = tone === 'success' ? ShieldCheck : tone === 'info' ? Rocket : AlertTriangle;
     const metrics = [
         [<Cpu key="cpu" size={16} />, 'Accelerators', required == null ? 'Unknown' : `${required}${resources.available_accelerators != null ? ` / ${resources.available_accelerators}` : ''}`, resources.available_accelerators != null ? 'required / available' : 'required', required != null && resources.available_accelerators != null && required > resources.available_accelerators ? 'danger' : 'info'],
-        [<Layers key="layers" size={16} />, candidate?.prefill_replicas ? 'Prefill / Decode' : 'Serving', candidate ? candidate.prefill_replicas ? `${candidate.prefill_replicas}×TP${candidate.prefill_tensor_parallel_size} / ${candidate.replicas}×TP${candidate.tensor_parallel_size}` : `${candidate.replicas} × TP${candidate.tensor_parallel_size}` : 'Unknown', runtime?.slices > 1 ? `${runtime.slices} slices` : 'replicas × tensor parallel', 'info'],
+        [<Layers key="layers" size={16} />, candidate?.prefill_replicas ? 'Prefill / Decode' : 'Serving', candidate ? candidate.prefill_replicas ? `${candidate.prefill_replicas}×TP${candidate.prefill_tensor_parallel_size} / ${candidate.replicas}×TP${candidate.tensor_parallel_size}` : `${candidate.replicas} × TP${candidate.tensor_parallel_size}${autoscalingOn ? ' · Auto-scaling' : ''}` : 'Unknown', autoscalingOn ? 'KEDA · in-flight signal' : runtime?.slices > 1 ? `${runtime.slices} slices` : 'replicas × tensor parallel', 'info'],
         [<Server key="server" size={16} />, 'Cluster', draft.clusterName || draft.clusterId, resources.checked_at ? `checked ${formatTimestamp(resources.checked_at)}` : 'capacity re-checked on deploy', 'info'],
         [<HardDrive key="cache" size={16} />, 'Model cache', draft.storageVolumeName || draft.storageVolumeId, candidate?.native_cpu_cache_gib ? `CPU KV cache ${candidate.native_cpu_cache_gib} GiB` : run.request?.placement_replicas ? `placement: ${run.request.placement_replicas}${run.request.placement_node_label ? ` (${run.request.placement_node_label.value})` : ''}` : '', 'info'],
     ];
@@ -302,6 +303,10 @@ export function DeploymentSummary({
             <div className="grid gap-3 sm:grid-cols-2">{metrics.map(([icon, label, value, detail, metricTone]) => <div key={label} className={cn('deployment-metric', `deployment-tone-${metricTone}`)}>
                 <div className="flex items-start gap-3"><span className="deployment-metric-icon">{icon}</span><div className="min-w-0"><p className="text-xs text-theme-muted">{label}</p><p className="truncate text-base font-semibold" title={String(value)}>{value}</p>{detail && <p className="truncate text-xs text-theme-muted" title={detail}>{detail}</p>}</div></div>
             </div>)}</div>
+            {autoscalingOn && <div aria-label="Automatic scaling status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-theme-border p-3 text-sm">
+                <div><p className="font-medium">Automatic scaling</p><p className="text-xs text-theme-muted">Scales combined-serving replicas on in-flight requests via KEDA.</p></div>
+                <Badge tone="info" size="md">KEDA · in-flight</Badge>
+            </div>}
             {enabledOptimizations && <div aria-label="Enabled optimizations" className="rounded-xl border border-theme-border p-3">
                 <p className="text-xs text-theme-muted">Enabled in this YAML ({enabledOptimizations.length})</p>
                 {enabledOptimizations.length ? <ul className="mt-2 flex flex-wrap gap-1.5">{enabledOptimizations.map(row => <li key={row.id}><Badge tone="info" size="md">{row.label}</Badge></li>)}</ul>
@@ -962,6 +967,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         return true;
     };
     const plan = run?.configuration_plan;
+    const autoscalingOn = isPlanAutoscalingEnabled(plan, run);
     const manifest = deploymentPlanManifest(plan);
     const checked = Boolean(manifest) && plan?.validation?.status === 'resources_checked';
     const performanceGaps = run?.performance_gaps || [];
@@ -983,7 +989,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                 : active ? `Plan is ${run.status === 'optimizing' ? 'running benchmark tests' : 'deploying'}.`
                     : run.status !== 'awaiting_approval' ? `Plan status: ${String(run.status).replaceAll('_', ' ')}.`
                         : editing ? 'Apply or discard your changes first.' : !plan ? 'No configuration generated yet.' : '';
-    const enabled = plan?.decisions?.filter(item => ['enabled', 'dependency'].includes(item.status)) || [];
+    const enabled = plan?.decisions?.filter(item => ['enabled', 'dependency'].includes(item.status) && item.capability_id !== 'autoscaling' && item.capability_id !== 'scaling') || [];
     const sourceReview = Boolean(plan?.source_bundle && plan.source_draft);
     const frozenPlan = approval?.prepared;
     const preflightStatus = frozenPlan?.preflight?.status;
@@ -1053,9 +1059,9 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     {reviewBlocked && <span className="max-w-xs text-xs text-theme-muted" role="status">{reviewBlocked}{editing && <> <Button size="xs" variant="link" onClick={() => { setPrimaryPanel('flow'); document.getElementById('deployment-unapplied')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}>Show</Button></>}</span>}
                     <Button id="deployment-review" size="md" disabled={Boolean(reviewBlocked)} title={reviewBlocked || undefined} onClick={() => { setWorkspaceView('review'); setReviewTab(sourceReview ? 'overview' : 'summary'); setError(''); setAdminHandoff(null); setApproval({ runId: run.id, checksum: plan.configuration?.checksum }); }}>Review &amp; deploy<ArrowRight size={15} /></Button></>}</>} />
         {run && !building && <SummaryStrip id="deployment-plan-summary" items={[
-            { icon: Layers, tone: 'info', label: 'Topology', value: run.selected_candidate?.prefill_replicas ? 'Prefill / Decode' : 'Combined serving', detail: run.selected_candidate?.prefill_replicas
+            { icon: Layers, tone: 'info', label: 'Topology', value: run.selected_candidate?.prefill_replicas ? 'Prefill / Decode' : autoscalingOn ? 'Combined · Auto-scaling' : 'Combined serving', detail: run.selected_candidate?.prefill_replicas
                 ? `Prefill ${run.selected_candidate.prefill_replicas} × TP ${run.selected_candidate.prefill_tensor_parallel_size || 1} · Decode ${run.selected_candidate.replicas || 1} × TP ${run.selected_candidate.tensor_parallel_size || 1}${plan?.source_draft?.runtimeConfiguration?.slices > 1 ? ` · ${plan.source_draft.runtimeConfiguration.slices} slices` : ''}`
-                : `${run.selected_candidate?.replicas || 1} serving replicas · TP ${run.selected_candidate?.tensor_parallel_size || 1}` },
+                : `${run.selected_candidate?.replicas || 1} serving replicas · TP ${run.selected_candidate?.tensor_parallel_size || 1}${autoscalingOn ? ' · KEDA (in-flight)' : ''}` },
             { icon: Cpu, tone: 'brand', label: 'Accelerators', value: `${plan?.resource_estimate?.accelerators ?? '?'} of ${plan?.resource_estimate?.available_accelerators ?? '?'} free`, detail: draft.clusterName || draft.clusterId },
             { icon: Sparkles, tone: 'violet', label: 'Optimizations', value: `${enabled.length} enabled`, detail: mode === 'manual' ? 'Compatible defaults' : `Objective: ${requirements.objective}` },
             { icon: editing ? AlertTriangle : checked ? ShieldCheck : AlertTriangle, tone: editing || !checked ? 'warning' : 'success', label: 'Status', value: editing ? 'Unapplied changes' : checked ? 'Ready to deploy' : 'Checks pending', detail: slaSummary(run) },

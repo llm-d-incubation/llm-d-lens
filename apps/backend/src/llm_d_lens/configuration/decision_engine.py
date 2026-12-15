@@ -24,6 +24,8 @@ CAPABILITY_ALIASES = {
     "speculative_decoding": "speculation",
 }
 
+AUTOSCALING_PD_REASON = "Off while automatic scaling is on; turn it off to use P/D."
+
 
 CAPABILITIES = (
     ("prefix_cache", "Prefix reuse cache", "prefix_reuse", "Requires a known repeated-prefix workload."),
@@ -262,6 +264,8 @@ def aic_pd_preference(predictions, requirements) -> tuple[bool | None, str]:
 def pd_auto_choice(requirements, available_accelerators: int | None = None) -> tuple[bool, str]:
     """Decide whether checked P/D should be attempted; topology and source checks still apply."""
     if "pd_disaggregation" in requirements.forbidden_features:
+        if "autoscaling" in requirements.required_features:
+            return False, AUTOSCALING_PD_REASON
         return False, "Turned off by you."
     if "pd_disaggregation" in requirements.required_features:
         return True, "Required by the request."
@@ -473,7 +477,10 @@ def candidate_requirement_errors(requirements, candidate) -> list[str]:
         errors.append(f"Requires {candidate.required_gpus} accelerators; the hard limit is {budget}.")
     for capability in requirements.forbidden_features:
         if CAPABILITY_ALIASES.get(capability, capability) in mechanism_ids:
-            errors.append(f"{capability} is forbidden by the user.")
+            if capability == "pd_disaggregation" and "autoscaling" in requirements.required_features:
+                errors.append(AUTOSCALING_PD_REASON)
+            else:
+                errors.append(f"{capability} is forbidden by the user.")
     for capability in requirements.required_features:
         identifier = CAPABILITY_ALIASES.get(capability, capability)
         if identifier not in catalog_ids or (

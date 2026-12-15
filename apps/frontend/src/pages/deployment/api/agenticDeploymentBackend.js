@@ -16,10 +16,10 @@ export const DEFAULT_REQUIREMENTS = {
     maxCandidates: '3', maxDuration: '60', allowTrial: false,
 };
 
-export function defaultRequirements() {
+export function defaultRequirements(mode) {
     return {
         ...DEFAULT_REQUIREMENTS,
-        requiredFeatures: [...DEFAULT_REQUIREMENTS.requiredFeatures],
+        requiredFeatures: mode === 'manual' ? ['external_kv_cache', 'prefix_routing'] : [],
         forbiddenFeatures: [],
     };
 }
@@ -142,20 +142,25 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (maxCandidates > 10 || maxDuration > 180) throw new Error('Search is limited to 10 candidates and 180 minutes.');
     const budget = number('maxAccelerators', true);
     const inputTokens = number('inputTokens', true), outputTokens = number('outputTokens', true);
-    const sharedPrefixPercent = number('sharedPrefixPercent', true);
+    const sharedPrefixPercent = mode === 'manual' ? number('sharedPrefixPercent', true) : null;
     if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
-        throw new Error('Shared input prefix must be between 1 and 99%.');
+        throw new Error('Shared prefix must be between 1% and 99%.');
     }
+    const jointRequested = mode === 'manual' && (
+        sharedPrefixPercent != null
+        || ['external_kv_cache', 'prefix_routing'].every(feature => (values.requiredFeatures || []).includes(feature))
+    );
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
-    if (['cost', 'reliability'].includes(values.objective) && (!(concurrency || requestRate) || !(ttft || tpot))) {
-        throw new Error('Minimizing accelerators requires a concurrency or QPS target and a TTFT or TPOT target.');
+    if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
+        throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
     }
     const scaling = autoscalingRequested(values);
     const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
     if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');
     const plannerPrompt = mode === 'agentic' ? (values.plannerPrompt || '').trim() : '';
     if (plannerPrompt.length > 1800) throw new Error('Deployment preference must be at most 1800 characters.');
-    if (mode === 'agentic' && !aiProviderId) throw new Error('Agentic planning requires an AI provider. Select an AI provider or switch back to Manual.');
+    if (plannerPrompt && !aiProviderId) throw new Error('Select an AI provider to interpret your goal, or use the structured traffic and limits.');
+    if (mode === 'agentic' && !aiProviderId) throw new Error('Agentic planning requires an AI provider. Add one under AI Providers, or use Manual.');
     const prefillHeavy = ['long-inputs', 'summarization'].includes(values.useCase);
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
@@ -175,13 +180,13 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
         model_catalog_id: draft.modelCatalogId || null,
         model_catalog_version: draft.modelCatalogVersion || null,
         serving_overrides: draft.servingOverrides || null,
-        planning_mode: mode, ai_provider_id: mode === 'agentic' ? aiProviderId : null,
+        planning_mode: mode, ai_provider_id: mode === 'agentic' ? aiProviderId || null : null,
         planner_prompt: plannerPrompt || null,
-        execution_policy: { mode: 'approval_required', max_total_duration_minutes: maxDuration, allow_trials: Boolean(values.allowTrial) },
+        execution_policy: { mode: 'approval_required', max_total_duration_minutes: maxDuration, allow_trials: mode === 'agentic' && Boolean(values.allowTrial) },
         planning_facts: {
             model_weight_gib: draft.modelWeightGiB, vram_per_gpu_gib: 1, free_gpu_count: 0,
             hardware_capacity_mode: 'free', context_length: draft.contextLength,
-            operator_preference: values.objective, max_candidates: maxCandidates,
+            operator_preference: values.objective, max_candidates: mode === 'manual' ? 10 : maxCandidates,
             ttft_slo_ms: ttft, tpot_slo_ms: tpot,
             ...(streamingAdmission ? { streaming_admission: streamingAdmission } : {}),
             use_case: values.useCase === 'unknown' ? 'general-chat' : values.useCase,

@@ -234,9 +234,28 @@ class AgenticDeploymentService:
             if not 1 <= request.planning_facts.max_candidates <= 10:
                 raise ValueError("Candidate limit must be between 1 and 10.")
             requirements = request.requirements
+            selected_provider = requirements.hard_constraints.get("providerRef")
+            if selected_provider is not None and selected_provider not in PROVIDER_MECHANISMS:
+                raise ValueError("Unsupported planning provider: " + selected_provider)
+            # Autoscaling is a source Guide add-on composed client-side and checked by the composition request.
+            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS | {"autoscaling"}
+            unknown_mechanisms = (
+                set(requirements.required_features) | set(requirements.forbidden_features)
+            ) - known_mechanisms
+            if unknown_mechanisms:
+                raise ValueError("Unsupported capability controls: " + ", ".join(sorted(unknown_mechanisms)))
             if "autoscaling" in requirements.required_features:
                 if request.planning_facts.streaming_admission is not None:
                     raise ValueError("Automatic scaling cannot be combined with SLO-aware streaming admission.")
+                if "pd_disaggregation" in requirements.required_features or selected_provider == "pd-disaggregation":
+                    raise ValueError(
+                        "Automatic scaling cannot be combined with Prefill / Decode separation (pd_disaggregation)."
+                    )
+                if "pd_disaggregation" not in requirements.forbidden_features:
+                    requirements = requirements.model_copy(
+                        update={"forbidden_features": [*requirements.forbidden_features, "pd_disaggregation"]}
+                    )
+                    request = request.model_copy(update={"requirements": requirements})
                 for api, resource in (("keda.sh/v1alpha1", "scaledobjects"), ("external.metrics.k8s.io/v1beta1", None)):
                     error = (
                         f"Automatic scaling requires access to {api}. Check KEDA installation and cluster permissions."
@@ -255,16 +274,37 @@ class AgenticDeploymentService:
                         for item in inventory.get("resources") or []
                     ):
                         raise ValueError(error)
-            selected_provider = requirements.hard_constraints.get("providerRef")
-            if selected_provider is not None and selected_provider not in PROVIDER_MECHANISMS:
-                raise ValueError("Unsupported planning provider: " + selected_provider)
-            # Autoscaling is a source Guide add-on composed client-side and checked by the composition request.
-            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS | {"autoscaling"}
-            unknown_mechanisms = (
-                set(requirements.required_features) | set(requirements.forbidden_features)
-            ) - known_mechanisms
-            if unknown_mechanisms:
-                raise ValueError("Unsupported capability controls: " + ", ".join(sorted(unknown_mechanisms)))
+            if (
+                request.planner_prompt
+                and request.ai_provider_id
+                and provider is not None
+                and any(requirements.workload.get(key) is None for key in ("prefixReuse", "prefillHeavy"))
+            ):
+                await self._emit_progress(
+                    on_progress,
+                    {
+                        "phase": "requirements",
+                        "status": "running",
+                        "message": "Interpreting the deployment goal.",
+                    },
+                )
+                try:
+                    interpreted = await provider.interpret_workload(request.planner_prompt)
+                except OpenAIPlannerError as error:
+                    raise ValueError(str(error)) from error
+                additions = {
+                    key: value
+                    for key, value in interpreted.items()
+                    if value is not None and requirements.workload.get(key) is None
+                }
+                if additions:
+                    requirements = requirements.model_copy(
+                        update={
+                            "workload": {**requirements.workload, **additions, "interpretationSource": "ai_goal"},
+                            "unknowns": [key for key in requirements.unknowns if key not in additions],
+                        }
+                    )
+                    request = request.model_copy(update={"requirements": requirements})
             workload = requirements.workload
             shared_prefix_percent = workload.get("sharedPrefixPercent")
             shared_prefix_ratio = (
@@ -277,11 +317,6 @@ class AgenticDeploymentService:
             ttft_slo_ms = requirements.performance_targets.get("ttftMs")
             tpot_slo_ms = requirements.performance_targets.get("tpotMs")
             streaming_admission = request.planning_facts.streaming_admission
-            if requirements.objective in {"cost", "reliability"} and (
-                not (workload.get("concurrency") or workload.get("requestRate"))
-                or not any(requirements.performance_targets.values())
-            ):
-                raise ValueError("Minimizing accelerators requires fixed concurrency or QPS and a latency target.")
             request = request.model_copy(
                 update={
                     "planner_prompt": request.planner_prompt or f"{requirements.objective} priority.",
