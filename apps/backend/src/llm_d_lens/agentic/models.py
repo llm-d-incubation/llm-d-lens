@@ -120,8 +120,8 @@ class AgenticCandidateSelectionRequest(BaseModel):
         default=False,
         description=(
             "With render_resources in Manual mode, check retained combinations against pinned source and "
-            "rank them by SLA status, then the P/D decision, then verified capability coverage, breaking ties by "
-            "planning order. "
+            "rank joint candidates by simulation score, GPU count, then verified capability coverage. Other Manual "
+            "candidates rank by SLA status, the P/D decision, then verified capability coverage. "
             "Report unsupported or rejected combinations; never deploy."
         ),
     )

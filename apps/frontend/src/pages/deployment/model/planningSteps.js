@@ -4,7 +4,7 @@ export const PLANNING_STEPS = [
     ['Read cluster capacity', ['facts'], 'Reads nodes, accelerator types, free devices and memory.', 4],
     ['Gather performance evidence', ['public_rag', 'configuration_cases', 'aic', 'tools', 'ai'], 'Collects public benchmarks, past configuration cases and AIConfigurator estimates. Agentic also asks the AI provider.', 10],
     ['Generate candidate topologies', ['generation', 'candidate_validation'], 'Builds replica, tensor-parallel and Prefill/Decode layouts that fit the model and free capacity.', 6],
-    ['Score and select', ['scoring', 'deterministic_ranking', 'selection'], 'Ranks valid candidates against your objective and picks one.', 3],
+    ['Score and select', ['scoring', 'deterministic_ranking', 'joint_ranking', 'selection'], 'Ranks valid candidates against your objective and picks one.', 3],
     ['Compose Guides and check resources', ['resources'], 'Renders the pinned llm-d Guides (Helm and Kustomize) for each candidate, binds the model cache, then checks devices and memory. Usually the slowest step.', 45],
 ];
 const STEP_HISTORY_KEY = 'lens-planning-step-seconds';

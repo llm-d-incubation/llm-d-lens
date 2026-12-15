@@ -385,7 +385,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
                                     {mode === 'manual' && <div>
                                         {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Automatic')}
-                                        <p className="mt-1 text-xs text-theme-muted">Optional: enter 1–99 to request joint search with CPU KV offload and prefix-aware routing; blank workload fields use synthetic defaults. Simulated latency is not a deployment SLA.</p>
+                                        <p className="mt-1 text-xs text-theme-muted">Optional: enter 1–99 to set the shared-prefix ratio for joint search. Blank workload fields use synthetic defaults. Simulated latency is not a deployment SLA.</p>
                                     </div>}
                                 </div>
                             </WorkloadGroup>
@@ -406,7 +406,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     </details>
                     {mode === 'manual' && <details id="deployment-optimizations" className="deployment-workload">
                         <OptionSummary icon={<Layers size={15} aria-hidden="true" />} title="Optimizations"
-                            detail={[forbidden.length ? `${forbidden.length} turned off` : null].filter(Boolean).join(' · ') || 'Core llm-d optimizations on'} />
+                            detail={forbidden.length ? `${forbidden.length} turned off` : 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
                             <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements. Source and resource checks determine whether they are applied. Other checked optimizations follow the same compatibility checks; unchecked optimizations are excluded.</p>
                             <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />

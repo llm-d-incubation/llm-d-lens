@@ -141,7 +141,7 @@ test('Manual joint recommendation accepts default workload values', () => {
         ),
         /TTFT or TPOT target/,
     );
-    for (const feature of ['external_kv_cache', 'prefix_routing']) {
+    for (const feature of ['external_kv_cache', 'cache', 'prefix_routing', 'affinity', 'index']) {
         assert.throws(
             () => deploymentPlanningRequest(
                 draft,
@@ -152,18 +152,11 @@ test('Manual joint recommendation accepts default workload values', () => {
             /TTFT or TPOT target/,
         );
     }
-    assert.doesNotThrow(() => deploymentPlanningRequest(
-        draft,
-        { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: ['external_kv_cache', 'prefix_routing'] },
-        'session-a',
-        'manual',
-    ));
-    assert.doesNotThrow(() => deploymentPlanningRequest(
-        draft,
-        { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: ['prefix_cache'] },
-        'session-a',
-        'manual',
-    ));
+    for (const forbiddenFeatures of [['external_kv_cache', 'prefix_routing'], ['cache', 'affinity'], ['cache', 'index'], ['prefix_cache'], ['prefix']]) {
+        assert.doesNotThrow(() => deploymentPlanningRequest(
+            draft, { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures }, 'session-a', 'manual',
+        ));
+    }
     for (const objective of ['balanced', 'latency', 'throughput']) {
         const requestWithoutSla = deploymentPlanningRequest(draft, { ...values, objective, ttftMs: '' }, 'session-a', 'manual');
         assert.equal(requestWithoutSla.requirements.workload.sharedPrefixPercent, 60);
