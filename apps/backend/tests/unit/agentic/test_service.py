@@ -25,17 +25,66 @@ from llm_d_lens.agentic.planner import (
     OpenAICompatiblePlanner,
     OpenAIPlannerSettings,
     PerformanceScoreInput,
+    PlannedCandidate,
     PlanningFacts,
     WorkloadProfile,
 )
 from llm_d_lens.agentic.planning_snapshot import PlanningSnapshotStore
-from llm_d_lens.agentic.service import AgenticDeploymentService, _manual_joint_search_features
+from llm_d_lens.agentic.service import (
+    AgenticDeploymentService,
+    _limit_displayed_plan_candidates,
+    _manual_joint_search_features,
+)
 
 _ORIGINAL_VALIDATE_MODEL_CACHE = AgenticDeploymentService._validate_model_cache
 
 
 async def _validate_model_cache(*_args, **_kwargs) -> None:
     pass
+
+
+def test_displayed_plan_candidates_keep_selected_and_limit_total_to_three():
+    candidates = [
+        PlannedCandidate(
+            id=f"candidate-{index}",
+            replicas=1,
+            tensor_parallel_size=index,
+            max_model_len=4096,
+            gpu_memory_utilization=0.9,
+            required_gpus=index,
+            deployable=True,
+            score=1 - index / 10,
+            score_source="deterministic",
+        )
+        for index in range(1, 7)
+    ]
+    invalid = PlannedCandidate(
+        id="constraint-violating",
+        replicas=1,
+        tensor_parallel_size=1,
+        max_model_len=4096,
+        gpu_memory_utilization=0.9,
+        required_gpus=1,
+        deployable=False,
+        rejection_reasons=["Violates a hard constraint."],
+        score=0.5,
+        score_source="deterministic",
+    )
+
+    displayed, excluded = _limit_displayed_plan_candidates(
+        [*candidates[:3], invalid],
+        "candidate-4",
+        [*candidates, invalid],
+    )
+
+    assert [candidate.id for candidate in displayed] == ["candidate-4", "candidate-1", "candidate-2"]
+    assert [item.candidate.id for item in excluded] == ["candidate-3"]
+    assert "candidate-5" not in {item.candidate.id for item in excluded}
+    assert "constraint-violating" not in {item.candidate.id for item in excluded}
+    assert {item.reason for item in excluded} == {"Excluded from display because only the top 3 plans are shown."}
+    complete_displayed, complete_excluded = _limit_displayed_plan_candidates(candidates, "candidate-4")
+    assert [candidate.id for candidate in complete_displayed] == ["candidate-4", "candidate-1", "candidate-2"]
+    assert [item.candidate.id for item in complete_excluded] == ["candidate-3", "candidate-5", "candidate-6"]
 
 
 @pytest.fixture(autouse=True)
@@ -402,7 +451,8 @@ def test_autoscaling_preflight_only_checks_selected_cluster_when_enabled(monkeyp
         assert calls == ([] if broken == "off" else ["keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1"])
         if broken is None:
             assert "pd_disaggregation" in run.request.requirements.forbidden_features
-            assert {item.provider_ref for item in run.candidates} <= {"optimized-baseline", "tiered-prefix-cache"}
+            candidates = run.candidates + [item.candidate for item in run.excluded_candidates]
+            assert {item.provider_ref for item in candidates} <= {"optimized-baseline", "tiered-prefix-cache"}
             from dataclasses import replace as dc_replace
 
             from llm_d_lens.agentic.planner import StreamingAdmissionBudgets
@@ -952,11 +1002,23 @@ def test_manual_compares_combinations_with_explicit_objective_and_bounded_cache(
     run = asyncio.run(service.create(request))
     assert run.selected_candidate.provider_ref == provider
     assert run.selected_candidate.native_cpu_cache_gib is not None
-    assert any(item.native_cpu_cache_gib for item in run.candidates if item.prefill_replicas)
-    assert any(not item.native_cpu_cache_gib for item in run.candidates if item.prefill_replicas)
-    assert any(item.native_cpu_cache_gib for item in run.candidates if not item.prefill_replicas)
+    all_candidates = run.candidates + [item.candidate for item in run.excluded_candidates]
+    assert len(run.candidates) == 3
+    assert run.selected_candidate.id in {item.id for item in run.candidates}
+    assert run.decision.fallback_candidate_ids == [
+        item.id for item in run.candidates if item.id != run.selected_candidate.id
+    ]
+    assert all(item.deployable for item in all_candidates)
+    assert all(
+        item.reason == "Excluded from display because only the top 3 plans are shown."
+        for item in run.excluded_candidates
+    )
+    assert run.excluded_candidates
+    assert any(item.native_cpu_cache_gib for item in all_candidates if item.prefill_replicas)
+    assert any(not item.native_cpu_cache_gib for item in all_candidates if item.prefill_replicas)
+    assert any(item.native_cpu_cache_gib for item in all_candidates if not item.prefill_replicas)
     assert len({item.provider_ref for item in run.candidates}) >= 2
-    for candidate in run.candidates:
+    for candidate in all_candidates:
         cache = candidate.native_cpu_cache_gib or 0
         assert cache <= 8
         assert cache * (candidate.replicas + (candidate.prefill_replicas or 0)) <= 32 * 0.25
@@ -1233,7 +1295,8 @@ def test_pd_auto_is_on_by_default_and_follows_aic_and_accelerator_limit(monkeypa
     assert not run.selected_candidate.prefill_replicas
     pd = next(item for item in run.configuration_plan.optimization_choices if item.capability_id == "pd_disaggregation")
     assert not pd.intended and "misses the SLA" in pd.reason
-    assert any(item.slo_status == "not_satisfied" for item in run.candidates if item.prefill_replicas)
+    candidates = run.candidates + [item.candidate for item in run.excluded_candidates]
+    assert any(item.slo_status == "not_satisfied" for item in candidates if item.prefill_replicas)
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
     limited = asyncio.run(service.create(_shared_request(hard_constraints={"maxAccelerators": 1})))
@@ -3213,12 +3276,15 @@ def test_refine_keeps_provider_selected_candidates(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
 
+    scored_ids = []
+
     class Provider:
         async def recommend(self, _facts, candidates, **_kwargs):
             selected = [
                 candidate.model_copy(update={"score": 1 - index / 10, "score_source": "openai-compatible"})
                 for index, candidate in enumerate(candidates[:10])
             ]
+            scored_ids.append([candidate.id for candidate in selected])
             from llm_d_lens.agentic.planner import PlannerDecision
 
             return PlannerDecision(
@@ -3232,7 +3298,17 @@ def test_refine_keeps_provider_selected_candidates(monkeypatch, tmp_path):
     from llm_d_lens.agentic.models import AgenticCandidateRefinementRequest
 
     refined = asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="more capacity")))
-    assert 1 <= len(refined.candidates) <= 10
+    assert len(scored_ids[-1]) > 3
+    assert len(refined.candidates) == 3
+    assert refined.selected_candidate.id == scored_ids[-1][0]
+    assert [item.candidate.id for item in refined.excluded_candidates] == scored_ids[-1][3:]
+    assert all(
+        item.candidate.deployable
+        and item.candidate.score is not None
+        and item.candidate.score_source == "openai-compatible"
+        for item in refined.excluded_candidates
+    )
+    assert len(refined.decision.fallback_candidate_ids) <= 2
     refined_path = tmp_path / refined.planning_snapshot_path
     assert refined_path != created_path
     assert json.loads(created_payload)["event"] == "created"
@@ -3704,7 +3780,8 @@ def test_explicit_provider_is_a_hard_constraint_without_fallback(monkeypatch):
         )
     )
     assert run.selected_candidate.provider_ref == "optimized-baseline"
-    assert all(candidate.provider_ref == "optimized-baseline" for candidate in run.candidates)
+    candidates = run.candidates + [item.candidate for item in run.excluded_candidates]
+    assert all(candidate.provider_ref == "optimized-baseline" for candidate in candidates)
     assert any(
         "explicitly selected" in reason
         for candidate in run.rejected_candidates

@@ -551,7 +551,13 @@ async def render_source_plan(service, run_id, payload, request):
     for proposal, task in zip(payload.candidates, tasks, strict=True):
         outcome = task.result()
         if isinstance(outcome, str):
-            rejected.append({"candidate_id": proposal.candidate_id, "reason": outcome})
+            rejected.append(
+                {
+                    "candidate_id": proposal.candidate_id,
+                    "candidate": candidates[proposal.candidate_id].model_dump(mode="json"),
+                    "reason": outcome,
+                }
+            )
         else:
             accepted[proposal.candidate_id], updated[proposal.candidate_id] = outcome
     timing_logger.info(
@@ -579,7 +585,9 @@ async def render_source_plan(service, run_id, payload, request):
     if payload.compare and joint:
         reviewed_ranking = _rank_reviewed_joint_candidates(original, candidates, accepted)
         winner = reviewed_ranking[0]
-    elif payload.compare and original.request.planning_mode == "manual":
+    elif payload.compare and (
+        original.request.planning_mode == "manual" or original.decision is None
+    ):
         requirements = original.request.requirements or DeploymentRequirements(model=original.request.model)
         pd_wanted = pd_auto_choice(requirements)[0]
 

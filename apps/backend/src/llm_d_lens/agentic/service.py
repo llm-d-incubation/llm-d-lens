@@ -78,6 +78,7 @@ from .generator import AICandidateGenerator, CandidateGenerationError, Candidate
 from .historical_candidate_seeds import HistoricalCandidateSeedRetriever
 from .models import (
     AgenticCandidate,
+    AgenticCandidateExclusion,
     AgenticCandidateRefinementRequest,
     AgenticCandidateSelectionRequest,
     AgenticDecisionMetadata,
@@ -105,6 +106,47 @@ from .planning_snapshot import PlanningSnapshotStore
 logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 RetrievalContext = tuple[PlanningFacts, PlanningEvidence, InternalCaseOutcome, CaseEvidenceBundle]
+MAX_DISPLAYED_PLAN_CANDIDATES = 3
+
+
+def _limit_displayed_plan_candidates(
+    candidates: list[PlannedCandidate],
+    selected_id: str | None,
+    selection_candidates: list[PlannedCandidate] | None = None,
+) -> tuple[list[PlannedCandidate], list[AgenticCandidateExclusion]]:
+    scored_candidates = [candidate for candidate in candidates if candidate.deployable]
+    by_id = {candidate.id: candidate for candidate in scored_candidates}
+    selected = by_id.get(selected_id) if selected_id is not None else None
+    if selected is None and selected_id is not None:
+        selected = next(
+            (
+                candidate
+                for candidate in selection_candidates or []
+                if candidate.id == selected_id and candidate.deployable
+            ),
+            None,
+        )
+    if selected is None:
+        raise ValueError("The selected candidate is missing from the validated planning results.")
+
+    ordered = [selected]
+    seen = {selected.id}
+    for candidate in scored_candidates:
+        if candidate.id not in seen:
+            ordered.append(candidate)
+            seen.add(candidate.id)
+
+    displayed = ordered[:MAX_DISPLAYED_PLAN_CANDIDATES]
+    displayed_ids = {candidate.id for candidate in displayed}
+    excluded = [
+        AgenticCandidateExclusion(
+            candidate=candidate,
+            reason="Excluded from display because only the top 3 plans are shown.",
+        )
+        for candidate in ordered
+        if candidate.id not in displayed_ids
+    ]
+    return displayed, excluded
 
 
 def exact_evaluation_evidence(artifact_id: str, result: BatchResult) -> AgenticExactEvaluationResult:
@@ -510,7 +552,7 @@ class AgenticDeploymentService:
                 raise ValueError("No joint candidate meets the requirements: " + validation_message)
             decision_facts = resolved.facts
             selected_candidates = ranked
-            scored_candidates = ranked[: request.planning_facts.max_candidates]
+            scored_candidates = ranked
             scored_candidate_count = len(ranked)
             ranking_event = {
                 "phase": "joint_ranking",
@@ -547,7 +589,7 @@ class AgenticDeploymentService:
             decision = deterministic.decide(deterministic_facts, deterministic_candidates)
             decision_facts = deterministic_facts
             selected_candidates = deterministic_candidates
-            scored_candidates = deterministic.score(deterministic_facts, deterministic_candidates)[:3]
+            scored_candidates = deterministic.score(deterministic_facts, deterministic_candidates)
             scored_candidate_count = len(scored_candidates)
             ranking_event = {
                 "phase": "deterministic_ranking",
@@ -570,7 +612,7 @@ class AgenticDeploymentService:
                     if decision.candidate_id not in {candidate.id for candidate in ai_candidates}:
                         raise OpenAIPlannerError("external planner selected an unvalidated candidate")
                     scored_candidate_count = len(provider_candidates)
-                    scored_candidates = provider_candidates[:3]
+                    scored_candidates = provider_candidates
                     decision_facts = resolved.facts
                     selected_candidates = ai_candidates
                     planner_name = "openai-compatible"
@@ -623,9 +665,19 @@ class AgenticDeploymentService:
                         "slo_confidence": scored_candidates[0].slo_confidence,
                     }
                 )
-            elif request.requirements is not None:
-                scored_candidates = scored_candidates[: max(1, min(request.planning_facts.max_candidates, 10))]
-        selected = next(candidate for candidate in selected_candidates if candidate.id == decision.candidate_id)
+        if request.planning_mode == "manual" or planner_name != "openai-compatible":
+            scored_candidate_count = len(scored_candidates)
+        scored_candidates, excluded_candidates = _limit_displayed_plan_candidates(
+            scored_candidates,
+            decision.candidate_id,
+            selected_candidates,
+        )
+        decision = decision.model_copy(
+            update={
+                "fallback_candidate_ids": [item.id for item in scored_candidates if item.id != decision.candidate_id]
+            }
+        )
+        selected = next(candidate for candidate in scored_candidates if candidate.id == decision.candidate_id)
         candidate = self._agentic_candidate(selected)
         if (
             request.requirements is not None
@@ -689,6 +741,7 @@ class AgenticDeploymentService:
             rejected_candidates=list(
                 {item.id: item for item in [*generation["rejected"], *rejected_candidates]}.values()
             ),
+            excluded_candidates=excluded_candidates,
             planner=planner_name,
             planner_fallback_reason=planner_fallback_reason,
         )
@@ -1468,7 +1521,7 @@ class AgenticDeploymentService:
         planner_fallback_reason: str | None = None
         planner_model = None
         decision_facts = deterministic_facts
-        scored_candidates = deterministic.score(deterministic_facts, deterministic_candidates)[:3]
+        scored_candidates = deterministic.score(deterministic_facts, deterministic_candidates)
         planner_requests: list[AIRequestRecord] = []
         if provider is not None:
             try:
@@ -1496,7 +1549,7 @@ class AgenticDeploymentService:
             except Exception as error:
                 logger.warning("External candidate ranking fell back during recalculation: %s", error)
                 decision = deterministic.decide(deterministic_facts, deterministic_candidates)
-                scored_candidates = deterministic.score(deterministic_facts, deterministic_candidates)[:3]
+                scored_candidates = deterministic.score(deterministic_facts, deterministic_candidates)
                 planner_fallback_reason = self._planner_failure_reason(error)
                 selected_id = decision.candidate_id
                 await self._emit_progress(
@@ -1516,9 +1569,21 @@ class AgenticDeploymentService:
                     "message": f"Deterministic ranking selected {decision.candidate_id} after recalculation.",
                 },
             )
+        scored_candidate_count = len(scored_candidates)
+        scored_candidates, excluded_candidates = _limit_displayed_plan_candidates(
+            scored_candidates,
+            decision.candidate_id,
+            ai_candidates,
+        )
+        decision = decision.model_copy(
+            update={
+                "fallback_candidate_ids": [item.id for item in scored_candidates if item.id != decision.candidate_id]
+            }
+        )
         selected = next(candidate for candidate in scored_candidates if candidate.id == decision.candidate_id)
         run.selected_candidate = self._agentic_candidate(selected)
         run.candidates = scored_candidates
+        run.excluded_candidates = excluded_candidates
         run.candidate_evidence = candidate_evidence_results(scored_candidates, cases, decision_facts)
         run.decision = decision
         run.planning_evidence = refreshed.evidence
@@ -1526,7 +1591,7 @@ class AgenticDeploymentService:
         run.decision_metadata = self._decision_metadata(
             planner_name,
             planner_model,
-            len(scored_candidates),
+            scored_candidate_count,
         )
         run.planning_cluster_snapshot = refreshed.cluster_snapshot
         run.generator = generation["name"]

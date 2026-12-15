@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
     candidateEvidence,
+    candidateConfigurationSummary,
+    displayedPlanCandidates,
     checkDeploymentPermissions,
     defaultRequirements,
     DEFAULT_REQUIREMENTS,
@@ -27,6 +29,28 @@ import {
 } from './agenticDeploymentBackend.js';
 
 const draft = { model: 'test/model', clusterId: 'cluster-a', deploymentName: 'test', storageVolumeId: 'cache-a', contextLength: 40960 };
+
+test('excluded candidate summaries describe the topology and optimization combination', () => {
+    assert.equal(candidateConfigurationSummary({
+        provider_ref: 'pd-disaggregation',
+        prefill_replicas: 1,
+        prefill_tensor_parallel_size: 2,
+        replicas: 1,
+        tensor_parallel_size: 2,
+        required_gpus: 4,
+        prefix_routing: true,
+        native_cpu_cache_gib: 8,
+        max_model_len: 40960,
+    }), 'pd-disaggregation · Prefill 1 × TP2 / Decode 1 × TP2 · 4 accelerators · Prefix routing enabled · CPU KV cache 8 GiB · Context 40960');
+});
+
+test('displayed plans keep the selected candidate and never exceed three', () => {
+    const candidates = Array.from({ length: 5 }, (_, index) => ({ id: `plan-${index + 1}` }));
+    assert.deepEqual(
+        displayedPlanCandidates(candidates, 'plan-5').map(candidate => candidate.id),
+        ['plan-5', 'plan-1', 'plan-2'],
+    );
+});
 
 test('disabling autoscaling restores P/D preferences after reloading the plan', () => {
     for (const preferences of [{}, { forbiddenFeatures: ['pd_disaggregation'] },

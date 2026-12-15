@@ -20,7 +20,9 @@ import { OptimizationTable } from './OptimizationTable';
 import { isPlanAutoscalingEnabled, optimizationRows } from '../model/deploymentPlan';
 import {
     candidateEvidence,
+    candidateConfigurationSummary,
     candidateLabel,
+    displayedPlanCandidates,
     checkDeploymentPermissions,
     claimDeploymentNamespace,
     defaultRequirements,
@@ -487,6 +489,20 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
     const [attempt, setAttempt] = useState(null);
     const mode = run?.request?.planning_mode || attempt?.mode || initialMode;
     const provider = run?.request?.ai_provider_id ?? attempt?.provider ?? draft?.initialProvider ?? '';
+    const displayedCandidates = displayedPlanCandidates(run?.candidates || [], run?.selected_candidate?.id);
+    const displayedCandidateIds = new Set(displayedCandidates.map(candidate => candidate.id));
+    const overflowCandidates = (run?.candidates || []).filter(candidate => !displayedCandidateIds.has(candidate.id));
+    const excludedCandidates = [
+        ...(run?.rejected_candidates || []).map(candidate => ({
+            candidate,
+            reason: candidate.rejection_reasons?.join('; ') || 'Candidate validation failed.',
+        })),
+        ...(run?.excluded_candidates || []),
+        ...overflowCandidates.map(candidate => ({
+            candidate,
+            reason: 'Excluded from display because only the top 3 plans are shown.',
+        })),
+    ];
     const [busy, setBusy] = useState(false), [building, setBuilding] = useState(false), [error, setError] = useState(''), [events, setEvents] = useState([]);
     const [applyNotice, setApplyNotice] = useNotice(5000);
     const [reviewTab, setReviewTab] = useState('summary'), [logOpen, setLogOpen] = useState(false);
@@ -1112,7 +1128,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
             {(() => {
                 const views = [
                     ["review", run.deployment_run_id ? 'Submitted plan' : 'Plan', ''],
-                    ...(!run.deployment_run_id && run.candidates.length > 1 ? [["compare", `Alternatives (${run.candidates.length})`, 'Other plans the recommender produced; compare their resources and evidence and switch to one.']] : []),
+                    ...(!run.deployment_run_id && displayedCandidates.length > 1 ? [["compare", `Alternatives (${displayedCandidates.length})`, 'Other plans the recommender produced; compare their resources and evidence and switch to one.']] : []),
                     ...((!run.deployment_run_id || run.optimization) ? [["trials", 'Benchmark tests', 'Optional: temporarily deploy candidates and measure them on the cluster to pick a winner.']] : []),
                     ...(run.deployment_run_id ? [["execution", 'Deployment execution', 'Live component status of the submitted deployment.']] : [])];
                 const blocked = editing ? 'Apply or discard your changes first.' : busy || trialBusy ? 'Wait for the current update to finish.' : '';
@@ -1156,7 +1172,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
             {workspaceView === 'compare' && <section aria-label="Candidate comparison" className="space-y-4">
                 <div><h3 className="text-lg font-semibold">Compare deployment plans</h3><p className="mt-1 text-sm text-theme-muted">Compare resource needs and evidence, not just the number of optimizations. Selecting a plan automatically reruns its resource checks.</p></div>
                 <fieldset disabled={locked || editing} className="grid min-w-0 gap-4 lg:grid-cols-3">
-                    {run.candidates.map((item, index) => <Panel key={item.id} title={`Plan ${index + 1}`} className="flex min-w-0 flex-col shadow-none" actions={run.selected_candidate.id === item.id && <Badge tone="info">Selected</Badge>}>
+                    {displayedCandidates.map((item, index) => <Panel key={item.id} title={`Plan ${index + 1}`} className="flex min-w-0 flex-col shadow-none" actions={run.selected_candidate.id === item.id && <Badge tone="info">Selected</Badge>}>
                         <h4 className="text-base font-semibold">{plan?.source_candidates?.[item.id] ? 'Source-composed configuration' : candidateLabel(item)}</h4>
                         <p className="my-4 text-2xl font-semibold">{item.required_gpus} <span className="text-sm font-normal text-theme-muted">accelerators</span></p>
                         <p className="text-sm text-theme-muted">{item.replicas} serving replicas / TP {item.tensor_parallel_size}{item.prefill_replicas ? `; prefill ${item.prefill_replicas} / TP ${item.prefill_tensor_parallel_size}` : ''}</p>
@@ -1171,7 +1187,13 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                         <Button variant="secondary" className="mt-auto w-full" disabled={locked || run.selected_candidate.id === item.id} onClick={() => choose(item.id)}>{run.selected_candidate.id === item.id ? 'Selected' : `Review plan ${index + 1}`}</Button>
                     </Panel>)}
                 </fieldset>
-                {run.rejected_candidates?.length > 0 && <details className="mt-3 text-sm"><summary>Excluded candidates ({run.rejected_candidates.length})</summary><ul className="mt-2 space-y-2">{run.rejected_candidates.map(item => <li key={item.id}>{item.provider_ref}: {item.rejection_reasons.join('; ')}</li>)}</ul></details>}
+                {excludedCandidates.length > 0 && <details className="mt-3 text-sm">
+                    <summary>Excluded candidates ({excludedCandidates.length})</summary>
+                    <ul className="mt-2 space-y-2">{excludedCandidates.map(({ candidate, reason }, index) => <li key={`${candidate.id}:${index}`}>
+                        <strong>{candidateConfigurationSummary(candidate)}</strong>
+                        <p className="mt-1 text-theme-muted">{reason}</p>
+                    </li>)}</ul>
+                </details>}
                 <details className="mt-4"><summary className="cursor-pointer text-sm font-semibold">Planning evidence ({run.planning_evidence?.length || 0})</summary>{retrievalBranchSummaries(run).length > 0 && <div className="mt-3 divide-y divide-theme-border rounded border border-theme-border"><RetrievalEvidenceSources run={run} /></div>}<ul className="mt-3 space-y-3">{run.planning_evidence?.map(item => <li key={item.id} className="rounded border border-theme-border p-3 text-sm"><div className="flex flex-wrap gap-2"><strong>{item.source}</strong><Badge tone="neutral">{item.status}</Badge><Badge tone="neutral">{run.decision_evidence_ids?.includes(item.id) ? 'Used in decision' : 'Context'}</Badge></div><p className="mt-1 break-all text-xs text-theme-muted">{item.id}</p></li>)}</ul></details>
                 <div className="mt-4 flex justify-end"><Button disabled={locked || editing} onClick={() => setWorkspaceView('review')}>Review selected configuration</Button></div>
             </section>}
