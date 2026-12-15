@@ -50,7 +50,7 @@ export function InferenceGuidePresets({ catalog, draft, change, plan, onFocus, i
             disabledOptions={new Set([...unsupported, ...automatic, ...Object.keys(conflicts).filter(id => conflicts[id])])} formatLabel={id => dropdownEntries.find(guide => guide.id === id)?.title || id}
             optionGroup={id => dropdownEntries.find(guide => guide.id === id)?.group}
             optionDescription={id => { const guide = dropdownEntries.find(guide => guide.id === id); return conflicts[id] || `${automatic.has(id) ? id === 'optimized-baseline' ? 'Default serving Guide' : (plan?.reasons?.[id] || ['Included by the current plan']).join('; ') : status(guide)}${['rollouts', 'multi-model-routing'].includes(id) ? ' · Requires existing deployment' : ''}`; }}
-            onChange={id => change(!id ? { selectedGuides: [], capabilityOverrides: {}, guideChoices: {}, sourceVariables: {}, sourceUnits: [], sourceRouter: { ...draft.sourceRouter, values: [] } } : { sourceMode: true, selectedGuides: selected.includes(id) ? selected.filter(value => value !== id) : [...selected, id] })} />
+            onChange={id => change(!id ? { selectedGuides: draft.autoscalingEnabled ? [SUPPORTED_AUTOSCALING_GUIDE] : [], capabilityOverrides: {}, guideChoices: {}, sourceVariables: {}, sourceUnits: [], sourceRouter: { ...draft.sourceRouter, values: [] } } : { sourceMode: true, selectedGuides: selected.includes(id) ? selected.filter(value => value !== id) : [...selected, id] })} />
         </div></details>
         {!official.length && <p role="alert">This source revision has no readable official Guide index. Reload the source catalog.</p>}
         {cards.map(guide => {

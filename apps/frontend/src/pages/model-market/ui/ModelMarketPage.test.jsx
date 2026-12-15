@@ -142,6 +142,8 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.match(html, /Workload &amp; limits/);
     assert.match(html, /id="deployment-optimizations"[\s\S]*2 required/);
     assert.match(html, /CPU KV offload and prefix-aware routing are required by default for both combined and split serving/);
+    assert.match(html, /id="deployment-workload"[\s\S]*Automatic scaling \(in-flight signal\)[\s\S]*id="deployment-optimizations"/);
+    assert.doesNotMatch(html.slice(0, html.indexOf('id="deployment-workload"')), /Automatic scaling/);
     assert.match(html, /id="deployment-objective"[\s\S]*Optimize for[\s\S]*>Low latency<[\s\S]*>High throughput</);
     assert.match(html, /Model parameters/);
     assert.match(html, /Enable tool calling/);

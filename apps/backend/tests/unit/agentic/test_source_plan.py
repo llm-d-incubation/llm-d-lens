@@ -741,3 +741,36 @@ def test_source_plan_checksum_matches_non_canonical_yaml_and_threads_namespace_a
         )
     assert exc_info.value.status_code == 409
     assert exc_info.value.detail == "Target cluster check rejected the composition."
+
+
+def test_validate_requirements_enforces_autoscaling_scaled_object(workflow):
+    _, run, _ = workflow
+    without_scaler = bundle()
+    run_requiring_autoscaling = run.model_copy(
+        update={
+            "request": run.request.model_copy(
+                update={
+                    "requirements": run.request.requirements.model_copy(update={"required_features": ["autoscaling"]})
+                }
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="Required optimization autoscaling"):
+        source.validate_requirements(run_requiring_autoscaling, without_scaler)
+
+    docs = source.bundle_documents(without_scaler)
+    docs.append({"apiVersion": "keda.sh/v1alpha1", "kind": "ScaledObject", "metadata": {"name": "scaler"}})
+    with_scaler = {**without_scaler, "files": [{"name": "deployment.yaml", "content": dump(docs)}]}
+    source.validate_requirements(run_requiring_autoscaling, with_scaler)
+
+    run_forbidding_autoscaling = run.model_copy(
+        update={
+            "request": run.request.model_copy(
+                update={
+                    "requirements": run.request.requirements.model_copy(update={"forbidden_features": ["autoscaling"]})
+                }
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="Forbidden optimization autoscaling"):
+        source.validate_requirements(run_forbidding_autoscaling, with_scaler)

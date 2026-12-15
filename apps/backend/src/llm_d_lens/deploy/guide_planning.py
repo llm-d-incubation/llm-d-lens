@@ -27,7 +27,7 @@ from llm_d_lens.configuration.disaggregated_set import (
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
 from llm_d_lens.configuration.optimization_policy import resolve_optimization_policy
 from llm_d_lens.core.exceptions import DomainError
-from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image
+from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image, runtime_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import (
     deployment_mode,
@@ -1361,9 +1361,11 @@ async def source_preview(request: Request, body: dict):
             if not cluster_id and body.get("clusterSessionId"):
                 with contextlib.suppress(ValueError):
                     cluster_id = require_active_session(body["clusterSessionId"]).server_id
-            cluster_vllm_image = resolve_cluster_vllm_image(cluster_id)
-            if cluster_vllm_image:
-                unit["runtimeImage"] = cluster_vllm_image
+            fallback_image = resolve_cluster_vllm_image(cluster_id) or runtime_image(
+                accelerator=(body.get("guideSelection") or {}).get("accelerator") or unit.get("accelerator")
+            )
+            if fallback_image:
+                unit["runtimeImage"] = fallback_image
         rendered = await render_unit(root, inventory, unit)
         return {**rendered, "optimizations": rendered_optimizations(rendered["documents"], inventory["commit"])}
 
