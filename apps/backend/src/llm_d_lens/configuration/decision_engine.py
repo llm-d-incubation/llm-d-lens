@@ -321,6 +321,13 @@ def optimization_choices(requirements, available_accelerators: int | None = None
     return choices
 
 
+def applied_optimization_choices(
+    choices: list[OptimizationChoice], decisions: list[OptimizationDecision]
+) -> list[OptimizationChoice]:
+    applied = {item.capability_id for item in decisions if item.status in {"enabled", "dependency"}}
+    return [choice.model_copy(update={"checked": choice.capability_id in applied}) for choice in choices]
+
+
 def candidate_mechanisms(candidate) -> set[str]:
     mechanisms = set(PROVIDER_MECHANISMS.get(candidate.provider_ref, ()))
     if candidate.prefix_routing is True:
@@ -596,7 +603,7 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         requirements=requirements,
         selected_capabilities=sorted(item.capability_id for item in decisions if item.status == "enabled"),
         decisions=decisions,
-        optimization_choices=optimization_choices(requirements, available),
+        optimization_choices=applied_optimization_choices(optimization_choices(requirements, available), decisions),
         resource_estimate={
             "accelerators": selected.required_gpus,
             "status": "estimated",

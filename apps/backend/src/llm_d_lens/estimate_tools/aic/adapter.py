@@ -374,9 +374,15 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
         if fixed.setdefault("gemm_dtype", dtype) != dtype:
             raise ValueError("Model precision or quantization conflicts with gemm_dtype")
     if problem := service.vllm_settings_problem(
-        {key: value for key, value in fixed.items() if key not in RECOMMENDATION_BACKEND_SETTINGS}
+        {
+            key: value
+            for key, value in fixed.items()
+            if key not in RECOMMENDATION_BACKEND_SETTINGS and key != "host_offload"
+        }
     ):
         raise ValueError(problem)
+    if "host_offload" in fixed:
+        fixed["host_offload"] = service.parse_host_offload(fixed["host_offload"]).model_dump(mode="json")
     options = {native: fixed[key] for key, native in RECOMMENDATION_DTYPES.items() if key in fixed}
     for key in RECOMMENDATION_BACKEND_SETTINGS & fixed.keys():
         normalized = _validate_backend_setting(key, fixed[key], mode=request.configuration.mode)
@@ -394,19 +400,15 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
         if not isinstance(overrides, dict) or overrides.keys() - RECOMMENDATION_SCHEDULER:
             raise ValueError(f"AISimulate recommendation cannot pin these {role.role} settings")
         settings = {key: value for key, value in {**fixed, **overrides}.items() if key in RECOMMENDATION_SCHEDULER}
-        if problem := service.vllm_settings_problem(settings):
+        if problem := service.vllm_settings_problem(
+            {key: value for key, value in settings.items() if key != "host_offload"}
+        ):
             raise ValueError(problem)
         if "host_offload" in settings:
-            if settings["host_offload"] is None:
-                settings.pop("host_offload")
-            else:
-                from aisim.config.engine import HostOffloadConfig
-
-                if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
-                    raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
-                settings["host_offload"] = HostOffloadConfig.model_validate(settings["host_offload"]).model_dump(
-                    mode="json"
-                )
+            if "host_offload" in overrides:
+                settings["host_offload"] = service.parse_host_offload(overrides["host_offload"]).model_dump(mode="json")
+            if request.configuration.engine != "vllm" or "kv_cache_bytes_per_token" not in settings:
+                raise ValueError("host_offload requires vLLM and kv_cache_bytes_per_token for the same role")
         prefix = "agg" if role.role == "colocated" else role.role
         for key, value in settings.items():
             native = {"kv_cache_bytes_per_token": "kv_bytes_per_token", "host_offload": "native_host_offload"}.get(

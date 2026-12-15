@@ -214,19 +214,26 @@ Lens 为模型服务器 Pod 设置 **120 秒**终止宽限期和 **5 秒** preSt
 页面最上方是部署设置卡片：集群、部署名称、模型缓存和 Pod 放置。
 存在就绪集群时会预选，部署名称自动生成，模型缓存自动检查。
 四项均可在卡片内直接编辑，徽标显示模型缓存状态；模型缓存未就绪时可点击 **Prepare model cache** 准备模型文件。
-点击 **Generate plan**，优先搜索可组合的 CPU KV offload 和前缀感知路由，并在资源允许时比较聚合与 Prefill / Decode 分离部署。
+点击 **Generate plan**（Manual）或 **Generate plan with AI**（Agentic），搜索兼容的优化与服务组合。
 无需选择 Guide；候选必须通过固定源码编排和资源检查。
 
-在 Manual 表单顶部开启 **Switch to Agentic** 后，选择已配置的 AI 提供方，为可行的优化组合打分，而不是选择 Guide。
-AI 规划失败时可关闭开关并重新生成，不使用 AI 打分。若 Agentic 推荐方案有性能缺口，部署前须单独确认当前配置的缺口；这与确认部署预检中的未知项不同。
-取消勾选 **Optimizations** 中的项目会排除该优化。
+Manual 默认勾选 CPU KV offload 和前缀感知路由作为自动优化，而不是 **Required**。
+规划器会在拓扑、硬件、固定源码和资源检查支持时尝试启用；不兼容时仍可选择不含这些优化的候选。
+Prefill / Decode 分离也为 **Automatic**，因此聚合与分离服务都可参与比较。取消勾选会明确排除该优化。
+已保存方案的要求保持不变。
+点击 **Generate plan** 创建 Manual 方案；**Optimize for** 为两种模式提供 Balanced、Low latency 和 High throughput。
+**Generate plan with AI** 创建 Agentic 方案，直接打开生成的方案，无需中间问卷。
+Agentic 需要已配置的 AI 提供方；请求失败时会显示原因，可用相同输入选择 **Use Manual plan**。
+Agentic 推荐有性能缺口时，部署前须审阅并确认当前配置的缺口；这与确认部署预检中的未知项不同。
 
-**Workload & limits** 支持平均输入／输出 token 数、**Shared input prefix (%)**（1–99）、并发或 QPS（二选一）及可选的 P95 延迟目标。
-缺失的字段保持未指定，联合仿真使用并标明合成默认值。未填写共享前缀百分比时，优先使用负载画像中的比例；两者都未提供才假定为 0%。如果硬件或约束不支持联合仿真，方案会说明原因，并按兼容组合规划。
-**Balanced** 最大化每卡输出吞吐量，**Low latency** 最小化平均端到端延迟，**High throughput** 最大化总输出吞吐量。
-最少加速卡目标需要固定负载和延迟目标。实际部署仍使用 llm-d 精确前缀路由；清单校验通过不代表部署满足延迟 SLA。
+资源限制、负载、请求长度和 SLA 目标默认收起且可选。两种模式都支持平均输入/输出 token 和 P95 TTFT/TPOT SLA 目标；
+**Load target（负载目标）**开关在并发与 QPS 之间二选一。Agentic 的共享提示词和长输入提示由 AI 从目标推断，规划后可在 Deployment settings 中修正。Manual 另有 **Optimizations（优化）**勾选列表，取消勾选的项会成为禁止的优化。
+P/D 为 **Automatic** 时，填写请求形态可供 AIC 比较分离与合并部署；在部署设置中改为 **Required** 会排除合并部署。
 
-**Deployment plan** 显示模型和集群；点击 **Change setup** 可返回设置页并恢复已保存的方案。
+Manual 默认运行 AISimulate 联合搜索，分别比较 CPU KV offload 与 Dynamo 前缀路由的可用开关组合；取消其中一项只会排除对应搜索维度。两项都取消或关闭引擎前缀缓存时，改用常规 Manual 规划。联合搜索即使未填写负载也会使用并标明合成默认值；不支持联合仿真的硬件或约束会说明原因并继续检查兼容组合，已执行搜索没有匹配结果时不会回退到普通拓扑。
+未填写共享前缀比例时，优先使用负载画像中的比例，否则使用 0%。多个张量并行度共用主机缓存块预算且 AISimulate 确认 KV 布局时，每种服务拓扑只搜索一次；否则逐个并行度搜索。P/D 候选的 Prefill 和 Decode 使用相同的张量并行度。P95 延迟目标填写后会约束仿真候选。
+**Balanced** 最大化每卡输出吞吐量，**Low latency** 最小化平均端到端延迟，**High throughput** 最大化总输出吞吐量。最少加速卡目标需要固定负载和延迟目标。实际部署仍使用 llm-d 精确前缀路由；源码校验保留规划拓扑及所选 offload/路由功能，但不代表部署满足延迟 SLA。
+重新编辑时会显示已保存的约束。方案标题突出 **Manual plan** 或 **Agentic plan**，同时显示模型和集群；点击 **Change setup** 返回设置，已保存方案仍按原模式和目标保存。
 **Serving flow（服务流程）**使用横向 Request → Endpoint selection → Prefill → Decode → Response 主路径。
 聚合服务把两个计算阶段放入同一个 Model server 边界，P/D 使用独立边界。
 缓存索引、KV 缓存、计算配置和服务管理连接到实际作用的阶段。

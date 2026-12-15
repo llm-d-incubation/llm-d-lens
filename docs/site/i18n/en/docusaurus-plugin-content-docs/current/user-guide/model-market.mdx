@@ -43,9 +43,9 @@ do not establish every possible Guide combination.
    is preselected when available; the deployment name is generated. With no cluster,
    choose **Connect cluster**.
 2. Choose **Optimize for**: Balanced, Low latency or High throughput. The form
-   defaults to Manual. To use AI scoring, turn on **Switch to Agentic** at the
-   top of the form and select an **AI provider**.
-3. Click **Generate plan**. No numeric parameters are required for those objectives.
+   defaults to Manual.
+3. Click **Generate plan** for Manual or **Generate plan with AI** for Agentic.
+   No numeric parameters are required for those objectives.
 
 Use **Prepare model cache** when files are missing. See
 [Model Cache](/user-guide/model-cache) and [Storage](/user-guide/storage).
@@ -86,12 +86,21 @@ rejected. SLO-aware routing conflicts with Prefill / Decode separation and in-fl
 **Automatic scaling** (which reads the baseline router's `inflight-load-producer`
 metric); enabling it removes precise prefix-cache routing and the token load scorer.
 
-**Optimizations** lists core llm-d optimizations, checked by default. Each row previews
-whether the plan will try to enable it and why. A checked optimization is enabled when
-the topology, hardware and pinned source support it; otherwise the plan explains why
-it is not used. Unchecking one forbids it. Automatic scaling limits the plan to
-combined serving. Source validation checks the planned topology, native offload and
-precise prefix routing, not the simulated SLA.
+**Optimizations** lists core llm-d optimizations. Each row previews whether the plan
+will try to enable it and why. Checked optimizations are enabled when the topology,
+hardware and pinned source support them; otherwise the plan explains why they are not
+used. Unchecking one forbids it. In Manual, CPU KV offload and prefix-aware routing
+start selected as automatic optimizations, not hard requirements; source and resource
+checks decide whether they are applied.
+Prefill / Decode separation is automatic: both combined and split serving can be
+compared, subject to hardware and pinned source support. Automatic scaling limits
+the plan to combined serving. Unchecking an optimization forbids it.
+Manual planning runs joint AISimulate search by default, evaluating the available
+on/off combinations of CPU KV offload and prefix-aware routing even when workload
+inputs are blank; the search then uses a labeled synthetic workload. Unchecking one
+removes only that search dimension; unchecking both (or engine prefix caching)
+returns to regular Manual candidate planning. Source validation checks the planned
+topology and the candidate's selected offload/routing features, not the simulated SLA.
 
 | Goal | Topology preference when no measured or AIC evidence exists |
 | --- | --- |

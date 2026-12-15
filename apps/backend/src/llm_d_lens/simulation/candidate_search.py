@@ -247,8 +247,7 @@ async def search_candidates(request: Request, body: dict) -> dict:
                 f"{workload.get('model') or 'Model'} is not supported on "
                 f"{payload['aic_system_name']} with {payload['aic_backend_name']}"
             )
-        options = {"for_planning": True} if config.get("usePlanningOptions") is True else {}
-        prediction = await aic_call(request, "search", payload, **options)
+        prediction = await aic_call(request, "search", payload, for_planning=config.get("usePlanningOptions") is True)
         if "planning_search_options" in prediction:
             planning_evidence["planning_search_options"] = prediction["planning_search_options"]
         candidates.extend(
@@ -338,14 +337,14 @@ async def relaxed_candidates(request: Request, body: dict) -> dict:
     if support.get("supported") is False:
         return {"candidates": [], "attempts": [], "anchor": None, "sloSatisfied": False, "reason": "unsupported"}
     attempts, candidates = [], []
-    options = {"for_planning": True} if config.get("usePlanningOptions") is True else {}
+    for_planning = config.get("usePlanningOptions") is True
     for factor in [1, 1.25, 1.5, 1.75, 2] if any(value is not None for value in targets) else [1]:
         search_payload = dict(payload)
         for key in ("ttft_target_ms", "tpot_target_ms"):
             if search_payload[key] is not None:
                 search_payload[key] *= factor
         try:
-            result = await aic_call(request, "search", search_payload, **options)
+            result = await aic_call(request, "search", search_payload, for_planning=for_planning)
         except CandidateError as error:
             if error.status != 400 or str(error) != NO_FEASIBLE:
                 raise
