@@ -23,9 +23,9 @@ export const requirementCapability = id => ({
 }[id]);
 
 // Bump the version whenever the backend composition adapter starts accepting new transports.
-const UNSUPPORTED_KEY = 'lens-unsupported-source-combinations:v2';
+const UNSUPPORTED_KEY = 'lens-unsupported-source-combinations:v3';
 // Rejections fixed by the pinned source transport, not by cluster state.
-const SOURCE_FIXED_REJECTIONS = [/Adding CPU KV cache to P\/D is not yet supported/];
+const SOURCE_FIXED_REJECTIONS = [/Adding CPU KV cache to P\/D is not supported for the/];
 
 export function combinationKey(commit, accelerator, candidate) {
     if (!candidate.native_cpu_cache_gib || candidate.provider_ref !== 'pd-disaggregation') return null;

@@ -254,9 +254,10 @@ Manual 收到平均 `inputTokens` 和 `outputTokens` 时，比较 AIC 对 P/D �
 调用方上报 `available_accelerators` 返回相同的 `optimization_choices`。该接口为纯计算，
 不访问集群，需要 `deployment:agentic:read` 权限。
 
-两种模式携带结构化需求时，都会展开原生 CPU KV 缓存与聚合基线、精确路由的适配组合。
-P/D 自动禁用 CPU offload，不再生成 P/D 缓存变体，计划中的缓存控件锁定为关闭。
-显式同时要求这两项能力时会报告约束冲突。
+两种模式携带结构化需求时，只要主机内存预算允许，就可为聚合和 P/D 候选生成原生 CPU KV 缓存变体。
+P/D 缓存候选在固定源码渲染验证传输与缓存适配器之前保持待验证状态。P/D 适配器接受内置
+`NixlConnector` 的 `kv_both` 配置，或 Prefill 使用 `kv_producer` 且 Decode 使用 `kv_consumer` 的角色匹配配置；
+其他连接器或自定义连接器模块会被拒绝，并显示源码兼容性原因。不会仅因拓扑为 P/D 就拒绝同时要求这两项能力。
 独立分层缓存通过 `guideSettings.cacheCpuGiB` 设置容量，组合通过
 `guideComposition.nativeCpuCacheGiB` 设置容量。每个服务副本最多 8 GiB，
 缓存总量不超过已观察空闲主机内存的 25%；内存未知时不自动分配缓存。
@@ -275,7 +276,7 @@ Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、�
 保留候选也覆盖独立路由选择。选择说明公开此规则，而不宣称实测最优。
 缓存与路由组合不继承未组合拓扑的性能证据。
 
-仅新版 Manual：在 `requirements.workload.sharedPrefixPercent` 传入 1–99 的整数即可选择 Dynamo 联合搜索。同时提供 `inputTokens`、`outputTokens`、`concurrency` 或 `requestRate`（二选一）和至少一个延迟目标。`aic:dynamo-joint-search` 记录合成负载、G2 缓存、`kv_router` 和可行候选。对于 QPS，有界 `min_gpus` 搜索以目标 QPS 作为模拟有效吞吐的下限，发送负载比目标高 5%。联合搜索无结果时不会回退到普通拓扑。源码校验要求保留规划拓扑、原生 offload 和 llm-d 精确前缀路由，不将仿真指标作为部署 SLA 的证据。
+仅新版 Manual：在 `requirements.workload.sharedPrefixPercent` 传入 1–99 的整数即可选择 Dynamo 联合搜索。同时提供 `inputTokens`、`outputTokens` 及 `concurrency` 或 `requestRate`（二选一）。`requirements.objective` 中的 `balanced`、`latency`、`throughput` 分别映射到 `throughput_per_gpu`、`e2e_latency`、`throughput`。这三个目标的延迟约束可选；填写后会用于筛选候选。旧的 `cost` 和 `reliability` 仍使用 `min_gpus`，必须提供至少一个延迟目标。`aic:dynamo-joint-search` 记录优化目标、合成负载、G2 缓存、`kv_router` 和可行候选。QPS 搜索发送比目标高 5% 的负载，并要求模拟完成请求的速率不低于目标 QPS；填写延迟目标时改用模拟有效吞吐。联合搜索无结果时不会回退到普通拓扑。源码校验要求保留规划拓扑、原生 offload 和 llm-d 精确前缀路由，不将仿真指标作为部署 SLA 的证据。
 
 #### 全量 Guide 源码组合
 

@@ -476,7 +476,7 @@ class AgenticDeploymentService:
                 raise ValueError(
                     self._ai_failure_message("candidate ranking", self._planner_failure_reason(error))
                 ) from error
-        else:
+        elif joint_percent is None:
             await self._emit_progress(
                 on_progress,
                 {
@@ -493,9 +493,7 @@ class AgenticDeploymentService:
         if request.planning_mode == "manual":
             manual_requirements = request.requirements or DeploymentRequirements(model=request.model)
             ranked = (
-                sorted(
-                    (item for item in deterministic_candidates if item.deployable), key=lambda item: item.required_gpus
-                )
+                [item for item in deterministic_candidates if item.deployable]
                 if joint_percent is not None
                 else rank_manual_candidates(deterministic_candidates, manual_requirements, deterministic_facts)
             )
@@ -520,8 +518,8 @@ class AgenticDeploymentService:
                     "candidate_id": scored_candidates[0].id,
                     **({"evidence_ids": [JOINT_SEARCH_ID]} if joint_percent is not None else {}),
                     "rationale": (
-                        "AISimulate ranked feasible joint candidates by accelerator count with CPU offload and "
-                        "Dynamo KV Router. Separate llm-d manifest validation does not verify its SLA."
+                        f"AISimulate ranked feasible joint candidates for {generation['optimization_target']} "
+                        "with CPU offload and Dynamo KV Router. llm-d deployment SLA is not verified."
                     )
                     if joint_percent is not None
                     else (
@@ -534,6 +532,16 @@ class AgenticDeploymentService:
                     "slo_confidence": scored_candidates[0].slo_confidence,
                 }
             )
+            if joint_percent is not None:
+                await self._emit_progress(
+                    on_progress,
+                    {
+                        "phase": "scoring",
+                        "status": "complete",
+                        "message": f"AISimulate ranked {len(ranked)} validated joint candidate(s) for "
+                        f"{generation['optimization_target']} and selected {decision.candidate_id}.",
+                    },
+                )
         elif request.requirements is not None:
             scored_candidates = scored_candidates[: max(1, min(request.planning_facts.max_candidates, 10))]
         selected = next(candidate for candidate in selected_candidates if candidate.id == decision.candidate_id)
@@ -558,7 +566,9 @@ class AgenticDeploymentService:
         if joint_percent is not None:
             metadata = metadata.model_copy(
                 update={
-                    "selection_method": "Fewest accelerators among validated joint-simulation candidates.",
+                    "selection_method": (
+                        f"AISimulate {generation['optimization_target']} among validated joint candidates."
+                    ),
                     "score_method": "Joint simulation is not an llm-d measurement or deployment SLA.",
                 }
             )
@@ -900,6 +910,7 @@ class AgenticDeploymentService:
             max_num_batched_tokens=request.max_num_batched_tokens,
             provider_ref=provider_ref,
         )
+        optimization_target = evidence.details["optimization_target"]
         facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))
         resolved = resolved.model_copy(
             update={
@@ -913,7 +924,7 @@ class AgenticDeploymentService:
                         "evidence_id": JOINT_SEARCH_ID,
                         "router": "kv_router",
                         "host_offload": "G2",
-                        "search_target": "min_gpus",
+                        "search_target": optimization_target,
                     },
                 ],
             }
@@ -959,6 +970,7 @@ class AgenticDeploymentService:
                 "tool_trace": [],
                 "candidate_proposals": [proposal.model_dump() for proposal in proposals],
                 "rejected": validated.rejected,
+                "optimization_target": optimization_target,
             },
             resolved,
         )

@@ -334,8 +334,6 @@ def manual_combinations(candidates, facts, requirements):
     """
     topologies = []
     for candidate in candidates:
-        if candidate.prefill_replicas or candidate.provider_ref == "pd-disaggregation":
-            candidate = candidate.model_copy(update={"native_cpu_cache_gib": None})
         if candidate.provider_ref in {"optimized-baseline", "pd-disaggregation"}:
             for routing in (False, True):
                 topologies.append(
@@ -379,9 +377,13 @@ def manual_combinations(candidates, facts, requirements):
             )
         if (
             not candidate.deployable
-            or candidate.prefill_replicas
             or candidate.native_cpu_cache_gib
-            or candidate.provider_ref not in {"optimized-baseline", "precise-prefix-cache-routing"}
+            or candidate.provider_ref
+            not in {
+                "optimized-baseline",
+                "pd-disaggregation",
+                "precise-prefix-cache-routing",
+            }
         ):
             continue
         # Reserve at least 75% of observed free host memory for serving and other
@@ -509,10 +511,6 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         ]
         if capability in requirements.forbidden_features:
             status, reason = "user_disabled", "Excluded by the user's hard capability constraint."
-        elif capability == "external_kv_cache" and (
-            selected.prefill_replicas or selected.provider_ref == "pd-disaggregation"
-        ):
-            status, reason = "unsupported", "CPU KV offload is automatically disabled for P/D deployments."
         elif capability in mechanisms:
             if capability == "external_kv_cache" and selected.native_cpu_cache_gib:
                 status, reason = (
@@ -530,16 +528,10 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         elif manual and capability == "pd_disaggregation" and not pd_wanted:
             status, reason = "excluded", f"Auto: {pd_reason}"
         elif any(capability in candidate_mechanisms(item) for item in run.candidates):
-            if manual:
-                status, reason = (
-                    "unsupported",
-                    (
-                        "Applicable, but Lens has no source-validated adapter to add this capability to the "
-                        "selected architecture. This is an implementation limit, not a proven conflict."
-                    ),
-                )
-            else:
-                status, reason = "alternative", "Available in an alternative; not selected for this recommendation."
+            status, reason = (
+                "alternative",
+                "Available in a candidate alternative; source compatibility is checked during rendering.",
+            )
         elif capability in {"pd_disaggregation", "prefix_routing", "external_kv_cache"}:
             if rejected:
                 status, reason = "resource_limited", "; ".join(dict.fromkeys(rejected))

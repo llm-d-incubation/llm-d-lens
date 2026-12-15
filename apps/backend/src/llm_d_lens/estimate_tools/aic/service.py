@@ -53,7 +53,7 @@ class AICPlanningPolicyError(AICError):
 
 
 class AICDynamoUnsupportedTopologyError(AICError):
-    """The Dynamo CLI rejected the pinned topology before starting replay."""
+    """The Dynamo CLI rejected the requested topology before starting replay."""
 
 
 PLANNING_SEARCH_ENV = "LENS_AISIMULATE_PLANNING_OPTIONS"
@@ -609,10 +609,16 @@ async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
                     output.seek(max(0, output.seek(0, os.SEEK_END) - 4096))
                     diagnostic = output.read().decode(errors="replace")
                     logger.warning("AISimulate Dynamo failed (%s): %s", process.returncode, diagnostic)
-                shape_unsupported = "no configured backend can run the pinned parallel_configs" in diagnostic
-                if process.returncode == 2 and shape_unsupported:
+                topology_unsupported = any(
+                    message in diagnostic
+                    for message in (
+                        "no configured backend can run the pinned parallel_configs",
+                        "no deployment_mode has a viable parallel config",
+                    )
+                )
+                if process.returncode == 2 and topology_unsupported:
                     raise AICDynamoUnsupportedTopologyError(
-                        "No simulator backend or performance data supports this pinned topology.", public=True
+                        "No simulator backend or performance data supports this topology.", public=True
                     )
                 raise AICError(
                     "AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True

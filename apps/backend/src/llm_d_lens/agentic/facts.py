@@ -810,7 +810,14 @@ async def manual_joint_search(
         }.items()
         if value is not None
     }
-    if not targets:
+    optimization_target = {
+        "balanced": "throughput_per_gpu",
+        "latency": "e2e_latency",
+        "throughput": "throughput",
+        "cost": "min_gpus",
+        "reliability": "min_gpus",
+    }[facts.objective]
+    if optimization_target == "min_gpus" and not targets:
         raise ValueError("Joint recommendation needs at least one latency target to minimize accelerators.")
     if facts.end_to_end_latency_slo_ms is not None:
         native_sla = {"e2e_ms": facts.end_to_end_latency_slo_ms}
@@ -824,8 +831,9 @@ async def manual_joint_search(
             if value is not None
         }
     constraints: dict[str, int | float] = {"max_candidate_gpus": facts.free_gpu_count}
-    if qps is not None:
+    if qps is not None and optimization_target == "min_gpus":
         constraints["min_goodput_rps"] = qps
+    rate_metric = "goodput_request_throughput_rps" if targets else "request_throughput_rps"
     modes = [
         mode
         for mode, provider, minimum in (
@@ -834,134 +842,180 @@ async def manual_joint_search(
         )
         if (provider_ref is None or provider == provider_ref) and facts.free_gpu_count >= minimum
     ]
-    configs, results = [], {}
+
+    def replica_choices(tp: int) -> list[int]:
+        limit = facts.free_gpu_count // tp
+        return sorted({min(x, limit) for x in (1, 2, 4, 8, limit)})
+
+    async def recommend_mode(
+        mode: str, kv_by_tp: dict[int, int], blocks_by_tp: dict[int, int]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
+        runs: list[dict[str, Any]] = []
+        results: dict[tuple[int, ...], dict[str, Any]] = {}
+        tps = [tp for tp in blocks_by_tp if facts.free_gpu_count // tp >= len(roles)]
+
+        async def recommend(tensor_choices: list[int]) -> None:
+            merged = len(tensor_choices) > 1
+            first_tp = tensor_choices[0]
+            host_blocks = blocks_by_tp[first_tp]
+            worker = {
+                # MoE dimensions vary by model; let AISimulate choose valid shapes.
+                "parallelism": {
+                    "preset": False,
+                    "replicas": {"choices": sorted({r for tp in tensor_choices for r in replica_choices(tp)})},
+                    "tensor": {"choices": tensor_choices},
+                    "pipeline": {"choices": [1]},
+                    "attention_data": {"choices": [1]},
+                },
+                "scheduler": {"max_sequences": max_num_seqs, "max_batched_tokens": max_num_batched_tokens},
+                "kv_cache": {
+                    "block_size": block_size,
+                    "prefix_caching": True,
+                    "bytes_per_token": "auto" if merged else kv_by_tp[first_tp],
+                    "capacity": {"type": "default", "memory_fraction": facts.gpu_memory_utilization},
+                    "host_offload": {
+                        "scope": "dp_rank_local",
+                        "num_host_blocks": host_blocks,
+                        "d2h_bandwidth_gbps": 32,
+                        "h2d_bandwidth_gbps": 32,
+                    },
+                },
+            }
+            config = {
+                "traffic": {
+                    "source": {
+                        "type": "synthetic-session",
+                        "new_input_tokens_per_turn": input_tokens,
+                        "output_tokens_per_turn": output_tokens,
+                        "session": {"turns": 2, "prefix_groups": 8, "shared_prefix_ratio": prefix_percent / 100},
+                    },
+                    "load": load,
+                    "stop": {"sessions": max(64, 4 * (concurrency or 1))},
+                },
+                "engine": {
+                    "model": model,
+                    "hardware": hardware,
+                    "backend": "vllm",
+                    "backend_version": backend_version,
+                    "mode": mode,
+                    "context_length": facts.context_length,
+                    "workers": dict.fromkeys(roles, worker),
+                },
+                "router": {"policy": "kv_router"},
+                "optimization": {"target": optimization_target, "constraints": constraints},
+                **({"evaluation": {"sla": native_sla}} if targets else {}),
+                "optimizer": {"algorithm": "random", "max_trials": 15 if merged else 12, "parallelism": 1, "seed": 42},
+            }
+            logger.info(
+                "Manual joint recommendation: mode=%s tp=%s router=kv_router G2_host_blocks=%d load=%s target=%s",
+                mode,
+                tensor_choices,
+                host_blocks,
+                load,
+                optimization_target,
+            )
+            attempt: dict[str, Any] = {"input": config}
+            runs.append(attempt)
+            try:
+                report = await dynamo_recommend(config)
+            except AICDynamoUnsupportedTopologyError as error:
+                attempt["unsupported"] = str(error)
+                return
+            attempt["counts"] = report.get("counts")
+            candidates: dict[tuple[int, ...], dict[str, Any]] = {}
+            for row in report["candidates"]:
+                if row["status"] != "feasible":
+                    continue
+                prediction = row["prediction_config"]
+                workers = prediction["engine"]["workers"]
+                if prediction["router"]["policy"] != "kv_router" or any(
+                    workers[role]["kv_cache"]["host_offload"]["num_host_blocks"] != host_blocks for role in roles
+                ):
+                    raise ValueError("Joint recommendation result lost its router or host cache configuration.")
+                worker_tps = {workers[role]["parallelism"]["tensor"] for role in roles}
+                if not worker_tps.issubset(tensor_choices):
+                    raise ValueError("Joint recommendation returned tensor parallelism outside the search space.")
+                if merged and any(
+                    workers[role]["kv_cache"]["block_size"] != block_size
+                    or workers[role]["kv_cache"]["bytes_per_token"] != kv_by_tp[workers[role]["parallelism"]["tensor"]]
+                    for role in roles
+                ):
+                    attempt["fallback_reason"] = "Automatic KV geometry differs from the per-TP cache calculation."
+                    return
+                # Keep the existing symmetric P/D and per-TP replica search space.
+                if len(worker_tps) != 1:
+                    continue
+                tp = next(iter(worker_tps))
+                topology = {role: workers[role]["parallelism"]["replicas"] for role in roles}
+                if any(replicas not in replica_choices(tp) for replicas in topology.values()):
+                    continue
+                metrics = row["metrics"]
+                if any(metrics.get(key) is None or metrics[key] > value for key, value in targets.items()):
+                    continue
+                if qps is not None and (metrics.get(rate_metric) is None or metrics[rate_metric] < qps):
+                    continue
+                candidates.setdefault(
+                    (tp, *topology.values()),
+                    {
+                        "provider_ref": "optimized-baseline" if mode == "aggregated" else "pd-disaggregation",
+                        "tensor_parallel_size": tp,
+                        "replicas": topology["aggregated"] if mode == "aggregated" else topology["decode"],
+                        "prefill_tensor_parallel_size": tp if mode == "disaggregated" else None,
+                        "prefill_replicas": topology.get("prefill"),
+                        "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB,
+                        "used_gpus": row["used_gpus"],
+                        "optimization_score": row["score"],
+                        "metrics": {
+                            key: metrics.get(key)
+                            for key in (
+                                "p95_ttft_ms",
+                                "p95_tpot_ms",
+                                "p95_e2e_latency_ms",
+                                "request_throughput_rps",
+                                "goodput_request_throughput_rps",
+                            )
+                        },
+                    },
+                )
+            results.update(candidates)
+
+        if len(tps) > 1 and len({blocks_by_tp[tp] for tp in tps}) == 1:
+            await recommend(tps)
+            if results:
+                return runs, list(results.values())
+            reason = runs[-1].get("unsupported") or runs[-1].get("fallback_reason") or "No eligible merged candidate."
+            runs[-1]["fallback_reason"] = reason
+            logger.info("Manual joint recommendation: mode=%s falling back to pinned TP: %s", mode, reason)
+        for tp in tps:
+            await recommend([tp])
+        return runs, list(results.values())
+
     try:
         async with asyncio.timeout(240):
+            kv_by_tp, blocks_by_tp = {}, {}
             for tp in (1, 2, 4, 8):
                 if tp > facts.free_gpu_count:
                     break
                 kv_bytes = await asyncio.to_thread(estimate_kv_bytes_per_token, model, tp_size=tp, pp_size=1)
                 host_blocks = int(budget * _GIB) // (block_size * kv_bytes * tp)
-                if not host_blocks:
-                    continue
-                cache_gib = host_blocks * block_size * kv_bytes * tp / _GIB
-                for mode in modes:
-                    roles = ["aggregated"] if mode == "aggregated" else ["prefill", "decode"]
-                    per_role = facts.free_gpu_count // tp - len(roles) + 1
-                    if per_role < 1:
-                        continue
-                    worker = {
-                        "parallelism": {
-                            "preset": [
-                                {
-                                    "replicas": replicas,
-                                    "tensor": tp,
-                                    "pipeline": 1,
-                                    "attention_data": 1,
-                                    "moe_tensor": tp,
-                                    "moe_expert": 1,
-                                }
-                                for replicas in sorted({min(x, per_role) for x in (1, 2, 4, 8, per_role)})
-                            ]
-                        },
-                        "scheduler": {"max_sequences": max_num_seqs, "max_batched_tokens": max_num_batched_tokens},
-                        "kv_cache": {
-                            "block_size": block_size,
-                            "prefix_caching": True,
-                            "bytes_per_token": kv_bytes,
-                            "capacity": {"type": "default", "memory_fraction": facts.gpu_memory_utilization},
-                            "host_offload": {
-                                "scope": "dp_rank_local",
-                                "num_host_blocks": host_blocks,
-                                "d2h_bandwidth_gbps": 32,
-                                "h2d_bandwidth_gbps": 32,
-                            },
-                        },
-                    }
-                    config = {
-                        "traffic": {
-                            "source": {
-                                "type": "synthetic-session",
-                                "new_input_tokens_per_turn": input_tokens,
-                                "output_tokens_per_turn": output_tokens,
-                                "session": {
-                                    "turns": 2,
-                                    "prefix_groups": 8,
-                                    "shared_prefix_ratio": prefix_percent / 100,
-                                },
-                            },
-                            "load": load,
-                            "stop": {"sessions": max(64, 4 * (concurrency or 1))},
-                        },
-                        "engine": {
-                            "model": model,
-                            "hardware": hardware,
-                            "backend": "vllm",
-                            "backend_version": backend_version,
-                            "mode": mode,
-                            "context_length": facts.context_length,
-                            "workers": dict.fromkeys(roles, worker),
-                        },
-                        "router": {"policy": "kv_router"},
-                        "optimization": {"target": "min_gpus", "constraints": constraints},
-                        "evaluation": {"sla": native_sla},
-                        "optimizer": {"algorithm": "random", "max_trials": 12, "parallelism": 1, "seed": 42},
-                    }
-                    logger.info(
-                        "Manual joint recommendation: mode=%s tp=%d router=kv_router G2_host_blocks=%d load=%s",
-                        mode,
-                        tp,
-                        host_blocks,
-                        load,
-                    )
-                    try:
-                        report = await dynamo_recommend(config)
-                    except AICDynamoUnsupportedTopologyError as error:
-                        configs.append({"input": config, "unsupported": str(error)})
-                        continue
-                    configs.append({"input": config, "counts": report.get("counts")})
-                    for row in report["candidates"]:
-                        if row["status"] != "feasible":
-                            continue
-                        metrics = row["metrics"]
-                        if any(metrics.get(key) is None or metrics[key] > value for key, value in targets.items()):
-                            continue
-                        prediction = row["prediction_config"]
-                        workers = prediction["engine"]["workers"]
-                        if prediction["router"]["policy"] != "kv_router" or any(
-                            workers[role]["kv_cache"]["host_offload"]["num_host_blocks"] != host_blocks
-                            for role in roles
-                        ):
-                            raise ValueError("Joint recommendation result lost its router or host cache configuration.")
-                        topology = {role: workers[role]["parallelism"]["replicas"] for role in roles}
-                        if any(workers[role]["parallelism"]["tensor"] != tp for role in roles):
-                            raise ValueError("Joint recommendation changed the pinned tensor parallelism.")
-                        key = (mode, tp, *topology.values())
-                        results.setdefault(
-                            key,
-                            {
-                                "provider_ref": "optimized-baseline" if mode == "aggregated" else "pd-disaggregation",
-                                "tensor_parallel_size": tp,
-                                "replicas": topology.get("aggregated") or topology["decode"],
-                                "prefill_tensor_parallel_size": tp if mode == "disaggregated" else None,
-                                "prefill_replicas": topology.get("prefill"),
-                                "cache_gib": cache_gib,
-                                "used_gpus": row["used_gpus"],
-                                "metrics": {
-                                    key: metrics.get(key)
-                                    for key in (
-                                        "p95_ttft_ms",
-                                        "p95_tpot_ms",
-                                        "p95_e2e_latency_ms",
-                                        "goodput_request_throughput_rps",
-                                    )
-                                },
-                            },
-                        )
+                if host_blocks:
+                    kv_by_tp[tp], blocks_by_tp[tp] = kv_bytes, host_blocks
+            tasks = [asyncio.create_task(recommend_mode(mode, kv_by_tp, blocks_by_tp)) for mode in modes]
+            try:
+                outcomes = await asyncio.gather(*tasks)
+            finally:
+                pending = [task for task in tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
     except (TimeoutError, AICError, KeyError, TypeError) as error:
         logger.warning("Manual joint recommendation failed: %s", error)
         message = error.public_message if isinstance(error, AICError) else None
         raise ValueError(message or "AISimulate Dynamo failed to return a complete joint recommendation.") from error
+    configs = [attempt for attempts, _ in outcomes for attempt in attempts]
+    results = [candidate for _, candidates in outcomes for candidate in candidates]
     if not results:
         if configs and all("unsupported" in config for config in configs):
             raise ValueError("AISimulate has no supported topology for this joint search on the selected hardware.")
@@ -972,7 +1026,8 @@ async def manual_joint_search(
         status="available",
         details={
             "runs": configs,
-            "candidates": sorted(results.values(), key=lambda row: row["used_gpus"]),
+            "candidates": sorted(results, key=lambda row: (-row["optimization_score"], row["used_gpus"])),
+            "optimization_target": optimization_target,
             "simulated_p95_targets": targets,
             "deployment_router": "llm-d EPP",
             "deployment_slo_verified": False,

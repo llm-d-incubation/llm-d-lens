@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Database, HardDrive, Layers, Network, Rocket, Search, Server, SlidersHorizontal, Sparkles, Tag, Wrench } from 'lucide-react';
 import { MODELS, defaultServing, filterCatalogModels } from '@repo/shared/catalog';
 import { useModelCatalog } from '../../../shared/lib/useModelCatalog';
@@ -12,7 +12,7 @@ import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { listStorageVolumes } from '../../storage';
 import { listModelCacheEntries } from '../../model-cache';
-import { AgenticDeploymentWorkspace, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, servingArguments } from '../../deployment';
+import { AgenticDeploymentWorkspace, defaultRequirements, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, servingArguments } from '../../deployment';
 import { useAuth } from '../../auth';
 import { listAIProviders } from '../../ai-providers';
 import { consumePendingModelMarketCluster } from '../model/transfer';
@@ -98,6 +98,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [serving, setServing] = useState(() => defaultServing(selected));
     const [planner, setPlanner] = useState({ provider: '', prompt: '' }), [providers, setProviders] = useState([]);
     const [forbidden, setForbidden] = useState([]), [choices, setChoices] = useState([]);
+    const requiredFeatures = useMemo(() => defaultRequirements(mode).requiredFeatures.filter(id => !forbidden.includes(id)), [mode, forbidden]);
     const [previousPlans, setPreviousPlans] = useState([]);
     const [pendingCluster] = useState(() => consumePendingModelMarketCluster());
     const [hardware, setHardware] = useState(null);
@@ -141,11 +142,11 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             previewOptimizations({
                 model: selected.repository, objective, maxAccelerators: workload.maxAccelerators,
                 inputTokens: workload.inputTokens, outputTokens: workload.outputTokens,
-                forbiddenFeatures: forbidden, availableAccelerators: hardware?.usableGpuCount,
+                requiredFeatures, forbiddenFeatures: forbidden, availableAccelerators: hardware?.usableGpuCount,
             }).then(items => { if (active) setChoices(items); }).catch(() => { if (active) setChoices([]); });
         }, 300);
         return () => { active = false; clearTimeout(timer); };
-    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, forbidden, hardware?.usableGpuCount]);
+    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, requiredFeatures, forbidden, hardware?.usableGpuCount]);
     usePolling(loadClusters, { enabled: isActive });
     useEffect(() => {
         let active = true;
@@ -198,7 +199,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             initialProvider: mode === 'agentic' ? planner.provider : '',
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
-                ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden, sharedPrefixPercent }),
+                ...(mode === 'agentic' ? { plannerPrompt } : { requiredFeatures, forbiddenFeatures: forbidden, sharedPrefixPercent }),
             },
         });
     };
@@ -333,7 +334,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
                                     {mode === 'manual' && <div>
                                         {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Joint recommendation off')}
-                                        <p className="mt-1 text-xs text-theme-muted">Enter 1–99 with explicit token counts, a load target, and a latency target to search with CPU KV offload and Dynamo prefix routing. The deployment uses llm-d routing, so simulated latency is not a deployment SLA.</p>
+                                        <p className="mt-1 text-xs text-theme-muted">Enter 1–99 with both token counts and a load target to search with CPU KV offload and Dynamo prefix routing. Optimize for selects throughput per accelerator, end-to-end latency, or total throughput. Latency targets are optional; simulated latency is not a deployment SLA.</p>
                                     </div>}
                                 </div>
                             </WorkloadGroup>
@@ -348,10 +349,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     </details>
                     {mode === 'manual' && <details id="deployment-optimizations" className="deployment-workload">
                         <OptionSummary icon={<Layers size={15} aria-hidden="true" />} title="Optimizations"
-                            detail={forbidden.length ? `${forbidden.length} turned off` : 'Core llm-d optimizations on'} />
+                            detail={[requiredFeatures.length ? `${requiredFeatures.length} required` : null, forbidden.length ? `${forbidden.length} turned off` : null].filter(Boolean).join(' · ') || 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
-                            <p className="text-xs text-theme-muted">Checked optimizations are enabled when the topology, hardware and pinned source support them; otherwise the plan reports them as degraded with a reason. Unchecked optimizations are never enabled.</p>
-                            <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} />
+                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing are required by default for both combined and split serving. Other checked optimizations are enabled when compatible. Unchecked optimizations are excluded.</p>
+                            <OptimizationChecklist choices={choices} required={requiredFeatures} forbidden={forbidden} onChange={setForbidden} />
                         </div>
                     </details>}
                     <details id="deployment-serving" className="deployment-workload">
