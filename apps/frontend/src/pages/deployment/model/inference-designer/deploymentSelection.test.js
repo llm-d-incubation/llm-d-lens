@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deploymentSelection, nodeParameterPaths, capabilityTogglePatch, selectionConflicts } from './deploymentSelection.js';
+import { autoscalingPatch, deploymentSelection, nodeParameterPaths, capabilityTogglePatch, selectionConflicts } from './deploymentSelection.js';
 import { optimizationSourceFacts } from '@repo/shared/inference/optimizations';
 import { inferenceScene } from './sceneGraph.js';
 import { createBlueprint } from './blueprint.js';
@@ -33,6 +33,19 @@ test('direct capability selection changes only its independent override', () => 
 test('disk selection explicitly includes its CPU dependency', () => {
     const patch = capabilityTogglePatch({ id: 'disk-cache', enabled: false }, { capabilityOverrides: {} });
     assert.deepEqual(patch.capabilityOverrides, { 'disk-cache': true, cache: true });
+});
+
+test('enabling predicted latency routing drops the precise-routing donor it cannot share a router with', () => {
+    const draft = { capabilityOverrides: { index: true, prefix: true, affinity: true } };
+    const patch = capabilityTogglePatch({ id: 'latency', enabled: false }, draft);
+    assert.deepEqual(patch.capabilityOverrides, { prefix: true, affinity: true, latency: true });
+    assert.equal(draft.capabilityOverrides.index, true);
+    assert.deepEqual(capabilityTogglePatch({ id: 'latency', enabled: true }, { capabilityOverrides: { latency: true } }).capabilityOverrides, { latency: false });
+    assert.equal(capabilityTogglePatch({ id: 'latency', enabled: false }, { autoscalingEnabled: true, capabilityOverrides: {} }), null);
+    const scaledPatch = autoscalingPatch({ selectedGuides: ['predicted-latency-routing'], capabilityOverrides: { latency: true, prefix: true } }, true);
+    assert.equal(scaledPatch.autoscalingEnabled, true);
+    assert.deepEqual(scaledPatch.selectedGuides, ['workload-autoscaling/keda-epp']);
+    assert.deepEqual(scaledPatch.capabilityOverrides, { prefix: true });
 });
 
 test('native CPU cache can be disabled and restored without adding a competing serving Guide', () => {

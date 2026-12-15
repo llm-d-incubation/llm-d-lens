@@ -155,6 +155,7 @@ ROUTE_PERMISSIONS: tuple[RoutePermission, ...] = (
         "cluster:cluster:read",
     ),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/permission-remediation", "cluster:cluster:update"),
+    RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/keda-install-script", "cluster:cluster:update"),
     RoutePermission("GET", "/api/cluster/clusters/{cluster_id}/admin-handoff/status", "cluster:cluster:read"),
     RoutePermission("POST", "/api/cluster/clusters/{cluster_id}/admin-handoff/verify", "cluster:cluster:update"),
     RoutePermission(

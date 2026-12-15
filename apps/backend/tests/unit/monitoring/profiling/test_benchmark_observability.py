@@ -6318,3 +6318,106 @@ async def test_nvidia_dra_and_live_discovery_with_pci_bus_id_keep_direct_paths(m
     assert res_dra["summary"]["gpu_utilization_percent"]["mean"] == pytest.approx(78.5)
     assert res_dra["per_pod"][0]["gpu_utilization_percent"]["mean"] == pytest.approx(78.5)
     assert res_dra["device_telemetry"]["scope"] == "exporter-pod-labels"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("context_guide", "artifact_mode", "expected_tpot_metric", "unexpected_tpot_metric", "expected_pod_pattern"),
+    [
+        (
+            "predicted-latency-routing",
+            None,
+            "llm_d_epp_request_ntpot_seconds",
+            "llm_d_epp_request_streaming_tpot_seconds",
+            "predicted-latency-routing-epp-.*",
+        ),
+        (
+            "predicted-latency-routing-slo",
+            None,
+            "llm_d_epp_request_streaming_tpot_seconds",
+            "llm_d_epp_request_ntpot_seconds",
+            "predicted-latency-routing(?:-slo)?-epp-.*",
+        ),
+        (
+            "predicted-latency-routing",
+            "slo-aware",
+            "llm_d_epp_request_streaming_tpot_seconds",
+            "llm_d_epp_request_ntpot_seconds",
+            "predicted-latency-routing(?:-slo)?-epp-.*",
+        ),
+    ],
+)
+async def test_collect_benchmark_observability_predicted_latency_router_promql(
+    monkeypatch,
+    context_guide,
+    artifact_mode,
+    expected_tpot_metric,
+    unexpected_tpot_metric,
+    expected_pod_pattern,
+):
+    import json
+    from types import SimpleNamespace
+
+    from llm_d_lens.deploy import executions as deploy_executions
+
+    fake_context = SimpleNamespace(guide=context_guide)
+    monkeypatch.setattr(service, "_deployment_target", lambda *_: (fake_context, "ns-pred", "c-pred"))
+    monkeypatch.setattr(
+        deploy_executions,
+        "execution_deployment_plan",
+        lambda _ctx: {
+            "configuration_artifacts": (
+                [{"content": json.dumps({"guideSettings": {"predictedLatencyMode": artifact_mode}})}]
+                if artifact_mode
+                else []
+            ),
+            "manifest": "",
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_prometheus_endpoint",
+        AsyncMock(return_value=PrometheusEndpoint(base_url="http://10.0.0.9:30090", source="explicit_url")),
+    )
+    monkeypatch.setattr(
+        service,
+        "_discover_components",
+        AsyncMock(return_value={"epp": ["predicted-latency-routing-epp-0"], "prefill": [], "decode": ["worker-0"]}),
+    )
+    monkeypatch.setattr(service, "list_resources", AsyncMock(return_value=[]))
+    monkeypatch.setattr(service, "_query", AsyncMock(return_value=[]))
+
+    seen_queries: list[str] = []
+
+    async def fake_range(_client, promql, _start, _end, _step):
+        seen_queries.append(promql)
+        if expected_tpot_metric in promql:
+            return [{"metric": {}, "values": [[1000, "42.5"], [1005, "42.5"]]}]
+        if "llm_d_epp_request_predicted_tpot_seconds" in promql:
+            return [{"metric": {}, "values": [[1000, "40.0"], [1005, "40.0"]]}]
+        if "llm_d_epp_request_predicted_ttft_seconds" in promql:
+            return [{"metric": {}, "values": [[1000, "180.0"], [1005, "180.0"]]}]
+        if "llm_d_epp_request_ttft_seconds" in promql and f'pod=~"{expected_pod_pattern}"' in promql:
+            return [{"metric": {}, "values": [[1000, "195.0"], [1005, "195.0"]]}]
+        return []
+
+    monkeypatch.setattr(service, "_query_range", fake_range)
+
+    result = await service.collect_benchmark_observability(
+        "exec-pred",
+        "1970-01-01T00:16:40Z",
+        "1970-01-01T00:17:00Z",
+        "c-pred",
+        allow_k8s_api=False,
+    )
+
+    assert any(expected_tpot_metric in q and f'pod=~"{expected_pod_pattern}"' in q for q in seen_queries)
+    assert not any(unexpected_tpot_metric in q for q in seen_queries)
+    assert not any("llm_d_epp_request_tpot_seconds" in q for q in seen_queries)
+    assert not any("training_samples_count" in q for q in seen_queries)
+    assert result["router"]["actual_tpot_mean_ms"]["mean"] == pytest.approx(42.5)
+    assert result["router"]["predicted_tpot_mean_ms"]["mean"] == pytest.approx(40.0)
+    assert result["router"]["actual_ttft_mean_ms"]["mean"] == pytest.approx(195.0)
+    assert result["router"]["predicted_ttft_mean_ms"]["mean"] == pytest.approx(180.0)
+    assert "router.training_ttft_samples" not in result["availability"]["metrics"]
+    assert "router.training_tpot_samples" not in result["availability"]["metrics"]

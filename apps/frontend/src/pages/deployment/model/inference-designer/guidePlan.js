@@ -70,6 +70,12 @@ export function resolveGuidePlan(catalog, selection = {}) {
         if (!guide) { errors.push(`Guide ${id} is absent from the selected source revision.`); return; }
         const disposition = guideDisposition(guide, catalog);
         if (disposition.kind !== 'recipe') { errors.push(`${id}: ${disposition.reason}`); return; }
+        if (id.startsWith('workload-autoscaling/')) {
+            if (!selection.autoscalingEnabled) { errors.push(`Enable automatic scaling before adding ${id}.`); return; }
+            if (id !== 'workload-autoscaling/keda-epp') { errors.push(`Only workload-autoscaling/keda-epp with the in-flight signal is supported for production autoscaling today; ${id} is not yet available.`); return; }
+            const requestedSignal = selection.variables?.[id]?.SIGNAL;
+            if (requestedSignal && requestedSignal !== 'inflight') { errors.push(`Only workload-autoscaling/keda-epp with the in-flight signal is supported for production autoscaling today.`); return; }
+        }
         resolved.push(id);
         if (reason) reasons[id] = [reason];
         const aliases = { 'workload-autoscaling/keda-epp-queue': ['workload-autoscaling/keda-epp', { SIGNAL: 'queue' }], 'workload-autoscaling/keda-epp-saturation': ['workload-autoscaling/keda-epp', { SIGNAL: 'saturation' }], 'multimodal-serving/aggregation': ['multimodal-serving', { TOPOLOGY: 'aggregation' }], 'multimodal-serving/e-disaggregation': ['multimodal-serving', { TOPOLOGY: 'e-pd' }] };

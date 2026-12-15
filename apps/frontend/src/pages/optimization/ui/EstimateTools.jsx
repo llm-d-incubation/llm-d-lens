@@ -1087,7 +1087,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             </div>
             {effective.configuration.mode === 'disagg' && <Label help="Declare endpoint_picker_config as a path relative to the selected BLIS runtime inputs, or supply epp_flags.">BLIS managed router settings (JSON)<Textarea aria-label="BLIS managed router settings (JSON)" rows={5} value={draft.blisRouterSettings} disabled={disabled || busy} onChange={event => setDraft(current => ({ ...current, blisRouterSettings: event.target.value }))} /></Label>}
         </details>}
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
             <Button type="button" variant="secondary" disabled={disabled || busy} onClick={() => run(true)}><Check size={14} aria-hidden="true" />Check support</Button>
             <Button type="button" disabled={disabled || busy} onClick={() => run()}><Play size={14} aria-hidden="true" />Estimate</Button>
             <Button type="button" variant="secondary" disabled={!busy} onClick={cancel}><Square size={14} aria-hidden="true" />Cancel</Button>

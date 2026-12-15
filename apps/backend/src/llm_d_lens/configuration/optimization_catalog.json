@@ -10,7 +10,7 @@
     ["turn-priority", "Turn-priority fairness", "routing", "turn-priority-fairness", "Prioritize deep conversations while aging waiting flows. Requires session identity.", {"maturity": "experimental"}],
     ["affinity", "Prefix-cache affinity", "routing", "optimized-baseline", "Prefer endpoints holding reusable prefixes.", {"selection": "switch", "inspector": "routing", "available": true, "fields": ["routerValues"]}],
     ["load-routing", "Token load scorer", "routing", "optimized-baseline", "Sends each request to the model server with the least queued token work; the router's basic load balancing.", {"selection": "switch", "inspector": "routing", "available": true, "fields": ["routerValues"]}],
-    ["latency", "Predicted latency routing", "routing", "predicted-latency-routing", "Use a calibrated latency predictor for endpoint selection."],
+    ["latency", "Predicted latency routing", "routing", "predicted-latency-routing", "Route with an online-trained latency predictor; optional SLO-aware admission for streaming clients.", {"available": true}],
     ["index", "Precise prefix-cache routing", "routing", "precise-prefix-cache-routing", "Tokenization and KV events locate exact prefix blocks.", {"available": true, "fields": ["blockSize"]}],
     ["coordinator", "Pipeline coordinator", "routing", "coord-disaggregation", "Schedule Encode, Prefill and Decode independently."],
     ["prefix", "Prefix caching", "prefill", "tiered-prefix-cache", "Reuse matching local KV blocks.", {"selection": "switch", "available": true, "fields": ["prefixCaching", "blockSize"]}],

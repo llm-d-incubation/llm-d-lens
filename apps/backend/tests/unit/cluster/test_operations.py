@@ -100,6 +100,24 @@ def _operation(operation_id: str, *, depends_on: tuple[str, ...] = ()) -> Operat
     )
 
 
+def test_keda_install_is_optional_and_guarded():
+    from llm_d_lens.cluster.plan import canonical_plan_json
+    from llm_d_lens.cluster.remediation import render_admin_operations_script
+
+    assert "keda_enabled" not in canonical_plan_json(_plan())
+    assert "keda.operator" not in _by_id(build_operations(_plan()))
+    plan = _plan(stack={"kedaEnabled": True})
+    assert '"keda_enabled":true' in canonical_plan_json(plan)
+    operation = _by_id(build_operations(plan))["keda.operator"]
+    assert operation.component_key == "keda"
+    assert operation.requires_cluster_wildcard and operation.requirement.checks
+    assert operation.apply.argv[:5] == ("helm", "upgrade", "--install", "lens-keda", "keda")
+    handoff = render_admin_operations_script(
+        cluster_id=CLUSTER_ID, plan=plan, operations=[operation], admin_operation_ids=[operation.id]
+    )
+    assert "helm upgrade --install lens-keda keda" in handoff.script
+
+
 def test_create_mode_adds_a_gateway_namespace_operation():
     operations = _by_id(build_operations(_plan()))
 

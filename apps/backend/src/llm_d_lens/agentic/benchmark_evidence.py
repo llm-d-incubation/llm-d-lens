@@ -95,7 +95,13 @@ _PRECISE_ROUTING_MARKER = "precise-routing:"
 
 
 def source_recipe_identity(paths: list[str], *, has_prefill: bool) -> str | None:
-    recipes = {"optimized-baseline", "pd-disaggregation", "precise-prefix-cache-routing", "tiered-prefix-cache"}
+    recipes = {
+        "optimized-baseline",
+        "pd-disaggregation",
+        "precise-prefix-cache-routing",
+        "tiered-prefix-cache",
+        "predicted-latency-routing",
+    }
     found = {part for path in paths for part in path.split("/") if part in recipes}
     has_base_recipe = bool(found & {"optimized-baseline", "pd-disaggregation"})
     primary = {
@@ -114,6 +120,12 @@ def source_recipe_identity(paths: list[str], *, has_prefill: bool) -> str | None
         return None
     recipe = found.pop()
     return recipe if (recipe == "pd-disaggregation") == has_prefill else None
+
+
+def latency_markers(topology: str, mode: str, headers: dict) -> tuple[str, ...]:
+    if topology != "predicted-latency-routing":
+        return ()
+    return (f"latency-mode:{mode}", *(f"latency-budget:{key}={value}" for key, value in sorted(headers.items())))
 
 
 def composition_markers(
@@ -459,6 +471,8 @@ class BenchmarkEvidenceRetriever:
             and record.model.quantization == query.model.quantization
             and record.hardware.vram_per_gpu_gib == query.hardware.vram_per_gpu_gib
             and record.configuration.topology == query.candidate.topology
+            and {item for item in record.configuration.optimizations if item.startswith("latency-")}
+            == {item for item in query.candidate.optimizations if item.startswith("latency-")}
             and composition_identity(record.configuration) == composition_identity(query.candidate)
         )
 

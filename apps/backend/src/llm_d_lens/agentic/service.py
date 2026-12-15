@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -11,6 +12,8 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
+
+from kubernetes.aio.config.config_exception import ConfigException
 
 from llm_d_lens.agentic.public_benchmark_record.case_retrieval import (
     CaseEvidenceBundle,
@@ -55,7 +58,7 @@ from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_O
 from llm_d_lens.estimate_tools.aic.service import AICError, estimate
 from llm_d_lens.estimate_tools.models import BatchResult
 from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum, text_checksum
-from llm_d_lens.infrastructure.kubernetes import list_resources
+from llm_d_lens.infrastructure.kubernetes import list_resources, run_kubectl
 
 from .benchmark_evidence import BenchmarkRecord
 from .configuration import AGENTIC_RUNTIME_BACKEND, build_agentic_configuration
@@ -223,10 +226,32 @@ class AgenticDeploymentService:
             if not 1 <= request.planning_facts.max_candidates <= 10:
                 raise ValueError("Candidate limit must be between 1 and 10.")
             requirements = request.requirements
+            if "autoscaling" in requirements.required_features:
+                if request.planning_facts.streaming_admission is not None:
+                    raise ValueError("Automatic scaling cannot be combined with SLO-aware streaming admission.")
+                for api, resource in (("keda.sh/v1alpha1", "scaledobjects"), ("external.metrics.k8s.io/v1beta1", None)):
+                    error = (
+                        f"Automatic scaling requires access to {api}. Check KEDA installation and cluster permissions."
+                    )
+                    try:
+                        result = await run_kubectl(
+                            ["get", "--raw", f"/apis/{api}"], cluster_id=session.server_id, timeout=10
+                        )
+                        inventory = json.loads(result.stdout) if result.ok else None
+                    except (ValueError, OSError, TimeoutError, ConfigException) as exc:
+                        raise ValueError(error) from exc
+                    if not isinstance(inventory, dict) or inventory.get("groupVersion") != api:
+                        raise ValueError(error)
+                    if resource and not any(
+                        isinstance(item, dict) and item.get("name") == resource
+                        for item in inventory.get("resources") or []
+                    ):
+                        raise ValueError(error)
             selected_provider = requirements.hard_constraints.get("providerRef")
             if selected_provider is not None and selected_provider not in PROVIDER_MECHANISMS:
                 raise ValueError("Unsupported planning provider: " + selected_provider)
-            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS
+            # Autoscaling is a source Guide add-on composed client-side and checked by the composition request.
+            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS | {"autoscaling"}
             unknown_mechanisms = (
                 set(requirements.required_features) | set(requirements.forbidden_features)
             ) - known_mechanisms
@@ -266,6 +291,9 @@ class AgenticDeploymentService:
             workload = requirements.workload
             if workload.get("concurrency") is not None and workload.get("requestRate") is not None:
                 raise ValueError("Choose concurrency or request rate, not both.")
+            ttft_slo_ms = requirements.performance_targets.get("ttftMs")
+            tpot_slo_ms = requirements.performance_targets.get("tpotMs")
+            streaming_admission = request.planning_facts.streaming_admission
             request = request.model_copy(
                 update={
                     "planner_prompt": request.planner_prompt or f"{requirements.objective} priority.",
@@ -277,8 +305,9 @@ class AgenticDeploymentService:
                         max_num_seqs=request.max_num_seqs,
                         cpu_buffer_gib=0,
                         required_cpu_buffer_gib=0,
-                        ttft_slo_ms=requirements.performance_targets.get("ttftMs"),
-                        tpot_slo_ms=requirements.performance_targets.get("tpotMs"),
+                        ttft_slo_ms=ttft_slo_ms,
+                        tpot_slo_ms=tpot_slo_ms,
+                        streaming_admission=streaming_admission,
                         end_to_end_latency_slo_ms=requirements.performance_targets.get("e2eMs"),
                         use_case=(
                             "long-inputs"
