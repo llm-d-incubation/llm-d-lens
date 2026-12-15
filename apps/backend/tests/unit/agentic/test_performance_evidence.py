@@ -12,6 +12,7 @@ from llm_d_lens.agentic.benchmark_evidence import (
     HardwareDescriptor,
     ModelDescriptor,
     RuntimeFingerprint,
+    latency_markers,
 )
 from llm_d_lens.agentic.benchmark_evidence import (
     WorkloadProfile as BenchmarkWorkloadProfile,
@@ -22,6 +23,7 @@ from llm_d_lens.agentic.planner import (
     DeterministicPlanner,
     OpenAICompatiblePlanner,
     PlanningFacts,
+    StreamingAdmissionBudgets,
     WorkloadProfile,
 )
 from llm_d_lens.agentic.planning_requirements import (
@@ -317,3 +319,91 @@ def test_persisted_benchmark_history_flows_to_planner_and_ai_context(tmp_path):
         sample["match_confidence"] == pytest.approx(0.897142857, abs=0.001)
         for sample in ai_context["historical_benchmarks"]
     )
+
+
+@pytest.mark.parametrize("slo_aware", [False, True])
+def test_predicted_latency_markers_match_in_both_score_inputs_and_historical_samples(tmp_path, slo_aware):
+    admission = StreamingAdmissionBudgets(ttft_ms=1500, tpot_ms=80) if slo_aware else None
+    facts = PlanningFacts(
+        model_weight_gib=16,
+        vram_per_gpu_gib=96,
+        free_gpu_count=2,
+        requirements=_requirements(),
+        streaming_admission=admission,
+        workload_profile=WorkloadProfile(
+            mean_input_tokens=4096,
+            p95_input_tokens=8192,
+            mean_output_tokens=512,
+            concurrency=16,
+            request_rate=4,
+            shared_prefix_ratio=0.2,
+        ),
+    )
+    candidate = next(
+        item for item in DeterministicPlanner().candidates(facts) if item.provider_ref == "predicted-latency-routing"
+    )
+    assert (candidate.streaming_admission is not None) is slo_aware
+
+    common = {
+        "timestamp": datetime.now(UTC),
+        "outcome": "succeeded",
+        "model": ModelDescriptor(
+            model_id="Qwen/Qwen3-8B",
+            family="Qwen",
+            architecture="dense",
+            parameter_count_b=8,
+            quantization="bf16",
+            tokenizer_id="Qwen/Qwen3-8B",
+        ),
+        "hardware": HardwareDescriptor(accelerator="Gaudi3", vram_per_gpu_gib=96, gpu_count=2, form_factor="OAM"),
+        "runtime": RuntimeFingerprint(backend="vllm", backend_version="0.8.5", accelerator_runtime="1.20"),
+        "workload": BenchmarkWorkloadProfile(
+            mean_input_tokens=4096,
+            p95_input_tokens=8192,
+            mean_output_tokens=512,
+            concurrency=16,
+            request_rate=4,
+            shared_prefix_ratio=0.2,
+            prefill_fraction=0,
+        ),
+        "metrics": BenchmarkMetrics(ttft_p95_ms=260, tpot_p95_ms=22, throughput_tokens_per_s=740, error_rate=0.0),
+    }
+    matching_record = BenchmarkRecord(
+        benchmark_id="matching-latency-mode",
+        configuration=CandidateConfiguration(
+            topology="predicted-latency-routing",
+            decode_tp=candidate.tensor_parallel_size,
+            decode_replicas=candidate.replicas,
+            optimizations=(candidate.guide_variant or "",)
+            + latency_markers(
+                "predicted-latency-routing",
+                "slo-aware" if slo_aware else "routing-only",
+                admission.headers() if admission else {},
+            ),
+        ),
+        **common,
+    )
+    other_mode_record = BenchmarkRecord(
+        benchmark_id="mismatched-latency-mode",
+        configuration=CandidateConfiguration(
+            topology="predicted-latency-routing",
+            decode_tp=candidate.tensor_parallel_size,
+            decode_replicas=candidate.replicas,
+            optimizations=(candidate.guide_variant or "",)
+            + latency_markers(
+                "predicted-latency-routing",
+                "routing-only" if slo_aware else "slo-aware",
+                {} if slo_aware else {"x-llm-d-slo-ttft-ms": "1500", "x-llm-d-slo-tpot-ms": "80"},
+            ),
+        ),
+        **common,
+    )
+    records = [matching_record, other_mode_record]
+    adapter = BenchmarkPerformanceEvidence(JsonBenchmarkRecordStore(tmp_path))
+
+    scores = adapter.score_inputs("Qwen/Qwen3-8B", facts, [candidate], records=records)
+    raw_samples = adapter.historical_samples("Qwen/Qwen3-8B", facts, [candidate], records=records)
+
+    assert len(scores) == 1
+    assert [sample.benchmark_id for sample in scores[0].weighted_samples] == ["matching-latency-mode"]
+    assert [sample.benchmark_id for sample in raw_samples[candidate.id]] == ["matching-latency-mode"]

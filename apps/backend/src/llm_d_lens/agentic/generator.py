@@ -88,6 +88,7 @@ ProviderRef = Literal[
     "pd-disaggregation",
     "tiered-prefix-cache",
     "precise-prefix-cache-routing",
+    "predicted-latency-routing",
 ]
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -980,7 +981,7 @@ class AICandidateGenerator:
             "Soft preferences only rank eligible options.\n"
             "Generate 1 to 10 materially useful deployment candidates using only these provider_ref values: "
             "optimized-baseline, pd-disaggregation, tiered-prefix-cache, "
-            "precise-prefix-cache-routing.\n"
+            "precise-prefix-cache-routing, predicted-latency-routing.\n"
             "Provider semantics:\n"
             f"{provider_guidance()}\n"
             "Mandatory constraints:\n"
@@ -1219,6 +1220,9 @@ class CandidateValidator:
             candidate = PlannedCandidate(
                 id=self._candidate_id(proposal),
                 provider_ref=proposal.provider_ref,
+                streaming_admission=facts.streaming_admission
+                if proposal.provider_ref == "predicted-latency-routing"
+                else None,
                 replicas=proposal.replicas,
                 tensor_parallel_size=proposal.tensor_parallel_size,
                 prefill_replicas=proposal.prefill_replicas,

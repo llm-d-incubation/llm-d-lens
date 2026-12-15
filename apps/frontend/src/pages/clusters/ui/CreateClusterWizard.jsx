@@ -3206,7 +3206,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         These versions are fixed by this Lens release. Clicking Next downloads the llm-d and
                         llm-d-benchmark sources on the Lens host so they are ready for later steps. The image
                         pre-pull, Gateway CRDs and LeaderWorkerSet (LWS) controller are installed during Execute,
-                        after the permission check.
+                        after the permission check. Automatic scaling support (KEDA) is always arranged: Lens
+                        reuses a healthy existing installation or installs one, with no separate choice here.
                     </p>
                     <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-3">
                     {(() => {

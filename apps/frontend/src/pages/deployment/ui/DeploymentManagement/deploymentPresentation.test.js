@@ -122,6 +122,21 @@ test('fewer ready model-server pods than requested replicas is degraded', () => 
     assert.equal(effectiveStatusLabel({ status: 'ready', replicas: 2 }, pods), 'READY · CAPACITY REDUCED');
 });
 
+test('a KEDA-managed deployment scaled below its recorded replica count is not degraded', () => {
+    const pods = [pod({ name: 'decode-a', labels: { 'llm-d.ai/role': 'decode', 'llm-d.ai/inference-serving': 'true' } })];
+
+    assert.equal(effectiveStatusGroup({ status: 'ready', replicas: 2, scale: { decodeReplicas: 2, autoManaged: true } }, pods), 'Ready');
+});
+
+test('a KEDA-managed deployment still reports pods that are not yet ready', () => {
+    const pods = [
+        pod({ name: 'decode-a', labels: { 'llm-d.ai/role': 'decode', 'llm-d.ai/inference-serving': 'true' } }),
+        pod({ name: 'decode-b', phase: 'Pending', ready: false, labels: { 'llm-d.ai/role': 'decode' } }),
+    ];
+
+    assert.equal(effectiveStatusGroup({ status: 'ready', replicas: 2, scale: { decodeReplicas: 2, autoManaged: true } }, pods), 'Degraded');
+});
+
 test('expected model pods include prefill and decode replicas', () => {
     assert.equal(expectedModelPodCount({ replicas: 2 }), 2);
     assert.equal(expectedModelPodCount({ replicas: 2, scale: { prefillReplicas: 1, decodeReplicas: 2 } }), 3);

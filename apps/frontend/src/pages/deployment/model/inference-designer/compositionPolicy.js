@@ -15,7 +15,7 @@ export function resolveCompositionDraft(catalog, draft) {
     const plan = deploymentSelection(catalog, draft.selectedGuides, {
         model: draft.model, namespace: draft.sourceNamespace, accelerator: draft.accelerator,
         variables: draft.sourceVariables, capabilities: draft.capabilityOverrides,
-        guideChoices: draft.guideChoices, mode: draft.sourceRouter.mode,
+        guideChoices: draft.guideChoices, mode: draft.sourceRouter.mode, autoscalingEnabled: draft.autoscalingEnabled,
         units: draft.sourceUnits, routerValues: draft.sourceRouter.values, finalConfiguration: draft.finalConfiguration,
     });
     const errors = [...plan.errors];
@@ -37,7 +37,7 @@ export function compositionRequest(draft, sessionId) {
             ? { guides: draft.selectedGuides, capabilities: draft.sourcePlan?.capabilityOverrides || draft.capabilityOverrides, guideChoices: draft.guideChoices, mode: draft.sourceRouter.mode, accelerator: draft.accelerator } : undefined,
         finalConfiguration: draft.finalConfiguration, units: draft.sourceUnits, variables: draft.sourceVariables,
         runtimeImage: draft.image || undefined, runtimeImageOverride: draft.runtimeImageExplicit || false,
-        deploymentIntent: draft.deploymentIntent,
+        deploymentIntent: draft.deploymentIntent, autoscalingEnabled: draft.autoscalingEnabled === true,
         sourcePlan: draft.sourcePlan ? Object.fromEntries(
             ['documents', 'replacements', 'sourceNamespaces', 'namespaceLabels', 'workloadPatches', 'existingModelIntegration', 'existingPoolIntegration']
                 .map(key => [key, draft.sourcePlan[key]])) : undefined,

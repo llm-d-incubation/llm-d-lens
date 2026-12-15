@@ -21,6 +21,7 @@ from llm_d_lens.deploy.runtime.composition import (
     RuntimeEnvironment,
     _build_optimized_baseline_provider,
     _build_precise_prefix_cache_routing_provider,
+    _build_predicted_latency_routing_provider,
     _build_tiered_prefix_cache_provider,
     build_deployment_service_from_environment,
 )
@@ -36,7 +37,11 @@ def _executable(directory: Path, name: str) -> Path:
 def _environment(tmp_path: Path) -> tuple[dict[str, str], Path]:
     root = tmp_path / "llm-d"
     (root / "guides").mkdir(parents=True)
-    for relative in ("recipes/router/base.values.yaml", "optimized-baseline/router/optimized-baseline.values.yaml"):
+    for relative in (
+        "recipes/router/base.values.yaml",
+        "optimized-baseline/router/optimized-baseline.values.yaml",
+        "predicted-latency-routing/router/predicted-latency.values.yaml",
+    ):
         path = root / "guides" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("{}")
@@ -46,6 +51,8 @@ def _environment(tmp_path: Path) -> tuple[dict[str, str], Path]:
         "tiered-prefix-cache/modelserver/xpu/vllm/lmcache-connector/cpu/base",
         "precise-prefix-cache-routing/modelserver/xpu/vllm",
         "precise-prefix-cache-routing/modelserver/gpu/vllm/base",
+        "predicted-latency-routing/modelserver/xpu/vllm",
+        "predicted-latency-routing/modelserver/gpu/vllm/base",
     ):
         overlay = root / "guides" / relative
         overlay.mkdir(parents=True)
@@ -205,8 +212,7 @@ def test_precise_prefix_cache_routing_provider_renders_gpu_when_the_run_recorded
 
 
 def test_concurrent_runs_with_different_accelerators_do_not_share_overlay_state(tmp_path: Path):
-    """Two runs for different clusters must each render their own vendor's overlay.
-
+    """
     Nothing here is process-global (no shared env var is mutated), so building
     an XPU-run provider after a GPU-run provider must not leak the GPU choice,
     and vice versa -- this is the regression the per-run ``accelerator`` field
@@ -226,6 +232,28 @@ def test_concurrent_runs_with_different_accelerators_do_not_share_overlay_state(
     )
     assert xpu_adapter._modelserver_source == guide_root / "guides/precise-prefix-cache-routing/modelserver/xpu/vllm"
     assert gpu_adapter_again._modelserver_source == gpu_adapter._modelserver_source
+
+
+def test_predicted_latency_routing_provider_registers_routing_only_values(tmp_path: Path):
+    environment, _ = _environment(tmp_path)
+    runtime = RuntimeEnvironment.from_environment(environment)
+
+    adapter = _build_predicted_latency_routing_provider(runtime)
+
+    guide_root = runtime.manifest_root
+    assert adapter._descriptor.guide_id == "predicted-latency-routing"
+    assert set(adapter._descriptor.variants) == {"."}
+    assert adapter._descriptor.default_variant == "."
+    assert adapter._descriptor.router_values == (
+        guide_root / "guides/recipes/router/base.values.yaml",
+        guide_root / "guides/predicted-latency-routing/router/predicted-latency.values.yaml",
+    )
+    assert adapter._descriptor.release_name == "predicted-latency-routing"
+    assert adapter._descriptor.readiness_deployments == ("optimized-baseline-xpu-vllm-decode",)
+    assert adapter._descriptor.endpoint_service == "predicted-latency-routing-epp"
+    assert adapter._descriptor.baseline_service == "optimized-baseline-modelserver"
+    assert adapter._descriptor.baseline_port == 8000
+    assert adapter._descriptor.data_plane_kind == "llm-d-router"
 
 
 def test_registered_guide_allows_idempotent_namespace_cleanup(tmp_path: Path):

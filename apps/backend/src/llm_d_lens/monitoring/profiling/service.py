@@ -4391,6 +4391,29 @@ def _profile_allocated_accelerators(
 _MAX_EPP_TTFT_MS = 600_000.0
 
 
+def _observability_guide_type(context: Any) -> str | None:
+    guide = getattr(context, "guide", None)
+    if guide != "predicted-latency-routing":
+        return guide
+    try:
+        from llm_d_lens.deploy.executions import execution_deployment_plan
+
+        plan = execution_deployment_plan(context)
+    except Exception:  # pragma: no cover - mocks or lightweight contexts without a deploy store
+        return guide
+    for artifact in plan.get("configuration_artifacts") or []:
+        try:
+            content = json.loads(artifact.get("content") or "{}")
+        except (TypeError, ValueError):
+            content = {}
+        settings = content.get("guideSettings") if isinstance(content, dict) else None
+        if isinstance(settings, dict) and settings.get("predictedLatencyMode") == "slo-aware":
+            return "predicted-latency-routing-slo"
+    if "latency-slo-admitter" in str(plan.get("manifest") or ""):
+        return "predicted-latency-routing-slo"
+    return guide
+
+
 async def collect_benchmark_observability(
     execution_id: str,
     start: str,
@@ -4409,7 +4432,7 @@ async def collect_benchmark_observability(
         cluster_id,
         start,
         end,
-        guide_type=getattr(_context, "guide", None),
+        guide_type=_observability_guide_type(_context),
         allow_k8s_api=allow_k8s_api,
         profiling_start=profiling_start,
         profiling_end=profiling_end,
@@ -5079,6 +5102,30 @@ async def _collect_observability_window(
         "epp_processing_rate_rps": f"sum(rate(llm_d_epp_request_processing_duration_seconds_count{matcher}[30s]))",
         "epp_render_latency_mean_ms": _hist_mean_ms("llm_d_epp_token_producer_render_duration_seconds", matcher, "30s"),
     }
+    if guide_type in {"predicted-latency-routing", "predicted-latency-routing-slo"}:
+        epp_pod_pattern = (
+            "predicted-latency-routing(?:-slo)?-epp-.*"
+            if guide_type == "predicted-latency-routing-slo"
+            else "predicted-latency-routing-epp-.*"
+        )
+        pod_selector = f'namespace="{safe_ns}",pod=~"{epp_pod_pattern}"'
+        epp_selector = "{" + pod_selector + "}"
+        actual_tpot_metric = (
+            "llm_d_epp_request_streaming_tpot_seconds"
+            if guide_type == "predicted-latency-routing-slo"
+            else "llm_d_epp_request_ntpot_seconds"
+        )
+        router_queries["slo_violations_per_second"] = (
+            f"sum(rate(llm_d_epp_request_slo_violation_total{epp_selector}[30s]))"
+        )
+        router_queries["predicted_ttft_mean_ms"] = _hist_mean_ms(
+            "llm_d_epp_request_predicted_ttft_seconds", epp_selector, "30s"
+        )
+        router_queries["actual_ttft_mean_ms"] = _hist_mean_ms("llm_d_epp_request_ttft_seconds", epp_selector, "30s")
+        router_queries["predicted_tpot_mean_ms"] = _hist_mean_ms(
+            "llm_d_epp_request_predicted_tpot_seconds", epp_selector, "30s"
+        )
+        router_queries["actual_tpot_mean_ms"] = _hist_mean_ms(actual_tpot_metric, epp_selector, "30s")
     per_endpoint_queries = {
         "inflight_token_load": (
             f"sum(llm_d_epp_inflight_tokens{matcher}) by (endpoint_name, pod, endpoint, target_pod, model_server)"

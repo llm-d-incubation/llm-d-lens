@@ -1992,8 +1992,9 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
         result = await super().readiness(execution)
         if not result.accepted:
             return result
-        for doc in self._resources(execution["_artifact"], {"LeaderWorkerSet", "DisaggregatedSet"}):
+        for doc in self._resources(execution["_artifact"], {"LeaderWorkerSet", "DisaggregatedSet", "ScaledObject"}):
             resource = f"{doc['kind'].lower()}/{doc['metadata']['name']}"
+            condition = "Ready" if doc["kind"] == "ScaledObject" else "Available"
             status, stdout, stderr = await self._runner(
                 [
                     "kubectl",
@@ -2001,12 +2002,28 @@ class SourceCompositionAdapter(ConfigurationManifestAdapter):
                     resource,
                     "--namespace",
                     execution["namespace"],
-                    "--for=condition=Available",
+                    f"--for=condition={condition}",
                     f"--timeout={self._readiness_timeout_seconds}s",
                 ]
             )
             if status:
                 return ValidationResult(False, [(stderr or stdout or f"{resource} not available").strip()])
+            if doc["kind"] == "ScaledObject":
+                config = (doc.get("spec", {}).get("advanced") or {}).get("horizontalPodAutoscalerConfig") or {}
+                name = config.get("name") or f"keda-hpa-{doc['metadata']['name']}"
+                status, stdout, stderr = await self._runner(
+                    [
+                        "kubectl",
+                        "wait",
+                        f"horizontalpodautoscaler/{name}",
+                        "--namespace",
+                        execution["namespace"],
+                        "--for=condition=ScalingActive",
+                        f"--timeout={self._readiness_timeout_seconds}s",
+                    ]
+                )
+                if status:
+                    return ValidationResult(False, [f"HPA {name} has not confirmed usable metrics: {stderr or stdout}"])
         return result
 
     async def stop(self, execution, artifact):

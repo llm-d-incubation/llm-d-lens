@@ -58,6 +58,11 @@ export function expandCapabilityIntent(catalog, guides, options) {
             if (choices.some(choice => choice.guide === canonical && choice.key === key)) continue;
             const allowed = supportedVariantValues(support, key, spec.values);
             let value = variables[canonical]?.[key] || '';
+            // Only the in-flight signal is validated for production autoscaling, so there is nothing to choose.
+            if (!value && canonical === 'workload-autoscaling/keda-epp' && key === 'SIGNAL') {
+                value = 'inflight';
+                variables[canonical] = { ...variables[canonical], [key]: value };
+            }
             // The cluster's hardware already fixes the accelerator; pick its single or default supported variant.
             if (!value && support && allowed.length && (allowed.length === 1 || allowed.includes(String(spec.default)))) {
                 value = allowed.length === 1 ? allowed[0] : String(spec.default);
