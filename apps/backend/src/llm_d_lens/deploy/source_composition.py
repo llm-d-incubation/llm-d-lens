@@ -25,7 +25,7 @@ import yaml
 from llm_d_lens.cluster.registry import validate_container_image_ref
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
 from llm_d_lens.deploy.data_plane import PLAINTEXT_EPP_VALUES_PATH
-from llm_d_lens.deploy.providers.hardware_profile import resolve_cluster_vllm_image
+from llm_d_lens.deploy.providers.hardware_profile import resolve_cluster_vllm_image, runtime_image
 from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
 from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
@@ -1189,7 +1189,12 @@ def bind_autoscaling_targets(parsed: list[dict], cluster_id: str | None) -> None
     scaled_objects = [doc for doc in parsed if doc.get("kind") == "ScaledObject"]
     if not scaled_objects:
         return
-    workloads = [item for item in workload_roles(parsed) if item["kind"] in {"Deployment", "LeaderWorkerSet"}]
+    workloads = [
+        item
+        for item in workload_roles(parsed)
+        if item["kind"] in {"Deployment", "LeaderWorkerSet"}
+        and any(container.get("name") == "modelserver" for container in item["pod"].get("containers", []))
+    ]
     from llm_d_lens.monitoring.service_links import monitoring_service_reference
 
     prometheus = monitoring_service_reference(cluster_id, "prometheus")
@@ -1847,19 +1852,27 @@ def validate_autoscaling_request(units: list[dict], catalog: dict, body: dict) -
     other KEDA signals and the WVA/slo-aware/multi-inference-pool/kueue-rebalancing Guides
     require Flow Control or an existing pool and are not yet validated end-to-end.
     """
-    requested_autoscaling_guides = {
+    requested_guides = {
         asset["guide"]
         for selection in units
         if (asset := next((item for item in catalog["assets"] if item["path"] == selection.get("path")), None))
-        and asset["guide"].startswith(AUTOSCALING_GUIDE_PREFIX)
     }
+    requested_autoscaling_guides = {guide for guide in requested_guides if guide.startswith(AUTOSCALING_GUIDE_PREFIX)}
     if not requested_autoscaling_guides:
+        if body.get("autoscalingEnabled") is True:
+            raise GuideError(
+                f"Automatic scaling is enabled, so {SUPPORTED_AUTOSCALING_GUIDE} must be included in the composition."
+            )
         return
     if body.get("autoscalingEnabled") is not True:
         raise GuideError(
             "Automatic scaling is disabled for this deployment; enable it explicitly before including a "
             "workload-autoscaling Guide."
         )
+    plan_guides = set((body.get("sourcePlan") or {}).get("guides") or [])
+    capabilities = (body.get("guideSelection") or {}).get("capabilities") or {}
+    if "pd-disaggregation" in requested_guides | plan_guides or capabilities.get("transfer") is True:
+        raise GuideError("Automatic scaling cannot be combined with Prefill / Decode separation (pd-disaggregation).")
     unsupported = requested_autoscaling_guides - {SUPPORTED_AUTOSCALING_GUIDE}
     if unsupported:
         raise GuideError(
@@ -1927,7 +1940,13 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
     if plan.get("workloadPatches") or plan.get("existingModelIntegration") or plan.get("existingPoolIntegration"):
         raise GuideError("Existing-workload mutations require a separate operational workflow.")
     cluster_vllm_image = resolve_cluster_vllm_image(body["clusterId"])
-    effective_unit_image = explicit_image or cluster_vllm_image
+    # Sources like pd-disaggregation base leave REPLACE_MODEL_SERVER_IMAGE for the caller to fill.
+    effective_unit_image = (
+        explicit_image
+        or cluster_vllm_image
+        or runtime_image(accelerator=(body.get("guideSelection") or {}).get("accelerator"))
+        or None
+    )
     validate_autoscaling_request(units, catalog, body)
     for selection in units:
         asset = next((item for item in catalog["assets"] if item["path"] == selection.get("path")), None)
@@ -2113,8 +2132,20 @@ async def compose(request, body: dict, shared: dict | None = None) -> dict:
         if not any(doc["kind"] == "Namespace" and doc["metadata"]["name"] == body["namespace"] for doc in parsed):
             raise GuideError("Final YAML must retain the deployment namespace.")
         bind_model(parsed, binding, explicit_image if explicit_override else None)
+        bind_autoscaling_targets(parsed, body["clusterId"])
         validate_engine_parameters(parsed)
         parsed = apply_reviewed_placement(parsed, body.get("runtimeConfiguration") or {}, body.get("_placement"))
+    has_scaled_object = any(doc.get("kind") == "ScaledObject" for doc in parsed)
+    if body.get("autoscalingEnabled") is True and not has_scaled_object:
+        raise GuideError("Automatic scaling is enabled, but the rendered manifest contains no ScaledObject.")
+    if body.get("autoscalingEnabled") is not True and has_scaled_object:
+        raise GuideError(
+            "Automatic scaling is disabled for this deployment; enable it explicitly before including a ScaledObject."
+        )
+    if has_scaled_object and any(
+        item["role"] == "prefill" or item["kind"] == "DisaggregatedSet" for item in workload_roles(parsed)
+    ):
+        raise GuideError("Automatic scaling cannot be combined with Prefill / Decode separation (pd-disaggregation).")
 
     def resolved(text):
         placeholders = re.findall(r"\$\{[A-Z][A-Z0-9_]*\}|REPLACE_MODEL_SERVER_IMAGE", text)

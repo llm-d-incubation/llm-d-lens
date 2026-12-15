@@ -30,6 +30,7 @@ import {
 } from '../api/agenticDeploymentBackend';
 import { DeploymentPlanGraph } from './DeploymentPlanGraph';
 import DeploymentPlanScene from './DeploymentPlanScene';
+import { AutoscalingControl } from './DeploymentRequirementsForm';
 
 const runtimeFields = [
     ['max_model_len', 'Maximum context tokens', 256, 1048576, 1],
@@ -229,9 +230,8 @@ export function DeploymentPlanReview({ content = '', candidate, model, mode = 'm
                     <p className="text-xs text-theme-muted">Automatic includes applicable compatible optimizations in Manual; Agentic chooses for your goal. Required options must pass checks.</p>
                     {OPTIMIZATION_CONTROLS.filter(([id]) => !focusedCapability || focusedCapability === id).map(([id, label]) => <label key={id} className="block text-sm">{label}<Select className="mt-1" value={intentDraft.requiredFeatures.includes(id) ? 'required' : intentDraft.forbiddenFeatures.includes(id) ? 'forbidden' : 'auto'} onChange={event => control(id, event.target.value)}><option value="auto">Automatic</option><option value="required">Required</option><option value="forbidden">Disabled</option></Select></label>)}
                     {(!focusedCapability || focusedCapability === 'autoscaling') && <div className="border-t border-theme-border pt-3">
-                        <Checkbox label="Automatic scaling (in-flight signal)" checked={autoscalingRequested(intentDraft)}
-                            onChange={event => setIntentDraft(current => withAutoscaling(current, event.target.checked))} />
-                        <p className="ml-6 mt-1 text-xs text-theme-muted">Scales the combined-serving pool with KEDA; turns off Prefill / Decode separation. Requires KEDA and Prometheus in the cluster.</p>
+                        <AutoscalingControl checked={autoscalingRequested(intentDraft)} disabled={disabled || applying}
+                            onChange={checked => setIntentDraft(current => withAutoscaling(current, checked))} />
                     </div>}
                     {focusedCapability && <p className="text-xs text-theme-muted">{decisions.find(item => item.capability_id === focusedCapability)?.reason} Use Components for replicas, parallelism and engine parameters. Dependencies are rechecked on apply.</p>}
                     <details><summary className="cursor-pointer text-sm">Optional benefit hints and tradeoffs</summary><div className="mt-3 space-y-3">

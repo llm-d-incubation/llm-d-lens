@@ -302,6 +302,17 @@ def test_unchecked_engine_cache_degrades_dependent_choices():
     assert "engine prefix cache" in choices["external_kv_cache"].reason
 
 
+def test_autoscaling_explains_why_pd_is_off():
+    from llm_d_lens.configuration.decision_engine import AUTOSCALING_PD_REASON, optimization_choices
+    from llm_d_lens.configuration.plan_models import DeploymentRequirements
+
+    requirements = DeploymentRequirements(
+        model="m", required_features=["autoscaling"], forbidden_features=["pd_disaggregation"]
+    )
+    pd = next(item for item in optimization_choices(requirements) if item.capability_id == "pd_disaggregation")
+    assert not pd.intended and pd.reason == AUTOSCALING_PD_REASON
+
+
 def _shared_request(mode="manual", **requirements):
     return _request(
         planning_mode=mode,
@@ -356,6 +367,7 @@ def test_autoscaling_preflight_only_checks_selected_cluster_when_enabled(monkeyp
         run = asyncio.run(service.create(request))
         assert calls == ([] if broken == "off" else ["keda.sh/v1alpha1", "external.metrics.k8s.io/v1beta1"])
         if broken is None:
+            assert "pd_disaggregation" in run.request.requirements.forbidden_features
             assert {item.provider_ref for item in run.candidates} <= {"optimized-baseline", "tiered-prefix-cache"}
             from dataclasses import replace as dc_replace
 
@@ -373,6 +385,27 @@ def test_autoscaling_preflight_only_checks_selected_cluster_when_enabled(monkeyp
         else:
             p95_only = asyncio.run(service.create(_shared_request(performance_targets={"ttftMs": 200, "tpotMs": 40})))
             assert p95_only.request.planning_facts.streaming_admission is None
+
+
+def test_autoscaling_rejects_pd_disaggregation_in_create(monkeypatch):
+    service = _shared_service(monkeypatch)
+    calls = []
+
+    async def discovery(command, *, cluster_id, timeout):
+        calls.append(command)
+        return SimpleNamespace(ok=True, stdout="{}")
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.run_kubectl", discovery)
+    for extra in (
+        {"required_features": ["autoscaling", "pd_disaggregation"]},
+        {
+            "required_features": ["autoscaling"],
+            "hard_constraints": {"maxAccelerators": 2, "providerRef": "pd-disaggregation"},
+        },
+    ):
+        with pytest.raises(ValueError, match="Prefill / Decode separation"):
+            asyncio.run(service.create(_shared_request(**extra)))
+    assert calls == []
 
 
 class _FirstCandidateProvider:

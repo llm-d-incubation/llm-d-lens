@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { OptimizationTable } from './OptimizationTable.jsx';
-import { optimizationRows } from '../model/deploymentPlan.js';
+import { isPlanAutoscalingEnabled, optimizationRows } from '../model/deploymentPlan.js';
 import { OPTIMIZATIONS } from '@repo/shared/inference/optimizations';
 
 const choice = (capability_id, extra = {}) => ({ capability_id, label: capability_id, checked: true, auto: false, intended: true, reason: 'Planned.', ...extra });
@@ -121,4 +121,21 @@ test('recipe-controlled capabilities expose settings instead of enabled no-op ch
     const inputs = html.match(/<input[^>]*title="Controlled by source settings[^>]*>/g) || [];
     assert.equal(inputs.length, recipes.length);
     assert.ok(inputs.every(input => input.includes('disabled=""')));
+});
+
+test('automatic scaling is excluded from the optimizations table and tracked via plan state', () => {
+    for (const autoscalingEnabled of [false, true]) {
+        const scaledPlan = {
+            ...plan,
+            source_draft: { autoscalingEnabled },
+            decisions: [
+                ...plan.decisions,
+                { capability_id: 'autoscaling', catalog_id: 'scaling', label: 'Workload autoscaling', status: autoscalingEnabled ? 'enabled' : 'unknown' },
+                { capability_id: 'guide:workload-autoscaling/keda-epp', label: 'KEDA EPP', status: autoscalingEnabled ? 'enabled' : 'user_disabled' },
+            ],
+        };
+        const ids = optimizationRows(scaledPlan, { replicas: 1, tensor_parallel_size: 1 }).map(row => row.id);
+        assert.ok(!ids.includes('autoscaling') && !ids.includes('scaling') && !ids.some(id => id.startsWith('guide:workload-autoscaling/')));
+        assert.equal(isPlanAutoscalingEnabled(scaledPlan), autoscalingEnabled);
+    }
 });

@@ -228,9 +228,28 @@ class AgenticDeploymentService:
             if not 1 <= request.planning_facts.max_candidates <= 10:
                 raise ValueError("Candidate limit must be between 1 and 10.")
             requirements = request.requirements
+            selected_provider = requirements.hard_constraints.get("providerRef")
+            if selected_provider is not None and selected_provider not in PROVIDER_MECHANISMS:
+                raise ValueError("Unsupported planning provider: " + selected_provider)
+            # Autoscaling is a source Guide add-on composed client-side and checked by the composition request.
+            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS | {"autoscaling"}
+            unknown_mechanisms = (
+                set(requirements.required_features) | set(requirements.forbidden_features)
+            ) - known_mechanisms
+            if unknown_mechanisms:
+                raise ValueError("Unsupported capability controls: " + ", ".join(sorted(unknown_mechanisms)))
             if "autoscaling" in requirements.required_features:
                 if request.planning_facts.streaming_admission is not None:
                     raise ValueError("Automatic scaling cannot be combined with SLO-aware streaming admission.")
+                if "pd_disaggregation" in requirements.required_features or selected_provider == "pd-disaggregation":
+                    raise ValueError(
+                        "Automatic scaling cannot be combined with Prefill / Decode separation (pd_disaggregation)."
+                    )
+                if "pd_disaggregation" not in requirements.forbidden_features:
+                    requirements = requirements.model_copy(
+                        update={"forbidden_features": [*requirements.forbidden_features, "pd_disaggregation"]}
+                    )
+                    request = request.model_copy(update={"requirements": requirements})
                 for api, resource in (("keda.sh/v1alpha1", "scaledobjects"), ("external.metrics.k8s.io/v1beta1", None)):
                     error = (
                         f"Automatic scaling requires access to {api}. Check KEDA installation and cluster permissions."
@@ -249,16 +268,6 @@ class AgenticDeploymentService:
                         for item in inventory.get("resources") or []
                     ):
                         raise ValueError(error)
-            selected_provider = requirements.hard_constraints.get("providerRef")
-            if selected_provider is not None and selected_provider not in PROVIDER_MECHANISMS:
-                raise ValueError("Unsupported planning provider: " + selected_provider)
-            # Autoscaling is a source Guide add-on composed client-side and checked by the composition request.
-            known_mechanisms = set().union(*PROVIDER_MECHANISMS.values()) | RUNTIME_MECHANISMS | {"autoscaling"}
-            unknown_mechanisms = (
-                set(requirements.required_features) | set(requirements.forbidden_features)
-            ) - known_mechanisms
-            if unknown_mechanisms:
-                raise ValueError("Unsupported capability controls: " + ", ".join(sorted(unknown_mechanisms)))
             if (
                 request.planner_prompt
                 and request.ai_provider_id
