@@ -170,7 +170,9 @@ def test_routes_have_permission_and_mcp_metadata(app):
         for method in route.methods:
             assert resolve_route_permission(method, route.path) == (True, "candidate:candidate:search")
     assert "/api/v1/estimate-tools/estimate" in app.openapi()["paths"]
-    assert "/api/v1/estimate-tools/recommend" in app.openapi()["paths"]
+    retired_path = "/api/v1/estimate-tools/recommend"
+    assert retired_path not in app.openapi()["paths"]
+    assert resolve_route_permission("POST", retired_path) == (False, None)
 
 
 @pytest.mark.asyncio

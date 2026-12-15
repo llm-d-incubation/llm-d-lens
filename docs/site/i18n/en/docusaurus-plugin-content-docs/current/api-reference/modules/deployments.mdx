@@ -1204,7 +1204,6 @@ is retained only in backend logs, not exposed in API results.
     | `GET /api/v1/estimate-tools` | Discover managed runtime availability and execution capabilities. |
     | `POST /api/v1/estimate-tools/support` | Check each selected tool against explicit inputs. |
     | `POST /api/v1/estimate-tools/estimate` | Run an `EstimateRequest`, returning independent `evaluations`. |
-    | `POST /api/v1/estimate-tools/recommend` | Run both tools concurrently and return their attributed candidate union. |
     | `POST /api/v1/estimate-tools/configurations/{artifact_id}/estimate` | Evaluate a readable saved configuration, enforcing saved tool choice and manifest identity. |
     | `POST /api/agentic-deployments/estimate` | Wrap a saved exact evaluation as Agentic evidence; no candidate generation or deployment. |
 
@@ -1216,6 +1215,38 @@ is retained only in backend logs, not exposed in API results.
     default to AISimulate. `estimateConfiguration`, when saved, must agree with
     manifest model, topology and runtime arguments; declared hardware and version
     remain assumptions, not cluster measurements.
+
+    Explicit batch sizes in `configuration.engine_settings` return
+    `batch_size_not_supported` for AISimulate. Unknown engine settings also
+    remain unsupported. The direct AIC estimate endpoint rejects the same batch
+    fields if supplied at the top level.
+
+    Runtime availability, request support, execution success and constraint
+    satisfaction are distinct. Batch outcomes may be `succeeded`, `partial` or
+    `failed`; inspect each evaluation's status, structured error, warnings and
+    constraint assessment. Metrics retain unit, statistic, formula, population
+    and window. Do not average or rank across tools or treat unknown as satisfied.
+    Requests are nonqueued and bounded; busy tools report `estimate_busy`.
+    The shared wall-clock deadline is at most 120 seconds. Client disconnect
+    cancels work and awaits worker cleanup.
+
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+    Use `llm_d_lens.estimate_tools.service.default_estimator()` and its
+    `discover()`, `await support(request)` and `await estimate(request)` methods.
+    Inputs use `EstimateRequest` from `llm_d_lens.estimate_tools.models`;
+    results use `ToolSupport` and `BatchResult`. `EstimateService` also accepts
+    explicit server-owned `blis_profiles` for isolated integrations. Never accept
+    executable paths or runtime installation directives from a request.
+
+    Pass batch inputs through `EstimateRequest.configuration.engine_settings`;
+    omitted keys remain omitted from the native call. Direct
+    `AICEstimateRequest` uses optional `batch_size`, `prefill_batch_size` and
+    `decode_batch_size` fields with the same mode restrictions.
+
+    Call `await recommend(request)` with `RecommendationRequest` to get a
+    `RecommendationResult`. This method is not exposed through REST or MCP.
 
     `RecommendationRequest` uses both tools. AISimulate accepts `constant` or
     `native_random` token lengths; BLIS returns `unsupported` for `native_random`.
@@ -1247,6 +1278,9 @@ is retained only in backend logs, not exposed in API results.
     `aisimulate_min_goodput_rps`, `aisimulate_sweep_algorithm` (`random` or
     `bayesian`), `aisimulate_candidates_per_round`, `aisimulate_max_rounds`,
     and `aisimulate_sweep_seed`. Coverage is bounded, not exhaustive.
+    Pareto requires at least two distinct objectives; `min_gpus` is not a
+    Pareto objective. `min_gpus` and `aisimulate_min_goodput_rps` require a
+    fixed load and cannot be used with `find_capacity`.
 
     `configuration.engine_version`, vLLM `model.precision` or
     `model.quantization`, and component settings such as `gemm_dtype` and
@@ -1264,11 +1298,13 @@ is retained only in backend logs, not exposed in API results.
     `kv_cache_bytes_per_token` for the same role. `cp_size` and `dcp_size` remain
     fixed-estimate-only. BLIS recommendation still requires the original
     aggregated TP/replica grid without PP, DP, or EP; other searches return a
-    separate BLIS `unsupported` result.
+    separate BLIS `unsupported` result. `speculation` requires vLLM.
 
     AISimulate honors shared `prefix_tokens` and `input_includes_prefix`,
     `random_range_ratio` for `native_random`, and explicit `run.num_requests`,
-    `run.seed` and `run.horizon_s`. The seed sets both token and arrival randomness.
+    `run.seed` and `run.horizon_s`. Concurrency replay uses at least twice the
+    highest requested concurrency as its request count, even when
+    `run.num_requests` is lower. The seed sets both token and arrival randomness.
     The horizon limits simulated time, not the wall-clock search budget. A replay
     that does not complete all requested work cannot establish SLA feasibility.
     Generic metric constraints and `run.request_deadline_s` remain BLIS-specific.
@@ -1279,38 +1315,6 @@ is retained only in backend logs, not exposed in API results.
     for each tool's status and completion. A failed search does not discard the
     other tool's candidates. Empty results do not prove infeasibility. There is
     no global ranking, metric averaging or automatic cross-evaluation.
-
-    Explicit batch sizes in `configuration.engine_settings` return
-    `batch_size_not_supported` for AISimulate. Unknown engine settings also
-    remain unsupported. The direct AIC estimate endpoint rejects the same batch
-    fields if supplied at the top level.
-
-    Runtime availability, request support, execution success and constraint
-    satisfaction are distinct. Batch outcomes may be `succeeded`, `partial` or
-    `failed`; inspect each evaluation's status, structured error, warnings and
-    constraint assessment. Metrics retain unit, statistic, formula, population
-    and window. Do not average or rank across tools or treat unknown as satisfied.
-    Requests are nonqueued and bounded; busy tools report `estimate_busy`.
-    The shared wall-clock deadline is at most 120 seconds. Client disconnect
-    cancels work and awaits worker cleanup.
-
-  </TabItem>
-  <TabItem value="python-api" label="Python API">
-
-    Use `llm_d_lens.estimate_tools.service.default_estimator()` and its
-    `discover()`, `await support(request)` and `await estimate(request)` methods.
-    Inputs use `EstimateRequest` from `llm_d_lens.estimate_tools.models`;
-    results use `ToolSupport` and `BatchResult`. `EstimateService` also accepts
-    explicit server-owned `blis_profiles` for isolated integrations. Never accept
-    executable paths or runtime installation directives from a request.
-
-    Call `await recommend(request)` with `RecommendationRequest` to get the
-    same `RecommendationResult` as the dual-tool REST endpoint.
-
-    Pass batch inputs through `EstimateRequest.configuration.engine_settings`;
-    omitted keys remain omitted from the native call. Direct
-    `AICEstimateRequest` uses optional `batch_size`, `prefill_batch_size` and
-    `decode_batch_size` fields with the same mode restrictions.
 
   </TabItem>
 </Tabs>

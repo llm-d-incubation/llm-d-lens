@@ -503,7 +503,9 @@ class EstimateService:
         if remaining <= 0:
             raise TimeoutError
         sweep = OptimizeRequest.model_validate(
-            request.model_dump(include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids"}})
+            request.model_dump(
+                include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids", "engine_settings"}}
+            )
         )
         sweep.run = RunControls.model_validate(
             {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}

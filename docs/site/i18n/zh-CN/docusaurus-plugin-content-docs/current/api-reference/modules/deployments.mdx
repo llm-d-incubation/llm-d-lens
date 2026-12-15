@@ -967,7 +967,6 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     | `GET /api/v1/estimate-tools` | 发现受管运行时的可用性及执行能力。 |
     | `POST /api/v1/estimate-tools/support` | 针对显式输入分别检查所选工具。 |
     | `POST /api/v1/estimate-tools/estimate` | 执行 `EstimateRequest`，返回相互独立的 `evaluations`。 |
-    | `POST /api/v1/estimate-tools/recommend` | 并行运行两个工具，返回标注来源的候选并集。 |
     | `POST /api/v1/estimate-tools/configurations/{artifact_id}/estimate` | 评估有权读取的已保存配置，强制采用保存的工具选择并校验清单身份。 |
     | `POST /api/agentic-deployments/estimate` | 将已保存配置的精确估算包装为 Agentic 证据，不生成候选或部署。 |
 
@@ -978,6 +977,34 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     缺少 `estimateSelection` 的旧配置默认使用 AISimulate。
     保存的 `estimateConfiguration` 必须与清单中的模型、拓扑及运行参数一致；
     硬件和引擎版本仍属于声明假设，而非集群测量。
+
+    如果 `configuration.engine_settings` 包含显式 batch 设置，AISimulate 会返回
+    `batch_size_not_supported`，未知引擎设置也仍不受支持。直接 AIC 估算接口同样拒绝
+    请求顶层的显式 batch 字段。
+
+    运行时可用、请求受支持、执行成功及约束满足是不同状态。
+    批次状态可能是 `succeeded`、`partial` 或 `failed`；需分别检查每个工具的
+    状态、结构化错误、警告及约束判断。指标保留单位、统计量、公式、统计总体和时间窗。
+    不应对不同工具的结果求平均或合并排名，也不能将未知当作满足。
+    请求不排队且有资源上限，繁忙时返回 `estimate_busy`。
+    共享墙钟截止时间不超过 120 秒；客户端断开会取消工作并等待执行器清理。
+
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+    使用 `llm_d_lens.estimate_tools.service.default_estimator()` 及其
+    `discover()`、`await support(request)`、`await estimate(request)` 方法。
+    输入类型为 `llm_d_lens.estimate_tools.models` 中的 `EstimateRequest`，
+    返回类型为 `ToolSupport` 和 `BatchResult`。
+    `EstimateService` 也支持由服务端显式传入 `blis_profiles`，用于隔离集成。
+    不得接受请求提供的可执行文件路径或运行时安装指令。
+
+    通过 `EstimateRequest.configuration.engine_settings` 传入 batch 参数；
+    省略的键不会传入原生调用。直接使用 `AICEstimateRequest` 时，可选字段为
+    `batch_size`、`prefill_batch_size` 和 `decode_batch_size`，模式限制相同。
+
+    向 `await recommend(request)` 传入 `RecommendationRequest`，可获得
+    `RecommendationResult`。此方法不通过 REST 或 MCP 暴露。
 
     `RecommendationRequest` 使用两个工具。AISimulate 接受 `constant` 或
     `native_random` token 长度；BLIS 对 `native_random` 返回 `unsupported`。提供 BLIS 的 `objective`，
@@ -1004,6 +1031,8 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     `aisimulate_strict_sla`、`aisimulate_min_goodput_rps`、`aisimulate_sweep_algorithm`
     （`random` 或 `bayesian`）、`aisimulate_candidates_per_round`、`aisimulate_max_rounds`
     和 `aisimulate_sweep_seed` 配置优化目标与搜索器。搜索有预算上限，不保证穷举。
+    Pareto 需要至少两个不同的目标，且不能包含 `min_gpus`。`min_gpus`
+    和 `aisimulate_min_goodput_rps` 需要固定负载，不能用于 `find_capacity`。
 
     `configuration.engine_version`、vLLM 的 `model.precision` 或
     `model.quantization`，以及 `gemm_dtype`、`kv_cache_dtype` 等分项设置都是固定输入，
@@ -1019,11 +1048,12 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     `host_offload` 是固定设置，需要为同一角色指定 `kv_cache_bytes_per_token`。
     `cp_size` 和 `dcp_size` 仍仅支持固定估算。BLIS 推荐仍要求
     原有的聚合 TP/副本网格，且不接受 PP、DP 或 EP；其他搜索会单独返回 BLIS
-    `unsupported` 状态。
+    `unsupported` 状态。`speculation` 需要 vLLM。
 
     AISimulate 支持共享 `prefix_tokens`、`input_includes_prefix`、`native_random`
     的 `random_range_ratio`，以及显式的 `run.num_requests`、`run.seed` 和
-    `run.horizon_s`。种子同时控制 token 长度和到达时间的随机性。时长限制的是仿真时间，
+    `run.horizon_s`。即使 `run.num_requests` 更低，并发回放的请求数也至少是
+    所请求最高并发数的两倍。种子同时控制 token 长度和到达时间的随机性。时长限制的是仿真时间，
     而不是搜索的墙钟预算。未完成全部请求的回放不能证明满足 SLA。
     通用指标约束和 `run.request_deadline_s` 仍仅适用于 BLIS。
 
@@ -1031,34 +1061,6 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     才去重；TP 和副本相同但引擎版本或设置不同的候选仍分开。通过 `searches` 查看
     各工具状态和是否完成。一方失败不会丢弃另一方的候选。无结果不代表无可行解。
     接口不做跨工具排名、指标平均或自动交叉评估。
-
-    如果 `configuration.engine_settings` 包含显式 batch 设置，AISimulate 会返回
-    `batch_size_not_supported`，未知引擎设置也仍不受支持。直接 AIC 估算接口同样拒绝
-    请求顶层的显式 batch 字段。
-
-    运行时可用、请求受支持、执行成功及约束满足是不同状态。
-    批次状态可能是 `succeeded`、`partial` 或 `failed`；需分别检查每个工具的
-    状态、结构化错误、警告及约束判断。指标保留单位、统计量、公式、统计总体和时间窗。
-    不应对不同工具的结果求平均或合并排名，也不能将未知当作满足。
-    请求不排队且有资源上限，繁忙时返回 `estimate_busy`。
-    共享墙钟截止时间不超过 120 秒；客户端断开会取消工作并等待执行器清理。
-
-  </TabItem>
-  <TabItem value="python-api" label="Python API">
-
-    使用 `llm_d_lens.estimate_tools.service.default_estimator()` 及其
-    `discover()`、`await support(request)`、`await estimate(request)` 方法。
-    输入类型为 `llm_d_lens.estimate_tools.models` 中的 `EstimateRequest`，
-    返回类型为 `ToolSupport` 和 `BatchResult`。
-    `EstimateService` 也支持由服务端显式传入 `blis_profiles`，用于隔离集成。
-    不得接受请求提供的可执行文件路径或运行时安装指令。
-
-    向 `await recommend(request)` 传入 `RecommendationRequest`，可获得与双工具
-    REST 接口相同的 `RecommendationResult`。
-
-    通过 `EstimateRequest.configuration.engine_settings` 传入 batch 参数；
-    省略的键不会传入原生调用。直接使用 `AICEstimateRequest` 时，可选字段为
-    `batch_size`、`prefill_batch_size` 和 `decode_batch_size`，模式限制相同。
 
   </TabItem>
 </Tabs>

@@ -412,12 +412,18 @@ class RecommendationRequest(OptimizeRequest):
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
         if self.budget.cross_evaluations:
             raise ValueError("Candidate union does not automatically cross-evaluate candidates")
-        if self.aisimulate_target == "pareto" and not self.aisimulate_pareto_objectives:
-            raise ValueError("AISimulate Pareto target requires at least one Pareto objective")
-        if self.aisimulate_pareto_objectives and self.aisimulate_target not in {None, "pareto"}:
+        if self.aisimulate_target == "pareto" and len(self.aisimulate_pareto_objectives) < 2:
+            raise ValueError("AISimulate Pareto target requires at least two Pareto objectives")
+        if self.aisimulate_pareto_objectives and self.aisimulate_target != "pareto":
             raise ValueError("AISimulate Pareto objectives require target='pareto'")
+        if "min_gpus" in self.aisimulate_pareto_objectives:
+            raise ValueError("AISimulate min_gpus is not a Pareto objective")
         if len(set(self.aisimulate_pareto_objectives)) != len(self.aisimulate_pareto_objectives):
             raise ValueError("AISimulate Pareto objectives must be unique")
+        if self.space.mode == "find_capacity" and (
+            self.aisimulate_target == "min_gpus" or self.aisimulate_min_goodput_rps is not None
+        ):
+            raise ValueError("AISimulate min_gpus and min_goodput_rps optimization requires a fixed load")
         if self.aisimulate_min_goodput_rps is not None and self.aisimulate_target not in {None, "min_gpus"}:
             raise ValueError("AISimulate min_goodput_rps is only supported with target='min_gpus'")
         axes_by_role = self.recommendation_axes()
