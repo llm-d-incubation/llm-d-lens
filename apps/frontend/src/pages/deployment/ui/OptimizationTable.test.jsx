@@ -31,10 +31,34 @@ test('rows separate enabled, turned off, Auto off and degraded optimizations', (
     assert.deepEqual(rows.prefix_routing.parameters, [['Scorer', 'Prefix affinity + load']]);
     assert.equal(rows.chunked_prefill.state, 'Off');
     assert.equal(rows.pd_disaggregation.state, 'Auto: off');
+    assert.equal(rows.pd_disaggregation.checked, false);
     assert.equal(rows.external_kv_cache.state, 'Degraded');
     assert.equal(rows.external_kv_cache.reason, 'No host-memory budget.');
     assert.equal(rows['flow-control'].selectable, false);
     assert.equal(rows.tracing, undefined);
+});
+
+test('P/D checkbox reflects whether the plan established the split topology', () => {
+    const reason = 'Changes the prefill/decode topology.';
+    const blockedPlan = {
+        ...plan,
+        optimization_choices: plan.optimization_choices.map(item => item.capability_id === 'pd_disaggregation'
+            ? { ...item, auto: false, intended: true }
+            : item),
+        decisions: [...plan.decisions, { capability_id: 'pd_disaggregation', status: 'blocked', reason }],
+    };
+    const blocked = optimizationRows(blockedPlan, { prefill_replicas: 1, replicas: 1 }).find(row => row.id === 'pd_disaggregation');
+    assert.equal(blocked.checked, false);
+    assert.equal(blocked.state, 'Degraded');
+    assert.equal(blocked.reason, reason);
+
+    const appliedPlan = {
+        ...blockedPlan,
+        decisions: [...plan.decisions, { capability_id: 'pd_disaggregation', status: 'enabled', reason: 'Established by the plan.' }],
+    };
+    const applied = optimizationRows(appliedPlan, { prefill_replicas: 1, replicas: 1 }).find(row => row.id === 'pd_disaggregation');
+    assert.equal(applied.checked, true);
+    assert.equal(applied.state, 'Enabled');
 });
 
 test('unchecked plans report pending checks and Agentic reports unselected optimizations neutrally', () => {
