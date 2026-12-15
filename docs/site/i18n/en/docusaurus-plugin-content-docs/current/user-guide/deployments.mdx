@@ -324,19 +324,22 @@ the AI from the goal and can be corrected after planning in Deployment settings.
 Changing P/D to **Required** in Deployment settings excludes aggregated serving. Blank inputs remain
 unspecified; saved constraints remain visible when reopened.
 
-In Manual, enter **Shared input prefix (%)** (1–99) to opt into AISimulate joint
-recommendation with CPU KV offload and Dynamo prefix routing. Blank workload
-fields use synthetic defaults; supplied mean token counts and a load target refine
-the search. When the tensor-parallel choices share a host-cache block
+Manual runs AISimulate joint search by default, comparing CPU KV offload and
+Dynamo prefix routing independently. Turn off one optimization to exclude it;
+turn off both, or disable engine prefix caching, to use regular Manual planning.
+**Shared input prefix (%)** (1–99) optionally sets the simulated shared-prefix ratio.
+Blank workload fields use synthetic defaults; supplied mean token counts and a
+load target refine the search. When the tensor-parallel choices share a host-cache block
 budget and AISimulate confirms the resulting KV layout, Lens runs one search per
 serving topology. Otherwise it searches tensor-parallel sizes separately. P/D
 candidates still use matching tensor parallelism for prefill and decode.
 **Balanced** maximizes output throughput per accelerator,
 **Low latency** minimizes mean end-to-end latency, and **High throughput** maximizes
 total output throughput. P95 latency targets are optional and constrain the
-simulated candidates when supplied. Leave the percentage blank to use regular
-planning. The deployment still uses llm-d precise prefix routing; passing manifest
-checks does not verify its latency SLA.
+simulated candidates when supplied. Source validation preserves the candidate's
+topology and its offload and routing choices. When prefix routing is selected,
+the deployment uses llm-d precise prefix routing, not Dynamo. Passing manifest
+checks does not verify the deployment's latency SLA.
 
 The generated plan prominently retains **Manual plan** or **Agentic plan** alongside
 the model and cluster. **Change setup** returns to the setup page; existing
@@ -463,8 +466,8 @@ expand button to swap: the full table moves to the center and the flow becomes a
 unchecking a supported switch rebuilds and rechecks the plan. Recipe-controlled settings such
 as quantization and pipeline parallelism have disabled checkboxes; use their settings button
 to edit the owning source configuration. Enabling or disabling a supported optimization in
-the flow does the same, so the flow and the table stay in sync. Checked optimizations the plan does not apply
-show a status and the reason on their row. The table also lists optimizations that come with the
+the flow does the same, so the flow and the table stay in sync. Only applied optimizations
+are checked. Unapplied optimizations show their status and reason on the row. The table also lists optimizations that come with the
 Guide recipe (for example the token load scorer, or the KV transport used by Prefill / Decode
 separation) with a short description; they are checked, configured and counted the same way.
 Unchecking the KV transport turns off Prefill / Decode separation; other Guide optimizations are

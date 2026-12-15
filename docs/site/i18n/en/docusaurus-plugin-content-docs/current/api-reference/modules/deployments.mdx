@@ -279,9 +279,9 @@ the exact deployable `configuration`, and separate completed/pending checks.
 
 `configuration_plan.optimization_choices` lists the five user-selectable optimizations
 (`prefix_routing`, `prefix_cache`, `chunked_prefill`, `external_kv_cache`,
-`pd_disaggregation`) with `checked` (false when listed in `forbidden_features`), `auto`,
-`intended` and `reason`. A checked optimization whose final decision is not enabled was
-degraded. P/D is on by default with at least two usable accelerators. When Manual
+`pd_disaggregation`) with `checked` (true only when the current decision enables it),
+`auto`, `intended` and `reason`. A feature can be intended but not applied. P/D is on by
+default with at least two usable accelerators. When Manual
 receives mean `inputTokens` and `outputTokens`, it compares AIC's best P/D and combined
 predictions (meeting `ttftMs`/`tpotMs` first, then throughput) and records the result in
 `requirements.workload.aicPrefillDecode` and `aicPrefillDecodeReason`; without an AIC
@@ -292,8 +292,8 @@ checked optimizations, keeps SLA misses (ranked last) instead of failing, and co
 rather than retaining a standalone precise seed. With a load target, both modes size topologies from AIC
 when it supports the model and hardware.
 
-**`POST /api/agentic-deployments/optimizations/preview`** returns the same
-`optimization_choices` for a `requirements` body and an optional caller-reported
+**`POST /api/agentic-deployments/optimizations/preview`** returns choices for a
+`requirements` body (`checked` means not forbidden) and an optional caller-reported
 `available_accelerators`. It is pure computation with no cluster access and requires
 `deployment:agentic:read`.
 
@@ -333,9 +333,8 @@ The default `balanced` objective and remaining ties prefer fewer accelerators. R
 diversity, including independent routing choices. Rationale exposes this policy, not a measured optimum. Cache and routing compositions
 do not inherit performance evidence from their uncomposed topology.
 
-In Manual, joint Dynamo search runs by default when neither
-`external_kv_cache` nor `prefix_routing` is listed in
-`requirements.forbidden_features`, and `prefix_cache` is allowed. The search
+In Manual, joint Dynamo search runs by default when `prefix_cache` is allowed
+and at least one of `external_kv_cache` and `prefix_routing` is allowed. The search
 evaluates available on/off combinations of CPU KV offload and prefix routing;
 forbidding one feature leaves the other dimension active. Forbidding both (or
 the prerequisite `prefix_cache`) uses regular Manual candidate planning.
@@ -347,7 +346,13 @@ maps `balanced` to `throughput_per_gpu`, `latency` to `e2e_latency`, and
 if provided, they constrain candidate selection. The legacy `cost` and
 `reliability` goals retain `min_gpus` and require at least one latency target.
 `aic:dynamo-joint-search` records the optimization target, synthetic workload,
-enabled search dimensions, and feasible candidates. The QPS search offers 5% extra
+enabled search dimensions, and feasible candidates. The `joint_ranking` trace
+lists validated candidates in AISimulate order, before applying the candidate limit.
+The same order determines the initial recommendation and its alternatives.
+After source comparison, the recommendation and alternatives rank by simulation score,
+then fewer GPUs, then more capabilities verified in the final manifests. If all three
+are equal, the simulator order is preserved.
+The QPS search offers 5% extra
 load and requires at least the requested rate in simulated completed requests
 (or simulated goodput when latency targets are provided).
 No joint result does not trigger a plain-topology fallback. Source validation

@@ -246,8 +246,8 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 
 `configuration_plan.optimization_choices` 列出五个可勾选优化
 （`prefix_routing`、`prefix_cache`、`chunked_prefill`、`external_kv_cache`、
-`pd_disaggregation`），包含 `checked`（出现在 `forbidden_features` 中时为 false）、`auto`、
-`intended` 和 `reason`。已勾选但最终决策未启用的优化即为降级。至少有两个可用加速器时 P/D 默认开启。
+`pd_disaggregation`），包含 `checked`（仅在当前决策启用该优化时为 true）、`auto`、
+`intended` 和 `reason`。优化可以有启用意向但未实际应用。至少有两个可用加速器时 P/D 默认开启。
 Manual 收到平均 `inputTokens` 和 `outputTokens` 时，比较 AIC 对 P/D 与合并服务的最佳预测（先看是否满足
 `ttftMs`/`tpotMs`，再看吞吐），并将结果写入 `requirements.workload.aicPrefillDecode` 和
 `aicPrefillDecodeReason`；没有 AIC 结果时 P/D 保持开启。Manual 还会根据同一拓扑的 AIC 预测设置每个候选的
@@ -255,7 +255,7 @@ Manual 收到平均 `inputTokens` 和 `outputTokens` 时，比较 AIC 对 P/D �
 并在源码渲染阶段将 `precise-prefix-cache-routing` 组合到兼容服务拓扑上，而不保留独立的精确路由种子候选。提供负载目标时，两种模式在 AIC 支持当前模型与硬件时都用 AIC 确定拓扑规模。
 
 **`POST /api/agentic-deployments/optimizations/preview`** 根据 `requirements` 请求体和可选的
-调用方上报 `available_accelerators` 返回相同的 `optimization_choices`。该接口为纯计算，
+调用方上报的 `available_accelerators` 返回优化选项，此时 `checked` 表示未被禁止。该接口为纯计算，
 不访问集群，需要 `deployment:agentic:read` 权限。
 
 两种模式携带结构化需求时，只要主机内存预算允许，就可为聚合和 P/D 候选生成原生 CPU KV 缓存变体。
@@ -281,6 +281,9 @@ Manual 的独立 Dynamo 联合搜索使用 AISimulate，见下文。Manual 先�
 缓存与路由组合不继承未组合拓扑的性能证据。
 
 Manual 默认执行 Dynamo 联合搜索，除非 `requirements.forbidden_features` 同时禁止 `external_kv_cache` 与 `prefix_routing`，或禁止其前提 `prefix_cache`；此时改用常规 Manual 候选规划。联合搜索评估 CPU KV offload 与前缀路由可用的开关组合，关闭其中一项仍会搜索另一项。`requirements.workload.sharedPrefixPercent` 是可选的 1–99 整数，用于设置工作负载共享前缀比例。token 数和负载目标均可省略，搜索会使用合成默认值；`concurrency` 和 `requestRate` 最多填写一项。`requirements.objective` 中的 `balanced`、`latency`、`throughput` 分别映射到 `throughput_per_gpu`、`e2e_latency`、`throughput`。这三个目标的延迟约束可选；填写后会用于筛选候选。旧的 `cost` 和 `reliability` 仍使用 `min_gpus`，必须提供至少一个延迟目标。`aic:dynamo-joint-search` 记录优化目标、合成负载、启用的搜索维度和可行候选。QPS 搜索发送比目标高 5% 的负载，并要求模拟完成请求的速率不低于目标 QPS；填写延迟目标时改用模拟有效吞吐。联合搜索无结果时不会回退到普通拓扑。源码校验要求保留规划拓扑及候选启用的 offload/路由功能，不将仿真指标作为部署 SLA 的证据。
+
+`joint_ranking` 追踪在应用候选数量上限前，按 AISimulate 顺序记录通过校验的候选。初始推荐和备选方案使用同一顺序。
+源码配置比较后，先比较仿真分数，再优先 GPU 较少的候选；两者相同时，优先最终清单中已验证功能更多的候选。三项都相同时保留仿真顺序。
 
 #### 全量 Guide 源码组合
 

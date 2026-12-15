@@ -29,7 +29,7 @@ from llm_d_lens.agentic.planner import (
     WorkloadProfile,
 )
 from llm_d_lens.agentic.planning_snapshot import PlanningSnapshotStore
-from llm_d_lens.agentic.service import AgenticDeploymentService, _should_use_manual_joint_search
+from llm_d_lens.agentic.service import AgenticDeploymentService, _manual_joint_search_features
 
 _ORIGINAL_VALIDATE_MODEL_CACHE = AgenticDeploymentService._validate_model_cache
 
@@ -340,22 +340,26 @@ def _shared_request(mode="manual", *, joint_search=False, **requirements):
         ("manual", [], True),
         ("manual", ["pd_disaggregation"], True),
         ("manual", ["external_kv_cache"], True),
+        ("manual", ["cache"], True),
         ("manual", ["prefix_routing"], True),
+        ("manual", ["affinity"], True),
+        ("manual", ["index"], True),
         ("manual", ["external_kv_cache", "prefix_routing"], False),
+        ("manual", ["cache", "affinity"], False),
+        ("manual", ["cache", "index"], False),
+        ("manual", ["prefix_cache"], False),
         ("manual", ["prefix"], False),
         ("agentic", [], False),
     ],
 )
 def test_manual_joint_search_defaults_on_when_any_search_dimension_is_allowed(mode, forbidden_features, expected):
     request = _shared_request(mode=mode, joint_search=True, forbidden_features=forbidden_features)
-    assert _should_use_manual_joint_search(request) is expected
+    assert any(_manual_joint_search_features(request)) is expected
 
 
 def _shared_service(monkeypatch, *, joint_search=False):
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service._should_use_manual_joint_search",
-        lambda _request: joint_search,
-    )
+    if not joint_search:
+        monkeypatch.setattr("llm_d_lens.agentic.service._manual_joint_search_features", lambda _request: (False, False))
     monkeypatch.setattr(
         "llm_d_lens.agentic.service.require_active_session",
         lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
@@ -460,11 +464,7 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
 
     monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", unexpected_ai)
     run = asyncio.run(
-        service.create(
-            _shared_request(
-                forbidden_features=["pd_disaggregation", "external_kv_cache", "prefix_routing"]
-            )
-        )
+        service.create(_shared_request(forbidden_features=["pd_disaggregation", "external_kv_cache", "prefix_routing"]))
     )
     # Explicitly disabling both joint-search dimensions keeps the regular Manual path.
     assert run.selected_candidate.provider_ref == "optimized-baseline"
@@ -483,11 +483,9 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
     assert not choices["pd_disaggregation"].checked
     assert not choices["external_kv_cache"].checked
     assert not choices["prefix_routing"].checked
-    assert all(
-        item.checked
-        for key, item in choices.items()
-        if key not in {"pd_disaggregation", "external_kv_cache", "prefix_routing"}
-    )
+    assert {key for key, item in choices.items() if item.checked} == {
+        key for key in choices if decisions[key].status in {"enabled", "dependency"}
+    }
     assert choices["pd_disaggregation"].auto and not choices["pd_disaggregation"].intended
     assert not choices["prefix_routing"].intended
     assert run.rejected_candidates
@@ -504,7 +502,7 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
             "throughput_per_gpu",
             {"concurrency": 4},
             {},
-            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "concurrency": 4},
+            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "prefixReuse": False, "concurrency": 4},
             [],
         ),
         (
@@ -536,7 +534,7 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
             "throughput_per_gpu",
             {},
             {},
-            {},
+            {"prefixReuse": False},
             ["external_kv_cache", "prefix_routing"],
         ),
         (
@@ -584,7 +582,8 @@ def test_manual_joint_search_ranks_simulated_topologies(
         source = config["traffic"]["source"]
         assert source["new_input_tokens_per_turn"] == workload.get("inputTokens", 4000)
         assert source["output_tokens_per_turn"] == workload.get("outputTokens", 1000)
-        assert source["session"]["shared_prefix_ratio"] == workload.get("sharedPrefixPercent", 50) / 100
+        expected_ratio = workload.get("sharedPrefixPercent", 0 if workload.get("prefixReuse") is False else 50) / 100
+        assert source["session"]["shared_prefix_ratio"] == expected_ratio
         assert config["optimization"] == {"target": target, "constraints": {"max_candidate_gpus": 2}}
         if sla:
             assert config["evaluation"] == {"sla": {"ttft_ms": 200}}
@@ -603,9 +602,9 @@ def test_manual_joint_search_ranks_simulated_topologies(
                 {
                     "status": "feasible",
                     "used_gpus": tp,
-                    "score": float(tp) + (0.25 if policy == "kv_router" else 0) + (
-                        0.1 if "host_offload" in worker["kv_cache"] else 0
-                    ),
+                    "score": float(tp)
+                    + (0.25 if policy == "kv_router" else 0)
+                    + (0.1 if "host_offload" in worker["kv_cache"] else 0),
                     "metrics": {
                         "p95_ttft_ms": 50 if tp == 2 else 300,
                         "request_throughput_rps": 2.0 if tp == 2 else 1.99,
@@ -645,20 +644,36 @@ def test_manual_joint_search_ranks_simulated_topologies(
         )
     )
     assert len(calls) == 5
-    expected_tps = {2, 1} if objective == "balanced" else {2}
-    assert {item.tensor_parallel_size for item in run.candidates} == expected_tps
+    expected = [(2, True, True)]
+    if required_features:
+        expected += [(1, True, True)]
+    else:
+        expected += [(2, False, True), (2, True, False)]
+    assert [
+        (item.tensor_parallel_size, item.native_cpu_cache_gib is not None, item.prefix_routing)
+        for item in run.candidates
+    ] == expected
     candidate = run.candidates[0]
     assert candidate.tensor_parallel_size == 2
     assert candidate.prefix_routing is True and candidate.native_cpu_cache_gib == 8
     assert candidate.slo_status == "unknown"
     assert run.selected_candidate.id == candidate.id
+    retained_ids = [item.id for item in run.candidates]
+    phases = {item["phase"]: item for item in run.planning_trace}
+    assert "deterministic_ranking" not in phases
+    assert phases["joint_ranking"]["source"] == phases["scoring"]["source"] == "aisimulate"
+    assert [row["candidate_id"] for row in phases["joint_ranking"]["ranking"]][: len(retained_ids)] == retained_ids
+    assert phases["selection"]["candidate_id"] == retained_ids[0]
+    assert phases["selection"]["fallback_candidate_ids"] == retained_ids[1:]
     assert "aic:dynamo-joint-search" in run.decision_evidence_ids
     evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
     assert evidence.details["optimization_target"] == target
-    assert {
-        (row["cache_gib"] is not None, row["prefix_routing"])
-        for row in evidence.details["candidates"]
-    } == {(False, False), (False, True), (True, False), (True, True)}
+    assert {(row["cache_gib"] is not None, row["prefix_routing"]) for row in evidence.details["candidates"]} == {
+        (False, False),
+        (False, True),
+        (True, False),
+        (True, True),
+    }
     assert target in run.decision_metadata.selection_method
     assert any(item.get("unsupported") == "Fixture has no P/D model data." for item in evidence.details["runs"])
     joint_search_progress = [
@@ -676,9 +691,7 @@ def test_manual_joint_search_ranks_simulated_topologies(
         ("prefix_routing", {(False, False), (True, False)}),
     ],
 )
-def test_manual_joint_search_keeps_remaining_feature_dimension(
-    monkeypatch, forbidden_feature, expected_combinations
-):
+def test_manual_joint_search_keeps_remaining_feature_dimension(monkeypatch, forbidden_feature, expected_combinations):
     service = _shared_service(monkeypatch, joint_search=True)
     calls = []
 
@@ -720,20 +733,15 @@ def test_manual_joint_search_keeps_remaining_feature_dimension(
     monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
     monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
-    run = asyncio.run(
-        service.create(
-            _shared_request(joint_search=True, forbidden_features=[forbidden_feature])
-        )
-    )
+    run = asyncio.run(service.create(_shared_request(joint_search=True, forbidden_features=[forbidden_feature])))
 
     evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
     assert {
-        (row["cache_gib"] is not None, row["prefix_routing"])
-        for row in evidence.details["candidates"]
+        (row["cache_gib"] is not None, row["prefix_routing"]) for row in evidence.details["candidates"]
     } == expected_combinations
     assert all(
-    candidate.id.endswith(("-offload-0-router-0", "-offload-0-router-1", "-offload-1-router-0"))
-    for candidate in run.candidates
+        candidate.id.endswith(("-offload-0-router-0", "-offload-0-router-1", "-offload-1-router-0"))
+        for candidate in run.candidates
     )
     if forbidden_feature == "external_kv_cache":
         assert all("host_offload" not in config["engine"]["workers"]["aggregated"]["kv_cache"] for config in calls)
@@ -797,7 +805,9 @@ def test_manual_joint_search_merges_tp_per_mode_and_checks_auto_geometry(monkeyp
             free_gpu_count=8,
             cpu_buffer_gib=256,
             context_length=40960,
-            workload_profile=WorkloadProfile(mean_input_tokens=1000, mean_output_tokens=256, concurrency=16),
+            workload_profile=WorkloadProfile(
+                mean_input_tokens=1000, mean_output_tokens=256, concurrency=16, shared_prefix_ratio=0.5
+            ),
         ),
         cluster_snapshot={},
     )
@@ -863,9 +873,7 @@ def test_manual_joint_search_merges_tp_per_mode_and_checks_auto_geometry(monkeyp
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda _, tp_size, pp_size: 65536 // tp_size)
     monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
     evidence = asyncio.run(
-        manual_joint_search(
-            resolved, "fixture/model", 50, max_num_seqs=256, max_num_batched_tokens=8192, provider_ref=None
-        )
+        manual_joint_search(resolved, "fixture/model", max_num_seqs=256, max_num_batched_tokens=8192, provider_ref=None)
     )
     runs = evidence.details["runs"]
     assert len(runs) == (8 if geometry_mismatch else 4)
@@ -878,10 +886,12 @@ def test_manual_joint_search_merges_tp_per_mode_and_checks_auto_geometry(monkeyp
         for row in candidates
         if row["prefill_replicas"]
     } == {(2, 2)}
-    assert {
-        (row["cache_gib"] is not None, row["prefix_routing"])
-        for row in candidates
-    } == {(False, False), (False, True), (True, False), (True, True)}
+    assert {(row["cache_gib"] is not None, row["prefix_routing"]) for row in candidates} == {
+        (False, False),
+        (False, True),
+        (True, False),
+        (True, True),
+    }
 
 
 def test_manual_reports_when_no_candidate_passes_final_ranking(monkeypatch):
@@ -1135,9 +1145,7 @@ def test_manual_throughput_keeps_pd_and_aggregated_cache_candidates(monkeypatch)
         return resolved
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    run = asyncio.run(
-        service.create(_shared_request(objective="throughput", forbidden_features=["prefix_routing"]))
-    )
+    run = asyncio.run(service.create(_shared_request(objective="throughput", forbidden_features=["prefix_routing"])))
     assert run.request.requirements.workload == {}
     assert run.selected_candidate.prefill_replicas == 1
     assert run.selected_candidate.prefix_routing is False

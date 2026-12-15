@@ -3,7 +3,7 @@ import { OPTIMIZATIONS } from '@repo/shared/inference/optimizations';
 import { OPTIMIZATION_CONTROLS } from '../api/agenticDeploymentBackend';
 import { capabilityTogglePatch } from './inference-designer/deploymentSelection';
 
-/** Presentation of one optimization choice from the preview API or a plan's optimization_choices. */
+/** Presentation of one optimization choice from the intent preview API. */
 export function optimizationChoiceState(choice, checked = choice?.checked ?? true) {
     if (!checked) return { tone: 'neutral', label: 'Off' };
     if (!choice) return { tone: 'neutral', label: 'On' };
@@ -41,19 +41,17 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     const rows = OPTIMIZATION_CONTROLS.map(([id, fallbackLabel]) => {
         const choice = choices.get(id);
         const decision = decisions.find(item => item.capability_id === id);
-        const pdApplied = ACTIVE_DECISIONS.has(decision?.status);
+        const applied = ACTIVE_DECISIONS.has(decision?.status);
         const row = {
             id,
             label: fallbackLabel,
             selectable: true,
             toggleable: true,
-            checked: id === 'pd_disaggregation' ? pdApplied : choice ? choice.checked : !forbidden.has(id),
+            checked: applied,
             parameters: optimizationParameters(id, candidate),
         };
-        const pdNotAppliedButAvailable = id === 'pd_disaggregation'
-            && !row.checked && !forbidden.has(id) && choice?.checked !== false;
-        if (!row.checked && !pdNotAppliedButAvailable) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
-        if (ACTIVE_DECISIONS.has(decision?.status)) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
+        if (applied) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
+        if (forbidden.has(id)) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
         if (mode === 'manual' && choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
         if (!checked && (!decision || decision.status === 'unknown')) return { ...row, state: 'Checks pending', tone: 'info', reason: decision?.reason || choice?.reason || 'Resource checks have not run yet.' };
         if (mode === 'agentic') return { ...row, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
