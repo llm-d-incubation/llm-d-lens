@@ -126,11 +126,15 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     const budget = number('maxAccelerators', true);
     const inputTokens = number('inputTokens', true), outputTokens = number('outputTokens', true);
     const sharedPrefixPercent = mode === 'manual' ? number('sharedPrefixPercent', true) : null;
-    if (sharedPrefixPercent != null && (sharedPrefixPercent >= 100 || !inputTokens || !outputTokens || !(concurrency || requestRate))) {
-        throw new Error('Joint recommendation needs a shared prefix of 1–99%, explicit input and output tokens, and a load target.');
+    if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
+        throw new Error('Shared prefix must be between 1% and 99%.');
     }
+    const jointRequested = mode === 'manual' && (
+        sharedPrefixPercent != null
+        || ['external_kv_cache', 'prefix_routing'].every(feature => (values.requiredFeatures || []).includes(feature))
+    );
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
-    if (sharedPrefixPercent != null && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
+    if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
         throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
     }
     const plannerPrompt = mode === 'agentic' ? (values.plannerPrompt || '').trim() : '';

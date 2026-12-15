@@ -368,15 +368,53 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
 
 
 @pytest.mark.parametrize(
-    ("objective", "target", "load", "sla"),
+    ("objective", "target", "load", "sla", "workload", "required_features"),
     [
-        ("balanced", "throughput_per_gpu", {"concurrency": 4}, {}),
-        ("latency", "e2e_latency", {"concurrency": 4}, {"ttftMs": 200}),
-        ("throughput", "throughput", {"requestRate": 2}, {}),
-        ("throughput", "throughput", {"requestRate": 2}, {"ttftMs": 200}),
+        (
+            "balanced",
+            "throughput_per_gpu",
+            {"concurrency": 4},
+            {},
+            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "concurrency": 4},
+            [],
+        ),
+        (
+            "latency",
+            "e2e_latency",
+            {"concurrency": 4},
+            {"ttftMs": 200},
+            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "concurrency": 4},
+            [],
+        ),
+        (
+            "throughput",
+            "throughput",
+            {"requestRate": 2},
+            {},
+            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "requestRate": 2},
+            [],
+        ),
+        (
+            "throughput",
+            "throughput",
+            {"requestRate": 2},
+            {"ttftMs": 200},
+            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "requestRate": 2},
+            [],
+        ),
+        (
+            "balanced",
+            "throughput_per_gpu",
+            {},
+            {},
+            {},
+            ["external_kv_cache", "prefix_routing"],
+        ),
     ],
 )
-def test_manual_joint_search_ranks_simulated_topologies(monkeypatch, objective, target, load, sla):
+def test_manual_joint_search_ranks_simulated_topologies(
+    monkeypatch, objective, target, load, sla, workload, required_features
+):
     from dataclasses import replace
 
     from llm_d_lens.estimate_tools.aic.service import AICDynamoUnsupportedTopologyError
@@ -387,18 +425,25 @@ def test_manual_joint_search_ranks_simulated_topologies(monkeypatch, objective, 
     async def resolve(_cluster, _model, requested, **kwargs):
         assert not kwargs["include_supplementary_evidence"]
         return ResolvedPlanningFacts(
-            facts=replace(requested, free_gpu_count=4, vram_per_gpu_gib=48, cpu_buffer_gib=64),
+            facts=replace(requested, free_gpu_count=4, vram_per_gpu_gib=48, cpu_buffer_gib=64, context_length=8192),
             cluster_snapshot={"hardware": {"accelerators": [{"id": "nvidia", "gpuCount": 4}]}},
         )
 
     async def recommend(config):
         calls.append(config)
         assert config["router"]["policy"] == "kv_router"
-        assert config["traffic"]["load"] == (
-            {"type": "concurrency", "concurrency": 4}
+        expected_load = (
+            {"type": "concurrency", "concurrency": load["concurrency"]}
             if "concurrency" in load
-            else {"type": "constant_rate", "sessions_per_second": 1.05}
+            else {"type": "constant_rate", "sessions_per_second": load["requestRate"] * 1.05 / 2}
+            if "requestRate" in load
+            else {"type": "concurrency", "concurrency": 1}
         )
+        assert config["traffic"]["load"] == expected_load
+        source = config["traffic"]["source"]
+        assert source["new_input_tokens_per_turn"] == workload.get("inputTokens", 4000)
+        assert source["output_tokens_per_turn"] == workload.get("outputTokens", 1000)
+        assert source["session"]["shared_prefix_ratio"] == workload.get("sharedPrefixPercent", 50) / 100
         assert config["optimization"] == {"target": target, "constraints": {"max_candidate_gpus": 2}}
         if sla:
             assert config["evaluation"] == {"sla": {"ttft_ms": 200}}
@@ -445,7 +490,8 @@ def test_manual_joint_search_ranks_simulated_topologies(monkeypatch, objective, 
         service.create(
             _shared_request(
                 objective=objective,
-                workload={"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, **load},
+                workload=workload,
+                required_features=required_features,
                 performance_targets=sla,
             )
         )
