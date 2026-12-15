@@ -140,6 +140,7 @@ class RuntimeProfile(Contract):
     fabric_mappings: dict[NonemptyString, NonemptyString] = Field(default_factory=dict)
     cpu_offload_enabled: bool = False
     disagg_enabled: bool = False
+    pd_cpu_offload_enabled: bool = False
     explicit_placement_enabled: bool = False
     coefficient_ids: list[NonemptyString] = Field(default_factory=list)
     catalog_execution: bool = False
@@ -274,7 +275,9 @@ def managed_source_profile(
             "catalog_digest": tree_digest(inputs / "catalog"),
             "registry_digest": tree_digest(inputs / "registry"),
             "native_result_version": 4,
+            "cpu_offload_enabled": True,
             "disagg_enabled": True,
+            "pd_cpu_offload_enabled": revision == MANAGED_SOURCE_REVISION,
             "explicit_placement_enabled": True,
             "kernel_construction": "unknown",
             "result_digest": None,
@@ -282,7 +285,6 @@ def managed_source_profile(
             "limitations": [
                 "Experimental local build; integration evidence is not prediction accuracy validation.",
                 "Explicit P/D placement requires PP=DP=1 and TP contained within one physical node.",
-                "CPU KV offload is not verified for this build.",
             ],
         }
     )
@@ -318,6 +320,9 @@ def configured_profile(
         profile.id = "blis-v4-operator"
         profile.native_result_version = 4
         profile.catalog_execution = enable_pd_validation
+        profile.cpu_offload_enabled = (
+            inputs / "registry" / "coefficients" / "cost-model-offload-tiers.yaml"
+        ).is_file() and (inputs / "catalog" / "devices" / "storage.yaml").is_file()
         profile.disagg_enabled = enable_pd_validation
         profile.explicit_placement_enabled = enable_pd_validation
         profile.verified_request.configuration.engine_version = engine_version
@@ -634,10 +639,18 @@ def _deployment_documents(
         return Problem(code="bundle_mapping_missing", message="Managed profile needs coefficient and fabric mappings")
     if request.configuration.offload is not None and not profile.cpu_offload_enabled:
         return Problem(code="offload_not_supported", message="CPU KV offloading is not enabled by this managed profile")
-    if request.configuration.offload is not None and disaggregated:
+    if request.configuration.offload is not None and disaggregated and not profile.pd_cpu_offload_enabled:
         return Problem(
             code="pd_offload_not_supported",
-            message="This BLIS runtime does not model P/D KV transfer combined with CPU offload (MultiConnector)",
+            message="This BLIS profile has not been verified for P/D with CPU KV offload (MultiConnector)",
+        )
+    if (
+        request.configuration.offload is not None
+        and request.configuration.engine_settings.get("enable_prefix_caching") is False
+    ):
+        return Problem(
+            code="offload_requires_prefix_caching",
+            message="BLIS KV offloading requires prefix caching to be enabled",
         )
     if (request.configuration.engine, request.configuration.engine_version) != (
         expected.configuration.engine,
@@ -775,6 +788,13 @@ def _deployment_documents(
     }
     if catalog_fabric is not None:
         cluster["fabric"] = catalog_fabric
+    coefficients = list(profile.coefficient_ids)
+    if (
+        request.configuration.offload is not None
+        and "cost-model-offload-tiers" not in coefficients
+        and (profile.inputs / "registry" / "coefficients" / "cost-model-offload-tiers.yaml").is_file()
+    ):
+        coefficients.append("cost-model-offload-tiers")
     scenario: dict[str, JsonValue] = {
         "kind": "Scenario",
         "name": name,
@@ -784,7 +804,7 @@ def _deployment_documents(
             if profile.native_result_version == 1
             else {"engine": {"kind": request.configuration.engine}}
         ),
-        "coefficients": list(profile.coefficient_ids),
+        "coefficients": coefficients,
         "cluster": cluster,
     }
     deployment: dict[str, JsonValue] = {
@@ -793,7 +813,9 @@ def _deployment_documents(
         "pools": list(pools),
     }
     if disaggregated:
-        deployment["pd_transfer"] = {"connector": "NixlConnector"}
+        deployment["pd_transfer"] = {
+            "connector": "MultiConnector" if request.configuration.offload is not None else "NixlConnector"
+        }
     if request.configuration.offload is not None:
         deployment["offload"] = request.configuration.offload.model_dump(mode="json")
     return scenario, deployment
@@ -1094,7 +1116,7 @@ def _json_equal(actual: JsonValue, expected: JsonValue) -> bool:
     return actual == expected
 
 
-def _result_metrics(result: _NativeResult) -> list[Metric]:
+def _result_metrics(result: _NativeResult, *, include_cache_hit_rate: bool) -> list[Metric]:
     expected: dict[str, tuple[str, str, str, str | None, str]] = {}
     for family, formula, population, statistics in (
         ("ttft", "ttft", "per_request", ("mean", "p50", "p90", "p95", "p99")),
@@ -1131,6 +1153,13 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
                 "profiling_window",
                 "requests_per_s",
             ),
+            "cpu_tier_hit_rate": (
+                "cpu_tier_hit_rate",
+                "rate",
+                "queried_prompt_tokens",
+                None,
+                "ratio",
+            ),
         }
     )
     frame_metrics = result.frame.get("metrics")
@@ -1158,6 +1187,8 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
             raise ValueError("A latency or interactivity statistic needs measured requests")
         if identity[1] == "rate" and result.window.duration_s <= 0:
             raise ValueError("A rate needs a positive measured duration")
+        if name == "cpu_tier_hit_rate" and not 0 <= figure.value <= 1:
+            raise ValueError(f"Invalid BLIS {name}")
         metrics.append(
             Metric(
                 name=name,
@@ -1169,6 +1200,29 @@ def _result_metrics(result: _NativeResult) -> list[Metric]:
                 window=window,
             )
         )
+    if include_cache_hit_rate:
+        # The default frame reports measured cache rates in the engine report, not its metric figures.
+        engine = (result.reports or {}).get("engine")
+        cluster = engine.get("cluster") if isinstance(engine, dict) else None
+        for name, population in (("cache_hit_rate", "admissions"), ("cpu_tier_hit_rate", "queried_prompt_tokens")):
+            if name in result.metrics and name in expected:
+                continue
+            value = cluster.get(name) if isinstance(cluster, dict) else None
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+                raise ValueError(f"Invalid BLIS {name}")
+            metrics.append(
+                Metric(
+                    name=name,
+                    value=float(value),
+                    unit="ratio",
+                    statistic="rate",
+                    formula=name,
+                    population=population,
+                    window=window,
+                )
+            )
     return metrics
 
 
@@ -1883,7 +1937,7 @@ def _parse_result(
             )
         ):
             raise ValueError("Request counts do not conserve arrivals")
-        metrics = _result_metrics(result)
+        metrics = _result_metrics(result, include_cache_hit_rate=request.configuration.offload is not None)
         if (
             request.workload.distribution != "blis_native"
             and request.workload.output_tokens < 2

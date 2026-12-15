@@ -19,9 +19,36 @@ its synthetic assumptions. Source and resource checks are not performance measur
 provide **Retry checks**. Deployment confirmation rechecks current capacity.
 
 Prefix-affinity routing, P/D separation and CPU KV offload can be composed when the
-pinned source adapters support the combination. For P/D plus CPU offload, rendering
-preserves the NIXL transport and adds the source-declared cache connector through
-`MultiConnector`; unsupported transports or images are reported explicitly.
+pinned source adapters support the combination. Manual and Agentic planning can consider
+P/D with CPU KV offload when the host-memory budget permits it. For P/D plus CPU offload,
+rendering preserves the NIXL transport and adds the source-declared cache connector through
+`MultiConnector`; unsupported transports or images are reported explicitly. Exact BLIS
+estimates of the combination require a verified `MultiConnector` runtime profile; an older
+runtime may reject it. Simulation does not replace deployment checks.
+
+In Manual **Estimate performance**, select both BLIS and AISimulate with vLLM
+to align common settings in their respective JSON editors under **Runtime declarations**.
+Lens starts with the plan's declared values and can fill missing values from the
+selected BLIS profile or derive the context limit from the workload. Editing a common
+setting in either editor updates both; tool-specific settings remain separate.
+Selecting only one tool uses its own settings, without the comparison overrides.
+Estimate edits do not change the plan. Use **Check support** before comparing results:
+matching inputs do not make the simulators' scheduling or routing models identical.
+
+Lens displays AISimulate `prefix_cache_reused_ratio` whenever AISimulate reports it,
+whether or not CPU KV offload is enabled. This metric can include reuse after preemption.
+With **Enable CPU KV offload** selected, Lens also displays BLIS `cache_hit_rate` and
+AISimulate `first_admission_prefix_cache_reused_ratio` under `cache_hit_rate`.
+BLIS divides measured prefix hits by queried prompt tokens; AISimulate divides
+first-admission reused tokens by total input tokens. Expand the metric values
+in the comparison to see each definition. Neither value is a CPU-only hit rate.
+
+The separate `cpu_tier_hit_rate` row shows CPU-only reuse. BLIS divides CPU tier
+hits by queried prompt tokens in its measurement window. AISimulate divides
+CPU-reused tokens by input tokens at first admission, using replay records for
+requests with a terminal outcome. If one simulator cannot report a value, its
+cell shows **Not reported**, not zero.
+
 Routing composition retains the P/D profiles and uses affinity plugins from the same
 pinned source revision.
 Basic attention KV caching is distinct from cross-request prefix caching and CPU
