@@ -168,14 +168,16 @@ test('creation asks for business needs and lists default-on optimizations', asyn
     const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
     const html = renderToStaticMarkup(<DeploymentRequirementsForm />);
     assert.match(html, /Manual setup/);
-    assert.match(html, /New Manual plans require CPU KV offload and prefix-aware routing by default/);
+    assert.match(html, /Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements/);
     assert.match(html, /SLA targets/);
     assert.doesNotMatch(html, /P95 E2E|Shared prompts|Long inputs with short answers/);
     assert.match(html, /resource limit constrains the topology/);
-    assert.match(html, /Optimizations <span[^>]*>\/ 2 required/);
+    assert.match(html, /Optimizations <span[^>]*>\/ all on/);
     const items = html.split('</li>');
-    assert.match(items.find(item => item.includes('KV cache offload')), /Required/);
-    assert.match(items.find(item => item.includes('Prefix-aware routing')), /Required/);
+    assert.match(items.find(item => item.includes('KV cache offload')), /On/);
+    assert.match(items.find(item => item.includes('Prefix-aware routing')), /On/);
+    assert.doesNotMatch(items.find(item => item.includes('KV cache offload')), /Required/);
+    assert.doesNotMatch(items.find(item => item.includes('Prefix-aware routing')), /Required/);
     assert.match(items.find(item => item.includes('Prefill / Decode separation')), /Automatic/);
     assert.equal((html.match(/type="checkbox"[^>]*checked=""/g) || []).length, 5);
     assert.doesNotMatch(html, /placeholder="Unknown"/);
@@ -1860,7 +1862,7 @@ test('ModelMarketPage syncs automatic scaling on return from plan and regenerate
         });
         for (let i = 0; i < 6; i++) await act(async () => {});
         assert.equal(streamPayloads.length, 1);
-        assert.deepEqual(streamPayloads[0].requirements.required_features, ['external_kv_cache', 'prefix_routing']);
+        assert.deepEqual(streamPayloads[0].requirements.required_features, []);
 
         // Return to Create deployment via "Change setup" after the plan switched to automatic scaling.
         const backBtn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Change setup')[0];
@@ -1887,7 +1889,7 @@ test('ModelMarketPage syncs automatic scaling on return from plan and regenerate
         });
         for (let i = 0; i < 6; i++) await act(async () => {});
         assert.equal(streamPayloads.length, 2, 'Generate plan must start a new planning run instead of reusing stale sessionStorage');
-        assert.deepEqual(streamPayloads[1].requirements.required_features, ['external_kv_cache', 'prefix_routing']);
+        assert.deepEqual(streamPayloads[1].requirements.required_features, []);
         assert.ok(!streamPayloads[1].requirements.forbidden_features.includes('pd_disaggregation'));
         void findButton;
         void clickButton;

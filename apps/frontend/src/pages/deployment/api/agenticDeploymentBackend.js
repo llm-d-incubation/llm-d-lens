@@ -16,10 +16,10 @@ export const DEFAULT_REQUIREMENTS = {
     maxCandidates: '3', maxDuration: '60', allowTrial: false,
 };
 
-export function defaultRequirements(mode) {
+export function defaultRequirements() {
     return {
         ...DEFAULT_REQUIREMENTS,
-        requiredFeatures: mode === 'manual' ? ['external_kv_cache', 'prefix_routing'] : [],
+        requiredFeatures: [],
         forbiddenFeatures: [],
     };
 }
@@ -146,10 +146,13 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
         throw new Error('Shared prefix must be between 1% and 99%.');
     }
-    const jointRequested = mode === 'manual' && (
-        sharedPrefixPercent != null
-        || ['external_kv_cache', 'prefix_routing'].every(feature => (values.requiredFeatures || []).includes(feature))
-    );
+    const forbiddenFeatures = new Set(values.forbiddenFeatures || []);
+    const jointRequested = mode === 'manual'
+        && !['prefix_cache', 'prefix'].some(feature => forbiddenFeatures.has(feature))
+        && (
+            !['external_kv_cache', 'cache'].some(feature => forbiddenFeatures.has(feature))
+            || !['prefix_routing', 'affinity', 'index'].some(feature => forbiddenFeatures.has(feature))
+        );
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
     if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
         throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');

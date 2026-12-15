@@ -14,9 +14,27 @@ function stepHistory() {
     try { return JSON.parse(localStorage.getItem(STEP_HISTORY_KEY) || '{}'); } catch { return {}; }
 }
 
+function collapseProgressEvents(events) {
+    const collapsed = [];
+    const positions = new Map();
+    for (const event of events) {
+        const key = event.phase === 'generation' ? 'phase:generation' : event.progress_key;
+        const position = key ? positions.get(key) : undefined;
+        if (position === undefined) {
+            if (key) positions.set(key, collapsed.length);
+            collapsed.push(event);
+            continue;
+        }
+        const initial = collapsed[position];
+        collapsed[position] = { ...event, phase: initial.phase, at: initial.at };
+    }
+    return collapsed;
+}
+
 /** Per-step timing from received events (each stamped with `at`), with measured or fallback estimates. */
 export function planningTimeline(events, now = Date.now()) {
     const history = stepHistory();
+    const visibleEvents = collapseProgressEvents(events);
     const reached = Math.max(0, ...events.map(event => stepIndex(event.phase)));
     const starts = PLANNING_STEPS.map((_, index) => events.find(event => stepIndex(event.phase) === index)?.at);
     return PLANNING_STEPS.map(([label, , detail, fallback], index) => {
@@ -25,7 +43,7 @@ export function planningTimeline(events, now = Date.now()) {
         const seconds = start ? Math.max(0, Math.round(((end ?? now) - start) / 1000)) : null;
         return { label, detail, estimate: history[label] ?? fallback, measured: label in history, seconds,
             state: index < reached ? 'done' : index === reached ? 'active' : 'pending',
-            events: events.filter(event => stepIndex(event.phase) === index) };
+            events: visibleEvents.filter(event => stepIndex(event.phase) === index) };
     });
 }
 

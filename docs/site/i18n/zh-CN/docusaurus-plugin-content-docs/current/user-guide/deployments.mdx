@@ -224,9 +224,10 @@ Lens 为模型服务器 Pod 设置 **120 秒**终止宽限期和 **5 秒** preSt
 **Reset to defaults** 清除全部覆盖值。
 两种模式都不要求先填写硬件规格或选择 Guide。
 
-新建 Manual 规划默认将 CPU KV offload 和前缀感知路由设为 **Required**。
-Prefill / Decode 分离为 **Automatic**，聚合与分离部署都可以带着卸载和路由参与比较。
-候选必须通过固定源码与资源检查；没有合格候选时，规划会显示兼容性原因。已保存方案的要求保持不变。
+Manual 默认勾选 CPU KV offload 和前缀感知路由作为自动优化，而不是 **Required**。
+规划器会在拓扑、硬件、固定源码和资源检查支持时尝试启用；不兼容时仍可选择不含这些优化的候选。
+Prefill / Decode 分离也为 **Automatic**，因此聚合与分离服务都可参与比较。取消勾选会明确排除该优化。
+已保存方案的要求保持不变。
 
 **Generate plan**（Manual）在兼容时启用勾选的核心优化，并进入配置审阅。
 **Optimize for** 在同一入口页为两种模式提供 Balanced、Low latency、High throughput：
@@ -239,7 +240,7 @@ Agentic 需要 AI 提供方，没有时 Agentic 选项不可用。AI 请求失�
 **Load target（负载目标）**开关在并发与 QPS 之间二选一。Agentic 的共享提示词和长输入提示由 AI 从目标推断，规划后可在 Deployment settings 中修正。Manual 另有 **Optimizations（优化）**勾选列表，取消勾选的项会成为禁止的优化。
 P/D 为 **Automatic** 时，填写请求形态可供 AIC 比较分离与合并部署；在部署设置中改为 **Required** 会排除合并部署。
 
-在 Manual 中，填写 **Shared input prefix (%)（共享输入前缀比例）**（1–99）、平均输入和输出 token 数及一个负载目标，即可启用同时使用 CPU KV offload 和 Dynamo 前缀路由的 AISimulate 联合推荐。多个张量并行度使用相同的主机缓存块数，且 AISimulate 返回的 KV 布局通过核对时，Lens 对每种服务拓扑只搜索一次；否则逐个并行度搜索。P/D 候选的 Prefill 和 Decode 仍使用相同的张量并行度。**Balanced** 最大化每卡输出吞吐量，**Low latency** 最小化平均端到端延迟，**High throughput** 最大化总输出吞吐量。P95 延迟目标可选；填写后会约束仿真候选。前缀比例留空则沿用普通规划。实际部署仍使用 llm-d 精确前缀路由；清单校验通过不代表部署满足延迟 SLA。
+在 Manual 中，填写 **Shared input prefix (%)（共享输入前缀比例）**（1–99）即可选择启用同时使用 CPU KV offload 和 Dynamo 前缀路由的 AISimulate 联合推荐。未填写的负载使用合成默认值；输入/输出 token 数和负载目标可进一步细化搜索。多个张量并行度使用相同的主机缓存块数，且 AISimulate 返回的 KV 布局通过核对时，Lens 对每种服务拓扑只搜索一次；否则逐个并行度搜索。P/D 候选的 Prefill 和 Decode 仍使用相同的张量并行度。**Balanced** 最大化每卡输出吞吐量，**Low latency** 最小化平均端到端延迟，**High throughput** 最大化总输出吞吐量。P95 延迟目标可选；填写后会约束仿真候选。前缀比例留空则沿用普通规划。实际部署仍使用 llm-d 精确前缀路由；清单校验通过不代表部署满足延迟 SLA。
 留空保持未指定，重新编辑时已保存的约束会展开显示。
 
 方案标题突出 **Manual plan** 或 **Agentic plan**，同时显示模型和集群。

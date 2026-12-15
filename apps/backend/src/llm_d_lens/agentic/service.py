@@ -147,6 +147,30 @@ def candidate_validation_message(candidates) -> str:
     return message
 
 
+_MANUAL_JOINT_PREFIX_CACHE_FEATURES = frozenset({"prefix_cache", "prefix"})
+_MANUAL_JOINT_OFFLOAD_FEATURES = frozenset({"external_kv_cache", "cache"})
+_MANUAL_JOINT_ROUTING_FEATURES = frozenset({"prefix_routing", "affinity", "index"})
+
+
+def _manual_joint_search_features(request: AgenticDeploymentCreateRequest) -> tuple[bool, bool]:
+    requirements = request.requirements
+    forbidden = set(requirements.forbidden_features) if requirements else set()
+    prefix_cache_allowed = not _MANUAL_JOINT_PREFIX_CACHE_FEATURES.intersection(forbidden)
+    return (
+        prefix_cache_allowed and not _MANUAL_JOINT_OFFLOAD_FEATURES.intersection(forbidden),
+        prefix_cache_allowed and not _MANUAL_JOINT_ROUTING_FEATURES.intersection(forbidden),
+    )
+
+
+def _should_use_manual_joint_search(request: AgenticDeploymentCreateRequest) -> bool:
+    allow_cpu_offload, allow_prefix_routing = _manual_joint_search_features(request)
+    return (
+        request.planning_mode == "manual"
+        and request.requirements is not None
+        and (allow_cpu_offload or allow_prefix_routing)
+    )
+
+
 class AgenticDeploymentService:
     """Retain Agentic orchestration state while delegating infrastructure work."""
 
@@ -375,16 +399,18 @@ class AgenticDeploymentService:
         requirements = request.requirements
         joint_percent = (
             requirements.workload.get("sharedPrefixPercent")
-            if request.planning_mode == "manual" and requirements is not None
+            if requirements is not None
             else None
         )
-        joint_search = (
-            requirements is not None
-            and request.planning_mode == "manual"
-            and (
-                joint_percent is not None
-                or {"external_kv_cache", "prefix_routing"}.issubset(requirements.required_features)
+        joint_search = _should_use_manual_joint_search(request)
+        allow_cpu_offload, allow_prefix_routing = _manual_joint_search_features(request)
+        joint_features = " and ".join(
+            name
+            for enabled, name in (
+                (allow_cpu_offload, "G2 CPU KV offload (host memory)"),
+                (allow_prefix_routing, "Dynamo KV Router"),
             )
+            if enabled
         )
         with self._snapshot_store.capture_requests(run_id, "generator") as generator_requests:
             if joint_search:
@@ -393,7 +419,8 @@ class AgenticDeploymentService:
                     {
                         "phase": "generation",
                         "status": "running",
-                        "message": "Searching with AISimulate Dynamo KV Router and CPU KV offload.",
+                        "progress_key": "manual_joint_search_generation",
+                        "message": f"Joint search is comparing {joint_features} options across aggregated and P/D topologies.",
                     },
                 )
                 resolved = await resolve_planning_facts(
@@ -408,13 +435,25 @@ class AgenticDeploymentService:
                     resolved,
                     joint_percent,
                 )
+                searched_features = generation["feature_search"]
+                completed_joint_features = " and ".join(
+                    name
+                    for enabled, name in (
+                        (searched_features["cpu_kv_offload"], "G2 CPU KV offload (host memory)"),
+                        (searched_features["prefix_routing"], "Dynamo KV Router"),
+                    )
+                    if enabled
+                )
+                skipped_offload = searched_features["cpu_kv_offload_skip_reason"]
+                skipped_note = f" CPU KV offload was skipped: {skipped_offload}" if skipped_offload else ""
                 await self._emit_progress(
                     on_progress,
                     {
                         "phase": "generation",
                         "status": "complete",
-                        "message": f"Joint search used G2 CPU KV offload and Dynamo KV Router from the start. "
-                        f"{len(candidates)} simulated topology candidate(s) passed initial cluster validation.",
+                        "progress_key": "manual_joint_search_generation",
+                        "message": f"Joint search compared {completed_joint_features} options from the start."
+                        f"{skipped_note} {len(candidates)} simulated topology candidate(s) passed initial cluster validation.",
                     },
                 )
             else:
@@ -919,21 +958,16 @@ class AgenticDeploymentService:
 
     @staticmethod
     async def _generate_manual_joint(
-        request: AgenticDeploymentCreateRequest, resolved: ResolvedPlanningFacts, prefix_percent: int
+        request: AgenticDeploymentCreateRequest, resolved: ResolvedPlanningFacts, prefix_percent: int | None
     ) -> tuple[list[PlannedCandidate], dict[str, Any], ResolvedPlanningFacts]:
         requirement = request.requirements
         if requirement is None:
             raise ValueError("Joint recommendation requires structured Manual requirements.")
-        if set(requirement.forbidden_features) & {
-            "prefix_cache",
-            "external_kv_cache",
-            "prefix_routing",
-            "prefix",
-            "cache",
-            "affinity",
-            "index",
-        }:
-            raise ValueError("Joint recommendation requires CPU KV offload, prefix caching and precise prefix routing.")
+        if _MANUAL_JOINT_PREFIX_CACHE_FEATURES.intersection(requirement.forbidden_features):
+            raise ValueError("Joint recommendation requires engine prefix caching.")
+        allow_cpu_offload, allow_prefix_routing = _manual_joint_search_features(request)
+        if not allow_cpu_offload and not allow_prefix_routing:
+            raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
         provider_ref = requirement.hard_constraints.get("providerRef")
         if "pd_disaggregation" in requirement.forbidden_features or "transfer" in requirement.forbidden_features:
             if provider_ref == "pd-disaggregation":
@@ -955,6 +989,8 @@ class AgenticDeploymentService:
             max_num_seqs=request.max_num_seqs,
             max_num_batched_tokens=request.max_num_batched_tokens,
             provider_ref=provider_ref,
+            allow_cpu_offload=allow_cpu_offload,
+            allow_prefix_routing=allow_prefix_routing,
         )
         optimization_target = evidence.details["optimization_target"]
         facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))
@@ -968,8 +1004,9 @@ class AgenticDeploymentService:
                         "phase": "aic",
                         "status": "complete",
                         "evidence_id": JOINT_SEARCH_ID,
-                        "router": "kv_router",
-                        "host_offload": "G2",
+                        "router": "round_robin or kv_router" if allow_prefix_routing else "round_robin",
+                        "host_offload": "optional G2" if evidence.details["feature_search"]["cpu_kv_offload"] else None,
+                        "feature_search": evidence.details["feature_search"],
                         "search_target": optimization_target,
                     },
                 ],
@@ -982,29 +1019,52 @@ class AgenticDeploymentService:
             "prefill_tensor_parallel_size",
             "prefill_replicas",
         )
-        proposals, cache_sizes = [], {}
+        proposals, rejected = [], []
+        candidates = []
+        feature_groups: dict[tuple[bool, bool], list[dict[str, Any]]] = {}
         for row in evidence.details["candidates"]:
-            topology = {key: row[key] for key in topology_fields}
-            cache_sizes.setdefault(tuple(topology.values()), row["cache_gib"])
-            proposals.append(
-                CandidateProposal(
-                    **topology,
-                    rationale="AISimulate Dynamo joint CPU KV offload and prefix routing recommendation.",
-                    evidence_ids=[JOINT_SEARCH_ID],
+            feature_groups.setdefault((row["cache_gib"] is not None, row["prefix_routing"]), []).append(row)
+        for (offload_enabled, prefix_routing), rows in feature_groups.items():
+            rows_by_topology = {
+                tuple(row[key] for key in topology_fields): row
+                for row in rows
+            }
+            group_proposals = []
+            feature_names = [
+                name
+                for enabled, name in (
+                    (offload_enabled, "G2 CPU KV offload"),
+                    (prefix_routing, "Dynamo KV Router"),
                 )
+                if enabled
+            ]
+            feature_description = " and ".join(feature_names) if feature_names else "baseline"
+            for row in rows:
+                topology = {key: row[key] for key in topology_fields}
+                group_proposals.append(
+                    CandidateProposal(
+                        **topology,
+                        rationale=f"AISimulate Dynamo joint topology and {feature_description} recommendation.",
+                        evidence_ids=[JOINT_SEARCH_ID],
+                    )
+                )
+            proposals.extend(group_proposals)
+            validated = CandidateValidator().validate(facts, group_proposals)
+            rejected.extend(validated.rejected)
+            candidates.extend(
+                item.model_copy(
+                    update={
+                        "id": f"{item.id}-offload-{int(offload_enabled)}-router-{int(prefix_routing)}",
+                        "native_cpu_cache_gib": rows_by_topology[
+                            tuple(getattr(item, key) for key in topology_fields)
+                        ]["cache_gib"],
+                        "prefix_routing": prefix_routing,
+                    }
+                )
+                for item in validated.accepted
             )
-        validated = CandidateValidator().validate(facts, proposals)
-        candidates = [
-            item.model_copy(
-                update={
-                    "native_cpu_cache_gib": cache_sizes[tuple(getattr(item, key) for key in topology_fields)],
-                    "prefix_routing": True,
-                }
-            )
-            for item in validated.accepted
-        ]
         if not candidates:
-            reasons = sorted({reason for item in validated.rejected for reason in item.rejection_reasons})
+            reasons = sorted({reason for item in rejected for reason in item.rejection_reasons})
             raise ValueError("No joint recommendation passes cluster validation: " + "; ".join(reasons))
         return (
             candidates,
@@ -1015,8 +1075,9 @@ class AgenticDeploymentService:
                 "fallback_detail": None,
                 "tool_trace": [],
                 "candidate_proposals": [proposal.model_dump() for proposal in proposals],
-                "rejected": validated.rejected,
+                "rejected": rejected,
                 "optimization_target": optimization_target,
+                "feature_search": evidence.details["feature_search"],
             },
             resolved,
         )

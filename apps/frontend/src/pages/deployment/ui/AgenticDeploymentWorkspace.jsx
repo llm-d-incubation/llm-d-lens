@@ -461,7 +461,7 @@ function useNamespaceClaim(clusterId, enabled, { onReallocated } = {}) {
 export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, onBack, onDeploymentStarted, onSwitchToManual, onRestorePlan, restoreLabel = 'Return to previous plan' }) {
     const { can } = useAuth();
     const permitted = can('deployment:run:create');
-    const [run, setRun] = useState(null), [requirements, setRequirements] = useState(() => ({ ...defaultRequirements(mode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
+    const [run, setRun] = useState(null), [requirements, setRequirements] = useState(() => ({ ...defaultRequirements(), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
     const [busy, setBusy] = useState(false), [building, setBuilding] = useState(false), [error, setError] = useState(''), [events, setEvents] = useState([]);
     const [applyNotice, setApplyNotice] = useNotice(5000);
     const [reviewTab, setReviewTab] = useState('summary'), [logOpen, setLogOpen] = useState(false);
@@ -493,7 +493,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         let active = true;
         requestVersion.current += 1; abort.current?.abort();
         setRun(null); setDeploymentRun(null); setLogsDeployment(null); setApproval(null); setAdminHandoff(null); setEndpoint(''); setRestoring(true); setBusy(false); setError(''); setEvents([]); setChangingRequirements(false);
-        setRequirements({ ...defaultRequirements(mode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }); setProvider(draft?.initialProvider || '');
+        setRequirements({ ...defaultRequirements(), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }); setProvider(draft?.initialProvider || '');
         const id = draft?.resumeRunId || sessionStorage.getItem(key);
         if (!id) { setRestoring(false); return undefined; }
         api(`/api/agentic-deployments/${encodeURIComponent(id)}`).then(value => {
@@ -584,7 +584,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         } finally { if (mounted.current && version === requestVersion.current) { setBusy(false); setBuilding(false); abort.current = null; } }
     };
     const autoGenerate = mode === 'manual' || Boolean(draft?.initialObjective);
-    const startPlanning = useEffectEvent(() => generate({ ...defaultRequirements(mode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
+    const startPlanning = useEffectEvent(() => generate({ ...defaultRequirements(), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
     useEffect(() => {
         if (autoGenerate && !restoring && !run && !error && permitted && autoStarted.current !== key) {
             autoStarted.current = key;

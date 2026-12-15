@@ -58,13 +58,13 @@ test('restoring a saved plan preserves requirements, unknowns and trial limits',
 });
 
 test('Manual scaling keeps the joint search requirements but rules out P/D and streaming admission', () => {
-    const manual = { ...defaultRequirements('manual'), sharedPrefixPercent: '60',
+    const manual = { ...defaultRequirements(), sharedPrefixPercent: '60',
         allowStreamingAdmission: true, requestTtftMs: '500', requestTpotMs: '50' };
     const off = deploymentPlanningRequest(draft, manual, 'session-a', 'manual');
     const on = deploymentPlanningRequest(draft, withAutoscaling(manual, true), 'session-a', 'manual');
     assert.deepEqual(off.planning_facts.streaming_admission, { ttft_ms: 500, tpot_ms: 50 });
     assert.equal(on.planning_facts.streaming_admission, undefined);
-    assert.deepEqual(on.requirements.required_features, ['external_kv_cache', 'prefix_routing', 'autoscaling']);
+    assert.deepEqual(on.requirements.required_features, ['autoscaling']);
     assert.deepEqual(on.requirements.forbidden_features, ['pd_disaggregation']);
     assert.equal(on.requirements.workload.sharedPrefixPercent, 60);
 });
@@ -106,13 +106,14 @@ test('both modes leave workload traits unspecified by default', () => {
     }
 });
 
-test('new Manual plans require offload and routing without pinning a topology', () => {
-    const manual = defaultRequirements('manual');
-    assert.deepEqual(defaultRequirements('agentic').requiredFeatures, []);
-    const { requirements } = deploymentPlanningRequest(draft, manual, 'session-a', 'manual');
-    assert.deepEqual(requirements.required_features, ['external_kv_cache', 'prefix_routing']);
-    assert.deepEqual(requirements.forbidden_features, []);
-    assert.equal(requirements.hard_constraints.providerRef, undefined);
+test('both modes leave core optimizations automatic rather than required by default', () => {
+    for (const mode of ['manual', 'agentic']) {
+        const values = defaultRequirements();
+        const { requirements } = deploymentPlanningRequest(draft, values, 'session-a', mode, mode === 'agentic' ? 'provider' : '');
+        assert.deepEqual(requirements.required_features, []);
+        assert.deepEqual(requirements.forbidden_features, []);
+        assert.deepEqual(values.requiredFeatures, []);
+    }
 });
 
 test('Manual joint recommendation accepts default workload values', () => {
@@ -121,19 +122,45 @@ test('Manual joint recommendation accepts default workload values', () => {
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
     assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
     assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, undefined);
-    const defaultWorkloadValues = defaultRequirements('manual');
+    const defaultWorkloadValues = defaultRequirements();
     const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
     assert.equal(defaultWorkloadRequest.requirements.workload.inputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
-    assert.deepEqual(defaultWorkloadRequest.requirements.required_features, ['external_kv_cache', 'prefix_routing']);
+    assert.deepEqual(defaultWorkloadRequest.requirements.required_features, []);
     assert.throws(
         () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective: 'cost' }, 'session-a', 'manual'),
         /TTFT or TPOT target/,
     );
+    assert.throws(
+        () => deploymentPlanningRequest(
+            draft,
+            { ...defaultWorkloadValues, objective: 'cost', requiredFeatures: ['external_kv_cache', 'prefix_routing'] },
+            'session-a',
+            'manual',
+        ),
+        /TTFT or TPOT target/,
+    );
+    for (const feature of ['external_kv_cache', 'prefix_routing']) {
+        assert.throws(
+            () => deploymentPlanningRequest(
+                draft,
+                { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: [feature] },
+                'session-a',
+                'manual',
+            ),
+            /TTFT or TPOT target/,
+        );
+    }
     assert.doesNotThrow(() => deploymentPlanningRequest(
         draft,
-        { ...defaultWorkloadValues, objective: 'cost', requiredFeatures: [] },
+        { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: ['external_kv_cache', 'prefix_routing'] },
+        'session-a',
+        'manual',
+    ));
+    assert.doesNotThrow(() => deploymentPlanningRequest(
+        draft,
+        { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: ['prefix_cache'] },
         'session-a',
         'manual',
     ));
@@ -168,13 +195,13 @@ test('Agentic planning requires an AI provider', () => {
 
 test('model context is not mistaken for observed request length', () => {
     for (const context of [256, 512, 1024, 1280, 40960]) {
-        const values = defaultRequirements(context);
+        const values = defaultRequirements();
         assert.equal(values.inputTokens, '');
         assert.equal(values.outputTokens, '');
         const request = deploymentPlanningRequest({ ...draft, contextLength: context }, values, 'session-a', 'manual');
         assert.equal(request.max_model_len, context);
     }
-    assert.deepEqual(defaultRequirements(undefined), DEFAULT_REQUIREMENTS);
+    assert.deepEqual(defaultRequirements(), DEFAULT_REQUIREMENTS);
 });
 
 test('notes do not become intent and natural language requires an AI provider', () => {

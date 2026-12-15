@@ -763,11 +763,15 @@ async def manual_joint_search(
     max_num_seqs: int,
     max_num_batched_tokens: int,
     provider_ref: str | None,
+    allow_cpu_offload: bool = True,
+    allow_prefix_routing: bool = True,
 ) -> PlanningEvidence:
     from aisim.capacity import estimate_kv_bytes_per_token
     from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
 
     facts = resolved.facts
+    if not allow_cpu_offload and not allow_prefix_routing:
+        raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
     profile = facts.workload_profile
     input_value = profile.mean_input_tokens if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
     output_value = profile.mean_output_tokens if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
@@ -818,9 +822,12 @@ async def manual_joint_search(
         if qps is not None
         else {"type": "concurrency", "concurrency": concurrency}
     )
-    budget = min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count)
-    if budget < 1:
+    budget = min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count) if allow_cpu_offload else 0
+    offload_search_enabled = allow_cpu_offload and budget >= 1
+    if allow_cpu_offload and not offload_search_enabled and not allow_prefix_routing:
         raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")
+    if allow_cpu_offload and not offload_search_enabled:
+        logger.info("Manual joint recommendation: skipping CPU KV offload because the per-replica budget is below 1 GiB.")
     targets = {
         key: value
         for key, value in {
@@ -868,17 +875,37 @@ async def manual_joint_search(
         return sorted({min(x, limit) for x in (1, 2, 4, 8, limit)})
 
     async def recommend_mode(
-        mode: str, kv_by_tp: dict[int, int], blocks_by_tp: dict[int, int]
+        mode: str,
+        offload_enabled: bool,
+        kv_by_tp: dict[int, int],
+        blocks_by_tp: dict[int, int],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
         runs: list[dict[str, Any]] = []
         results: dict[tuple[int, ...], dict[str, Any]] = {}
-        tps = [tp for tp in blocks_by_tp if facts.free_gpu_count // tp >= len(roles)]
+        tps = [tp for tp in (1, 2, 4, 8) if facts.free_gpu_count // tp >= len(roles)]
+        if offload_enabled:
+            tps = [tp for tp in tps if tp in blocks_by_tp]
+        if not tps:
+            return runs, []
 
         async def recommend(tensor_choices: list[int]) -> None:
             merged = len(tensor_choices) > 1
             first_tp = tensor_choices[0]
-            host_blocks = blocks_by_tp[first_tp]
+            host_blocks = blocks_by_tp[first_tp] if offload_enabled else None
+            kv_cache: dict[str, Any] = {
+                "block_size": block_size,
+                "prefix_caching": True,
+                "bytes_per_token": "auto" if merged or not offload_enabled else kv_by_tp[first_tp],
+                "capacity": {"type": "default", "memory_fraction": facts.gpu_memory_utilization},
+            }
+            if offload_enabled:
+                kv_cache["host_offload"] = {
+                    "scope": "dp_rank_local",
+                    "num_host_blocks": host_blocks,
+                    "d2h_bandwidth_gbps": 32,
+                    "h2d_bandwidth_gbps": 32,
+                }
             worker = {
                 # MoE dimensions vary by model; let AISimulate choose valid shapes.
                 "parallelism": {
@@ -889,18 +916,7 @@ async def manual_joint_search(
                     "attention_data": {"choices": [1]},
                 },
                 "scheduler": {"max_sequences": max_num_seqs, "max_batched_tokens": max_num_batched_tokens},
-                "kv_cache": {
-                    "block_size": block_size,
-                    "prefix_caching": True,
-                    "bytes_per_token": "auto" if merged else kv_by_tp[first_tp],
-                    "capacity": {"type": "default", "memory_fraction": facts.gpu_memory_utilization},
-                    "host_offload": {
-                        "scope": "dp_rank_local",
-                        "num_host_blocks": host_blocks,
-                        "d2h_bandwidth_gbps": 32,
-                        "h2d_bandwidth_gbps": 32,
-                    },
-                },
+                "kv_cache": kv_cache,
             }
             config = {
                 "traffic": {
@@ -922,16 +938,24 @@ async def manual_joint_search(
                     "context_length": facts.context_length,
                     "workers": dict.fromkeys(roles, worker),
                 },
-                "router": {"policy": "kv_router"},
+                "router": (
+                    {
+                        "policy": {"choices": ["round_robin", "kv_router"]},
+                        "prefill_load_model": {"type": {"choices": ["none"]}},
+                    }
+                    if allow_prefix_routing
+                    else {"policy": "round_robin"}
+                ),
                 "optimization": {"target": optimization_target, "constraints": constraints},
                 **({"evaluation": {"sla": native_sla}} if targets else {}),
                 "optimizer": {"algorithm": "random", "max_trials": 15 if merged else 12, "parallelism": 1, "seed": 42},
             }
             logger.info(
-                "Manual joint recommendation: mode=%s tp=%s router=kv_router G2_host_blocks=%d load=%s target=%s",
+                "Manual joint recommendation: mode=%s tp=%s cpu_kv_offload=%s prefix_routing=%s load=%s target=%s",
                 mode,
                 tensor_choices,
-                host_blocks,
+                offload_enabled,
+                allow_prefix_routing,
                 load,
                 optimization_target,
             )
@@ -949,14 +973,22 @@ async def manual_joint_search(
                     continue
                 prediction = row["prediction_config"]
                 workers = prediction["engine"]["workers"]
-                if prediction["router"]["policy"] != "kv_router" or any(
-                    workers[role]["kv_cache"]["host_offload"]["num_host_blocks"] != host_blocks for role in roles
+                router_policy = prediction["router"]["policy"]
+                if router_policy not in ({"round_robin", "kv_router"} if allow_prefix_routing else {"round_robin"}):
+                    raise ValueError("Joint recommendation result returned a router policy outside the search space.")
+                if any(
+                    (
+                        workers[role]["kv_cache"].get("host_offload", {}).get("num_host_blocks") != host_blocks
+                        if offload_enabled
+                        else "host_offload" in workers[role]["kv_cache"]
+                    )
+                    for role in roles
                 ):
-                    raise ValueError("Joint recommendation result lost its router or host cache configuration.")
+                    raise ValueError("Joint recommendation result lost its CPU KV offload configuration.")
                 worker_tps = {workers[role]["parallelism"]["tensor"] for role in roles}
                 if not worker_tps.issubset(tensor_choices):
                     raise ValueError("Joint recommendation returned tensor parallelism outside the search space.")
-                if merged and any(
+                if offload_enabled and merged and any(
                     workers[role]["kv_cache"]["block_size"] != block_size
                     or workers[role]["kv_cache"]["bytes_per_token"] != kv_by_tp[workers[role]["parallelism"]["tensor"]]
                     for role in roles
@@ -970,20 +1002,26 @@ async def manual_joint_search(
                 topology = {role: workers[role]["parallelism"]["replicas"] for role in roles}
                 if any(replicas not in replica_choices(tp) for replicas in topology.values()):
                     continue
+                host_cache = workers[roles[0]]["kv_cache"].get("host_offload")
                 metrics = row["metrics"]
                 if any(metrics.get(key) is None or metrics[key] > value for key, value in targets.items()):
                     continue
                 if qps is not None and (metrics.get(rate_metric) is None or metrics[rate_metric] < qps):
                     continue
                 candidates.setdefault(
-                    (tp, *topology.values()),
+                    (tp, *topology.values(), router_policy == "kv_router"),
                     {
                         "provider_ref": "optimized-baseline" if mode == "aggregated" else "pd-disaggregation",
                         "tensor_parallel_size": tp,
                         "replicas": topology["aggregated"] if mode == "aggregated" else topology["decode"],
                         "prefill_tensor_parallel_size": tp if mode == "disaggregated" else None,
                         "prefill_replicas": topology.get("prefill"),
-                        "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB,
+                        "cache_gib": (
+                            host_cache["num_host_blocks"] * block_size * kv_by_tp[tp] * tp / _GIB
+                            if host_cache is not None
+                            else None
+                        ),
+                        "prefix_routing": router_policy == "kv_router",
                         "used_gpus": row["used_gpus"],
                         "optimization_score": row["score"],
                         "metrics": {
@@ -1000,12 +1038,16 @@ async def manual_joint_search(
                 )
             results.update(candidates)
 
-        if len(tps) > 1 and len({blocks_by_tp[tp] for tp in tps}) == 1:
+        if len(tps) > 1 and (
+            not offload_enabled or len({blocks_by_tp[tp] for tp in tps}) == 1
+        ):
             await recommend(tps)
             if results:
                 return runs, list(results.values())
-            reason = runs[-1].get("unsupported") or runs[-1].get("fallback_reason") or "No eligible merged candidate."
-            runs[-1]["fallback_reason"] = reason
+            reason = "No eligible merged candidate."
+            if runs:
+                reason = runs[-1].get("unsupported") or runs[-1].get("fallback_reason") or reason
+                runs[-1]["fallback_reason"] = reason
             logger.info("Manual joint recommendation: mode=%s falling back to pinned TP: %s", mode, reason)
         for tp in tps:
             await recommend([tp])
@@ -1014,14 +1056,20 @@ async def manual_joint_search(
     try:
         async with asyncio.timeout(240):
             kv_by_tp, blocks_by_tp = {}, {}
-            for tp in (1, 2, 4, 8):
-                if tp > facts.free_gpu_count:
-                    break
-                kv_bytes = await asyncio.to_thread(estimate_kv_bytes_per_token, model, tp_size=tp, pp_size=1)
-                host_blocks = int(budget * _GIB) // (block_size * kv_bytes * tp)
-                if host_blocks:
-                    kv_by_tp[tp], blocks_by_tp[tp] = kv_bytes, host_blocks
-            tasks = [asyncio.create_task(recommend_mode(mode, kv_by_tp, blocks_by_tp)) for mode in modes]
+            if offload_search_enabled:
+                for tp in (1, 2, 4, 8):
+                    if tp > facts.free_gpu_count:
+                        break
+                    kv_bytes = await asyncio.to_thread(estimate_kv_bytes_per_token, model, tp_size=tp, pp_size=1)
+                    host_blocks = int(budget * _GIB) // (block_size * kv_bytes * tp)
+                    if host_blocks:
+                        kv_by_tp[tp], blocks_by_tp[tp] = kv_bytes, host_blocks
+            offload_variants = [False, True] if offload_search_enabled else [False]
+            tasks = [
+                asyncio.create_task(recommend_mode(mode, offload, kv_by_tp, blocks_by_tp))
+                for mode in modes
+                for offload in offload_variants
+            ]
             try:
                 outcomes = await asyncio.gather(*tasks)
             finally:
@@ -1039,7 +1087,7 @@ async def manual_joint_search(
     if not results:
         if configs and all("unsupported" in config for config in configs):
             raise ValueError("AISimulate has no supported topology for this joint search on the selected hardware.")
-        raise ValueError("No evaluated topology met the joint CPU offload and Dynamo prefix routing constraints.")
+        raise ValueError("No evaluated topology met the selected joint-search feature constraints.")
     return PlanningEvidence(
         id=JOINT_SEARCH_ID,
         source="aic",
@@ -1050,6 +1098,13 @@ async def manual_joint_search(
             "optimization_target": optimization_target,
             "simulated_p95_targets": targets,
             "deployment_router": "llm-d EPP",
+            "feature_search": {
+                "cpu_kv_offload": offload_search_enabled,
+                "prefix_routing": allow_prefix_routing,
+                "cpu_kv_offload_skip_reason": (
+                    "Insufficient per-replica CPU memory budget." if allow_cpu_offload and not offload_search_enabled else None
+                ),
+            },
             "deployment_slo_verified": False,
         },
     )
