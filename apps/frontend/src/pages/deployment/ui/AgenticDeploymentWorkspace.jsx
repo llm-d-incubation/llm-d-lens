@@ -8,7 +8,7 @@ import { Toast } from '../../../shared/ui/Toast';
 import { useNotice } from '../../../shared/lib/useNotice';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { deploymentPreflightHeading, historicalBenchmarkLabel, publicRagMatchSummary, retrievalBranchSummaries } from '../lib/agenticPresentation';
+import { deploymentPreflightHeading, historicalBenchmarkLabel, jointSearchSummary, publicRagMatchSummary, retrievalBranchSummaries } from '../lib/agenticPresentation';
 import { useAuth } from '../../auth';
 import { getLocalDeploymentRun } from '../../optimization';
 import { DeploymentPodsLogsModal } from './DeploymentManagement/DeploymentPodsLogsModal';
@@ -460,7 +460,7 @@ function useNamespaceClaim(clusterId, enabled, { onReallocated } = {}) {
 export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedded = false, onBack, onDeploymentStarted, onRestorePlan, restoreLabel = 'Return to previous plan' }) {
     const { can } = useAuth();
     const permitted = can('deployment:run:create');
-    const [run, setRun] = useState(null), [requirements, setRequirements] = useState(() => ({ ...defaultRequirements(initialMode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
+    const [run, setRun] = useState(null), [requirements, setRequirements] = useState(() => ({ ...defaultRequirements(), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }));
     const [attempt, setAttempt] = useState(null);
     const mode = run?.request?.planning_mode || attempt?.mode || initialMode;
     const provider = run?.request?.ai_provider_id ?? attempt?.provider ?? draft?.initialProvider ?? '';
@@ -494,7 +494,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         let active = true;
         requestVersion.current += 1; abort.current?.abort();
         setRun(null); setDeploymentRun(null); setLogsDeployment(null); setApproval(null); setAdminHandoff(null); setEndpoint(''); setRestoring(true); setBusy(false); setError(''); setEvents([]); setChangingRequirements(false);
-        setRequirements({ ...defaultRequirements(initialMode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }); setAttempt(null);
+        setRequirements({ ...defaultRequirements(), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }); setAttempt(null);
         const id = draft?.resumeRunId || sessionStorage.getItem(key);
         if (!id) { setRestoring(false); return undefined; }
         api(`/api/agentic-deployments/${encodeURIComponent(id)}`).then(value => {
@@ -577,8 +577,8 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
             return false;
         } finally { if (mounted.current && version === requestVersion.current) { setBusy(false); setBuilding(false); abort.current = null; } }
     };
-    const autoGenerate = initialMode === 'manual' || Boolean(draft?.initialObjective);
-    const startPlanning = useEffectEvent(() => generate({ ...defaultRequirements(initialMode), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }, initialMode, draft?.initialProvider));
+    const autoGenerate = mode === 'manual' || Boolean(draft?.initialObjective);
+    const startPlanning = useEffectEvent(() => generate({ ...defaultRequirements(), objective: draft?.initialObjective || 'balanced', ...draft?.initialRequirements }, initialMode, draft?.initialProvider));
     useEffect(() => {
         if (autoGenerate && !restoring && !run && !error && permitted && autoStarted.current !== key) {
             autoStarted.current = key;
@@ -956,7 +956,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
     const reset = () => { setChangingRequirements(true); setApproval(null); setAdminHandoff(null); setError(''); setEvents([]); };
     const toggleOptimization = (id, enabled) => generate({
         ...requirements,
-        requiredFeatures: requirements.requiredFeatures.filter(item => item !== id),
+        requiredFeatures: [...requirements.requiredFeatures.filter(item => item !== id), ...(enabled ? [id] : [])],
         forbiddenFeatures: enabled ? requirements.forbiddenFeatures.filter(item => item !== id) : [...new Set([...requirements.forbiddenFeatures, id])],
     });
     const toggleRow = async (id, enabled) => {
@@ -1048,6 +1048,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         <Button variant="ghost" disabled={busy || Boolean(adminHandoff?.verifying) || Boolean(adminHandoff?.generating)} onClick={() => { setApproval(null); setAdminHandoff(null); }}><ArrowLeft size={15} />Back to edit</Button>
         {manifest && <Button variant="secondary" onClick={() => downloadBlob(new Blob([manifest], { type: 'text/yaml' }), `${draft.deploymentName}.yaml`)}><Download size={15} />Download YAML</Button>}
     </div>;
+    const jointSearch = mode === 'manual' ? jointSearchSummary(run) : null;
     const content = <section className="space-y-5">
         <WorkspaceHeader title={draft.modelTitle || draft.model?.split('/').at(-1) || 'New deployment'} icon={<Box size={20} />}
             badge={<Badge tone="info" size="md"><Layers size={12} />Deployment plan</Badge>}
@@ -1082,11 +1083,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         <Modal isOpen={logOpen} onClose={() => setLogOpen(false)} title="Planning log" subtitle="Select a step to see what ran and what it reported." size="xl"><PlanningTimeline events={events} /></Modal>
         {run && !changingRequirements && !building && <>
             {performanceGapNotice}
-            {run.planning_evidence?.filter(item => item.id === 'aic:dynamo-joint-search').map(item => <p key={item.id} role="status" className="text-sm text-theme-muted">
-                {item.status === 'available' ? <>AISimulate searched with CPU KV offload and Dynamo KV Router. Resource checks validate the corresponding llm-d configuration, not its latency SLA.
-                    {Object.entries(item.details?.synthetic_defaults || {}).map(([key, value]) => ` ${key.replaceAll('_', ' ')}: ${value}${key === 'shared_prefix_percent' ? '%' : ''} (assumed).`)}
-                </> : <>Joint simulation unavailable: {item.details?.reason} This plan uses compatible combinations without joint simulation.</>}
-            </p>)}
+            {jointSearch && <p role="status" className="text-sm text-theme-muted">{jointSearch}</p>}
             {run.request.requirements?.workload?.interpretationSource === 'ai_goal' && <p className="text-sm text-theme-muted">AI workload interpretation: shared prompts {run.request.requirements.workload.prefixReuse == null ? 'unknown' : run.request.requirements.workload.prefixReuse ? 'yes' : 'no'}; long inputs with short answers {run.request.requirements.workload.prefillHeavy == null ? 'unknown' : run.request.requirements.workload.prefillHeavy ? 'yes' : 'no'}. Correct these in Deployment settings.</p>}
             {cleanupRequired && <Panel title="Test resources require cleanup"><p role="alert" className="text-sm">Resolve the interrupted or failed cleanup in Real benchmark tests before revising or deploying this plan.</p><Button className="mt-3" variant="secondary" disabled={busy || trialBusy || editing} onClick={() => setWorkspaceView('trials')}>Open test cleanup</Button></Panel>}
             {(() => {

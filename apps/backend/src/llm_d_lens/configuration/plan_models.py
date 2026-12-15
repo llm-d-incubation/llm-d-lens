@@ -114,13 +114,13 @@ class OptimizationDecision(BaseModel):
 
 
 class OptimizationChoice(BaseModel):
-    """Planning intent for one user-selectable optimization, before topology and source checks."""
+    """Selection state and planning intent for one user-selectable optimization."""
 
     capability_id: str
     catalog_id: str
     label: str
-    checked: bool = Field(description="False when the user turned the optimization off (forbidden_features).")
-    auto: bool = Field(default=False, description="True when rules decide whether a checked optimization applies.")
+    checked: bool = Field(description="Applied in a plan; allowed by requirements in the intent preview.")
+    auto: bool = Field(default=False, description="True when rules decide whether the optimization applies.")
     intended: bool = Field(description="Whether planning will try to enable it; the plan reports what was achieved.")
     reason: str
 
@@ -133,8 +133,7 @@ class ConfigurationPlan(BaseModel):
     decisions: list[OptimizationDecision] = Field(default_factory=list)
     optimization_choices: list[OptimizationChoice] = Field(
         default_factory=list,
-        description="User-selectable optimizations with their checked state and planning intent; "
-        "a checked optimization that the final decisions do not enable was degraded.",
+        description="User-selectable optimizations with their applied state and separate planning intent.",
     )
     resource_estimate: dict[str, Any] = Field(default_factory=dict)
     candidates: list[dict[str, Any]] = Field(default_factory=list)

@@ -44,7 +44,7 @@ export function OptimizationChecklist({ choices = [], required = [], forbidden =
 }
 
 export function DeploymentRequirementsForm({ mode = 'manual', initialValue, initialProvider, onSubmit, disabled = false, runtime, resourceEstimate, submitLabel }) {
-    const [value, setValue] = useState({ ...defaultRequirements(mode), ...initialValue });
+    const [value, setValue] = useState({ ...defaultRequirements(), ...initialValue });
     const [agentic, setAgentic] = useState(mode === 'agentic');
     const [preferredProvider, setPreferredProvider] = useState(initialProvider || '');
     const providers = usePlanningProviders(agentic);
@@ -70,9 +70,10 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
             <AgenticPlanningControls enabled={agentic} onEnabledChange={setAgentic} providers={providers} provider={provider} onProviderChange={setPreferredProvider}
                 preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))} />
         </fieldset>
-        <Panel title="Deployment setup" actions={<Badge tone="info">Workload details optional</Badge>}>
+        <Panel title={agentic ? 'Agentic setup' : 'Manual setup'} actions={<Badge tone="info">Workload details optional</Badge>}>
             <fieldset disabled={disabled} className="space-y-5">
-                <div className="space-y-3"><p className="text-sm text-theme-muted">The planner prefers compatible combinations of CPU KV offload and prefix-aware routing. Both combined and split serving are eligible. Uncheck an optimization to exclude it.</p><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /></div>
+                {agentic ? <div className="space-y-3"><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /><p className="text-sm text-theme-muted">{provider ? 'AI-assisted recommendation' : 'Select an AI provider; Agentic does not use rule-based fallbacks'}. Performance is not verified by planning.</p></div>
+                    : <div className="space-y-3"><p className="text-sm text-theme-muted">Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements; source and resource checks determine whether each is applied. P/D is also automatic, so both combined and split serving are eligible. Turning off one optimization removes only that search dimension; turning off both returns to regular Manual planning.</p><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /></div>}
                 {(runtime?.max_model_len || resourceEstimate?.available_accelerators != null) && <p className="text-xs text-theme-muted">
                     {runtime?.max_model_len ? `Context ${runtime.max_model_len.toLocaleString()} tokens` : ''}
                     {runtime?.max_model_len && resourceEstimate?.available_accelerators != null ? ' · ' : ''}
@@ -101,6 +102,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         {number('sharedPrefixPercent', 'Shared input prefix (%)', 'No shared prefix assumed', 99)}
                     </div>
                     <p className="mt-3 text-xs text-theme-muted">Joint search uses synthetic defaults for omitted workload values and assumes no shared prefix unless specified. Enter 1–99% to simulate reuse across requests. Manual search compares supported combined and split serving topologies.</p>
+                    {mode === 'manual' && <p className="mt-2 text-xs text-theme-muted">Manual planning automatically runs AISimulate joint search across the on/off combinations of CPU KV offload and prefix-aware routing. Turning off one keeps the other in the search; turning off both (or engine prefix caching) returns to regular Manual planning. Enter 1–99% to set the shared-prefix workload ratio; blank workload fields use synthetic defaults. This is not a deployment SLA. Balanced prioritizes throughput per accelerator, Low latency prioritizes end-to-end latency, and High throughput prioritizes total throughput.</p>}
                 </details>
                 <details open={hasValues(['ttftMs', 'tpotMs'])}>
                     <summary className="cursor-pointer text-sm font-medium">SLA targets <span className="font-normal text-theme-muted">/ optional P95 latency</span></summary>

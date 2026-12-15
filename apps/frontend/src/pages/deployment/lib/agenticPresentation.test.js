@@ -3,7 +3,20 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RetrievalEvidenceSources } from '../ui/AgenticDeploymentWorkspace.jsx';
-import { aicCandidates, candidateAnalysis, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, planningEvidenceLabel, publicRagMatchSummary, relaxedAicCandidates, retrievalBranchSummaries } from './agenticPresentation.js';
+import { aicCandidates, candidateAnalysis, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, jointSearchSummary, planningEvidenceLabel, publicRagMatchSummary, relaxedAicCandidates, retrievalBranchSummaries } from './agenticPresentation.js';
+
+test('joint search describes only the dimensions reported by the simulator', () => {
+    const summary = feature_search => jointSearchSummary({
+        planning_evidence: [{ id: 'aic:dynamo-joint-search', details: { feature_search } }],
+    });
+    assert.match(summary({ cpu_kv_offload: true, prefix_routing: true }), /CPU KV offload and Dynamo KV Router/);
+    assert.doesNotMatch(summary({ cpu_kv_offload: true, prefix_routing: false }), /Dynamo KV Router/);
+    assert.match(summary({
+        cpu_kv_offload: false, prefix_routing: true, cpu_kv_offload_skip_reason: 'Insufficient memory.',
+    }), /options for Dynamo KV Router\. CPU KV offload was skipped: Insufficient memory\./);
+    assert.doesNotMatch(summary(undefined), /CPU KV offload|Dynamo KV Router/);
+    assert.equal(jointSearchSummary({ planning_evidence: [] }), null);
+});
 
 test('retrieval summaries distinguish public observations from internal experiments', () => {
     const summaries = retrievalBranchSummaries({ planning_evidence: [

@@ -90,6 +90,14 @@ test('joint candidates request a precise llm-d route and preserve the sized topo
     assert.equal(body.nativeCpuCacheGiB, 2);
     assert.equal(body.runtimeConfiguration.tp, 2);
     assert.equal(body.runtimeConfiguration.replicas, 2);
+    for (const [cache, routing] of [[2, false], [null, true], [null, false]]) {
+        const variant = { ...joint, native_cpu_cache_gib: cache, prefix_routing: routing };
+        const draft = candidateCompositionDraft({ request }, variant, source, profile, entry, volume);
+        assert.equal(draft.capabilityOverrides.affinity, routing);
+        assert.equal(draft.capabilityOverrides.index, routing);
+        if (cache == null) assert.equal(draft.capabilityOverrides.cache, false);
+        assert.equal(draft.nativeCpuCacheGiB, cache ?? undefined);
+    }
 });
 
 test('editor requires persisted source output, not an inferred provider preset', () => {

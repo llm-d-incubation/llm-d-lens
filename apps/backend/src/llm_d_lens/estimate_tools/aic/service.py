@@ -21,9 +21,12 @@ from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
+
+if TYPE_CHECKING:
+    from aisim.config.engine import HostOffloadConfig
 
 from .models import (
     AICEstimateRequest,
@@ -153,16 +156,22 @@ VLLM_ENGINE_SETTINGS = (
 )
 
 
+def parse_host_offload(value: object) -> HostOffloadConfig:
+    from aisim.config.engine import HostOffloadConfig
+
+    try:
+        return HostOffloadConfig.model_validate(value)
+    except ValidationError as error:
+        raise ValueError("Invalid AISimulate host_offload configuration") from error
+
+
 def vllm_settings_problem(settings: dict[str, Any]) -> str | None:
     for key, value in settings.items():
         if key == "host_offload":
-            from aisim.config.engine import HostOffloadConfig
-            from pydantic import ValidationError
-
             try:
-                HostOffloadConfig.model_validate(value)
-            except ValidationError:
-                return "Invalid AISimulate host_offload configuration"
+                parse_host_offload(value)
+            except ValueError as error:
+                return str(error)
             continue
         if key in VLLM_INTEGER_SETTINGS and type(value) is int and value > 0:
             continue

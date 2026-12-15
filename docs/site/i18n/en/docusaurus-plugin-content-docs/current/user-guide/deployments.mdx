@@ -282,34 +282,61 @@ Pod placement. Lens preselects a ready cluster when available, generates the
 deployment name and checks the selected model cache. All four fields are edited
 directly in the card; a badge shows the model cache state. An unavailable model
 cache offers **Prepare model cache**.
-Use **Generate plan** to search for compatible combinations of CPU KV offload and
-prefix-aware routing. The search compares combined and Prefill / Decode serving
-when resources allow. You do not need to choose a Guide. Candidates must pass
-pinned-source composition and resource checks.
+Use **Generate plan** (Manual) or **Generate plan with AI** (Agentic) to search
+compatible optimization and serving combinations. Candidates must pass pinned-source
+composition and resource checks; a Guide selection is not required.
 
-Use **Switch to Agentic** at the top of the Manual form to enable AI scoring of
-compatible combinations, not a Guide. Agentic requires a configured AI provider.
-If AI planning fails, turn off the switch and regenerate without AI scoring.
-If an Agentic recommendation has performance gaps, review and acknowledge them
-for the current configuration before confirming deployment. This is separate
-from accepting any unknown deployment-preflight checks.
-The **Optimizations** checklist excludes unchecked items.
+Manual starts with CPU KV offload and prefix-aware routing selected as automatic
+optimizations, not as **Required** capabilities. The planner tries them when the
+selected topology, hardware, pinned source and resource checks support them; it can
+choose a candidate without either optimization when they are incompatible.
+Prefill / Decode separation is also **Automatic**, so aggregated and disaggregated
+serving remain eligible. Unchecking an optimization explicitly excludes it.
+Existing saved plan requirements are preserved.
 
-**Workload & limits** accepts mean input/output tokens, **Shared input prefix (%)**
-(1–99), either concurrency or QPS, and optional P95 latency targets. Blank fields
-remain unspecified. Joint simulation uses labeled synthetic defaults for missing
-inputs. For the shared prefix, it uses the workload profile's ratio if no
-percentage is entered, and assumes 0% only if neither provides a value. If joint simulation is unavailable
-for the hardware or constraints, the plan explains why and uses compatible
-combinations without joint simulation.
+**Generate plan** (Manual) enables the checked core optimizations when compatible and opens the reviewed
+configuration. **Optimize for** offers Balanced, Low latency and
+High throughput to both modes on the same entry screen: Manual uses it to choose the
+topology, and Agentic also uses
+it to rank optimizations. **Generate plan with AI** (Agentic) opens the generated plan
+directly, with no intermediate questionnaire. Keep Balanced to continue without parameters. A restored plan preserves other supported objectives.
+Agentic requires an AI provider; without one the Agentic option is disabled. If an AI
+request fails, planning stops with the reason and **Use Manual plan** builds a Manual
+plan from the same inputs. Neither path establishes a measured optimum.
+
+Resource limits, workload, request sizes and latency targets are collapsed optional
+sections. Both modes accept mean input/output tokens and P95 TTFT/TPOT SLA
+targets; the **Load target** switch chooses concurrency or QPS. Shared-prompt and long-input hints for Agentic are inferred by
+the AI from the goal and can be corrected after planning in Deployment settings. Manual also has an
+**Optimizations** checklist; unchecked items become forbidden features. With P/D set to
+**Automatic**, a supplied request shape lets AIC compare P/D with aggregated serving.
+Changing P/D to **Required** in Deployment settings excludes aggregated serving. Blank inputs remain
+unspecified; saved constraints remain visible when reopened.
+
+Manual runs AISimulate joint search by default, comparing CPU KV offload and
+Dynamo prefix routing independently. Turn off one optimization to exclude it;
+turn off both, or disable engine prefix caching, to use regular Manual planning.
+**Shared input prefix (%)** (1–99) optionally sets the simulated shared-prefix ratio.
+Blank workload fields use labeled synthetic defaults; the shared-prefix ratio uses
+the workload profile when available and otherwise defaults to 0%. Supplied mean
+token counts and a load target refine the search. If joint simulation is unavailable
+for the hardware or constraints, the plan explains why and checks compatible
+combinations without joint simulation; a completed search with no match does not
+fall back to plain-topology planning. When the tensor-parallel choices share a host-cache block
+budget and AISimulate confirms the resulting KV layout, Lens runs one search per
+serving topology. Otherwise it searches tensor-parallel sizes separately. P/D
+candidates still use matching tensor parallelism for prefill and decode.
 **Balanced** maximizes output throughput per accelerator,
 **Low latency** minimizes mean end-to-end latency, and **High throughput** maximizes
-total output throughput. The minimum-accelerator objective requires a fixed load
-and a latency target. The deployment still uses llm-d precise prefix routing; passing manifest
-checks does not verify its latency SLA.
+total output throughput. P95 latency targets are optional and constrain the
+simulated candidates when supplied. Source validation preserves the candidate's
+topology and its offload and routing choices. When prefix routing is selected,
+the deployment uses llm-d precise prefix routing, not Dynamo. Passing manifest
+checks does not verify the deployment's latency SLA.
 
-The **Deployment plan** shows the model and cluster. **Change setup** returns to the setup page,
-where you can restore a saved plan.
+The plan title identifies **Manual plan** or **Agentic plan** alongside the model
+and cluster. **Change setup** returns to the setup page; saved plans remain stored
+under their original mode and target.
 The **Serving flow** shows a horizontal Request → Endpoint selection → Prefill → Decode → Response path.
 Combined serving places both compute phases inside one Model server boundary; P/D uses separate boundaries.
 Cache indexing, KV cache, compute configuration and service management connect to the stages they affect.
@@ -428,8 +455,8 @@ expand button to swap: the full table moves to the center and the flow becomes a
 unchecking a supported switch rebuilds and rechecks the plan. Recipe-controlled settings such
 as quantization and pipeline parallelism have disabled checkboxes; use their settings button
 to edit the owning source configuration. Enabling or disabling a supported optimization in
-the flow does the same, so the flow and the table stay in sync. Checked optimizations the plan does not apply
-show a status and the reason on their row. The table also lists optimizations that come with the
+the flow does the same, so the flow and the table stay in sync. Only applied optimizations
+are checked. Unapplied optimizations show their status and reason on the row. The table also lists optimizations that come with the
 Guide recipe (for example the token load scorer, or the KV transport used by Prefill / Decode
 separation) with a short description; they are checked, configured and counted the same way.
 Unchecking the KV transport turns off Prefill / Decode separation; other Guide optimizations are

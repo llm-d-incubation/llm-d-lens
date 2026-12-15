@@ -10,6 +10,7 @@ import { listModelCacheEntries } from '../../../model-cache/ui/ModelCache/modelC
 import { hasPendingSync, sourceRepository } from '../../../model-cache/ui/ModelCache/modelCachePresentation';
 import { listStorageVolumes } from '../../../storage/ui/StorageManagement/storageManagementBackend';
 import { postJson } from '../../../../shared/api/httpClient';
+import { JOINT_SEARCH_EVIDENCE_ID } from '../../lib/agenticPresentation';
 
 export const catalogCapability = id => ({
     prefix_cache: 'prefix', chunked_prefill: 'chunked', pd_disaggregation: 'transfer',
@@ -61,9 +62,14 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
     // CPU cache is a donor component, not a second complete serving Guide.
     const selectedGuides = [guide === 'tiered-prefix-cache' ? 'optimized-baseline' : guide];
     const userChoices = new Set(Object.keys(overrides));
-    if (candidate.prefix_routing && overrides.affinity === undefined) overrides.affinity = true;
-    if (candidate.evidence_ids?.includes('aic:dynamo-joint-search')) {
-        overrides.index = true;
+    const manual = run.request.planning_mode === 'manual';
+    const joint = manual && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID);
+    if (candidate.prefix_routing != null && overrides.affinity === undefined && (joint || candidate.prefix_routing)) {
+        overrides.affinity = candidate.prefix_routing;
+    }
+    if (joint) {
+        overrides.index ??= candidate.prefix_routing;
+        if (!candidate.native_cpu_cache_gib) overrides.cache ??= false;
         strictTopology = true;
     }
     if (candidate.native_cpu_cache_gib) {
