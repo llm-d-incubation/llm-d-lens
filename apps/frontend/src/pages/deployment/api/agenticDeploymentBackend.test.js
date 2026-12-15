@@ -59,14 +59,28 @@ test('both modes leave workload traits unspecified by default', () => {
     }
 });
 
-test('only Manual opts into joint recommendation with explicit load, request shape and latency', () => {
+test('new Manual plans require offload and routing without pinning a topology', () => {
+    const manual = defaultRequirements('manual');
+    assert.deepEqual(defaultRequirements('agentic').requiredFeatures, []);
+    const { requirements } = deploymentPlanningRequest(draft, manual, 'session-a', 'manual');
+    assert.deepEqual(requirements.required_features, ['external_kv_cache', 'prefix_routing']);
+    assert.deepEqual(requirements.forbidden_features, []);
+    assert.equal(requirements.hard_constraints.providerRef, undefined);
+});
+
+test('only Manual opts into joint recommendation with explicit load and request shape', () => {
     const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
     assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
     assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, undefined);
     assert.throws(() => deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual'), /load target/);
-    assert.throws(() => deploymentPlanningRequest(draft, { ...values, ttftMs: '' }, 'session-a', 'manual'), /TTFT or TPOT/);
+    for (const objective of ['balanced', 'latency', 'throughput']) {
+        const requestWithoutSla = deploymentPlanningRequest(draft, { ...values, objective, ttftMs: '' }, 'session-a', 'manual');
+        assert.equal(requestWithoutSla.requirements.workload.sharedPrefixPercent, 60);
+        assert.equal(requestWithoutSla.requirements.objective, objective);
+        assert.equal(requestWithoutSla.requirements.performance_targets.ttftMs, null);
+    }
 });
 
 test('Manual and Agentic send the same workload, request shape and SLA fields', () => {

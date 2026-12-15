@@ -70,7 +70,7 @@ test('workload inputs are optional hints, not assumed traffic or compatibility g
         assert.doesNotMatch(html, />Unknown</);
         assert.match(html, /No live deployment is changed/);
         assert.match(html, /resource limit constrains the topology/);
-        assert.doesNotMatch(html, /<details[^>]* open|aria-label="Requirement steps"|>Continue</);
+        assert.doesNotMatch(html, /<details[^>]* open[^>]*><summary[^>]*>(?:Resource limit and workload|Request shape|SLA targets|Describe a goal)|aria-label="Requirement steps"|>Continue</);
         const visible = html.replace(/<details[\s\S]*?<\/details>/g, '');
         assert.doesNotMatch(visible, /<input|<textarea|<select/);
         assert.match(html, /No required parameters/);
@@ -140,7 +140,8 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.match(html, /<button[^>]*disabled=""[^>]*title="Add an AI provider to use Agentic planning."/);
     assert.match(html, /Planning mode/);
     assert.match(html, /Workload &amp; limits/);
-    assert.match(html, /id="deployment-optimizations"[\s\S]*Core llm-d optimizations on/);
+    assert.match(html, /id="deployment-optimizations"[\s\S]*2 required/);
+    assert.match(html, /CPU KV offload and prefix-aware routing are required by default for both combined and split serving/);
     assert.match(html, /id="deployment-objective"[\s\S]*Optimize for[\s\S]*>Low latency<[\s\S]*>High throughput</);
     assert.match(html, /Model parameters/);
     assert.match(html, /Enable tool calling/);

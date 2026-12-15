@@ -50,18 +50,17 @@ test('legacy plans without choices fall back to forbidden features', () => {
     assert.equal(rows.find(row => row.id === 'pd_disaggregation').state, 'Off');
 });
 
-test('P/D automatically disables CPU offload even for a cached legacy candidate', () => {
+test('P/D CPU offload remains selectable while source validation is pending', () => {
     const candidate = { provider_ref: 'pd-disaggregation', prefill_replicas: 1, replicas: 1, native_cpu_cache_gib: 8 };
     const row = optimizationRows(plan, candidate).find(item => item.id === 'external_kv_cache');
-    assert.equal(row.checked, false);
-    assert.equal(row.toggleable, false);
-    assert.equal(row.configurable, false);
-    assert.equal(row.state, 'Off');
-    assert.deepEqual(row.parameters, []);
+    assert.equal(row.checked, true);
+    assert.equal(row.toggleable, true);
+    assert.notEqual(row.configurable, false);
+    assert.deepEqual(row.parameters, [['CPU cache', '8 GiB per replica']]);
     const html = renderToStaticMarkup(<OptimizationTable plan={plan} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
-    assert.match(html, /automatically disabled for P\/D deployments/);
-    assert.match(html, /<input[^>]*aria-label="Enable KV cache offload"[^>]*disabled=""/);
-    assert.match(html, /<button[^>]*disabled=""[^>]*aria-label="Adjust KV cache offload"|<button[^>]*aria-label="Adjust KV cache offload"[^>]*disabled=""/);
+    assert.match(html, /aria-label="Disable KV cache offload"/);
+    assert.match(html, /aria-label="Adjust KV cache offload"/);
+    assert.doesNotMatch(html, /automatically disabled for P\/D deployments/);
     assert.equal(optimizationRows(plan, { replicas: 1, native_cpu_cache_gib: 8 }).find(item => item.id === 'external_kv_cache').toggleable, true);
 });
 

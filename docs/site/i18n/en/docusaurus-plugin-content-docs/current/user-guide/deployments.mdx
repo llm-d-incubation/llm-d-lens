@@ -27,9 +27,12 @@ or claim a measured performance optimum. Unsupported combinations remain explici
 **Ready for your confirmation** is a compact conclusion; failed checks block deployment and
 provide **Retry checks**. Deployment confirmation rechecks current capacity.
 
-Prefix-affinity routing, P/D separation and CPU KV offload can be combined independently.
+Prefix-affinity routing, P/D separation and CPU KV offload can be composed when the
+pinned source adapters support the combination. For P/D plus CPU offload, rendering
+preserves the NIXL transport and adds the source-declared cache connector through
+`MultiConnector`; unsupported transports or images are reported explicitly.
 Routing composition retains the P/D profiles and uses affinity plugins from the same
-pinned source revision; incompatible plugins or images are reported explicitly.
+pinned source revision.
 Basic attention KV caching is distinct from cross-request prefix caching and CPU
 offload. Missing explicit vLLM flags can be configured with a mandatory startup
 capability probe in the selected image; this is not a claim of verified runtime support.
@@ -294,9 +297,13 @@ context length, all free accelerators, full-context KV sizing) and blank fields 
 **Reset to defaults** clears every override.
 Neither mode asks for hardware specifications or a Guide before planning.
 
-**Generate plan** (Manual) enables the checked core optimizations when compatible,
-including Prefill / Decode separation, which is on by default and decided by AIC when a
-request shape is given, and opens the reviewed
+New Manual plans mark CPU KV offload and prefix-aware routing as **Required**.
+Prefill / Decode separation is **Automatic**, so both aggregated and disaggregated
+serving are eligible with offload and routing. Each candidate must pass the pinned-source
+and resource checks; if none qualifies, planning reports the compatibility reason.
+Existing saved plan requirements are preserved.
+
+**Generate plan** (Manual) enables the checked core optimizations when compatible and opens the reviewed
 configuration. **Optimize for** offers Balanced, Low latency and
 High throughput to both modes on the same entry screen: Manual uses it to choose the
 topology, and Agentic also uses
@@ -310,15 +317,23 @@ Resource limits, workload, request sizes and latency targets are collapsed optio
 sections. Both modes accept mean input/output tokens and P95 TTFT/TPOT SLA
 targets; the **Load target** switch chooses concurrency or QPS. Shared-prompt and long-input hints for Agentic are inferred by
 the AI from the goal and can be corrected after planning in Deployment settings. Manual also has an
-**Optimizations** checklist; unchecked items become forbidden features. Blank inputs remain unspecified;
-saved constraints remain visible when reopened.
+**Optimizations** checklist; unchecked items become forbidden features. With P/D set to
+**Automatic**, a supplied request shape lets AIC compare P/D with aggregated serving.
+Changing P/D to **Required** in Deployment settings excludes aggregated serving. Blank inputs remain
+unspecified; saved constraints remain visible when reopened.
 
-In Manual, enter **Shared input prefix (%)** (1–99), both mean token counts, a load
-target, and at least one latency target to opt into AISimulate joint recommendation.
-It searches for the fewest accelerators among evaluated configurations with CPU KV
-offload and Dynamo prefix routing already enabled. Leave the percentage blank to
-use regular planning. The rendered deployment still uses llm-d precise prefix
-routing; passing manifest checks does not verify its latency SLA.
+In Manual, enter **Shared input prefix (%)** (1–99), both mean token counts, and a
+load target to opt into AISimulate joint recommendation with CPU KV offload and
+Dynamo prefix routing. When the tensor-parallel choices share a host-cache block
+budget and AISimulate confirms the resulting KV layout, Lens runs one search per
+serving topology. Otherwise it searches tensor-parallel sizes separately. P/D
+candidates still use matching tensor parallelism for prefill and decode.
+**Balanced** maximizes output throughput per accelerator,
+**Low latency** minimizes mean end-to-end latency, and **High throughput** maximizes
+total output throughput. P95 latency targets are optional and constrain the
+simulated candidates when supplied. Leave the percentage blank to use regular
+planning. The deployment still uses llm-d precise prefix routing; passing manifest
+checks does not verify its latency SLA.
 
 The generated plan prominently retains **Manual plan** or **Agentic plan** alongside
 the model and cluster. **Change setup** returns to the setup page; existing
@@ -673,10 +688,11 @@ Completion only changes source-supported settings; unavailable options retain
 their reasons in the Guide and optimization inventory. Explicit runtime controls
 remain authoritative. Guide composition supports optimized baseline, precise routing, and NIXL P/D plus native CPU KV cache from the same pinned official source. Runtime images must match. P/D wraps the original NixlConnector first and OffloadingConnector second in MultiConnector on both Prefill and Decode, preserving transport settings and reserving local host memory per model pod. A same-image init container checks connector imports and configuration schemas before startup; it rejects the known vLLM 0.19.0 offloading defect (upstream issues #39500/#39617). This check does not establish GPU correctness or performance. Unsupported transports produce an adapter-specific error; arbitrary connector stacking is not supported. Composition alone does not prove optimal performance.
 
-The P/D CPU-cache adapter currently requires `NixlConnector` with `kv_both` on both roles.
-Sources using `kv_producer` and `kv_consumer` remain eligible for P/D without CPU KV offload;
-only the added cache combination is rejected. Lens does not rewrite these transport roles or
-silently remove an explicitly requested cache requirement.
+The P/D CPU-cache adapter accepts the built-in `NixlConnector` with `kv_both`, or
+role-matched `kv_producer` on Prefill and `kv_consumer` on Decode. Other connectors,
+custom connector modules, mismatched source revisions, or runtime images are rejected
+with a specific compatibility reason. Lens preserves the original transport roles and
+does not silently remove an explicitly requested cache requirement.
 
 Use node parameter actions or **All deployment parameters**, then **Apply changes
 and check resources**. Manual and Agentic both preserve the reviewed source bundle;

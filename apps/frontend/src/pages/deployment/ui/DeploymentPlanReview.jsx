@@ -49,9 +49,7 @@ function collectPreflightScopeNotes(...sources) {
 }
 
 export function DeploymentPlanReview({ content = '', candidate, model, mode = 'manual', decisions: providedDecisions = [], onEdit, onEditingChange, onRequirementsChange, onCheck, onBenchmark, onWorkload, requirements, disabled = false, validation, revision = 1, maxAccelerators, runtime, resourceEstimate, evidence, rationale }) {
-    const pd = Boolean(candidate?.prefill_replicas || candidate?.provider_ref === 'pd-disaggregation');
-    const decisions = useMemo(() => providedDecisions.map(item => pd && item.capability_id === 'external_kv_cache'
-        ? { ...item, status: 'unsupported', reason: 'CPU KV offload is automatically disabled for P/D deployments.' } : item), [providedDecisions, pd]);
+    const decisions = providedDecisions;
     const [view, setView] = useState('2d'), [selected, setSelected] = useState('');
     const [editing, setEditing] = useState(false), [replicas, setReplicas] = useState(''), [tp, setTp] = useState('');
     const [error, setError] = useState(''), [applying, setApplying] = useState(false);
@@ -198,6 +196,7 @@ export function DeploymentPlanReview({ content = '', candidate, model, mode = 'm
                 </div>)}
             </div>
             {validation?.warnings?.length > 0 && <details><summary className="cursor-pointer text-sm"><Badge tone="warning">{validation.warnings.length} warnings</Badge></summary><ul className="mt-2 space-y-2 text-sm">{validation.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></details>}
+            {Array.isArray(validation?.coverage?.rejected) && validation.coverage.rejected.length > 0 && <details><summary className="cursor-pointer text-sm"><Badge tone="warning">Excluded source combinations ({validation.coverage.rejected.length})</Badge></summary><ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-theme-muted">{validation.coverage.rejected.map(item => <li key={item.candidate_id}>{item.candidate_id}: {item.reason}</li>)}</ul></details>}
             {preflightNotes.length > 0 && <details><summary className="cursor-pointer text-sm"><Badge tone="neutral">Preflight scope notes ({preflightNotes.length})</Badge></summary><ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-theme-muted">{preflightNotes.map(note => <li key={note}>{note}</li>)}</ul></details>}
             <details><summary className="cursor-pointer text-xs text-theme-muted">Technical evidence / revision {revision}</summary>
                 <div className="mt-3 grid gap-4 text-xs md:grid-cols-2">
@@ -226,7 +225,7 @@ export function DeploymentPlanReview({ content = '', candidate, model, mode = 'm
             <fieldset disabled={disabled || applying} className="space-y-4">
                 {settingsTab === 'optimizations' && intentDraft ? <>
                     <p className="text-xs text-theme-muted">Automatic includes applicable compatible optimizations in Manual; Agentic chooses for your goal. Required options must pass checks.</p>
-                    {OPTIMIZATION_CONTROLS.filter(([id]) => !focusedCapability || focusedCapability === id).map(([id, label]) => <label key={id} className="block text-sm">{label}<Select className="mt-1" disabled={pd && id === 'external_kv_cache'} title={pd && id === 'external_kv_cache' ? 'CPU KV offload is automatically disabled for P/D deployments.' : undefined} value={pd && id === 'external_kv_cache' ? 'forbidden' : intentDraft.requiredFeatures.includes(id) ? 'required' : intentDraft.forbiddenFeatures.includes(id) ? 'forbidden' : 'auto'} onChange={event => control(id, event.target.value)}><option value="auto">Automatic</option><option value="required">Required</option><option value="forbidden">Disabled</option></Select></label>)}
+                    {OPTIMIZATION_CONTROLS.filter(([id]) => !focusedCapability || focusedCapability === id).map(([id, label]) => <label key={id} className="block text-sm">{label}<Select className="mt-1" value={intentDraft.requiredFeatures.includes(id) ? 'required' : intentDraft.forbiddenFeatures.includes(id) ? 'forbidden' : 'auto'} onChange={event => control(id, event.target.value)}><option value="auto">Automatic</option><option value="required">Required</option><option value="forbidden">Disabled</option></Select></label>)}
                     {focusedCapability && <p className="text-xs text-theme-muted">{decisions.find(item => item.capability_id === focusedCapability)?.reason} Use Components for replicas, parallelism and engine parameters. Dependencies are rechecked on apply.</p>}
                     <details><summary className="cursor-pointer text-sm">Optional benefit hints and tradeoffs</summary><div className="mt-3 space-y-3">
                         <p className="text-xs text-theme-muted">These hints inform expected benefit, not technical compatibility. Not specified lets the AI goal or token counts decide.</p>
@@ -237,7 +236,7 @@ export function DeploymentPlanReview({ content = '', candidate, model, mode = 'm
                 </> : <>
                     <label className="block text-sm">Component<Select aria-label="Inspect component" value={node?.id || ''} disabled={dirty} onChange={event => { setSelected(event.target.value); setReplicas(''); setTp(''); setRuntimeDraft({}); }}>{plan.nodes.filter(item => item.tier === 1 && item.role !== 'encode' && (!content || item.containers?.some(container => container.name === 'modelserver'))).map(item => <option key={item.id} value={item.id}>{item.role}: {item.name}</option>)}</Select></label>
                     {editable ? <>
-                        {!pd && candidate?.native_cpu_cache_gib && <label className="block text-sm">CPU KV cache (GiB per model replica)<Input type="number" min="0.01" max="1024" step="any" value={cacheGiB} onChange={event => setCacheGiB(event.target.value)} /><span className="text-xs text-theme-muted">All serving roles; limited to 25% of discovered free host memory in total.</span></label>}
+                        {candidate?.native_cpu_cache_gib && <label className="block text-sm">CPU KV cache (GiB per model replica)<Input type="number" min="0.01" max="1024" step="any" value={cacheGiB} onChange={event => setCacheGiB(event.target.value)} /><span className="text-xs text-theme-muted">All serving roles; limited to 25% of discovered free host memory in total.</span></label>}
                         <label className="block text-sm">Replicas<Input type="number" min="1" max="128" step="1" placeholder={String(previousReplicas || '')} value={replicas} onChange={event => setReplicas(event.target.value)} /></label>
                         <label className="block text-sm">Accelerators per replica (tensor parallelism)<Input type="number" min="1" max="128" step="1" placeholder={String(previousTp || '')} value={tp} onChange={event => setTp(event.target.value)} /></label>
                         {runtime && <details><summary className="cursor-pointer text-sm">Runtime parameters</summary><div className="mt-3 space-y-3">{runtimeFields.map(([key, label, min, max, step]) => <label key={key} className="block text-sm">{label}<Input type="number" min={min} max={max} step={step} placeholder={String(runtime[key] ?? '')} value={runtimeDraft[key] ?? ''} onChange={event => setRuntimeDraft(current => ({ ...current, [key]: event.target.value }))} /></label>)}</div></details>}

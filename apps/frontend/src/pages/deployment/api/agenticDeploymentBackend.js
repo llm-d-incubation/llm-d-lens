@@ -16,8 +16,12 @@ export const DEFAULT_REQUIREMENTS = {
     maxCandidates: '3', maxDuration: '60', allowTrial: false,
 };
 
-export function defaultRequirements() {
-    return { ...DEFAULT_REQUIREMENTS, requiredFeatures: [], forbiddenFeatures: [] };
+export function defaultRequirements(mode) {
+    return {
+        ...DEFAULT_REQUIREMENTS,
+        requiredFeatures: mode === 'manual' ? ['external_kv_cache', 'prefix_routing'] : [],
+        forbiddenFeatures: [],
+    };
 }
 
 // The plan owns these; setting them as free-form arguments would conflict with its topology and runtime fields.
@@ -126,7 +130,9 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
         throw new Error('Joint recommendation needs a shared prefix of 1–99%, explicit input and output tokens, and a load target.');
     }
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
-    if (sharedPrefixPercent != null && !ttft && !tpot) throw new Error('Joint recommendation needs a TTFT or TPOT target.');
+    if (sharedPrefixPercent != null && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
+        throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
+    }
     const plannerPrompt = mode === 'agentic' ? (values.plannerPrompt || '').trim() : '';
     if (plannerPrompt.length > 1800) throw new Error('Deployment preference must be at most 1800 characters.');
     if (plannerPrompt && !aiProviderId) throw new Error('Select an AI provider to interpret your goal, or use the structured traffic and limits.');
@@ -194,13 +200,14 @@ export function streamAgenticRefinement(runId, payload, onEvent, signal) {
 }
 
 /** Checked state and planning intent of the user-selectable optimizations; no cluster access. */
-export function previewOptimizations({ model, objective = 'balanced', maxAccelerators, inputTokens, outputTokens, prefixReuse, forbiddenFeatures = [], availableAccelerators }) {
+export function previewOptimizations({ model, objective = 'balanced', maxAccelerators, inputTokens, outputTokens, prefixReuse, requiredFeatures = [], forbiddenFeatures = [], availableAccelerators }) {
     const positive = value => (Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null);
     return postJson('/api/agentic-deployments/optimizations/preview', {
         requirements: {
             model, objective,
             hard_constraints: { maxAccelerators: positive(maxAccelerators) },
             workload: { inputTokens: positive(inputTokens), outputTokens: positive(outputTokens), prefixReuse: prefixReuse == null || prefixReuse === 'unknown' ? null : prefixReuse === 'yes' },
+            required_features: requiredFeatures,
             forbidden_features: forbiddenFeatures,
         },
         available_accelerators: availableAccelerators ?? null,
