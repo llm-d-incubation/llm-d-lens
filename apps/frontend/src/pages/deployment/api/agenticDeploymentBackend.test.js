@@ -68,13 +68,28 @@ test('new Manual plans require offload and routing without pinning a topology', 
     assert.equal(requirements.hard_constraints.providerRef, undefined);
 });
 
-test('only Manual opts into joint recommendation with explicit load and request shape', () => {
+test('Manual joint recommendation accepts default workload values', () => {
     const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
     assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
     assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, undefined);
-    assert.throws(() => deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual'), /load target/);
+    const defaultWorkloadValues = defaultRequirements('manual');
+    const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
+    assert.equal(defaultWorkloadRequest.requirements.workload.inputTokens, null);
+    assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
+    assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
+    assert.deepEqual(defaultWorkloadRequest.requirements.required_features, ['external_kv_cache', 'prefix_routing']);
+    assert.throws(
+        () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective: 'cost' }, 'session-a', 'manual'),
+        /TTFT or TPOT target/,
+    );
+    assert.doesNotThrow(() => deploymentPlanningRequest(
+        draft,
+        { ...defaultWorkloadValues, objective: 'cost', requiredFeatures: [] },
+        'session-a',
+        'manual',
+    ));
     for (const objective of ['balanced', 'latency', 'throughput']) {
         const requestWithoutSla = deploymentPlanningRequest(draft, { ...values, objective, ttftMs: '' }, 'session-a', 'manual');
         assert.equal(requestWithoutSla.requirements.workload.sharedPrefixPercent, 60);

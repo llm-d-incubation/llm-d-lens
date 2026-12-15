@@ -57,6 +57,8 @@ from .planner import AICCandidatePrediction, PlanningFacts, public_rag_workload,
 from .planning_requirements import NumericRequirement, enrich_planning_requirements
 
 _GIB = 1024**3
+_MIN_SHARED_PREFIX_TOKENS = 16
+_DEFAULT_SHARED_PREFIX_RATIO = 0.5
 JOINT_SEARCH_ID = "aic:dynamo-joint-search"
 logger = logging.getLogger(__name__)
 
@@ -755,7 +757,7 @@ def _aic_system(hardware: dict[str, Any]) -> str:
 async def manual_joint_search(
     resolved: ResolvedPlanningFacts,
     model: str,
-    prefix_percent: int,
+    prefix_percent: int | None,
     *,
     max_num_seqs: int,
     max_num_batched_tokens: int,
@@ -766,17 +768,33 @@ async def manual_joint_search(
 
     facts = resolved.facts
     profile = facts.workload_profile
-    if not profile or not profile.mean_input_tokens or not profile.mean_output_tokens:
-        raise ValueError("Joint recommendation requires explicit input and output token counts.")
-    if (profile.concurrency is None) == (profile.request_rate is None):
-        raise ValueError("Joint recommendation requires one concurrency or QPS target.")
-    input_tokens, output_tokens = int(profile.mean_input_tokens), int(profile.mean_output_tokens)
-    if (input_tokens, output_tokens) != (profile.mean_input_tokens, profile.mean_output_tokens):
+    input_value = profile.mean_input_tokens if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
+    output_value = profile.mean_output_tokens if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
+    input_tokens, output_tokens = int(input_value), int(output_value)
+    if (input_tokens, output_tokens) != (input_value, output_value):
         raise ValueError("Joint recommendation requires whole input and output token counts.")
-    if input_tokens + output_tokens > facts.context_length or input_tokens * prefix_percent < 1600:
-        raise ValueError(
-            "Joint recommendation needs at least one 16-token shared block and a workload within context length."
-        )
+    input_is_default = not profile or not profile.mean_input_tokens
+    output_is_default = not profile or not profile.mean_output_tokens
+    if input_tokens + output_tokens > facts.context_length:
+        if input_is_default and output_is_default:
+            output_tokens = min(output_tokens, max(1, facts.context_length // 5))
+            input_tokens = min(input_tokens, max(1, facts.context_length - output_tokens))
+        elif input_is_default:
+            input_tokens = max(1, facts.context_length - output_tokens)
+        elif output_is_default:
+            output_tokens = max(1, facts.context_length - input_tokens)
+    if input_tokens + output_tokens > facts.context_length:
+        raise ValueError("Joint recommendation workload exceeds the model context length.")
+    if prefix_percent is not None:
+        shared_prefix_ratio = prefix_percent / 100
+    elif profile and profile.shared_prefix_ratio is not None:
+        shared_prefix_ratio = profile.shared_prefix_ratio
+    else:
+        shared_prefix_ratio = min(1.0, max(_DEFAULT_SHARED_PREFIX_RATIO, _MIN_SHARED_PREFIX_TOKENS / input_tokens))
+    if not 0 <= shared_prefix_ratio <= 1:
+        raise ValueError("Joint recommendation shared-prefix ratio must be between 0 and 1.")
+    if shared_prefix_ratio > 0 and input_tokens * shared_prefix_ratio < _MIN_SHARED_PREFIX_TOKENS:
+        raise ValueError("Joint recommendation needs at least one 16-token shared block.")
     if facts.free_gpu_count < 1:
         raise ValueError("Joint recommendation requires available accelerators.")
     if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
@@ -787,12 +805,13 @@ async def manual_joint_search(
     except NoPerfDatabase as error:
         raise ValueError(f"No AISimulate vLLM performance database is available for {hardware}.") from error
     block_size = 16
-    concurrency = int(profile.concurrency) if profile.concurrency else None
-    if profile.concurrency is not None and (
-        not concurrency or concurrency != profile.concurrency or concurrency > 1024
-    ):
+    concurrency_value = profile.concurrency if profile else None
+    qps = profile.request_rate if profile else None
+    if concurrency_value is not None and qps is not None:
+        raise ValueError("Joint recommendation requires either concurrency or QPS, not both.")
+    concurrency = int(concurrency_value) if concurrency_value else 1
+    if concurrency_value is not None and (not concurrency or concurrency != concurrency_value or concurrency > 1024):
         raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
-    qps = profile.request_rate
     load = (
         {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
         if qps is not None
@@ -888,7 +907,7 @@ async def manual_joint_search(
                         "type": "synthetic-session",
                         "new_input_tokens_per_turn": input_tokens,
                         "output_tokens_per_turn": output_tokens,
-                        "session": {"turns": 2, "prefix_groups": 8, "shared_prefix_ratio": prefix_percent / 100},
+                        "session": {"turns": 2, "prefix_groups": 8, "shared_prefix_ratio": shared_prefix_ratio},
                     },
                     "load": load,
                     "stop": {"sessions": max(64, 4 * (concurrency or 1))},

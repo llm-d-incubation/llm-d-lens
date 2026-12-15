@@ -340,8 +340,16 @@ class AgenticDeploymentService:
             if request.planning_mode == "manual" and requirements is not None
             else None
         )
+        joint_search = (
+            requirements is not None
+            and request.planning_mode == "manual"
+            and (
+                joint_percent is not None
+                or {"external_kv_cache", "prefix_routing"}.issubset(requirements.required_features)
+            )
+        )
         with self._snapshot_store.capture_requests(run_id, "generator") as generator_requests:
-            if joint_percent is not None and requirements is not None:
+            if joint_search:
                 await self._emit_progress(
                     on_progress,
                     {
@@ -389,10 +397,10 @@ class AgenticDeploymentService:
             resolved = self._with_cases(resolved, planning_facts, cases)
         if provider is not None and generation["fallback_reason"]:
             raise ValueError(self._ai_failure_message("candidate generation", generation["fallback_reason"]))
-        if joint_percent is None:
+        if not joint_search:
             await self._emit_aic_summary(on_progress, resolved)
         if request.requirements is not None:
-            if joint_percent is None:
+            if not joint_search:
                 candidates = manual_combinations(candidates, resolved.facts, request.requirements)
                 if request.planning_mode == "manual":
                     request, candidates = self._apply_aic_assessment(request, candidates, resolved.facts)
@@ -412,7 +420,7 @@ class AgenticDeploymentService:
         valid_candidate_count = sum(candidate.deployable for candidate in candidates)
         rejected_candidates = [candidate for candidate in candidates if not candidate.deployable]
         validation_message = candidate_validation_message(candidates)
-        if joint_percent is not None:
+        if joint_search:
             validation_message += " Candidates come from joint simulation; llm-d deployment SLA is not verified."
         await self._emit_progress(
             on_progress,
@@ -476,7 +484,7 @@ class AgenticDeploymentService:
                 raise ValueError(
                     self._ai_failure_message("candidate ranking", self._planner_failure_reason(error))
                 ) from error
-        elif joint_percent is None:
+        elif not joint_search:
             await self._emit_progress(
                 on_progress,
                 {
@@ -494,7 +502,7 @@ class AgenticDeploymentService:
             manual_requirements = request.requirements or DeploymentRequirements(model=request.model)
             ranked = (
                 [item for item in deterministic_candidates if item.deployable]
-                if joint_percent is not None
+                if joint_search
                 else rank_manual_candidates(deterministic_candidates, manual_requirements, deterministic_facts)
             )
             if not ranked:
@@ -505,23 +513,23 @@ class AgenticDeploymentService:
             for item in ranked:
                 signature = (
                     item.id
-                    if joint_percent is not None
+                    if joint_search
                     else (item.provider_ref, item.prefix_routing, bool(item.native_cpu_cache_gib))
                 )
                 if signature not in seen:
                     scored_candidates.append(item)
                     seen.add(signature)
-                if joint_percent is not None and len(scored_candidates) >= request.planning_facts.max_candidates:
+                if joint_search and len(scored_candidates) >= request.planning_facts.max_candidates:
                     break
             decision = decision.model_copy(
                 update={
                     "candidate_id": scored_candidates[0].id,
-                    **({"evidence_ids": [JOINT_SEARCH_ID]} if joint_percent is not None else {}),
+                    **({"evidence_ids": [JOINT_SEARCH_ID]} if joint_search else {}),
                     "rationale": (
                         f"AISimulate ranked feasible joint candidates for {generation['optimization_target']} "
                         "with CPU offload and Dynamo KV Router. llm-d deployment SLA is not verified."
                     )
-                    if joint_percent is not None
+                    if joint_search
                     else (
                         f"Combine applicable optimizations within current capacity. Compared {len(ranked)} "
                         f"configurations; the {manual_requirements.objective} preference chooses the topology after "
@@ -532,7 +540,7 @@ class AgenticDeploymentService:
                     "slo_confidence": scored_candidates[0].slo_confidence,
                 }
             )
-            if joint_percent is not None:
+            if joint_search:
                 await self._emit_progress(
                     on_progress,
                     {
@@ -549,7 +557,7 @@ class AgenticDeploymentService:
         if (
             request.requirements is not None
             and request.planning_mode == "manual"
-            and joint_percent is None
+            and not joint_search
             and selected.max_concurrent_requests is not None
         ):
             profile = request.planning_facts.workload_profile
@@ -563,7 +571,7 @@ class AgenticDeploymentService:
                 cap = int(selected.max_concurrent_requests * request.max_model_len / min(tokens, request.max_model_len))
                 request = request.model_copy(update={"max_num_seqs": min(request.max_num_seqs, max(1, cap))})
         metadata = self._decision_metadata(planner_name, planner_model, scored_candidate_count)
-        if joint_percent is not None:
+        if joint_search:
             metadata = metadata.model_copy(
                 update={
                     "selection_method": (
