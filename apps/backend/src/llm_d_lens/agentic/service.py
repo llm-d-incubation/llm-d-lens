@@ -169,6 +169,14 @@ def _manual_joint_search_features(request: AgenticDeploymentCreateRequest) -> tu
     requirements = request.requirements
     if request.planning_mode != "manual" or requirements is None:
         return False, False
+    if request.planning_facts.streaming_admission is not None:
+        return False, False
+    provider_ref = requirements.hard_constraints.get("providerRef")
+    if provider_ref is not None and provider_ref not in {"optimized-baseline", "pd-disaggregation"}:
+        return False, False
+    required = set(requirements.required_features)
+    if required & {"predicted_latency_routing", "latency"}:
+        return False, False
     forbidden = set(requirements.forbidden_features)
     if _MANUAL_JOINT_PREFIX_CACHE_FEATURES.intersection(forbidden):
         return False, False
@@ -985,6 +993,8 @@ class AgenticDeploymentService:
             provider_ref=provider_ref,
             allow_cpu_offload=allow_cpu_offload,
             allow_prefix_routing=allow_prefix_routing,
+            require_cpu_offload=bool(set(requirement.required_features) & _MANUAL_JOINT_OFFLOAD_FEATURES),
+            require_prefix_routing=bool(set(requirement.required_features) & _MANUAL_JOINT_ROUTING_FEATURES),
         )
         optimization_target = evidence.details["optimization_target"]
         facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))

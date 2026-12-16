@@ -331,7 +331,7 @@ turn off both, or disable engine prefix caching, to use regular Manual planning.
 Blank workload fields use synthetic defaults; supplied mean token counts and a
 load target refine the search. When the tensor-parallel choices share a host-cache block
 budget and AISimulate confirms the resulting KV layout, Lens runs one search per
-serving topology. Otherwise it searches tensor-parallel sizes separately. P/D
+serving topology and offload setting. Otherwise it searches tensor-parallel sizes separately. P/D
 candidates still use matching tensor parallelism for prefill and decode.
 **Balanced** maximizes output throughput per accelerator,
 **Low latency** minimizes mean end-to-end latency, and **High throughput** maximizes

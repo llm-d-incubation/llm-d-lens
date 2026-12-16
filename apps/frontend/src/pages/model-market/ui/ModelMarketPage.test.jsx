@@ -217,3 +217,16 @@ test('catalog combines category, publisher and word filters with stable release 
     assert.deepEqual(filterCatalogModels(models, { category: 'Text', publisher: 'a', sort: 'name' }).map(model => model.name), ['New 8B', 'Old 8B', 'Undated']);
     assert.equal(models[0].name, 'Old 8B');
 });
+
+test('DeploymentRequirementsForm excludes autoscaling from Optimizations required summary', () => {
+    const html = renderToStaticMarkup(createElement(DeploymentRequirementsForm, {
+        mode: 'manual',
+        initialValue: {
+            objective: 'balanced',
+            requiredFeatures: ['autoscaling'],
+            forbiddenFeatures: ['pd_disaggregation'],
+        },
+    }));
+    assert.match(html, /Optimizations[\s\S]*1 turned off/);
+    assert.doesNotMatch(html, /1 required/);
+});

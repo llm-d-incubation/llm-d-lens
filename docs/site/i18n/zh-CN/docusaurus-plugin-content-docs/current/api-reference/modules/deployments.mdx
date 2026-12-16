@@ -313,7 +313,8 @@ Manual 默认执行 Dynamo 联合搜索，除非 `requirements.forbidden_feature
 - **`POST /api/agentic-deployments/{run_id}/composition`** 将组合结果保存到空闲部署方案。
   提交当前 `revision`、`compare` 和 `candidates`；每项包含 `candidate_id`、
   用于恢复编辑器的 `draft` 和 `composition` 组合输入，也可携带明确的 `error`。
-  `compare=true` 必须覆盖全部保留候选。Manual 在通过校验的候选中选择最终清单覆盖最多的方案；
+  `compare=true` 必须覆盖全部保留候选。常规 Manual 在通过校验的候选中选择最终清单覆盖最多的方案，
+  而 Manual 联合搜索依次按仿真评分、更少 GPU 数量与已验证能力覆盖度排序；
   Agentic 保留有效的已选推荐，否则明确报告已验证的替代方案。
 
 成功组合后递增 `revision`，使旧审批和性能证据失效，并在 `configuration_plan` 中保存
@@ -3572,7 +3573,7 @@ payload = request.model_dump(mode="json")
 
 清理中断任务时，取消端点接受可选查询参数 `cluster_session_id`，必须指向原测试集群；其他集群会返回 HTTP 409。
 
-`guideComposition.nativeCpuCacheGiB` 支持两种角色均使用内置 NixlConnector/kv_both 的 `pd-disaggregation`。适配器生成有序 MultiConnector 子连接器及相同镜像的能力检查初始化容器，保存的清单必须保留两者。实测优化中的 `native_cpu_cache_gib` 也会添加 P/D 变体。缺少适配器、镜像不匹配、角色缺失或缓存预算被修改均会校验失败。能力检查不能替代负载正确性测试和基准测试。
+`guideComposition.nativeCpuCacheGiB` 支持两种角色均使用内置 NixlConnector/`kv_both`，或按角色匹配 `kv_producer`（Prefill）/ `kv_consumer`（Decode）的 `pd-disaggregation`。适配器生成有序 MultiConnector 子连接器及相同镜像的能力检查初始化容器，保存的清单必须保留两者。实测优化中的 `native_cpu_cache_gib` 也会添加 P/D 变体。缺少适配器、镜像不匹配、角色缺失或缓存预算被修改均会校验失败。能力检查不能替代负载正确性测试和基准测试。
 
 `GET /api/guide-planning/catalog?clusterId=...` 还返回 `rdmaAccelerators`，列出该集群
 已公布 RDMA DeviceClass 的硬件配置变体 ID。缺少对应资源或发现不可用时返回空列表。

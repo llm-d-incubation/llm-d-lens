@@ -395,9 +395,10 @@ five hardcoded optimization controls:
   into an idle deployment plan. Submit the current `revision`, `compare`, and
   `candidates`, each containing `candidate_id`, restorable `draft` and composer
   inputs in `composition`. A proposal may instead carry an explicit `error`.
-  `compare=true` must account for every retained candidate. Manual selects maximum
-  final-manifest coverage among passing proposals; Agentic retains its selected
-  recommendation when valid, or explicitly reports a validated fallback.
+  `compare=true` must account for every retained candidate. Regular Manual selects maximum
+  final-manifest coverage among passing proposals, whereas Manual joint search ranks passing
+  proposals by simulation score, then fewer GPUs, then verified capability coverage; Agentic
+  retains its selected recommendation when valid, or explicitly reports a validated fallback.
 
 Successful plan composition increments `revision`, invalidates old approval and
 performance evidence, and stores `source_bundle`, `source_draft`, `source_request`,
@@ -3940,7 +3941,7 @@ payload = request.model_dump(mode="json")
 
 For interrupted cleanup, the cancel endpoint accepts the optional `cluster_session_id` query parameter. It must resolve to the original test cluster; a different cluster is rejected with HTTP 409.
 
-`guideComposition.nativeCpuCacheGiB` also supports `pd-disaggregation` with built-in NixlConnector/kv_both on both roles. The adapter emits ordered MultiConnector children and an image-matched capability init container; saved manifests must retain both. `native_cpu_cache_gib` in measured optimization adds P/D variants as well. Missing adapters, mismatched images, missing roles, and modified cache budgets fail validation. Capability checks do not replace workload correctness tests or benchmarks.
+`guideComposition.nativeCpuCacheGiB` also supports `pd-disaggregation` with built-in NixlConnector/`kv_both` on both roles or role-matched `kv_producer` (Prefill) / `kv_consumer` (Decode). The adapter emits ordered MultiConnector children and an image-matched capability init container; saved manifests must retain both. `native_cpu_cache_gib` in measured optimization adds P/D variants as well. Missing adapters, mismatched images, missing roles, and modified cache budgets fail validation. Capability checks do not replace workload correctness tests or benchmarks.
 
 `GET /api/guide-planning/catalog?clusterId=...` also returns `rdmaAccelerators`,
 the hardware-profile variant IDs whose RDMA DeviceClass is advertised by that

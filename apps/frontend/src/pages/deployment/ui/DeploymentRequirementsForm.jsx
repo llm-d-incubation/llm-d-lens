@@ -51,9 +51,12 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
         <Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={value[key] ?? ''} placeholder={placeholder} onChange={patch(key)} />
     </label>;
     const objectives = OPTIMIZATION_OBJECTIVES.filter(([id]) => ['balanced', 'latency', 'throughput', value.objective].includes(id));
+    const controlIds = new Set(OPTIMIZATION_CONTROLS.map(([id]) => id));
+    const controlRequired = (value.requiredFeatures || []).filter(id => controlIds.has(id));
+    const controlForbidden = (value.forbiddenFeatures || []).filter(id => controlIds.has(id));
     const optimizationSummary = [
-        value.requiredFeatures?.length ? `${value.requiredFeatures.length} required` : null,
-        value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : null,
+        controlRequired.length ? `${controlRequired.length} required` : null,
+        controlForbidden.length ? `${controlForbidden.length} turned off` : null,
     ].filter(Boolean).join(' · ') || 'all on';
     const autoscaling = autoscalingRequested(value);
     return <form id="deployment-requirements" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => { event.preventDefault(); onSubmit(value); }}>
@@ -115,7 +118,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         {number('requestTpotMs', 'Request TPOT budget (ms)', 'Required', 2147483647)}
                     </div>}
                 </details>
-                {mode === 'manual' && <details open={Boolean(value.forbiddenFeatures?.length || value.requiredFeatures?.length)}>
+                {mode === 'manual' && <details open={Boolean(controlForbidden.length || controlRequired.length)}>
                     <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {optimizationSummary}</span></summary>
                     <div className="mt-3"><OptimizationChecklist required={value.requiredFeatures || []} forbidden={value.forbiddenFeatures || []} disabled={disabled} locked={autoscaling ? ['pd_disaggregation'] : []} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
                 </details>}

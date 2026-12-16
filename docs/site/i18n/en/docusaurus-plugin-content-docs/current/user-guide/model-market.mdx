@@ -119,7 +119,7 @@ admits from free KV cache (scaled by the declared request size in Agentic) and
 `--max-num-seqs`, then prefers topologies whose replicas admit the target. In both
 modes, when AIC supports the model and hardware, its load-target recommendations size
 the topologies instead; when it does not, planning continues with this KV-capacity
-sizing. A request rate (QPS, Agentic only) still requires AIC support.
+sizing. A request rate (QPS) still requires AIC/AISimulate support in Agentic and Manual joint search.
 
 **Model parameters** shows the selected model's defaults: tool calling, tool parser,
 reasoning parser, runtime dtype, chat template and additional engine arguments.

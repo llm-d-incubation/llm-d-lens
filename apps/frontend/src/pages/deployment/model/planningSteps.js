@@ -18,7 +18,7 @@ function collapseProgressEvents(events) {
     const collapsed = [];
     const positions = new Map();
     for (const event of events) {
-        const key = event.phase === 'generation' ? 'phase:generation' : event.progress_key;
+        const key = event.progress_key;
         const position = key ? positions.get(key) : undefined;
         if (position === undefined) {
             if (key) positions.set(key, collapsed.length);

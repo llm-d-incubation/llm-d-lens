@@ -1054,7 +1054,7 @@ ensure_venv() {
     [[ "$DB_MODE" == "embedded" ]] && check_import="$check_import, pgserver"
     if [[ -x .venv/bin/python && -x .venv/dynamo/bin/python && -f "$stamp" && "$(cat "$stamp" 2>/dev/null)" == "$current_hash" ]] \
         && .venv/bin/python -c "$check_import" 2>/dev/null \
-        && .venv/dynamo/bin/python -c "import aisim" 2>/dev/null; then
+        && .venv/dynamo/bin/python -c "import aisim, importlib.metadata; importlib.metadata.version('ai-dynamo')" 2>/dev/null; then
         ok "virtualenv already set up"
         return 0
     fi
@@ -1068,6 +1068,7 @@ ensure_venv() {
     .venv/bin/python -m pip install --retries 10 --timeout 120 --upgrade pip >/dev/null 2>&1 || true
     local wheel_dir aisim_req pip_find_args=()
     wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/lens-nvidia-wheels.XXXXXX")"
+    trap 'rm -rf -- "${wheel_dir:-}"' RETURN
     aisim_req="$(.venv/bin/python -c '
 import pathlib, re, sys, tomllib
 deps = tomllib.loads(pathlib.Path("apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", [])
@@ -1119,7 +1120,7 @@ if matches:
     .venv/dynamo/bin/python -m pip install --retries 10 --timeout 120 --upgrade pip >/dev/null 2>&1 || true
     pip_rc=0
     run_with_tail 5 .venv/dynamo/bin/python -m pip install --retries 10 --timeout 120 \
-        "${pip_find_args[@]}" --only-binary=aisim,ai-dynamo ai-dynamo==1.7.1 || pip_rc=$?
+        --find-links "$wheel_dir" --only-binary=aisim,ai-dynamo ai-dynamo==1.7.1 || pip_rc=$?
     rm -rf -- "$wheel_dir"
     if [[ "$pip_rc" -ne 0 ]]; then
         fail "pip install ai-dynamo==1.7.1 in .venv/dynamo failed"

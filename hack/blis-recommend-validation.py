@@ -48,7 +48,7 @@ async def run(args) -> None:
         "source_sha256": digest(args.source),
         "implementation_sha256": digest(Path(blis.__file__)),
         "driver_sha256": digest(Path(__file__)),
-        "aisimulate_version": importlib.metadata.version("aisimulate"),
+        "aisim_version": importlib.metadata.version("aisim"),
     }
     if args.output.exists():
         data = json.loads(args.output.read_text())

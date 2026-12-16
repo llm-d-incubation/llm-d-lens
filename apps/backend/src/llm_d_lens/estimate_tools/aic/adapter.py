@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import math
@@ -30,6 +31,7 @@ from . import service
 from .models import AICEstimateRequest, AICRequest
 
 PROFILE_ID = "aisimulate-engine-replay-v1"
+logger = logging.getLogger(__name__)
 
 
 def capabilities() -> list[Capability]:
@@ -42,7 +44,7 @@ def capabilities() -> list[Capability]:
 
 
 def availability() -> ToolSupport:
-    available = importlib.util.find_spec("aisimulate") is not None
+    available = importlib.util.find_spec("aisim") is not None
     return ToolSupport(
         tool="aisimulate",
         runtime_profile=PROFILE_ID,
@@ -430,7 +432,8 @@ def _model_is_moe(model_name: str) -> bool:
         from aisim.sweeper.model_hw import check_is_moe
 
         return bool(check_is_moe(model_name))
-    except Exception:
+    except Exception as error:
+        logger.debug("Falling back to dense model assumption for %s: %s", model_name, error)
         return False
 
 
@@ -522,7 +525,7 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
         }
     )
     mode = request.configuration.mode
-    topologies = recommendation_topologies(request, native.gpu_count)
+    topologies = await asyncio.to_thread(recommendation_topologies, request, native.gpu_count)
     if not topologies:
         return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True)
     load_domain = None
@@ -878,7 +881,7 @@ async def estimate(request: EstimateRequest) -> Evaluation:
             error=Problem(code="engine_replay_failed", message=_sanitize_replay_error(error)),
         )
     try:
-        revision = version("aisimulate")
+        revision = version("aisim")
     except PackageNotFoundError:
         revision = "unknown"
     return Evaluation(
