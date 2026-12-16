@@ -232,7 +232,19 @@ async def test_native_search_delegates_unchanged(monkeypatch):
         ({"model": {"name": "model", "precision": "fp8"}}, "precision_mapping_missing"),
         ({"configuration": {"engine_settings": {"max_num_seqs": True}}}, "settings_not_representable"),
         ({"configuration": {"router_settings": {"policy": "least_loaded"}}}, "settings_not_representable"),
-        ({"configuration": {"offload": {"tiers": [{"bytes": 1073741824}]}}}, "offload_not_representable"),
+        (
+            {"configuration": {"engine": "sglang", "offload": {"tiers": [{"bytes": 1073741824}]}}},
+            "offload_not_representable",
+        ),
+        (
+            {
+                "configuration": {
+                    "engine_settings": {"enable_prefix_caching": False},
+                    "offload": {"tiers": [{"bytes": 1073741824}]},
+                }
+            },
+            "offload_not_representable",
+        ),
         ({"configuration": {"pod_placement": "same-node"}}, "placement_not_representable"),
         ({"run": {"num_requests": 0}}, "run_controls_not_representable"),
         ({"run": {"request_deadline_s": 60}}, "run_controls_not_representable"),
@@ -468,3 +480,68 @@ async def test_adapter_uses_aisim_distribution_for_availability_and_revision(mon
     assert ev.status == "succeeded"
     assert "aisimulate" in ev.revisions
     assert ev.revisions["aisimulate"] != "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offload_enabled", "prefix_reuse", "first_admission"),
+    [(True, 0.65, 0.4), (True, None, 0.0), (True, 0.65, None), (False, 0.0, 0.4), (False, None, None)],
+)
+async def test_estimate_reports_prefix_reuse_independently_of_offload(
+    monkeypatch, offload_enabled, prefix_reuse, first_admission
+):
+    captured = []
+
+    async def fake_estimate(payload):
+        captured.append(payload)
+        return {
+            "execution_mode": "engine_replay",
+            "ttft_ms": 20.0,
+            "tpot_ms": 10.0,
+            "throughput_tokens_per_sec": 100.0,
+            "replay_metrics": {
+                "num_requests": 1,
+                "completed_requests": 1,
+                "num_ttft_samples": 1,
+                "num_tpot_samples": 1,
+                "num_e2e_latency_samples": 1,
+                "num_itl_samples": 1,
+                "duration_ms": 1000.0,
+                "request_throughput_rps": 1.0,
+                "first_admission_host_reuse_ratio": 0.125,
+                **({"prefix_cache_reused_ratio": prefix_reuse} if prefix_reuse is not None else {}),
+                **(
+                    {"first_admission_prefix_cache_reused_ratio": first_admission}
+                    if first_admission is not None
+                    else {}
+                ),
+            },
+        }
+
+    monkeypatch.setattr(service, "estimate", fake_estimate)
+    offload = {"tiers": [{"bytes": 1073741824}]} if offload_enabled else None
+    result = await adapter.estimate(request(configuration={"offload": offload}))
+    assert result.status == "succeeded"
+    assert captured[0].offload_bytes == (1073741824 if offload_enabled else None)
+    by_name = {metric.name: metric for metric in result.metrics}
+    if prefix_reuse is not None:
+        metric = by_name["prefix_cache_reused_ratio"]
+        assert metric.value == pytest.approx(prefix_reuse)
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "queried_prompt_tokens")
+        assert metric.formula == "aisimulate_engine_replay_prefix_cache_reused_ratio"
+    else:
+        assert "prefix_cache_reused_ratio" not in by_name
+    if offload_enabled and first_admission is not None:
+        metric = by_name["cache_hit_rate"]
+        assert metric.value == pytest.approx(first_admission)
+        assert (metric.unit, metric.statistic, metric.population) == ("ratio", "rate", "total_input_tokens")
+        assert metric.formula == "aisimulate_engine_replay_first_admission_prefix_cache_reused_ratio"
+    else:
+        assert "cache_hit_rate" not in by_name
+    if offload_enabled:
+        metric = by_name["cpu_tier_hit_rate"]
+        assert metric.value == 0.125
+        assert metric.population == "first_admission_input_tokens"
+        assert metric.formula == "aisimulate_engine_replay_first_admission_host_reuse_ratio"
+    else:
+        assert "cpu_tier_hit_rate" not in by_name
