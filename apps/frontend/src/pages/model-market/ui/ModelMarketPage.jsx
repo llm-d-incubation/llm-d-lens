@@ -297,9 +297,6 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                 onRestorePlan={previousPlans.length ? restorePlan : undefined} restoreLabel={restoreLabel} onDeploymentStarted={run => { sessionStorage.setItem(HIGHLIGHT_DEPLOYMENT_KEY, run?.request?.deployment_name || draft.deploymentName); onNavigate('optimization-deployments'); }} />
         </> : <form onSubmit={begin} onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} className="space-y-5">
             {previousPlans.length > 0 && <Panel padding="sm" tone="soft" className="flex flex-wrap items-center justify-between gap-3 shadow-none"><span className="text-sm text-theme-muted">Your {previousPlans.at(-1).mode === 'manual' ? 'Manual' : 'Agentic'} plan is saved.</span><Button type="button" size="sm" variant="secondary" onClick={() => restorePlan()}><ArrowLeft size={14} />{restoreLabel}</Button></Panel>}
-            <AgenticPlanningControls enabled={mode === 'agentic'} onEnabledChange={value => { setMode(value ? 'agentic' : 'manual'); setError(''); }}
-                providers={providers} provider={provider} onProviderChange={value => setPlanner(current => ({ ...current, provider: value }))}
-                preference={planner.prompt} onPreferenceChange={value => setPlanner(current => ({ ...current, prompt: value }))} />
             <Panel id="deployment-target" padding="none" tone="soft">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-theme-border px-5 py-4">
                     <div className="flex min-w-0 items-center gap-3"><span className="deployment-mode-icon"><Box size={20} /></span><div className="min-w-0"><p className="text-xs font-semibold uppercase tracking-wider text-theme-muted">{[selected.family, selected.dtype, selected.weightGiB && `${selected.weightGiB} GiB`].filter(Boolean).join(' · ')}</p><h2 className="truncate text-xl font-semibold tracking-tight">{selected.name}</h2></div></div>
@@ -374,7 +371,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                         <OptionSummary icon={<Layers size={15} aria-hidden="true" />} title="Optimizations"
                             detail={forbidden.length ? `${forbidden.length} turned off` : 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
-                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements. Source and resource checks determine whether they are applied. Other checked optimizations follow the same compatibility checks; unchecked optimizations are excluded.</p>
+                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing start selected as automatic optimizations for aggregated or disaggregated serving, not as requirements. Source and resource checks determine whether they are applied. Other checked optimizations follow the same compatibility checks; unchecked optimizations are excluded.</p>
                             <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />
                         </div>
                     </details>
@@ -390,6 +387,9 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     </div>
                     </section>
                 </div>
+                <AgenticPlanningControls enabled={mode === 'agentic'} onEnabledChange={value => { setMode(value ? 'agentic' : 'manual'); setError(''); }}
+                    providers={providers} provider={provider} onProviderChange={value => setPlanner(current => ({ ...current, provider: value }))}
+                    preference={planner.prompt} onPreferenceChange={value => setPlanner(current => ({ ...current, prompt: value }))} />
                 <div id="deployment-continue" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-4">
                     <p className="text-sm text-theme-muted">Nothing is deployed until you confirm the reviewed plan.</p>
                     <Button type="submit" size="md" disabled={!cluster || !name || !cacheReady || checkingCache || !selected.vllmSupported || (mode === 'agentic' && !provider)}>Generate plan<ArrowRight size={15} /></Button>

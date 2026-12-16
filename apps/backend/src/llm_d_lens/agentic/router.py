@@ -53,7 +53,7 @@ router = APIRouter(prefix="/api/agentic-deployments", tags=["agentic-deployments
         "KV cache offload and Prefill/Decode separation) for the given shared requirements. Optimizations in "
         "requirements.forbidden_features are unchecked and never enabled; every other one is checked. P/D is on "
         "by default with at least two usable accelerators; when a plan has mean input and output tokens, AIC "
-        "compares P/D with combined serving against the TTFT/TPOT targets and the plan records its decision. "
+        "compares disaggregated with aggregated serving against the TTFT/TPOT targets and the plan records its decision. "
         "available_accelerators is the caller-reported free capacity and only informs this "
         "preview. intended is planning intent, not a guarantee: plan generation and source rendering decide what "
         "is enabled, and a checked optimization they cannot enable is reported as degraded with a reason. Pure "

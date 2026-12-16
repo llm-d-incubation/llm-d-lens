@@ -14,7 +14,7 @@ const plan = {
         choice('prefix_cache'),
         choice('chunked_prefill', { label: 'Chunked prefill', checked: false, intended: false, reason: 'Turned off by you.' }),
         choice('external_kv_cache', { label: 'KV cache offload' }),
-        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts combined serving is faster.' }),
+        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts aggregated serving is faster.' }),
     ],
     decisions: [
         { capability_id: 'prefix_routing', status: 'enabled', reason: 'Established by final manifest.' },
@@ -126,7 +126,7 @@ test('the table lists every optimization with a checkbox and explains the ones n
     const cacheCheckbox = table.match(/<input[^>]*aria-label="Disable KV cache offload"[^>]*>/)?.[0];
     assert.ok(cacheCheckbox);
     assert.match(cacheCheckbox, /checked=""/);
-    assert.match(table, /Not needed[\s\S]*AIC predicts combined serving is faster\./);
+    assert.match(table, /Not needed[\s\S]*AIC predicts aggregated serving is faster\./);
     assert.doesNotMatch(table, />Status<|>Why<|Turn on/);
     assert.doesNotMatch(html, /is not used in this plan|role="dialog"/);
 });

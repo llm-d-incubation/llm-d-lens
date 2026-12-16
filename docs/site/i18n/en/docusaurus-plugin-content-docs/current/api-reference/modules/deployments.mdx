@@ -200,12 +200,15 @@ the same completed run over SSE. Neither operation deploys resources.
 
 In addition to the Standard serving and active-session fields:
 
-- `planning_mode`: `manual` or `agentic` (default). Both use the same joint planner
-  for structured `requirements`. Manual does not call an AI provider. Agentic
-  requires a resolvable provider (`ai_provider_id` or the server environment provider).
-  Its generator invokes the shared AISimulate joint search through a request-scoped MCP
-  tool, and its planner scores validated combinations. Requests without structured
-  requirements retain legacy behavior.
+- `planning_mode`: `manual` or `agentic` (default). Structured requests default to
+  joint search; disabling both CPU KV offload and prefix routing uses non-joint
+  search. Manual does not call an AI provider. Agentic requires a resolvable
+  provider and invokes the chosen search through a request-scoped MCP tool.
+  An explicit preference can reprioritize feasible results. Unstructured requests
+  retain legacy behavior.
+- `recommendation_source` on the returned run records `joint_search`,
+  `non_joint_search`, `historical`, or `default_draft`. A `default_draft` is a
+  non-recommended Manual review draft; it has no recommendation score.
 - `requirements`: model and cluster identity, objective, `hard_constraints.maxAccelerators`,
   workload, performance targets, required/forbidden mechanism IDs and unknown fields.
   Legacy mechanism IDs `pd_disaggregation`, `prefix_routing`,

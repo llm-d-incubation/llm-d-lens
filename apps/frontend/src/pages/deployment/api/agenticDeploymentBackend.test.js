@@ -3,6 +3,9 @@ import test from 'node:test';
 import {
     candidateEvidence,
     candidateConfigurationSummary,
+    candidateLabel,
+    candidateOptimizations,
+    candidateTopologySummary,
     displayedPlanCandidates,
     checkDeploymentPermissions,
     defaultRequirements,
@@ -31,7 +34,7 @@ import {
 const draft = { model: 'test/model', clusterId: 'cluster-a', deploymentName: 'test', storageVolumeId: 'cache-a', contextLength: 40960 };
 
 test('excluded candidate summaries describe the topology and optimization combination', () => {
-    assert.equal(candidateConfigurationSummary({
+    const candidate = {
         provider_ref: 'pd-disaggregation',
         prefill_replicas: 1,
         prefill_tensor_parallel_size: 2,
@@ -41,7 +44,15 @@ test('excluded candidate summaries describe the topology and optimization combin
         prefix_routing: true,
         native_cpu_cache_gib: 8,
         max_model_len: 40960,
-    }), 'pd-disaggregation · Prefill 1 × TP2 / Decode 1 × TP2 · 4 accelerators · Prefix routing enabled · CPU KV cache 8 GiB · Context 40960');
+    };
+    assert.equal(candidateLabel(candidate), 'Disaggregated');
+    assert.equal(candidateTopologySummary(candidate), 'Prefill: 1 replica, tensor parallelism 2; Decode: 1 replica, tensor parallelism 2 (4 GPUs total)');
+    assert.deepEqual(candidateOptimizations(candidate).map(({ label, value }) => [label, value]), [
+        ['CPU KV cache offload', '8 GiB per replica'],
+        ['Prefix-aware routing', 'Enabled'],
+    ]);
+    assert.equal(candidateConfigurationSummary(candidate),
+        'Disaggregated · Prefill: 1 replica, tensor parallelism 2; Decode: 1 replica, tensor parallelism 2 (4 GPUs total) · CPU KV cache offload: 8 GiB per replica · Prefix-aware routing: Enabled · Context: 40960 tokens');
 });
 
 test('displayed plans keep the selected candidate and never exceed three', () => {
@@ -140,50 +151,27 @@ test('both modes leave core optimizations automatic rather than required by defa
     }
 });
 
-test('both planning modes preserve shared-prefix inputs and validate accelerator objectives', () => {
+test('both planning modes preserve shared-prefix inputs and let the server handle missing search targets', () => {
     const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
     assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
-    assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, undefined);
+    assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, 60);
     assert.equal(deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual').requirements.workload.requestRate, null);
     const costWithoutRate = deploymentPlanningRequest(draft, {
         ...values, objective: 'cost', concurrency: '', requestRate: '',
     }, 'session-a', 'manual');
     assert.equal(costWithoutRate.requirements.workload.requestRate, null);
-    assert.throws(() => deploymentPlanningRequest(draft, {
+    const costWithoutSla = deploymentPlanningRequest(draft, {
         ...values, objective: 'cost', requestRate: '', ttftMs: '',
-    }, 'session-a', 'manual'), /needs a TTFT or TPOT target/);
+    }, 'session-a', 'manual');
+    assert.equal(costWithoutSla.requirements.performance_targets.ttftMs, null);
     const defaultWorkloadValues = defaultRequirements();
     const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
     assert.equal(defaultWorkloadRequest.requirements.workload.inputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
     assert.deepEqual(defaultWorkloadRequest.requirements.required_features, []);
-    assert.throws(
-        () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective: 'cost' }, 'session-a', 'manual'),
-        /TTFT or TPOT target/,
-    );
-    assert.throws(
-        () => deploymentPlanningRequest(
-            draft,
-            { ...defaultWorkloadValues, objective: 'cost', requiredFeatures: ['external_kv_cache', 'prefix_routing'] },
-            'session-a',
-            'manual',
-        ),
-        /TTFT or TPOT target/,
-    );
-    for (const feature of ['external_kv_cache', 'cache', 'prefix_routing', 'affinity', 'index']) {
-        assert.throws(
-            () => deploymentPlanningRequest(
-                draft,
-                { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: [feature] },
-                'session-a',
-                'manual',
-            ),
-            /TTFT or TPOT target/,
-        );
-    }
     for (const forbiddenFeatures of [['external_kv_cache', 'prefix_routing'], ['cache', 'affinity'], ['cache', 'index'], ['prefix_cache'], ['prefix']]) {
         assert.doesNotThrow(() => deploymentPlanningRequest(
             draft, { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures }, 'session-a', 'manual',

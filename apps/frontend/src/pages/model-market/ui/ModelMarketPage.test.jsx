@@ -71,6 +71,9 @@ test('workload inputs are optional hints, not assumed traffic or compatibility g
         assert.doesNotMatch(html, />Unknown</);
         assert.match(html, /No live deployment is changed/);
         assert.match(html, /resource limit constrains the topology/);
+        assert.ok(html.indexOf('id="deployment-planner"') < html.indexOf('id="deployment-generate"'));
+        assert.match(html, /role="switch"/);
+        assert.match(html, /Try Agentic/);
         assert.doesNotMatch(html, /<details[^>]* open[^>]*><summary[^>]*>(?:Resource limit and workload|Request shape|SLA targets|Describe a goal)|aria-label="Requirement steps"|>Continue</);
         const visible = html.replace(/<details[\s\S]*?<\/details>/g, '');
         assert.match(visible, /role="switch"/);
@@ -138,12 +141,13 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     hasReturnDraft = true;
     const html = renderPage(true);
     assert.match(html, />Model Catalog<\/button>/);
-    assert.match(html, /id="deployment-planner"[\s\S]*>Manual<[\s\S]*role="switch"[\s\S]*Switch to Agentic/);
+    assert.match(html, /id="deployment-planner"[\s\S]*>Manual<[\s\S]*role="switch"[\s\S]*Try Agentic/);
     assert.doesNotMatch(html, />Agentic<|User preference \(optional\)|Configure AI providers/);
-    assert.ok(html.indexOf('id="deployment-planner"') < html.indexOf('id="deployment-target"'));
+    assert.ok(html.indexOf('id="deployment-target"') < html.indexOf('id="deployment-planner"'));
+    assert.ok(html.indexOf('id="deployment-planner"') < html.indexOf('id="deployment-continue"'));
     assert.match(html, /Workload &amp; limits/);
     assert.match(html, /id="deployment-optimizations"[\s\S]*Core llm-d optimizations on/);
-    assert.match(html, /CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements/);
+    assert.match(html, /CPU KV offload and prefix-aware routing start selected as automatic optimizations for aggregated or disaggregated serving, not as requirements/);
     assert.match(html, /id="deployment-workload"[\s\S]*Automatic scaling \(in-flight signal\)[\s\S]*id="deployment-optimizations"/);
     assert.doesNotMatch(html.slice(0, html.indexOf('id="deployment-workload"')), /Automatic scaling/);
     assert.match(html, /id="deployment-objective"[\s\S]*Optimize for[\s\S]*>Low latency<[\s\S]*>High throughput</);

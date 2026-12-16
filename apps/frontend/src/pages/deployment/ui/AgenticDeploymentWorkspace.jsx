@@ -15,13 +15,13 @@ import { DeploymentPodsLogsModal } from './DeploymentManagement/DeploymentPodsLo
 import { formatTimestamp } from '../../../shared/lib/formatTimestamp';
 import { DeploymentRequirementsForm } from './DeploymentRequirementsForm';
 import { DeploymentPermissionHandoff, DeploymentPlanReview, NamespacePoolHandoff } from './DeploymentPlanReview';
+import { AgenticCandidateComparison } from './AgenticCandidateComparison';
 import { MeasuredOptimizationControls } from './MeasuredOptimizationControls';
 import { OptimizationTable } from './OptimizationTable';
 import { isPlanAutoscalingEnabled, optimizationRows } from '../model/deploymentPlan';
 import {
     candidateEvidence,
     candidateConfigurationSummary,
-    candidateLabel,
     displayedPlanCandidates,
     checkDeploymentPermissions,
     claimDeploymentNamespace,
@@ -304,7 +304,7 @@ export function DeploymentSummary({
     const HeroIcon = tone === 'success' ? ShieldCheck : tone === 'info' ? Rocket : AlertTriangle;
     const metrics = [
         [<Cpu key="cpu" size={16} />, 'Accelerators', required == null ? 'Unknown' : `${required}${resources.available_accelerators != null ? ` / ${resources.available_accelerators}` : ''}`, resources.available_accelerators != null ? 'required / available' : 'required', required != null && resources.available_accelerators != null && required > resources.available_accelerators ? 'danger' : 'info'],
-        [<Layers key="layers" size={16} />, candidate?.prefill_replicas ? 'Prefill / Decode' : 'Serving', candidate ? candidate.prefill_replicas ? `${candidate.prefill_replicas}×TP${candidate.prefill_tensor_parallel_size} / ${candidate.replicas}×TP${candidate.tensor_parallel_size}` : `${candidate.replicas} × TP${candidate.tensor_parallel_size}${autoscalingOn ? ' · Auto-scaling' : ''}` : 'Unknown', autoscalingOn ? 'KEDA · in-flight signal' : runtime?.slices > 1 ? `${runtime.slices} slices` : 'replicas × tensor parallel', 'info'],
+        [<Layers key="layers" size={16} />, candidate?.prefill_replicas ? 'Disaggregated' : 'Aggregated', candidate ? candidate.prefill_replicas ? `${candidate.prefill_replicas}×TP${candidate.prefill_tensor_parallel_size} / ${candidate.replicas}×TP${candidate.tensor_parallel_size}` : `${candidate.replicas} × TP${candidate.tensor_parallel_size}${autoscalingOn ? ' · Auto-scaling' : ''}` : 'Unknown', autoscalingOn ? 'KEDA · in-flight signal' : runtime?.slices > 1 ? `${runtime.slices} slices` : 'replicas × tensor parallel', 'info'],
         [<Server key="server" size={16} />, 'Cluster', draft.clusterName || draft.clusterId, resources.checked_at ? `checked ${formatTimestamp(resources.checked_at)}` : 'capacity re-checked on deploy', 'info'],
         [<HardDrive key="cache" size={16} />, 'Model cache', draft.storageVolumeName || draft.storageVolumeId, candidate?.native_cpu_cache_gib ? `CPU KV cache ${candidate.native_cpu_cache_gib} GiB` : run.request?.placement_replicas ? `placement: ${run.request.placement_replicas}${run.request.placement_node_label ? ` (${run.request.placement_node_label.value})` : ''}` : '', 'info'],
     ];
@@ -329,7 +329,7 @@ export function DeploymentSummary({
                 <div className="flex items-start gap-3"><span className="deployment-metric-icon">{icon}</span><div className="min-w-0"><p className="text-xs text-theme-muted">{label}</p><p className="truncate text-base font-semibold" title={String(value)}>{value}</p>{detail && <p className="truncate text-xs text-theme-muted" title={detail}>{detail}</p>}</div></div>
             </div>)}</div>
             {autoscalingOn && <div aria-label="Automatic scaling status" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-theme-border p-3 text-sm">
-                <div><p className="font-medium">Automatic scaling</p><p className="text-xs text-theme-muted">Scales combined-serving replicas on in-flight requests via KEDA.</p></div>
+                <div><p className="font-medium">Automatic scaling</p><p className="text-xs text-theme-muted">Scales aggregated-serving replicas on in-flight requests via KEDA.</p></div>
                 <Badge tone="info" size="md">KEDA · in-flight</Badge>
             </div>}
             {enabledOptimizations && <div aria-label="Enabled optimizations" className="rounded-xl border border-theme-border p-3">
@@ -1099,7 +1099,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     {reviewBlocked && <span className="max-w-xs text-xs text-theme-muted" role="status">{reviewBlocked}{editing && <> <Button size="xs" variant="link" onClick={() => { setPrimaryPanel('flow'); document.getElementById('deployment-unapplied')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }}>Show</Button></>}</span>}
                     <Button id="deployment-review" size="md" disabled={Boolean(reviewBlocked)} title={reviewBlocked || undefined} onClick={() => { setWorkspaceView('review'); setReviewTab(sourceReview ? 'overview' : 'summary'); setError(''); setAdminHandoff(null); setApproval({ runId: run.id, checksum: plan.configuration?.checksum }); }}>Review &amp; deploy<ArrowRight size={15} /></Button></>}</>} />
         {run && !building && <SummaryStrip id="deployment-plan-summary" items={[
-            { icon: Layers, tone: 'info', label: 'Topology', value: run.selected_candidate?.prefill_replicas ? 'Prefill / Decode' : autoscalingOn ? 'Combined · Auto-scaling' : 'Combined serving', detail: run.selected_candidate?.prefill_replicas
+            { icon: Layers, tone: 'info', label: 'Topology', value: run.selected_candidate?.prefill_replicas ? 'Disaggregated' : autoscalingOn ? 'Aggregated · Auto-scaling' : 'Aggregated', detail: run.selected_candidate?.prefill_replicas
                 ? `Prefill ${run.selected_candidate.prefill_replicas} × TP ${run.selected_candidate.prefill_tensor_parallel_size || 1} · Decode ${run.selected_candidate.replicas || 1} × TP ${run.selected_candidate.tensor_parallel_size || 1}${plan?.source_draft?.runtimeConfiguration?.slices > 1 ? ` · ${plan.source_draft.runtimeConfiguration.slices} slices` : ''}`
                 : `${run.selected_candidate?.replicas || 1} serving replicas · TP ${run.selected_candidate?.tensor_parallel_size || 1}${autoscalingOn ? ' · KEDA (in-flight)' : ''}` },
             { icon: Cpu, tone: 'brand', label: 'Accelerators', value: `${plan?.resource_estimate?.accelerators ?? '?'} of ${plan?.resource_estimate?.available_accelerators ?? '?'} free`, detail: draft.clusterName || draft.clusterId },
@@ -1168,25 +1168,19 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     </Panel>
                     <details><summary className="cursor-pointer text-sm text-theme-muted">Legacy plan preview</summary><DeploymentPlanReview content={manifest} candidate={run.selected_candidate} model={draft.model} mode={mode} decisions={plan?.decisions || []} onEdit={edit} onEditingChange={setEditing} onRequirementsChange={value => generate({ ...requirements, ...value })} onCheck={render} onBenchmark={mode === 'agentic' ? () => setWorkspaceView('trials') : undefined} onWorkload={reset} requirements={requirements} disabled={locked} validation={plan?.validation} revision={run.revision} runtime={run.request} maxAccelerators={plan?.requirements?.hard_constraints?.maxAccelerators} resourceEstimate={plan?.resource_estimate} evidence={candidateEvidence(run)} rationale={run.decision?.rationale} /></details>
                 </>)}
+            {run.recommendation_source === 'default_draft' && <Panel title="No recommendation available">
+                <p role="status" className="text-sm text-theme-muted">This minimum aggregated configuration is a default draft, not a recommendation. Review its settings and run the resource checks before using it.</p>
+            </Panel>}
             {(run.generator_fallback_reason || run.planner_fallback_reason) && <details className="text-sm text-theme-muted"><summary className="cursor-pointer">Rules were used for part of this recommendation</summary><p role="status" className="mt-2">An AI step was unavailable. Resource checks and confirmation are still required; this is not a performance guarantee.</p><p className="mt-2">{run.generator_fallback_reason || run.planner_fallback_reason}</p></details>}
-            {workspaceView === 'compare' && <section aria-label="Candidate comparison" className="space-y-4">
-                <div><h3 className="text-lg font-semibold">Compare deployment plans</h3><p className="mt-1 text-sm text-theme-muted">Compare resource needs and evidence, not just the number of optimizations. Selecting a plan automatically reruns its resource checks.</p></div>
-                <fieldset disabled={locked || editing} className="grid min-w-0 gap-4 lg:grid-cols-3">
-                    {displayedCandidates.map((item, index) => <Panel key={item.id} title={`Plan ${index + 1}`} className="flex min-w-0 flex-col shadow-none" actions={run.selected_candidate.id === item.id && <Badge tone="info">Selected</Badge>}>
-                        <h4 className="text-base font-semibold">{plan?.source_candidates?.[item.id] ? 'Source-composed configuration' : candidateLabel(item)}</h4>
-                        <p className="my-4 text-2xl font-semibold">{item.required_gpus} <span className="text-sm font-normal text-theme-muted">accelerators</span></p>
-                        <p className="text-sm text-theme-muted">{item.replicas} serving replicas / TP {item.tensor_parallel_size}{item.prefill_replicas ? `; prefill ${item.prefill_replicas} / TP ${item.prefill_tensor_parallel_size}` : ''}</p>
-                        {item.native_cpu_cache_gib && <p className="mt-2 text-sm text-theme-muted">CPU KV cache: {item.native_cpu_cache_gib} GiB</p>}
-                        <p className="my-4 text-sm">{item.slo_status === 'satisfied' ? 'Targets supported by prediction or history; not verified for this deployment.' : item.slo_status === 'not_satisfied' ? 'Available evidence does not meet your targets.' : 'Performance for your targets is not established.'}</p>
-                        <details className="mb-5 text-sm"><summary className="cursor-pointer text-theme-muted">Technical details and evidence</summary>
-                            <p className="mt-3 break-all">{plan?.source_candidates?.[item.id] ? 'Identity and optimizations come from the reviewed source resources.' : item.provider_ref}</p>
-                            <p className="mt-2 text-theme-muted">{item.performance_estimate_source || 'No performance prediction'}</p>
-                            {item.performance_estimate && <dl className="mt-2 space-y-2">{[['TTFT (ms)', 'ttft_ms'], ['TPOT (ms)', 'tpot_ms'], ['Throughput (tokens/s)', 'throughput_tokens_per_sec']].map(([label, field]) => <div key={field}><dt className="inline text-theme-muted">{label}: </dt><dd className="inline">{Number.isFinite(item.performance_estimate[field]) ? item.performance_estimate[field].toFixed(2) : 'Unknown'}</dd></div>)}</dl>}
-                            {item.historical_benchmarks?.length > 0 && <ul aria-label="Historical measurements" className="mt-3 space-y-2">{item.historical_benchmarks.map(sample => <li key={sample.benchmark_id}>{historicalBenchmarkLabel(sample)}</li>)}</ul>}
-                        </details>
-                        <Button variant="secondary" className="mt-auto w-full" disabled={locked || run.selected_candidate.id === item.id} onClick={() => choose(item.id)}>{run.selected_candidate.id === item.id ? 'Selected' : `Review plan ${index + 1}`}</Button>
-                    </Panel>)}
-                </fieldset>
+            {workspaceView === 'compare' && <>
+                <AgenticCandidateComparison
+                    candidates={displayedCandidates}
+                    selectedCandidate={run.selected_candidate}
+                    decision={run.decision}
+                    sourceRejections={plan?.validation?.coverage?.rejected || []}
+                    disabled={locked || editing}
+                    onChoose={choose}
+                />
                 {excludedCandidates.length > 0 && <details className="mt-3 text-sm">
                     <summary>Excluded candidates ({excludedCandidates.length})</summary>
                     <ul className="mt-2 space-y-2">{excludedCandidates.map(({ candidate, reason }, index) => <li key={`${candidate.id}:${index}`}>
@@ -1196,7 +1190,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                 </details>}
                 <details className="mt-4"><summary className="cursor-pointer text-sm font-semibold">Planning evidence ({run.planning_evidence?.length || 0})</summary>{retrievalBranchSummaries(run).length > 0 && <div className="mt-3 divide-y divide-theme-border rounded border border-theme-border"><RetrievalEvidenceSources run={run} /></div>}<ul className="mt-3 space-y-3">{run.planning_evidence?.map(item => <li key={item.id} className="rounded border border-theme-border p-3 text-sm"><div className="flex flex-wrap gap-2"><strong>{item.source}</strong><Badge tone="neutral">{item.status}</Badge><Badge tone="neutral">{run.decision_evidence_ids?.includes(item.id) ? 'Used in decision' : 'Context'}</Badge></div><p className="mt-1 break-all text-xs text-theme-muted">{item.id}</p></li>)}</ul></details>
                 <div className="mt-4 flex justify-end"><Button disabled={locked || editing} onClick={() => setWorkspaceView('review')}>Review selected configuration</Button></div>
-            </section>}
+            </>}
             {workspaceView === 'execution' && run.deployment_run_id && <Panel title="Live deployment execution" actions={<Badge tone="neutral">{deploymentRun?.status || 'Loading execution'}</Badge>}>
                 {deploymentRun ? <>
                     <dl className="mb-4 grid gap-3 text-sm md:grid-cols-3">{[['Created', deploymentRun.created_at], ['Started', deploymentRun.started_at], ['Finished', deploymentRun.finished_at]].map(([label, value]) => <div key={label}><dt className="text-xs text-theme-muted">{label}</dt><dd>{value ? formatTimestamp(value) : 'Not yet reported'}</dd></div>)}</dl>

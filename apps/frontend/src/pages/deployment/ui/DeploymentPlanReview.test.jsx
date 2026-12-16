@@ -68,7 +68,7 @@ test('default review keeps 2D editing and restores the 3D explorer', () => {
 test('agentic review labels candidate evidence before rendering', () => {
     const html = renderToStaticMarkup(<DeploymentPlanReview mode="agentic" model="test/model" candidate={{ provider_ref: 'optimized-baseline', replicas: 1, tensor_parallel_size: 2 }} />);
     assert.match(html, /Checks pending/);
-    assert.match(html, /Combined serving/);
+    assert.match(html, /Aggregated/);
     assert.doesNotMatch(html, /optimized-baseline/);
     assert.doesNotMatch(html, /aria-label="Generated YAML"/);
 });
@@ -94,7 +94,7 @@ test('excluded source combinations show their configuration and rejection reason
             },
         }} />));
         await clickButton(/Checks/);
-        assert.match(doc.body.textContent, /Prefill 1 × TP2 \/ Decode 1 × TP2/);
+        assert.match(doc.body.textContent, /Prefill: 1 replica, tensor parallelism 2; Decode: 1 replica, tensor parallelism 2/);
         assert.match(doc.body.textContent, /Rendered resources exceed the available accelerator budget/);
     });
 });
@@ -239,7 +239,7 @@ test('creation asks for business needs and lists default-on optimizations', asyn
     const items = html.split('</li>');
     assert.doesNotMatch(items.find(item => item.includes('KV cache offload')), /Required/);
     assert.doesNotMatch(items.find(item => item.includes('Prefix-aware routing')), /Required/);
-    assert.match(items.find(item => item.includes('Prefill / Decode separation')), /Automatic/);
+    assert.match(items.find(item => item.includes('Disaggregated')), /Automatic/);
     assert.equal((html.match(/type="checkbox"[^>]*checked=""/g) || []).length, 5);
     assert.doesNotMatch(html, /placeholder="Unknown"/);
     assert.doesNotMatch(html, /Deployment method|Optimize for|General chat|1024|256/);

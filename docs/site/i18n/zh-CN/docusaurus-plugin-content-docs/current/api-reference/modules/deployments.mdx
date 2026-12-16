@@ -175,10 +175,13 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 
 除了 Standard 服务参数和有效会话字段，还支持：
 
-- `planning_mode`：`manual` 或默认的 `agentic`。包含结构化 `requirements` 时，两者使用同一联合规划器。
-  Manual 不调用 AI；Agentic 需要可用的 AI 提供方（`ai_provider_id` 或服务端环境配置）。
-  Agentic 生成器通过请求级 MCP 工具触发共享 AISimulate 联合搜索，规划器对通过校验的组合打分。
-  不带结构化需求的请求保留原行为。
+- `planning_mode`：`manual` 或默认的 `agentic`。结构化请求默认执行联合搜索；
+  同时关闭 CPU KV offload 和前缀路由时使用非联合搜索。Manual 不调用 AI。
+  Agentic 需要可用的 AI 提供方，并通过请求级 MCP 工具触发对应搜索。
+  明确偏好可以调整可行候选的排名。不带结构化需求的请求保留原行为。
+- 返回运行的 `recommendation_source` 可为 `joint_search`、`non_joint_search`、
+  `historical` 或 `default_draft`。`default_draft` 是供审核的 Manual 默认草案，
+  不代表推荐，也没有推荐分数。
 - `requirements`：模型、集群、目标、`hard_constraints.maxAccelerators`、
   负载、性能目标、必须 / 禁止机制 ID 和未知字段。
   保留原机制 ID `pd_disaggregation`、`prefix_routing`、`external_kv_cache`、
