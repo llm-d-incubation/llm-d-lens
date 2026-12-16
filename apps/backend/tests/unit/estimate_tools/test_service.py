@@ -1015,7 +1015,9 @@ def test_recommendation_topologies_uses_moe_tp_1_for_dense_models_with_aisim_014
         recommendation_payload() | {"model": {"name": "Qwen/Qwen3-32B"}}
     )
     dense_topologies = adapter.recommendation_topologies(dense_request, 8)
-    assert [(s["tp"], s["moe_tp"], s["moe_ep"]) for s in dense_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]] == [
+    assert [
+        (s["tp"], s["moe_tp"], s["moe_ep"]) for s in dense_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]
+    ] == [
         (1, 1, 1),
         (2, 1, 1),
         (4, 1, 1),
@@ -1039,7 +1041,9 @@ def test_recommendation_topologies_uses_moe_tp_1_for_dense_models_with_aisim_014
         recommendation_payload() | {"model": {"name": "Qwen/Qwen3-30B-A3B"}}
     )
     moe_topologies = adapter.recommendation_topologies(moe_request, 8)
-    assert [(s["tp"], s["moe_tp"], s["moe_ep"]) for s in moe_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]] == [
+    assert [
+        (s["tp"], s["moe_tp"], s["moe_ep"]) for s in moe_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]
+    ] == [
         (1, 1, 1),
         (2, 2, 1),
         (4, 4, 1),

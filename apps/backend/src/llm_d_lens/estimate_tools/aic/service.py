@@ -634,9 +634,7 @@ async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
                 raise AICDynamoUnsupportedTopologyError(
                     "No simulator backend or performance data supports this topology.", public=True
                 )
-            raise AICError(
-                "AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True
-            )
+            raise AICError("AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True)
         except FileNotFoundError as error:
             message = (
                 "The isolated AISimulate Dynamo runtime is not installed."

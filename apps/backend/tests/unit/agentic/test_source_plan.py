@@ -921,7 +921,10 @@ def test_candidate_from_bundle_rejects_changed_provider_ref_on_joint_candidate()
     docs[1]["spec"]["template"]["spec"]["containers"][0]["args"] = ["--tensor-parallel-size", "2"]
     altered_bundle["files"] = [
         {"name": "deployment.yaml", "content": dump(docs)},
-        {"name": "provenance.json", "content": json.dumps({"components": [{"path": "guides/tiered-prefix-cache/fixture"}]})},
+        {
+            "name": "provenance.json",
+            "content": json.dumps({"components": [{"path": "guides/tiered-prefix-cache/fixture"}]}),
+        },
     ]
     with pytest.raises(ValueError, match="topology selected by joint recommendation"):
         source.candidate_from_bundle(joint_candidate, altered_bundle)

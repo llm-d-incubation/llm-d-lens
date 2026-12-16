@@ -3984,7 +3984,9 @@ def test_manual_joint_search_rejects_negative_concurrency_and_insufficient_requi
         )
 
     facts_low_cpu = replace(facts, workload_profile=WorkloadProfile(concurrency=4))
-    resolved_low_cpu = ResolvedPlanningFacts(facts=facts_low_cpu, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}})
+    resolved_low_cpu = ResolvedPlanningFacts(
+        facts=facts_low_cpu, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}}
+    )
     with pytest.raises(ValueError, match="CPU cache budget"):
         asyncio.run(
             manual_joint_search(

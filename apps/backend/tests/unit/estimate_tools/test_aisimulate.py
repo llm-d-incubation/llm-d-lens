@@ -443,13 +443,19 @@ async def test_adapter_uses_aisim_distribution_for_availability_and_revision(mon
     from llm_d_lens.estimate_tools.models import EstimateRequest
 
     assert adapter.availability().available is True
-    monkeypatch.setattr(adapter.service, "estimate", AsyncMock(return_value={
-        "execution_mode": "engine_replay",
-        "ttft_ms": 10.0,
-        "tpot_ms": 2.0,
-        "throughput_tokens_per_sec": 50.0,
-        "replay_metrics": {"num_requests": 8, "completed_requests": 8, "duration_ms": 500.0},
-    }))
+    monkeypatch.setattr(
+        adapter.service,
+        "estimate",
+        AsyncMock(
+            return_value={
+                "execution_mode": "engine_replay",
+                "ttft_ms": 10.0,
+                "tpot_ms": 2.0,
+                "throughput_tokens_per_sec": 50.0,
+                "replay_metrics": {"num_requests": 8, "completed_requests": 8, "duration_ms": 500.0},
+            }
+        ),
+    )
     req = EstimateRequest.model_validate(
         {
             "tools": ["aisimulate"],
