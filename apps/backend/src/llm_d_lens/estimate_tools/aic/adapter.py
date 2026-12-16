@@ -353,6 +353,8 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
         raise ValueError(f"AISimulate recommendation cannot pin engine settings: {', '.join(sorted(unsupported))}")
     if request.configuration.engine != "vllm" and request.configuration.engine_version is not None:
         raise ValueError("AISimulate recommendation engine_version requires vLLM")
+    if "speculation" in fixed and request.configuration.engine != "vllm":
+        raise ValueError("AISimulate recommendation speculation requires vLLM")
     allowed_router = request.configuration.engine == "vllm" and request.configuration.router_settings == {
         "policy": "round_robin"
     }
@@ -423,7 +425,17 @@ def recommendation_settings(request: RecommendationRequest) -> tuple[dict, dict]
     return options, fixed
 
 
+def _model_is_moe(model_name: str) -> bool:
+    try:
+        from aisim.sweeper.model_hw import check_is_moe
+
+        return bool(check_is_moe(model_name))
+    except Exception:
+        return False
+
+
 def recommendation_topologies(request: RecommendationRequest, gpu_count: int) -> dict:
+    is_moe = _model_is_moe(request.model.name)
     domains = {}
     for role, axes in request.recommendation_axes().items():
         domains[role] = []
@@ -436,7 +448,7 @@ def recommendation_topologies(request: RecommendationRequest, gpu_count: int) ->
                     "pp": pp,
                     "attention_dp": dp,
                     "replicas": replicas,
-                    "moe_tp": 1 if ep else tp,
+                    "moe_tp": 1 if ep or not is_moe else tp * dp,
                     "moe_ep": tp * dp if ep else 1,
                 }
             )

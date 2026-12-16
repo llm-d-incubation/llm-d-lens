@@ -283,12 +283,12 @@ def search_sync(
         concurrency = request.target_concurrency
         if concurrency is not None and not concurrency.is_integer():
             raise AICError("Engine replay requires an integer concurrency target")
-        request_count = max(request.num_requests, 2 * int(concurrency or 1))
+        min_request_count = 2 * int(concurrency or 1)
         if load_domain is not None:
             field, choices = load_domain
-            request_count = max(request.num_requests, 2 * max(choices) if field == "concurrency" else 0)
+            min_request_count = 2 * max(choices) if field == "concurrency" else 0
         workload_options = {key: value for key, value in (workload_options or {}).items() if value is not None}
-        request_count = workload_options.get("request_count", request_count)
+        request_count = max(workload_options.pop("request_count", request.num_requests), min_request_count)
         if request_count > 100000:
             raise AICError("Engine replay request count exceeds 100000")
         workload = {
@@ -565,8 +565,6 @@ async def search(request: AICRequest, *, for_planning: bool = False) -> AICSearc
     if not options:
         return await asyncio.to_thread(search_sync, request)
     return await asyncio.to_thread(search_sync, request, planning_options=options)
-
-
 async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
     """Run the Dynamo adapter without importing its dependencies into Lens."""
     python = os.environ.get("LENS_DYNAMO_PYTHON") or str(Path(sys.prefix) / "dynamo/bin/python")

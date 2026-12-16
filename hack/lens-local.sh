@@ -934,11 +934,12 @@ ensure_venv() {
     local stamp=".venv/.install-stamp"
     local current_hash=""
     if [[ -f apps/backend/pyproject.toml ]]; then
-        current_hash="$(sha256sum apps/backend/pyproject.toml 2>/dev/null | awk '{print $1}')"
+        current_hash="dynamo-1.7.1:$(sha256sum apps/backend/pyproject.toml 2>/dev/null | awk '{print $1}')"
     fi
 
-    if [[ -x .venv/bin/python && -f "$stamp" && "$(cat "$stamp" 2>/dev/null)" == "$current_hash" ]] \
-        && .venv/bin/python -c "import llm_d_lens, uvicorn, pgserver" 2>/dev/null; then
+    if [[ -x .venv/bin/python && -x .venv/dynamo/bin/python && -f "$stamp" && "$(cat "$stamp" 2>/dev/null)" == "$current_hash" ]] \
+        && .venv/bin/python -c "import llm_d_lens, uvicorn, pgserver" 2>/dev/null \
+        && .venv/dynamo/bin/python -c "import aisim" 2>/dev/null; then
         return 0
     fi
 
@@ -967,10 +968,58 @@ ensure_venv() {
             return 1
         }
     fi
-    run_with_tail 5 .venv/bin/python -m pip install -e "apps/backend[embedded-db,ldap]" || {
+    local wheel_dir aisim_req pip_find_args=()
+    wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/lens-nvidia-wheels.XXXXXX")"
+    aisim_req="$(.venv/bin/python -c '
+import pathlib, re, sys, tomllib
+deps = tomllib.loads(pathlib.Path("apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", [])
+matches = [d.strip() for d in deps if isinstance(d, str) and re.match(r"^\s*aisim(?=$|[\s\[<>=!~;@])", d, re.IGNORECASE)]
+if len(matches) > 1:
+    sys.exit(f"Expected at most one aisim dependency, found {len(matches)}")
+if matches:
+    req = matches[0]
+    if req.startswith("-") or any(c in req for c in ("\n", "\r", "\0")):
+        sys.exit("Invalid aisim requirement string")
+    print(req)
+')" || { rm -rf -- "$wheel_dir"; fail "failed to inspect apps/backend/pyproject.toml"; return 1; }
+    if [[ -n "$aisim_req" ]]; then
+        local nvidia_index="${NVIDIA_PIP_INDEX_URL:-https://pypi.nvidia.com}"
+        if ! (
+            unset PIP_EXTRA_INDEX_URL
+            export PIP_INDEX_URL="$nvidia_index"
+            run_with_tail 5 .venv/bin/python -m pip download \
+                --retries 10 --timeout 120 --no-deps --only-binary=aisim \
+                --dest "$wheel_dir" -- "$aisim_req"
+        ); then
+            rm -rf -- "$wheel_dir"
+            fail "failed to download $aisim_req wheel from NVIDIA package index"
+            return 1
+        fi
+        pip_find_args=(--find-links "$wheel_dir" --only-binary=aisim)
+    fi
+    run_with_tail 5 .venv/bin/python -m pip install "${pip_find_args[@]}" -e "apps/backend[embedded-db,ldap]" || {
+        rm -rf -- "$wheel_dir"
         fail "pip install -e apps/backend[embedded-db,ldap] failed — see output above"
         return 1
     }
+
+    log "setting up isolated AISimulate Dynamo virtualenv (.venv/dynamo)..."
+    if [[ ! -x .venv/dynamo/bin/python ]]; then
+        .venv/bin/python -m venv .venv/dynamo || {
+            rm -rf -- "$wheel_dir"
+            fail "Dynamo virtualenv creation failed"
+            return 1
+        }
+    fi
+    .venv/dynamo/bin/python -m pip install --upgrade pip >/dev/null 2>&1 || true
+    local dynamo_rc=0
+    run_with_tail 5 .venv/dynamo/bin/python -m pip install \
+        "${pip_find_args[@]}" --only-binary=aisim,ai-dynamo ai-dynamo==1.7.1 || dynamo_rc=$?
+    rm -rf -- "$wheel_dir"
+    if [[ "$dynamo_rc" -ne 0 ]]; then
+        fail "pip install ai-dynamo==1.7.1 in .venv/dynamo failed — see output above"
+        return 1
+    fi
     echo "$current_hash" > "$stamp"
 }
 

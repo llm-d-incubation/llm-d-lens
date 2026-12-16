@@ -319,7 +319,42 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
 
 
 @pytest.mark.asyncio
-async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypatch):
+async def test_blis_recommendation_projects_shared_search_space(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    request = RecommendationRequest.model_validate(recommendation_payload())
+
+    async def search(sweep, _profile, _scratch, _cancelled):
+        assert sweep.space.model_dump() == {
+            "mode": "find_configuration",
+            "tensor_parallel": [1, 2, 4],
+            "replicas": [1],
+            "request_rates": [],
+            "concurrencies": [],
+        }
+        candidate = tool_candidates(request, "blis", [1]).candidates[0]
+        return SimpleNamespace(
+            candidates=[candidate],
+            ranked_fingerprints=[candidate.effective_configuration.fingerprint],
+            search_complete=True,
+            termination_reason=None,
+        )
+
+    monkeypatch.setattr(blis, "_search_topologies", search)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "succeeded"
+    assert len(result.candidates) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("num_requests", "expected_count"), [(10, 128), (200, 200)])
+async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypatch, num_requests, expected_count):
     from aisim.sweeper import Sweeper
 
     data = recommendation_payload()
@@ -332,8 +367,8 @@ async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypa
             "input_includes_prefix": False,
             "random_range_ratio": 0.5,
         },
-        space={"mode": "find_capacity", "concurrencies": [4, 8]},
-        run={"num_requests": 10, "seed": 0, "horizon_s": 2.5},
+        space={"mode": "find_capacity", "concurrencies": [4, 64]},
+        run={"num_requests": num_requests, "seed": 0, "horizon_s": 2.5},
     )
     request = RecommendationRequest.model_validate(data)
     monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
@@ -344,8 +379,8 @@ async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypa
         assert workload.osl == 80
         assert workload.cached_prefix_tokens == 40
         assert workload.random_range_ratio == 0.5
-        assert workload.load_choices == [4, 8]
-        assert workload.request_count == 10
+        assert workload.load_choices == [4, 64]
+        assert workload.request_count == expected_count
         assert workload.random_seed == workload.arrival_seed == 0
         assert workload.max_sim_time_ms == 2500
         return SimpleNamespace(candidates=[])
@@ -369,6 +404,54 @@ def test_capacity_request_does_not_require_a_separate_workload_target():
     assert RecommendationRequest.model_validate_json(worker_payload).workload.concurrency == 4
     with pytest.raises(ValidationError, match="cannot be combined"):
         RecommendationRequest.model_validate({**data, "aisimulate_tpot_target_ms": 30})
+
+
+@pytest.mark.parametrize(
+    ("goal", "mode", "message"),
+    [
+        (
+            {"aisimulate_target": "pareto", "aisimulate_pareto_objectives": ["ttft"]},
+            "find_configuration",
+            "at least two",
+        ),
+        ({"aisimulate_pareto_objectives": ["ttft", "throughput"]}, "find_configuration", "require target='pareto'"),
+        (
+            {"aisimulate_target": "pareto", "aisimulate_pareto_objectives": ["ttft", "min_gpus"]},
+            "find_configuration",
+            "not a Pareto objective",
+        ),
+        ({"aisimulate_target": "min_gpus"}, "find_capacity", "requires a fixed load"),
+        ({"aisimulate_target": "min_gpus", "aisimulate_min_goodput_rps": 2}, "find_capacity", "requires a fixed load"),
+        ({"aisimulate_min_goodput_rps": 2}, "find_capacity", "requires a fixed load"),
+    ],
+)
+def test_invalid_aisimulate_recommendation_goals(goal, mode, message):
+    data = recommendation_payload()
+    if mode == "find_capacity":
+        data["space"] = {"mode": mode, "concurrencies": [4, 64]}
+    with pytest.raises(ValidationError, match=message):
+        RecommendationRequest.model_validate({**data, **goal})
+
+
+@pytest.mark.asyncio
+async def test_non_vllm_speculation_is_unsupported(monkeypatch):
+    data = recommendation_payload()
+    data["configuration"] = {
+        "engine": "sglang",
+        "engine_settings": {
+            "speculation": {"kind": "ngram", "num_speculative_tokens": 1, "acceptance_rates": [0.8]},
+        },
+    }
+    request = RecommendationRequest.model_validate(data)
+    monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
+
+    def unexpected_search(*_args, **_kwargs):
+        pytest.fail("Unsupported engine settings must not reach native search")
+
+    monkeypatch.setattr(adapter.service, "search_sync", unexpected_search)
+    result = await adapter.recommend(request)
+    assert result.status == "unsupported"
+    assert result.reason.code == "settings_not_representable"
 
 
 @pytest.mark.asyncio
@@ -922,3 +1005,42 @@ async def test_aisimulate_recommendation_supports_backend_modes_and_heterogeneou
     agg_result = await adapter.recommend(RecommendationRequest.model_validate(agg_data))
     assert agg_result.status == "unsupported"
     assert agg_result.reason.code == "settings_not_representable"
+
+
+def test_recommendation_topologies_uses_moe_tp_1_for_dense_models_with_aisim_014():
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    dense_request = RecommendationRequest.model_validate(
+        recommendation_payload() | {"model": {"name": "Qwen/Qwen3-32B"}}
+    )
+    dense_topologies = adapter.recommendation_topologies(dense_request, 8)
+    assert [(s["tp"], s["moe_tp"], s["moe_ep"]) for s in dense_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]] == [
+        (1, 1, 1),
+        (2, 1, 1),
+        (4, 1, 1),
+    ]
+
+    branches = enumerate_branches(
+        SmartSearchConfig(
+            search_space={
+                "model_name": "Qwen/Qwen3-32B",
+                "hardware_sku": "h100_sxm",
+                "deployment_mode": ["agg"],
+                "gpu_budget": 8,
+                **dense_topologies,
+            },
+            workload={"isl": 128, "osl": 128, "request_rate": 2.0, "request_count": 8},
+        )
+    )
+    assert sorted({c.shape.tp for b in branches for c in b.parallel_configs}) == [2, 4]
+
+    moe_request = RecommendationRequest.model_validate(
+        recommendation_payload() | {"model": {"name": "Qwen/Qwen3-30B-A3B"}}
+    )
+    moe_topologies = adapter.recommendation_topologies(moe_request, 8)
+    assert [(s["tp"], s["moe_tp"], s["moe_ep"]) for s in moe_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]] == [
+        (1, 1, 1),
+        (2, 2, 1),
+        (4, 4, 1),
+    ]
