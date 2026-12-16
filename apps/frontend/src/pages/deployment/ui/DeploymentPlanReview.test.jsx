@@ -15,7 +15,7 @@ test('manual plan restores independent AISimulate and BLIS estimates before depl
     assert.match(html, /^<details aria-label="Manual plan estimates"><summary class="cursor-pointer text-sm text-theme-muted">Estimate performance<\/summary>/);
     assert.match(html, /Estimate configuration/);
     assert.doesNotMatch(html, /Exact estimates/);
-    assert.match(html, /<button[^>]*aria-label="Simulator"[^>]*title="Simulator: BLIS \(llm-d-supported\)"/);
+    assert.match(html, /aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\)/);
     assert.match(html, /BLIS/);
     assert.match(html, /aria-label="blis estimate result"/);
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);

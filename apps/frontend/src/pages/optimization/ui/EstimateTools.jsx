@@ -3,13 +3,11 @@ import { Check, Download, Play, Plus, Square, X } from 'lucide-react';
 import { Badge } from '../../../shared/ui/Badge';
 import { Button } from '../../../shared/ui/Button';
 import { Checkbox, Input, Label, Select, Textarea } from '../../../shared/ui/FormControls';
-import { MultiSelectDropdown } from '../../../shared/ui/MultiSelectDropdown';
 import { usePolling } from '../../../shared/lib/usePolling';
 import { profileForKey } from '@repo/shared/hardware/profiles';
 import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
 
 const TOOLS = [{ id: 'blis', label: 'BLIS' }, { id: 'aisimulate', label: 'AISimulate' }];
-const TOOL_OPTION_LABELS = { blis: 'BLIS (llm-d-supported)', aisimulate: 'AISimulate' };
 const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark:text-slate-400';
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
 const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
@@ -628,9 +626,12 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
     </article>;
 }
 
-export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false }) {
-    const [selection, setSelection] = useState(initialSelection || { tools: ['blis'], runtime_profiles: {} });
-    const hasBlis = selection.tools.includes('blis');
+export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false, initialDiscovery = [] }) {
+    const [selection] = useState(() => ({
+        tools: ['blis'],
+        runtime_profiles: initialSelection?.runtime_profiles?.blis ? { blis: initialSelection.runtime_profiles.blis } : {},
+    }));
+    const hasBlis = true;
     const fieldId = useId();
     const editedEngineSettings = useRef(false);
     const editedHardware = useRef(new Set(Object.entries(initialConfiguration?.hardware || context.hardware || {})
@@ -665,9 +666,17 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     });
     const draft = drafts.blis;
     const setDraft = update => setDrafts(current => ({ ...current, blis: update(current.blis) }));
-    const [discovery, setDiscovery] = useState([]);
+    const [discovery, setDiscovery] = useState(initialDiscovery);
     const engine = effective.configuration.engine;
     const blisVersion = hasBlis ? blisEstimateEngineVersion(engine, discovery, selection.runtime_profiles?.blis) : null;
+    const blisProfile = discovery.find(item => item.tool === 'blis');
+    const blisInstalled = blisProfile ? Boolean(blisProfile.available) : null;
+    const blisInstalledVersion = blisProfile?.available
+        ? (blisProfile.revisions?.simulator
+            || blisVersion
+            || [...new Set((blisProfile.approved_inputs || []).map(input => input?.configuration?.engine_version).filter(Boolean))].join(', ')
+            || null)
+        : null;
     const [discoveryError, setDiscoveryError] = useState('');
     const [states, setStates] = useState({});
     const [support, setSupport] = useState([]);
@@ -848,24 +857,17 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         explicitSupportCheck, onBlisInstalled,
     }));
     return <section className={embedded ? 'min-w-0' : 'min-w-0 border-t border-theme-border py-4'} aria-label={embedded ? 'Estimate performance' : 'Exact estimates'}>
-        <div className="flex flex-wrap items-center justify-between gap-3">{!embedded && <h3 className="text-sm font-semibold text-theme-text">Exact estimates</h3>}
-            <MultiSelectDropdown
-                variant="field"
-                label="Simulator"
-                options={TOOLS.map(tool => tool.id)}
-                selected={new Set(selection.tools)}
-                formatLabel={id => TOOL_OPTION_LABELS[id] || id}
-                clearLabel="All simulators"
-                emptyLabel="Select simulator"
-                disabled={disabled || busy}
-                className="mt-0 w-auto min-w-[14rem] rounded-lg"
-                onChange={toolId => setSelection(current => !toolId
-                    ? { ...current, tools: TOOLS.map(tool => tool.id) }
-                    : selectedEstimateTools(current, toolId, !current.tools.includes(toolId)))}
-            />
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">{!embedded && <h3 className="text-sm font-semibold text-theme-text">Exact estimates</h3>}
+            <div className="flex flex-wrap items-center gap-2 text-xs text-theme-text" aria-label="Simulator">
+                <span className="text-theme-muted">Simulator:</span>
+                <span className="font-semibold text-theme-text">BLIS (llm-d-supported)</span>
+                {blisInstalled === true && <Badge tone="success">Installed</Badge>}
+                {blisInstalled === false && <Badge tone="warning" title={blisProfile?.reason?.message || undefined}>Not installed</Badge>}
+                {blisInstalled === null && <Badge tone="neutral">Checking</Badge>}
+                {blisInstalled === true && <span className="text-theme-muted">Version: <code className="font-mono text-theme-text">{blisInstalledVersion || 'Unknown'}</code></span>}
+            </div>
         </div>
-        {discoveryError && <p role="alert" className="mt-3 break-words text-xs text-theme-muted">Tool discovery: {discoveryError}</p>}
-        <div className="my-3 flex flex-wrap gap-3 text-xs text-theme-muted">{discovery.filter(item => selection.tools.includes(item.tool)).map(item => <span key={`${item.tool}-${item.runtime_profile}`}>{TOOLS.find(tool => tool.id === item.tool)?.label}: {item.available ? 'runtime available' : 'runtime unavailable'}{item.reason ? ` · ${item.reason.code}` : ''}</span>)}</div>
+        {discoveryError && <p role="alert" className="my-3 break-words text-xs text-theme-muted">Tool discovery: {discoveryError}</p>}
         {dual && <h4 className="my-3 text-xs font-semibold text-theme-text">Common inputs</h4>}
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9.5rem),1fr))] gap-3">
             <div className="min-w-0"><Label htmlFor={`${fieldId}-engine`}>Engine</Label><Select id={`${fieldId}-engine`} aria-label="Engine" value={engine} disabled={disabled || busy} onChange={event => {

@@ -103,12 +103,12 @@ test('replay preserves shared prefixes and runtime settings while projecting BLI
     assert.equal(strict.configuration.engine_version, '1.0');
     assert.equal(strict.configuration.roles[0].pp, 2);
     assert.throws(() => buildEstimateRequest(deployment, { tools: ['aisimulate', 'blis'] }, draft, 'native_defaults'), /AISimulate-only/);
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialSelection: { tools: ['aisimulate'] } }));
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment }));
     assert.doesNotMatch(html, /AISimulate options|AISimulate estimation mode|Native defaults: .* excluded/);
     assert.doesNotMatch(html, /Runtime capabilities and confirmed configurations|Native-default estimate, not verification|No additional deployment overrides/);
     assert.doesNotMatch(html, /AISimulate semantic incompatibility/);
-    const replayHtml = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialSelection: { tools: ['aisimulate'] } }));
-    assert.match(replayHtml, /<select[^>]*id="[^"]+-precision"[^>]*><option value="">Default \(no override\)<\/option><option value="fp16" selected="">fp16 \(current\)<\/option><option value="bf16">bf16<\/option>/);
+    const replayHtml = renderToStaticMarkup(createElement(EstimateTools, { context: deployment }));
+    assert.match(replayHtml, /<select[^>]*id="[^"]+-precision"[^>]*>[^]*?<option value="fp16" selected="">fp16/);
     assert.match(replayHtml, /<select[^>]*id="[^"]+-quantization"[^>]*>[^]*?<option value="nvfp4" selected="">nvfp4<\/option>/);
 });
 
@@ -163,11 +163,6 @@ test('replay sends legacy batch settings for explicit refusal without offering b
     assert.deepEqual(requests.blis.configuration.engine_settings, settings);
     assert.deepEqual(buildEstimateRequests(context, { tools: ['aisimulate'] }, { ...draft, engineSettings: JSON.stringify(nativeSettings) }).aisimulate.configuration.engine_settings, nativeSettings);
     assert.deepEqual(buildEstimateRequests(pd, { tools: ['aisimulate'] }, draft).aisimulate.configuration.engine_settings, {});
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context: { ...pd, configuration: { ...pd.configuration, engine_settings: nativeSettings } }, initialSelection: { tools: ['aisimulate'] } }));
-    assert.match(html, /does not support explicit batch sizes/);
-    assert.match(html, /Clear batch sizes/);
-    assert.doesNotMatch(html, /aria-label="(Prefill|Decode) batch size"/);
-    assert.doesNotMatch(html, /BLIS runtime declarations/);
 });
 
 test('BLIS P/D sends an explicit managed router independently of AISimulate', () => {
@@ -235,22 +230,6 @@ test('BLIS defaults include required controls while deadlines and execution time
     assert.match(html, /Server default: 120/);
     assert.doesNotMatch(html, /aria-label="Seed"|Horizon \(s\)/);
     assert.doesNotMatch(html.split('Runtime declarations')[1], /<pre/);
-});
-
-test('AISimulate-only exposes the shared workload without a duplicate topology or BLIS controls', () => {
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate'] } }));
-    for (const label of ['Distribution', 'Wall timeout (s)', 'Random seed', 'Seed', 'Hardware profile ID']) {
-        assert.ok(!html.includes(`aria-label="${label}"`), label);
-    }
-    assert.doesNotMatch(html, /aria-label="Batch size"/);
-    assert.doesNotMatch(html, /aria-label="BLIS engine (?:version|settings \(JSON\))"/);
-    for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests / second', 'Requests', 'Prefix tokens', 'Simulation duration (s)']) {
-        assert.ok(html.includes(`aria-label="${label}"`), label);
-    }
-    assert.doesNotMatch(html, /Mean (input|output) tokens|Effective model and topology|BLIS advanced workload controls|BLIS runtime declarations/);
-    assert.match(html, /Workload<\/legend>(?:(?!<\/fieldset>)[\s\S])*Randomize token lengths/);
-    assert.doesNotMatch(html, /AISimulate advanced workload controls<\/summary>(?:(?!<\/details>)[\s\S])*Randomize token lengths/);
-    assert.doesNotMatch(html, /aria-label="Minimum length ratio"/);
 });
 
 const profiles = [{ id: 'vendor', display_name: 'Readable accelerator', accelerator_keys: ['device-key'], planning: { aic_system_models: [{ pattern: '\\bchip\\b', system: 'chip_pcie' }] } }];
@@ -401,27 +380,6 @@ test('dual selection uses native AISimulate inputs and preserves BLIS declaratio
     assert.equal(requests.blis.run.seed, 42);
     assert.equal(requests.blis.configuration.roles[0].pp, 2);
     assert.throws(() => buildEstimateRequests(context, { tools: [] }, draft), /at least one/);
-    const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: selection }));
-    assert.match(html, /Common inputs/);
-    assert.match(html, /BLIS advanced workload controls/);
-    assert.match(html, /AISimulate advanced workload controls/);
-    assert.equal(html.match(/aria-label="Simulation duration \(s\)"/g)?.length, 1);
-    assert.doesNotMatch(html, /aria-label="(?:Virtual time limit \(s\)|Random seed)"/);
-    assert.doesNotMatch(html, /AISimulate hardware system ID/);
-    assert.doesNotMatch(html, /Randomize token lengths|aria-label="(?:Minimum length ratio|(?:Input|Output) length distribution)"/);
-    assert.match(html, /aria-live="polite"[^>]*><div[^>]*lg:grid-cols-2/);
-    for (const label of ['Input tokens', 'Output tokens', 'Load target', 'Requests']) {
-        assert.equal(html.split(`aria-label="${label}"`).length - 1, 1, label);
-    }
-    assert.doesNotMatch(html, /AISimulate runtime declarations/);
-    assert.doesNotMatch(html, /AISimulate routing policy/);
-    assert.match(html, /Runtime declarations/);
-    for (const tool of ['BLIS', 'AISimulate']) {
-        assert.ok(html.includes(`aria-label="${tool} engine settings (JSON)"`));
-    }
-    assert.doesNotMatch(html, /AISimulate semantic incompatibility|AISimulate estimation mode|Native defaults:|aria-label="Seed"/);
-    assert.match(html, /aria-label="aisimulate estimate result"/);
-    assert.match(html, /aria-label="blis estimate result"/);
     assert.deepEqual(estimateSemanticProblems(context, { tools: ['blis'] }, draft), []);
 });
 
@@ -472,27 +430,44 @@ test('switching accelerators preserves card counts when cluster capacity is unav
     assert.deepEqual(estimateCardSelection({ mode: 'all', count: 8 }, { all: [4], available: [2] }), { mode: 'all', count: 8 });
 });
 
-test('simulator multiselect dropdown defaults to BLIS (llm-d-supported) and supports AISimulate and multi-selection', () => {
-    const defaultHtml = renderToStaticMarkup(createElement(EstimateTools, { context }));
-    assert.match(defaultHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*<\/button>/);
-    assert.doesNotMatch(defaultHtml, /\+1/);
+test('simulator displays BLIS (llm-d-supported) without a dropdown and shows installation status and version', () => {
+    const checkingHtml = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(checkingHtml, /aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*Checking/);
+    assert.doesNotMatch(checkingHtml, /<button[^>]*aria-label="Simulator"/);
+    assert.doesNotMatch(checkingHtml, /<select[^>]*aria-label="Simulator"/);
 
-    const aisimulateHtml = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate'] } }));
-    assert.match(aisimulateHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*AISimulate.*<\/button>/);
-    assert.doesNotMatch(aisimulateHtml, /llm-d-supported/);
+    for (const legacySelection of [{ tools: ['aisimulate'] }, { tools: ['aisimulate', 'blis'] }]) {
+        const legacyHtml = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: legacySelection }));
+        assert.match(legacyHtml, /BLIS \(llm-d-supported\)/);
+        assert.doesNotMatch(legacyHtml, /AISimulate advanced workload controls/);
+    }
 
-    const bothHtml = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools: ['aisimulate', 'blis'] } }));
-    assert.match(bothHtml, /<button[^>]*aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*\+1.*<\/button>/);
+    const installedHtml = renderToStaticMarkup(createElement(EstimateTools, {
+        context,
+        initialDiscovery: [{
+            tool: 'blis',
+            available: true,
+            approved_inputs: [{ configuration: { engine: 'vllm', engine_version: '0.34.0+0fda86a35419' } }],
+        }],
+    }));
+    assert.match(installedHtml, /BLIS \(llm-d-supported\).*Installed.*Version:.*0\.34\.0\+0fda86a35419/);
+
+    const notInstalledHtml = renderToStaticMarkup(createElement(EstimateTools, {
+        context,
+        initialDiscovery: [{
+            tool: 'blis',
+            available: false,
+            reason: { code: 'runtime_not_configured', message: 'No managed BLIS runtime is configured' },
+        }],
+    }));
+    assert.match(notInstalledHtml, /BLIS \(llm-d-supported\).*Not installed/);
+    assert.doesNotMatch(notInstalledHtml, /Version:/);
 });
 
-test('all tool selections keep Cancel visible and checked tool controls enabled', () => {
-    for (const tools of [['aisimulate'], ['blis'], ['aisimulate', 'blis']]) {
-        const html = renderToStaticMarkup(createElement(EstimateTools, { context, initialSelection: { tools } }));
-        assert.match(html, /<button[^>]*disabled=""[^>]*>.*?Cancel<\/button>/);
-        assert.match(html, /<button[^>]*aria-label="Simulator"/);
-        assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*aria-label="Simulator"/);
-        assert.doesNotMatch(html, /Constraints: unknown/);
-    }
+test('Cancel remains visible and disabled while idle', () => {
+    const html = renderToStaticMarkup(createElement(EstimateTools, { context }));
+    assert.match(html, /<button[^>]*disabled=""[^>]*>.*?Cancel<\/button>/);
+    assert.doesNotMatch(html, /Constraints: unknown/);
 });
 
 test('support statuses have success and danger tones and satisfied constraints are hidden', () => {
@@ -668,30 +643,13 @@ test('estimate outcome renders deduplicated warnings as a compact list', () => {
     assert.match(html, /<ul class="mt-2 list-disc space-y-1 pl-4 text-xs text-theme-muted"><li class="break-words">Experimental CPU-only integration evidence, not prediction accuracy validation<\/li><li class="break-words">Catalog\/compiler support is distinct from exact-input execution evidence<\/li><\/ul>/);
 });
 
-test('runtime declaration precision and quantization options reflect BLIS-only, AISimulate-only, and dual selection', () => {
-    const selectHtml = (tools, label) => {
-        const html = renderToStaticMarkup(createElement(EstimateTools, {
-            context: { ...context, model: { name: 'test/model' } },
-            initialSelection: { tools },
-        }));
-        const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return html.match(new RegExp(`<select[^>]*id="[^"]+-${escaped}"[^>]*>.*?</select>`))?.[0] || '';
-    };
-    const blisQuant = selectHtml(['blis'], 'quantization');
+test('runtime declaration quantization options reflect BLIS', () => {
+    const html = renderToStaticMarkup(createElement(EstimateTools, {
+        context: { ...context, model: { name: 'test/model' } },
+    }));
+    const blisQuant = html.match(/<select[^>]*id="[^"]+-quantization"[^>]*>.*?<\/select>/)?.[0] || '';
     for (const option of ['fp8', 'fp8_block', 'nvfp4', 'mixed_precision', 'compressed-tensors', 'mxfp4', 'mxfp8']) {
         assert.match(blisQuant, new RegExp(`<option value="${option}">${option}</option>`));
     }
     assert.doesNotMatch(blisQuant, /int8_wo|fp8_static/);
-
-    const dualQuant = selectHtml(['aisimulate', 'blis'], 'quantization');
-    for (const option of ['fp8', 'fp8_block', 'nvfp4']) {
-        assert.match(dualQuant, new RegExp(`<option value="${option}">${option}</option>`));
-    }
-    assert.doesNotMatch(dualQuant, /mxfp4|mxfp8|compressed-tensors|mixed_precision|int8_wo|fp8_static/);
-
-    const aisimulateQuant = selectHtml(['aisimulate'], 'quantization');
-    for (const option of ['int8_wo', 'fp8_static', 'fp8_block', 'nvfp4', 'w4a16_nvfp4']) {
-        assert.match(aisimulateQuant, new RegExp(`<option value="${option}">${option}</option>`));
-    }
-    assert.doesNotMatch(aisimulateQuant, /mxfp4|compressed-tensors|mixed_precision/);
 });
