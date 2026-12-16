@@ -776,6 +776,14 @@ test('CPU KV offload toggle configures offload bytes on estimate configuration',
         ),
         /CPU KV cache size must be greater than zero/,
     );
+    assert.deepEqual(
+        estimateSemanticProblems(
+            context,
+            { tools: ['aisimulate'] },
+            { ...draft, deadline: '', timeout: '', engineSettings: JSON.stringify({ num_gpu_blocks: 512, enable_chunked_prefill: true }) },
+        ),
+        [],
+    );
 });
 
 test('estimate outcome renders deduplicated warnings as a compact list', () => {

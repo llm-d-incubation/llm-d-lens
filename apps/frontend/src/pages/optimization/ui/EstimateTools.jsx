@@ -14,8 +14,8 @@ const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark
 const BATCH_SIZE_FIELDS = ['batch_size', 'prefill_batch_size', 'decode_batch_size'];
 const AISIMULATE_ONLY_SETTINGS = ['moe_tp_size', 'moe_ep_size', 'cp_size', 'dcp_size', 'host_offload', 'kv_cache_bytes_per_token', 'prefill', 'decode'];
 const VLLM_REPLAY_SETTINGS = [
-    'block_size', 'max_num_seqs', 'max_num_batched_tokens', 'max_model_len',
-    'enable_prefix_caching', 'gpu_memory_utilization',
+    'block_size', 'max_num_seqs', 'max_num_batched_tokens', 'max_model_len', 'num_gpu_blocks',
+    'enable_prefix_caching', 'enable_chunked_prefill', 'gpu_memory_utilization',
     'gemm_dtype', 'moe_dtype', 'fmha_dtype', 'kv_cache_dtype', 'comm_dtype',
     ...AISIMULATE_ONLY_SETTINGS,
 ];

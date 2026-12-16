@@ -536,7 +536,9 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                             "KV cache bytes per token must be a positive integer for offload",
                             public=True,
                         )
-                    block_size = settings.get("block_size", 16)
+                    block_size = settings.get("block_size")
+                    if block_size is None:
+                        block_size = {"vllm": 64, "sglang": 1, "trtllm": 32}.get(backend, 64)
                     if isinstance(block_size, bool) or not isinstance(block_size, int | float) or int(block_size) <= 0:
                         raise AICError("KV cache block_size must be a positive integer for offload", public=True)
                     num_host_blocks = payload.offload_bytes // (int(kv_bytes_per_token) * int(block_size))
