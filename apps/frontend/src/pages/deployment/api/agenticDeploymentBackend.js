@@ -26,7 +26,7 @@ export function defaultRequirements() {
 
 export const autoscalingRequested = values => (values.requiredFeatures || []).includes('autoscaling');
 
-// Autoscaling scales the combined-serving pool, so enabling it replaces P/D at planning time.
+// Autoscaling scales the aggregated-serving pool, so enabling it replaces P/D at planning time.
 export function withAutoscaling(values, enabled) {
     const required = (values.requiredFeatures || []).filter(item => item !== 'autoscaling');
     return { ...values, requiredFeatures: enabled ? [...required, 'autoscaling'] : required };
@@ -67,40 +67,66 @@ export const OPTIMIZATION_CONTROLS = [
     ['prefix_cache', 'Engine prefix cache'],
     ['chunked_prefill', 'Chunked prefill'],
     ['external_kv_cache', 'KV cache offload'],
-    ['pd_disaggregation', 'Prefill / Decode separation'],
+    ['pd_disaggregation', 'Disaggregated (prefill/decode split)'],
 ];
 
 export function candidateLabel(candidate) {
     if (!candidate) return 'Deployment plan';
-    const parts = [candidate.prefill_replicas ? 'Separate prefill and decode' : 'Combined serving'];
-    if (candidate.prefix_routing || candidate.provider_ref === 'precise-prefix-cache-routing') parts.push('prefix-aware routing');
-    if (candidate.native_cpu_cache_gib || candidate.provider_ref === 'tiered-prefix-cache') parts.push('CPU KV cache');
-    return parts.join(' + ');
+    return candidate.prefill_replicas
+        ? 'Disaggregated'
+        : 'Aggregated';
+}
+
+function candidateGpuCount(candidate) {
+    if (Number.isFinite(candidate.required_gpus)) return candidate.required_gpus;
+    return (candidate.replicas || 0) * (candidate.tensor_parallel_size || 1)
+        + (candidate.prefill_replicas || 0) * (candidate.prefill_tensor_parallel_size || 1);
+}
+
+export function candidateTopologySummary(candidate) {
+    const gpuCount = candidateGpuCount(candidate);
+    const replicas = count => `${count} ${count === 1 ? 'replica' : 'replicas'}`;
+    if (candidate.prefill_replicas) {
+        return `Prefill: ${replicas(candidate.prefill_replicas)}, tensor parallelism ${candidate.prefill_tensor_parallel_size || 1}; Decode: ${replicas(candidate.replicas)}, tensor parallelism ${candidate.tensor_parallel_size || 1} (${gpuCount} GPUs total)`;
+    }
+    return `${replicas(candidate.replicas || 1)}, tensor parallelism ${candidate.tensor_parallel_size || 1} (${gpuCount} GPUs total)`;
+}
+
+export function candidateOptimizations(candidate) {
+    const cpuCacheEnabled = candidate.native_cpu_cache_gib != null
+        ? candidate.native_cpu_cache_gib > 0
+        : candidate.provider_ref === 'tiered-prefix-cache';
+    const prefixRoutingEnabled = candidate.prefix_routing != null
+        ? candidate.prefix_routing
+        : candidate.provider_ref === 'precise-prefix-cache-routing';
+    const cacheSize = candidate.native_cpu_cache_gib == null ? null : Number(candidate.native_cpu_cache_gib);
+    return [
+        {
+            label: 'CPU KV cache offload',
+            value: cpuCacheEnabled
+                ? (Number.isFinite(cacheSize) && cacheSize > 0 ? `${Number(cacheSize.toFixed(2))} GiB per replica` : 'Enabled (size not specified)')
+                : 'Not enabled',
+            description: cpuCacheEnabled
+                ? 'Stores key-value cache in host RAM as an additional tier.'
+                : 'Host-memory key-value cache offload is disabled.',
+        },
+        {
+            label: 'Prefix-aware routing',
+            value: prefixRoutingEnabled ? 'Enabled' : 'Not enabled',
+            description: prefixRoutingEnabled
+                ? 'Can route requests to reuse a cached prompt prefix when available.'
+                : 'Prefix-aware routing is disabled.',
+        },
+    ];
 }
 
 export function candidateConfigurationSummary(candidate) {
-    const topology = candidate.prefill_replicas != null
-        ? `Prefill ${candidate.prefill_replicas} × TP${candidate.prefill_tensor_parallel_size || 1} / Decode ${candidate.replicas} × TP${candidate.tensor_parallel_size}`
-        : `Serving ${candidate.replicas} × TP${candidate.tensor_parallel_size}`;
-    let prefixRouting;
-    if (candidate.prefix_routing == null) {
-        prefixRouting = candidate.provider_ref === 'precise-prefix-cache-routing'
-            ? 'Prefix routing enabled'
-            : 'Prefix routing inherited';
-    } else {
-        prefixRouting = `Prefix routing ${candidate.prefix_routing ? 'enabled' : 'disabled'}`;
-    }
-    const cpuCache = candidate.native_cpu_cache_gib == null
-        ? 'CPU KV cache disabled'
-        : `CPU KV cache ${candidate.native_cpu_cache_gib} GiB`;
     return [
-        candidate.provider_ref,
-        topology,
-        `${candidate.required_gpus} accelerators`,
-        prefixRouting,
-        cpuCache,
-        `Context ${candidate.max_model_len}`,
-    ].join(' · ');
+        candidateLabel(candidate),
+        candidateTopologySummary(candidate),
+        ...candidateOptimizations(candidate).map(item => `${item.label}: ${item.value}`),
+        candidate.max_model_len == null ? null : `Context: ${candidate.max_model_len} tokens`,
+    ].filter(Boolean).join(' · ');
 }
 
 export function displayedPlanCandidates(candidates = [], selectedId) {
@@ -175,21 +201,11 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (maxCandidates > 10 || maxDuration > 180) throw new Error('Search is limited to 10 candidates and 180 minutes.');
     const budget = number('maxAccelerators', true);
     const inputTokens = number('inputTokens', true), outputTokens = number('outputTokens', true);
-    const sharedPrefixPercent = mode === 'manual' ? number('sharedPrefixPercent', true) : null;
+    const sharedPrefixPercent = number('sharedPrefixPercent', true);
     if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
         throw new Error('Shared prefix must be between 1% and 99%.');
     }
-    const forbiddenFeatures = new Set(values.forbiddenFeatures || []);
-    const jointRequested = mode === 'manual'
-        && !['prefix_cache', 'prefix'].some(feature => forbiddenFeatures.has(feature))
-        && (
-            !['external_kv_cache', 'cache'].some(feature => forbiddenFeatures.has(feature))
-            || !['prefix_routing', 'affinity', 'index'].some(feature => forbiddenFeatures.has(feature))
-        );
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
-    if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
-        throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
-    }
     const scaling = autoscalingRequested(values);
     const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
     if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');

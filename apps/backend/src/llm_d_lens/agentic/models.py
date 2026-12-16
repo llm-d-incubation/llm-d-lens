@@ -66,8 +66,8 @@ class AgenticDeploymentCreateRequest(StandardKubernetesServiceRequest):
     planning_mode: Literal["manual", "agentic"] = Field(
         default="agentic",
         description=(
-            "Structured requests share joint optimization planning. Agentic uses AI to interpret a written goal; "
-            "Manual does not call an AI provider. Requests without structured requirements retain legacy behavior."
+            "Structured requests use joint search by default or non-joint search when both search features are off. "
+            "Agentic uses an external AI provider; Manual does not. Unstructured requests retain legacy behavior."
         ),
     )
     requirements: DeploymentRequirements | None = Field(
@@ -177,6 +177,7 @@ class AgenticDeploymentRun(BaseModel):
     status: AgenticDeploymentStatus
     request: AgenticDeploymentCreateRequest
     selected_candidate: AgenticCandidate
+    recommendation_source: Literal["joint_search", "non_joint_search", "historical", "default_draft"] | None = None
     # Approval happens after planning, so retain the credential source that was
     # validated with the cache instead of trying to rediscover or guess it.
     model_secret: ModelSecretConfiguration = Field(default_factory=ModelSecretConfiguration)

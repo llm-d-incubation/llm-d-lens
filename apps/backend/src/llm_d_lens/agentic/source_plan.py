@@ -357,7 +357,12 @@ def _rank_reviewed_joint_candidates(run, candidates, accepted):
         if variant not in metrics:
             raise ValueError(f"No joint simulation result matches {candidate_id}. Rebuild the plan before comparing.")
         score, gpus, index = metrics[variant]
-        return score, gpus, -_configured_coverage(accepted[candidate_id]), index
+        coverage = -_configured_coverage(accepted[candidate_id])
+        return (
+            (score, coverage, gpus, index)
+            if run.recommendation_source == "joint_search"
+            else (score, gpus, coverage, index)
+        )
 
     return sorted(accepted, key=rank)
 
@@ -586,7 +591,8 @@ async def render_source_plan(service, run_id, payload, request):
         reviewed_ranking = _rank_reviewed_joint_candidates(original, candidates, accepted)
         winner = reviewed_ranking[0]
     elif payload.compare and (
-        original.request.planning_mode == "manual" or original.decision is None
+        (original.request.planning_mode == "manual" and original.recommendation_source is None)
+        or original.decision is None
     ):
         requirements = original.request.requirements or DeploymentRequirements(model=original.request.model)
         pd_wanted = pd_auto_choice(requirements)[0]
@@ -629,8 +635,8 @@ async def render_source_plan(service, run_id, payload, request):
     elif reviewed_ranking is not None and run.decision_metadata is not None:
         run.decision_metadata = run.decision_metadata.model_copy(
             update={
-                "selection_method": "AISimulate score, GPU count, then verified capability coverage among "
-                "source-validated candidates."
+                "selection_method": "AISimulate score with verified capability coverage and GPU count "
+                "as tie-breakers among source-validated candidates."
             }
         )
     if run.decision is not None:

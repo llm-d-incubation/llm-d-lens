@@ -38,11 +38,11 @@ export default function AgenticPlanningControls({ enabled, onEnabledChange, prov
     return <Panel id="deployment-planner" tone="soft" aria-label="Planning mode" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-sm font-medium"><Sparkles size={16} aria-hidden="true" />Deployment planner <Badge tone={enabled ? 'info' : 'neutral'}>{enabled ? 'Agentic' : 'Manual'}</Badge></div>
-            <Checkbox role="switch" label="Switch to Agentic" checked={enabled} onChange={event => onEnabledChange(event.target.checked)} />
+            <Checkbox role="switch" label="Try Agentic" checked={enabled} onChange={event => onEnabledChange(event.target.checked)} />
         </div>
         <p className="text-sm text-theme-muted">{enabled
             ? 'Agentic uses an AI provider to score and recommend joint optimization plans. Your workload, SLA, resource limits, and optimization requirements still apply.'
-            : 'Manual planning is the default. Switch to Agentic to use an AI provider and add a user preference without changing your deployment settings.'}</p>
+            : 'Manual planning is the default. Try Agentic to use an AI provider and add a user preference without changing your deployment settings.'}</p>
         {enabled && <>
             <div className="grid gap-4 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
                 <div>

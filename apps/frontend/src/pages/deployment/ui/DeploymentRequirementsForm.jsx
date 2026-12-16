@@ -12,7 +12,7 @@ export function AutoscalingControl({ checked = false, onChange, disabled = false
             variant="card"
             className={className}
             label="Automatic scaling (in-flight signal)"
-            description="Scales the combined-serving pool with KEDA on in-flight requests; turns off Prefill / Decode separation and predicted latency routing. Requires KEDA and Prometheus in the cluster."
+            description="Scales the aggregated serving pool with KEDA on in-flight requests; turns off disaggregated serving and predicted latency routing. Requires KEDA and Prometheus in the cluster."
             badge={<Badge size="xs" tone={checked ? 'info' : 'neutral'}>{checked ? 'KEDA · On' : 'Off'}</Badge>}
             checked={checked}
             disabled={disabled}
@@ -66,14 +66,10 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
         event.preventDefault();
         if (!submitBlocked) onSubmit({ ...value, plannerPrompt: agentic ? value.plannerPrompt : '' }, agentic ? 'agentic' : 'manual', agentic ? provider : '');
     }}>
-        <fieldset disabled={disabled}>
-            <AgenticPlanningControls enabled={agentic} onEnabledChange={setAgentic} providers={providers} provider={provider} onProviderChange={setPreferredProvider}
-                preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))} />
-        </fieldset>
         <Panel title={agentic ? 'Agentic setup' : 'Manual setup'} actions={<Badge tone="info">Workload details optional</Badge>}>
             <fieldset disabled={disabled} className="space-y-5">
                 {agentic ? <div className="space-y-3"><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /><p className="text-sm text-theme-muted">{provider ? 'AI-assisted recommendation' : 'Select an AI provider; Agentic does not use rule-based fallbacks'}. Performance is not verified by planning.</p></div>
-                    : <div className="space-y-3"><p className="text-sm text-theme-muted">Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements; source and resource checks determine whether each is applied. P/D is also automatic, so both combined and split serving are eligible. Turning off one optimization removes only that search dimension; turning off both returns to regular Manual planning.</p><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /></div>}
+                    : <div className="space-y-3"><p className="text-sm text-theme-muted">Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements; source and resource checks determine whether each is applied. Disaggregated serving is also automatic, so both aggregated and disaggregated topologies are eligible. Turning off one optimization removes only that search dimension; turning off both returns to regular Manual planning.</p><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /></div>}
                 {(runtime?.max_model_len || resourceEstimate?.available_accelerators != null) && <p className="text-xs text-theme-muted">
                     {runtime?.max_model_len ? `Context ${runtime.max_model_len.toLocaleString()} tokens` : ''}
                     {runtime?.max_model_len && resourceEstimate?.available_accelerators != null ? ' · ' : ''}
@@ -101,8 +97,8 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         {number('outputTokens', 'Mean output tokens', 'Optional estimate')}
                         {number('sharedPrefixPercent', 'Shared input prefix (%)', 'No shared prefix assumed', 99)}
                     </div>
-                    <p className="mt-3 text-xs text-theme-muted">Joint search uses synthetic defaults for omitted workload values and assumes no shared prefix unless specified. Enter 1–99% to simulate reuse across requests. Manual search compares supported combined and split serving topologies.</p>
-                    {mode === 'manual' && <p className="mt-2 text-xs text-theme-muted">Manual planning automatically runs AISimulate joint search across the on/off combinations of CPU KV offload and prefix-aware routing. Turning off one keeps the other in the search; turning off both (or engine prefix caching) returns to regular Manual planning. Enter 1–99% to set the shared-prefix workload ratio; blank workload fields use synthetic defaults. This is not a deployment SLA. Balanced prioritizes throughput per accelerator, Low latency prioritizes end-to-end latency, and High throughput prioritizes total throughput.</p>}
+                    <p className="mt-3 text-xs text-theme-muted">Joint search uses synthetic defaults for omitted workload values and assumes no shared prefix unless specified. Enter 1–99% to simulate reuse across requests. Manual search compares supported aggregated and disaggregated serving topologies.</p>
+                    <p className="mt-2 text-xs text-theme-muted">Both planning modes default to joint search. Turning off one optimization keeps the other in the search; turning off both uses non-joint topology search. If search has no usable result, planning looks for compatible historical configurations. Simulation does not verify the deployment SLA.</p>
                 </details>
                 <details open={hasValues(['ttftMs', 'tpotMs'])}>
                     <summary className="cursor-pointer text-sm font-medium">SLA targets <span className="font-normal text-theme-muted">/ optional P95 latency</span></summary>
@@ -123,6 +119,8 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                     <div className="mt-3"><OptimizationChecklist required={value.requiredFeatures || []} forbidden={value.forbiddenFeatures || []} disabled={disabled} locked={autoscaling ? ['pd_disaggregation'] : []} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
                 </details>
                 {value.providerRef && <p role="status" className="text-sm">This saved plan pins a deployment method. <Button type="button" size="xs" variant="link" onClick={() => setValue(current => ({ ...current, providerRef: '' }))}>Remove method restriction</Button></p>}
+                <AgenticPlanningControls enabled={agentic} onEnabledChange={setAgentic} providers={providers} provider={provider} onProviderChange={setPreferredProvider}
+                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))} />
                 <div id="deployment-generate" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border pt-4">
                     <p className="text-xs text-theme-muted">No live deployment is changed.</p>
                     <Button type="submit" isLoading={disabled} disabled={submitBlocked}>{submitLabel || (runtime ? 'Rebuild plan' : 'Generate plan')}<ArrowRight size={15} /></Button>
