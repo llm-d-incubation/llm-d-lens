@@ -31,8 +31,8 @@
 #   ./hack/generate-self-signed-cert.sh 10.0.5.23
 #   ./hack/generate-self-signed-cert.sh prism.internal.example.com ./certs
 #
-# On success, prints two lines to stdout (and nothing else) so callers can
-# eval them directly:
+# On success, prints two key-value lines to stdout. The paths are literal
+# values, not shell-escaped assignments:
 #   TLS_CERT_FILE=/abs/path/prism.crt
 #   TLS_KEY_FILE=/abs/path/prism.key
 set -euo pipefail

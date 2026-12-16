@@ -135,7 +135,12 @@ def representation_problem(request: Request) -> Problem | None:
     if configuration.pod_placement is not None:
         return Problem(code="placement_not_representable", message="AISimulate cannot represent Pod placement")
     if configuration.offload is not None:
-        return Problem(code="offload_not_representable", message="AISimulate cannot represent KV offloading")
+        if not is_estimate:
+            return Problem(code="offload_not_representable", message="AISimulate search cannot verify KV offloading")
+        if configuration.engine != "vllm":
+            return Problem(
+                code="offload_not_representable", message="AISimulate KV offloading is only supported for vLLM"
+            )
     if request.runtime_profiles.get("aisimulate", PROFILE_ID) != PROFILE_ID:
         return Problem(code="unknown_runtime_profile", message="Unknown AISimulate runtime profile")
     if system_name(request) is None:
@@ -174,6 +179,11 @@ def representation_problem(request: Request) -> Problem | None:
         for settings in settings_by_role:
             if sglang_replay and settings.keys() - service.SGLANG_CONTEXT_SETTINGS:
                 return Problem(code="settings_not_representable", message="SGLang replay only accepts context settings")
+            if configuration.offload is not None and settings.get("enable_prefix_caching") is False:
+                return Problem(
+                    code="offload_not_representable",
+                    message="AISimulate KV offloading requires prefix caching to be enabled",
+                )
             if problem := service.vllm_settings_problem(settings):
                 return Problem(code="settings_not_representable", message=problem)
     distributions = ("native_mean", "constant", "native_random") if is_estimate else ("native_mean",)
@@ -745,6 +755,9 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         "aic_system_name": system_name(request),
         "aic_backend_name": request.configuration.engine,
         "engine_version": request.configuration.engine_version,
+        "offload_bytes": (
+            request.configuration.offload.tiers[0].bytes if request.configuration.offload is not None else None
+        ),
         "engine_settings": role_settings["colocated"] if "colocated" in roles else replay_engine_settings(request),
         "role_engine_settings": {
             role: replay_engine_settings(request, role, overrides_only=True) for role in ("prefill", "decode")
@@ -824,11 +837,43 @@ async def estimate(request: EstimateRequest) -> Evaluation:
                     accounting.get("request_throughput_rps"),
                 )
             )
+        values.append(
+            (
+                "prefix_cache_reused_ratio",
+                "ratio",
+                "rate",
+                "prefix_cache_reused_ratio",
+                "queried_prompt_tokens",
+                accounting.get("prefix_cache_reused_ratio"),
+            )
+        )
+        if request.configuration.offload is not None:
+            native = "first_admission_prefix_cache_reused_ratio"
+            values.append(
+                (
+                    "cache_hit_rate",
+                    "ratio",
+                    "rate",
+                    native,
+                    "total_input_tokens",
+                    accounting.get(native),
+                )
+            )
+            native = "first_admission_host_reuse_ratio"
+            values.append(
+                ("cpu_tier_hit_rate", "ratio", "rate", native, "first_admission_input_tokens", accounting.get(native))
+            )
         metrics = []
         for name, unit, statistic, native, population, value in values:
             if value is None:
                 continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (name in {"cache_hit_rate", "cpu_tier_hit_rate"} and value > 1)
+            ):
                 return Evaluation(
                     **base,
                     status="failed",

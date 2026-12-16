@@ -549,6 +549,26 @@ async def search(request: AICRequest, *, for_planning: bool = False) -> AICSearc
     return await asyncio.to_thread(search_sync, request, planning_options=options)
 
 
+def _first_admission_host_reuse_ratio(native_report: object) -> float | None:
+    if not isinstance(native_report, dict) or not isinstance(records := native_report.get("per_request"), list):
+        return None
+    total_input = total_reused = 0
+    for record in records:
+        if not isinstance(record, dict):
+            raise AICError("Engine replay returned an invalid per-request record")
+        if record.get("first_admit_ms") is None:
+            continue
+        reused = record.get("first_admission_host_reused_input_tokens")
+        if reused is None:
+            return None  # The runtime did not report tier attribution for every admitted request.
+        input_tokens = record.get("input_length")
+        if type(input_tokens) is not int or type(reused) is not int or not 0 <= reused <= input_tokens:
+            raise AICError("Engine replay returned invalid CPU cache reuse counts")
+        total_input += input_tokens
+        total_reused += reused
+    return total_reused / total_input if total_input else None
+
+
 def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
     """Replay one fixed deployment without analytical prediction or topology search."""
     if any(getattr(payload, name) is not None for name in BATCH_SIZE_FIELDS):
@@ -599,21 +619,69 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
         raise AICError(f"Requested topology requires {required_gpus} GPUs, not {payload.gpu_count}")
     try:
         from aisimulate.runner import EngineReplayRunner, EngineReplayRunnerFactory
-        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplaySpec
+        from aisimulate.sweeper.replay import BackendDeploymentSpec, ReplayOutputRequirements, ReplaySpec
         from aisimulate_core.sdk.errors import PerfDataNotAvailableError
 
         mode = "agg" if is_agg else "disagg"
 
         def engine_args(tp: int, pp: int, dp: int, role: str) -> dict[str, Any]:
             settings = payload.engine_settings | payload.role_engine_settings.get(role, {})
-            if "host_offload" in settings:
+            if payload.offload_bytes is not None or "host_offload" in settings:
                 from aisimulate.config.engine import HostOffloadConfig
 
-                if "kv_cache_bytes_per_token" not in settings:
-                    raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
-                settings["native_host_offload"] = HostOffloadConfig.model_validate(
-                    settings.pop("host_offload")
-                ).model_dump(mode="json")
+                if payload.offload_bytes is not None:
+                    kv_bytes_per_token = settings.get("kv_cache_bytes_per_token")
+                    if kv_bytes_per_token is None:
+                        try:
+                            from aisimulate.capacity import estimate_kv_bytes_per_token
+
+                            kv_bytes_per_token = estimate_kv_bytes_per_token(
+                                payload.model_name,
+                                tp_size=tp,
+                                pp_size=pp,
+                                moe_tp_size=settings.get("moe_tp_size", 1),
+                                moe_ep_size=settings.get("moe_ep_size", 1),
+                                kvcache_quant_mode=settings.get("kv_cache_dtype"),
+                                worker_type=role,
+                                system=payload.aic_system_name,
+                                backend=backend,
+                                backend_version=payload.engine_version,
+                                attention_dp_size=dp,
+                            )
+                        except Exception as error:
+                            raise AICError(
+                                f"Could not derive KV cache bytes per token for offload: {error}",
+                                public=True,
+                            ) from error
+                        settings["kv_cache_bytes_per_token"] = kv_bytes_per_token
+                    if (
+                        isinstance(kv_bytes_per_token, bool)
+                        or not isinstance(kv_bytes_per_token, int | float)
+                        or int(kv_bytes_per_token) <= 0
+                    ):
+                        raise AICError(
+                            "KV cache bytes per token must be a positive integer for offload",
+                            public=True,
+                        )
+                    block_size = settings.get("block_size")
+                    if block_size is None:
+                        block_size = {"vllm": 64, "sglang": 1, "trtllm": 32}.get(backend, 64)
+                    if isinstance(block_size, bool) or not isinstance(block_size, int | float) or int(block_size) <= 0:
+                        raise AICError("KV cache block_size must be a positive integer for offload", public=True)
+                    num_host_blocks = payload.offload_bytes // (int(kv_bytes_per_token) * int(block_size))
+                    if num_host_blocks < 1:
+                        raise AICError("KV offload capacity is smaller than one KV cache block", public=True)
+                    host_offload_cfg = dict(settings.pop("host_offload", {}))
+                    host_offload_cfg.setdefault("num_host_blocks", num_host_blocks)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(host_offload_cfg).model_dump(
+                        mode="json"
+                    )
+                else:
+                    if "kv_cache_bytes_per_token" not in settings:
+                        raise AICError("host_offload requires kv_cache_bytes_per_token for the same role", public=True)
+                    settings["native_host_offload"] = HostOffloadConfig.model_validate(
+                        settings.pop("host_offload")
+                    ).model_dump(mode="json")
             moe_width = settings.get("moe_tp_size", 1) * settings.get("moe_ep_size", 1)
             if {"moe_tp_size", "moe_ep_size"} & settings.keys() and moe_width != tp * dp * context_size(role):
                 raise AICError("MoE TP x EP must equal attention TP x DP x PCP", public=True)
@@ -679,12 +747,20 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             determinism="canonical_v1",
         )
         try:
-            report = runner.run(spec)
+            report = (
+                runner.run(spec, output_requirements=ReplayOutputRequirements(capture_per_request=True))
+                if payload.offload_bytes is not None
+                else runner.run(spec)
+            )
         except PerfDataNotAvailableError as error:
             raise AICPerformanceDataMissingError(str(error)) from error
         finally:
             runner.close()
-        metrics = report.metrics
+        metrics = dict(report.metrics)
+        if payload.offload_bytes is not None:
+            ratio = _first_admission_host_reuse_ratio(report.metadata.get("native_report"))
+            if ratio is not None:
+                metrics["first_admission_host_reuse_ratio"] = ratio
         for name in ("num_requests", "completed_requests", "num_ttft_samples", "num_tpot_samples", "duration_ms"):
             value = metrics.get(name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -714,7 +790,7 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
             "ttft_ms": metrics.get("mean_ttft_ms") if metrics["num_ttft_samples"] else None,
             "tpot_ms": metrics.get("mean_tpot_ms") if metrics["num_tpot_samples"] else None,
             "throughput_tokens_per_sec": metrics.get("output_throughput_tok_s") if metrics["duration_ms"] else None,
-            "replay_metrics": dict(metrics),
+            "replay_metrics": metrics,
         }
         if is_agg:
             prediction.update(tp=payload.tp, pp=payload.pp, dp=payload.dp, replicas=payload.replicas)

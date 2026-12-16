@@ -26,7 +26,30 @@ Manual 仅在你填写请求长度时限制 `--max-num-seqs`，否则由 vLLM �
 **Ready for your confirmation（等待确认）**给出简洁结论；检查失败时阻止部署并提供 **Retry checks（重试检查）**。
 部署确认会重新检查当前资源。
 
-前缀亲和路由、P/D 分离和 CPU KV 卸载可以独立组合。路由组合保留 P/D 调度配置，
+前缀亲和路由、P/D 分离和 CPU KV 卸载可以独立组合。在主机内存预算允许时，手动和 Agentic
+规划都可以考虑 P/D 与 CPU KV 卸载的组合。对该组合进行 BLIS 精确估算需要经过验证的
+`MultiConnector` 运行时配置；旧版运行时可能拒绝该组合。模拟不能代替部署检查。
+
+在 Manual 的 **Estimate performance（性能估算）** 中，使用 vLLM 并同时选择 BLIS 和
+AISimulate 时，Lens 会在 **Runtime declarations（运行时声明）** 的两个 JSON 编辑框中对齐
+共同参数。优先采用方案明确指定的值；缺项可从所选 BLIS profile 补齐，或按工作负载计算
+上下文长度。在任一编辑框修改共同参数都会同步到另一边，各自专用参数仍独立配置。
+只选一个工具时使用它自己的设置，不应用双工具对照的修改。估算中的修改不会改变部署方案。
+比较结果前请运行 **Check support（检查支持）**：输入一致不代表模拟器的调度和路由模型相同。
+
+无论是否开启 CPU KV 卸载，只要 AISimulate 返回 `prefix_cache_reused_ratio`，Lens 就会显示它。
+该指标可能计入请求被抢占后再次调度时的复用。
+勾选 **Enable CPU KV offload** 后，Lens 还会将 BLIS 的 `cache_hit_rate` 和 AISimulate 的
+`first_admission_prefix_cache_reused_ratio` 统一显示在 `cache_hit_rate` 一行。BLIS 以测量窗口内
+查询前缀缓存的 prompt tokens 为分母，AISimulate 以总输入 tokens 为分母，只计入首次准入的复用。
+展开对比表中的数值可以查看各自定义；两者都不是 CPU 缓存层专属的命中率。
+
+`cpu_tier_hit_rate` 单独展示 CPU 缓存层的复用率。BLIS 将测量窗口内从 CPU 缓存命中的
+token 数除以查询过前缀缓存的 prompt token 数。AISimulate 只统计已达到终态的请求，
+将首次准入时从 CPU 缓存复用的 token 数除以这些准入的输入 token 数。模拟器无法提供
+数值时，对应单元格显示 **Not reported**，而不是零。
+
+路由组合保留 P/D 调度配置，
 并使用同一固定源码版本中的亲和插件；插件或镜像不兼容会明确报错。
 基础注意力 KV 缓存与跨请求前缀缓存、CPU 卸载不是同一功能。
 vLLM 源码未显式配置的运行开关可在添加强制启动能力检查后配置；
