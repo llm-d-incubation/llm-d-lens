@@ -282,6 +282,8 @@ changed. Lens opens the benchmark result page after the run is queued.
 4. If you decide not to keep the edit, click **Cancel**.
 To change the model, image, namespace, or cluster, [create a new deployment](/user-guide/model-market).
 
+`maxSurge` and `maxUnavailable` are not yet configurable from this UI. An aggregated `Deployment` without its own `spec.strategy` uses the Kubernetes default (`maxSurge: 25%`, `maxUnavailable: 25%`); a P/D `DisaggregatedSet` role without its own `rolloutStrategy` uses the LeaderWorkerSet default (`maxSurge: 0`, `maxUnavailable: 1`).
+
 ## Model inference access
 
 Deployment sharing is no longer supported. Admin and maintainers manage

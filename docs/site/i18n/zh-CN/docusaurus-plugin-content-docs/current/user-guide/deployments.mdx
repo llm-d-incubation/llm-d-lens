@@ -214,6 +214,8 @@ Lens 为模型服务器 Pod 设置 **120 秒**终止宽限期和 **5 秒** preSt
 4. 如果你决定不保留这次编辑，点击**取消**。
 要修改模型、镜像、命名空间或集群，请[创建新部署](/user-guide/model-market)。
 
+目前此界面尚不支持手动配置 `maxSurge` 和 `maxUnavailable`。未声明自身 `spec.strategy` 的聚合式 `Deployment` 使用 Kubernetes 默认值（`maxSurge: 25%`，`maxUnavailable: 25%`）；未声明自身 `rolloutStrategy` 的 P/D `DisaggregatedSet` 角色使用 LeaderWorkerSet 默认值（`maxSurge: 0`，`maxUnavailable: 1`）。
+
 ## 模型推理访问
 
 不再支持部署分享。admin 和 maintainer 在其集群 scope 内管理部署。

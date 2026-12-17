@@ -40,7 +40,7 @@
     ["cpu-affinity", "CPU-aware prefix routing", "routing", "", "Configured by the selected source recipe.", {"selection": "recipe"}],
     ["kv-transport", "KV transport implementation", "cache-plane", "", "Moves the KV cache from Prefill to Decode workers (for example NIXL). Part of Prefill / Decode separation, not a separate choice.", {"selection": "recipe"}],
     ["expert-transport", "Expert collective implementation", "decode", "", "Configured by the selected source recipe.", {"selection": "recipe"}],
-    ["cache-implementation", "KV offload implementation", "cache-plane", "", "Configured by the selected source recipe.", {"selection": "recipe"}]
+    ["cache-implementation", "KV offload implementation", "cache-plane", "", "Identifies the connector or backend (for example LMCache, Mooncake) realizing KV cache offload. Part of KV cache offload, not a separate choice.", {"selection": "recipe"}]
   ],
   "detectors": [
     ["prefix", "--enable-prefix-caching\\b"],

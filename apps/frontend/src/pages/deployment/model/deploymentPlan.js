@@ -2,6 +2,7 @@ import yaml from 'js-yaml';
 import { OPTIMIZATIONS } from '@repo/shared/inference/optimizations';
 import { OPTIMIZATION_CONTROLS } from '../api/agenticDeploymentBackend';
 import { capabilityTogglePatch } from './inference-designer/deploymentSelection';
+import { requirementCapability } from './inference-designer/deploymentPlanning';
 
 /** Presentation of one optimization choice from the preview API or a plan's optimization_choices. */
 export function optimizationChoiceState(choice, checked = choice?.checked ?? true) {
@@ -49,16 +50,23 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
         if (mode === 'agentic') return { ...row, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
         return { ...row, state: 'Degraded', tone: 'warning', reason: decision?.reason || choice?.reason || 'Not established by the checked configuration.' };
     });
-    const selectable = new Set(rows.map(row => row.id));
+    const byId = new Map(rows.map(row => [row.id, row]));
     // Other optimizations are toggled in the source flow; keep turned-off ones listed so they can be re-enabled.
-    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id) && !isAutoscalingDecision(item))
+    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !byId.has(item.capability_id) && !isAutoscalingDecision(item))
         .map(item => {
             const on = ACTIVE_DECISIONS.has(item.status);
             const option = OPTIMIZATIONS.find(option => option.id === (item.catalog_id || item.capability_id));
             const toggleable = Boolean(capabilityTogglePatch({ ...option, id: option?.id || item.capability_id, enabled: on }, plan?.source_draft || {}));
-            return { id: item.capability_id, label: item.label, selectable: false, toggleable, checked: on, state: on ? 'Enabled' : 'Off', tone: on ? 'success' : 'neutral', reason: item.reason, parameters: [], detail: option?.detail };
+            const parentId = requirementCapability(item.catalog_id || item.capability_id);
+            return { id: item.capability_id, label: item.label, selectable: false, toggleable, checked: on, state: on ? 'Enabled' : 'Off', tone: on ? 'success' : 'neutral', reason: item.reason, parameters: [], detail: option?.detail, parentId };
         });
-    return [...rows, ...others];
+    const standalone = [];
+    for (const item of others) {
+        const parent = item.parentId && byId.get(item.parentId);
+        if (parent) (parent.children ??= []).push(item);
+        else standalone.push(item);
+    }
+    return [...rows, ...standalone];
 }
 
 /** Graph identities include scope; edges are derived from resource references, never invented traffic. */
