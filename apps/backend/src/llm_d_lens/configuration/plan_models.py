@@ -15,6 +15,7 @@ _WORKLOAD_KEYS = {
         "concurrency",
         "requestRate",
         "prefixReuse",
+        "sharedPrefixPercent",
         "prefillHeavy",
     )
 }
@@ -78,6 +79,9 @@ class DeploymentRequirements(BaseModel):
         for key in ("prefixReuse", "prefillHeavy"):
             if self.workload.get(key) is not None and not isinstance(self.workload[key], bool):
                 raise ValueError(f"{key} must be true, false or null.")
+        prefix_percent = self.workload.get("sharedPrefixPercent")
+        if prefix_percent is not None and (type(prefix_percent) is not int or not 1 <= prefix_percent <= 99):
+            raise ValueError("sharedPrefixPercent must be a whole number between 1 and 99.")
         for key in ("inputTokens", "p95InputTokens", "outputTokens", "concurrency", "requestRate"):
             value = self.workload.get(key)
             if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):
@@ -110,13 +114,13 @@ class OptimizationDecision(BaseModel):
 
 
 class OptimizationChoice(BaseModel):
-    """Planning intent for one user-selectable optimization, before topology and source checks."""
+    """Selection state and planning intent for one user-selectable optimization."""
 
     capability_id: str
     catalog_id: str
     label: str
-    checked: bool = Field(description="False when the user turned the optimization off (forbidden_features).")
-    auto: bool = Field(default=False, description="True when rules decide whether a checked optimization applies.")
+    checked: bool = Field(description="Applied in a plan; allowed by requirements in the intent preview.")
+    auto: bool = Field(default=False, description="True when rules decide whether the optimization applies.")
     intended: bool = Field(description="Whether planning will try to enable it; the plan reports what was achieved.")
     reason: str
 
@@ -129,8 +133,7 @@ class ConfigurationPlan(BaseModel):
     decisions: list[OptimizationDecision] = Field(default_factory=list)
     optimization_choices: list[OptimizationChoice] = Field(
         default_factory=list,
-        description="User-selectable optimizations with their checked state and planning intent; "
-        "a checked optimization that the final decisions do not enable was degraded.",
+        description="User-selectable optimizations with their applied state and separate planning intent.",
     )
     resource_estimate: dict[str, Any] = Field(default_factory=dict)
     candidates: list[dict[str, Any]] = Field(default_factory=list)

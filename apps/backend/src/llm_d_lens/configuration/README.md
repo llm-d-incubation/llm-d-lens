@@ -10,12 +10,17 @@ Users select a candidate source, supply or edit source configurations, and revie
 generated artifacts. Capability checking, normalization and validation are domain
 operations rather than separate user-facing stages.
 
-| Operation | Domain responsibility | Output |
-| --- | --- | --- |
-| `resolve_configurations` | Normalize each input, check model/hardware capability, then validate; retain a result per selected configuration | `CandidateConfig` plus errors and warnings |
-| `render_configuration` | Validate candidate and supplied Guide resources, map role parameters and preserve source/bundle provenance | `DeployableConfiguration` |
-| `save_configuration` | Check resource facts and checksums, write immutable artifact content and record its identity | Artifact ID and file metadata |
-| Deployment | Consume the saved artifact, validate runtime requirements and manage Kubernetes resources | Execution, readiness, logs and cleanup |
+- `resolve_configurations`: Normalize each input, check model/hardware
+  capability, then validate; retain a result per selected configuration.
+  Returns `CandidateConfig` plus errors and warnings.
+- `render_configuration`: Validate candidate and supplied Guide resources, map
+  role parameters, and preserve source/bundle provenance. Returns
+  `DeployableConfiguration`.
+- `save_configuration`: Check resource facts and checksums, write immutable
+  artifact content, and record its identity. Returns the artifact ID and file
+  metadata.
+- Deployment: Consume the saved artifact, validate runtime requirements, and
+  manage Kubernetes resources. Returns execution, readiness, logs, and cleanup.
 
 The candidate source describes where a configuration came from, not its final
 deployment type. Configuration owns input interpretation and publication; Deploy
@@ -46,10 +51,10 @@ root with `LENS_DATA_DIR`; configuration payloads use `artifacts/configurations`
 beneath it (default `~/.local/share/lens/artifacts/configurations`). The logical
 file path returned to Deploy is `/configs/<artifact-id>/<file>`.
 
-Resolve uses the in-process capability adapter in `llm_d_lens.estimate_tools.aic` after
-normalization and before validation. The adapter uses the pinned `aisimulate`
-dependency through its legacy AIC-compatible Python API and does not require a
-separate prediction service.
+Resolve uses the in-process capability adapter in
+`llm_d_lens.estimate_tools.aic` after normalization and before validation. It
+uses the pinned `aisim` dependency through its native AISim SDK and engine
+replay API and does not require a separate prediction service.
 
 ## Evaluation configuration integrity
 
@@ -94,11 +99,18 @@ LMCache option reference: [CPU RAM configuration](https://docs.lmcache.ai/kv_cac
 ## Maintaining AISimulate
 
 The runtime SDK is pinned in `pyproject.toml` (currently
-`aisimulate==0.13.0`). AISimulate includes its performance model and data.
-Lens keeps its existing AIC HTTP contracts while calling AISimulate's
-`legacy_cli` API for support, candidate search and exact-topology estimates.
+`aisim==0.14.0`). AISimulate includes its performance model and data.
+Lens keeps its existing AIC HTTP contracts while using the native AISim SDK
+for support checks and engine replay for search and exact-topology estimates.
 Dependabot checks for AISimulate updates weekly and proposes a reviewable PR;
 it does not automatically upgrade a running environment or merge the PR.
+
+Manual joint recommendation runs `ai-dynamo==1.7.1` with `aisim==0.14.0` in a
+separate environment in both backend images. For local development, create it
+with `.venv/bin/python -m venv .venv/dynamo` and install `ai-dynamo==1.7.1` using
+`.venv/dynamo/bin/python -m pip install ai-dynamo==1.7.1`. Set
+`LENS_DYNAMO_PYTHON` only to use a different interpreter. Do not install Dynamo
+into the Lens environment; its Kubernetes client dependency is independent.
 
 For an upgrade:
 
@@ -107,14 +119,24 @@ For an upgrade:
    released version in `pyproject.toml`; a passing matrix on `main` may not
    exist in a published wheel.
 2. Install from the repository root with
-   `.venv/bin/python -m pip install -e '.[embedded-db,ldap]'`.
-3. Run `.venv/bin/python -m pip check` and
-   `.venv/bin/python -m pytest apps/backend/tests/unit/aic apps/backend/tests/unit/configuration -q`.
+   `.venv/bin/python -m pip install -e './apps/backend[embedded-db,ldap]'`.
+   Use a fresh environment when moving from `aisimulate` to `aisim`. If reusing
+   an environment, uninstall `aisimulate` first; if both packages were installed
+   together, force-reinstall `aisim` after removing the old distribution.
+3. Run `.venv/bin/python -m pip check`, then:
+
+   ```sh
+   .venv/bin/python -m pytest \
+     apps/backend/tests/unit/aic \
+     apps/backend/tests/unit/configuration -q
+   ```
+
 4. Check both support flags and an actual candidate search for the target model,
    system, backend, GPU budget and workload. A support flag is not a deployment
    test and does not guarantee candidates for every budget or latency target.
-5. Restart with `hack/lens-local.sh restart` and verify the running service. Record
-   the installed AISimulate version and search outcome in the upgrade PR.
+5. Restart with `hack/lens-local.sh restart` and verify the running service.
+   Record the installed AISimulate version and search outcome in the upgrade
+   PR.
 
 Example smoke check (requires access to the model configuration, or a cached copy):
 
@@ -123,7 +145,7 @@ from importlib.metadata import version
 from llm_d_lens.estimate_tools.aic.models import AICRequest
 from llm_d_lens.estimate_tools.aic.service import check_support_sync, search_sync
 
-print({"aisimulate": version("aisimulate")})
+print({"aisim": version("aisim")})
 request = AICRequest(
     model_name="Qwen/Qwen3-0.6B",
     aic_system_name="b60",

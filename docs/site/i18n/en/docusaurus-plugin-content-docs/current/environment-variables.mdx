@@ -96,6 +96,12 @@ These variables configure the standalone `llmd` engine CLI (`apps/lens`, package
 
 ### AISimulate deployment planning
 
+Manual joint search uses a separate Python environment. Container images set
+`LENS_DYNAMO_PYTHON` to `/opt/lens-dynamo/bin/python`. For a non-container
+installation, provision an environment with `ai-dynamo==1.7.1` and `aisim==0.14.0`
+and point `LENS_DYNAMO_PYTHON` to its Python executable. When this variable is
+unset, Lens looks for `dynamo/bin/python` under the backend's Python environment.
+
 Set `LENS_AISIMULATE_PLANNING_OPTIONS` on the backend to opt both Manual and Agentic planning into AISimulate search overrides. Leave it unset to preserve the default search. For local development, add the following to `.secrets.env` and restart the backend:
 
 ```bash

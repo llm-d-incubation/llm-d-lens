@@ -93,7 +93,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [mode, setMode] = useState('manual'), [draft, setDraft] = useState(null);
     const [objective, setObjective] = useState('balanced');
     const [placement, setPlacement] = useState('prefer-same-node'), [placementNode, setPlacementNode] = useState('');
-    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '', requestTtftMs: '', requestTpotMs: '' });
+    const [workload, setWorkload] = useState({ contextLength: '', maxAccelerators: '', concurrency: '', requestRate: '', inputTokens: '', outputTokens: '', ttftMs: '', tpotMs: '', sharedPrefixPercent: '', requestTtftMs: '', requestTpotMs: '' });
     const [allowAdmission, setAllowAdmission] = useState(false);
     const [loadTarget, setLoadTarget] = useState('concurrency');
     const [serving, setServing] = useState(() => defaultServing(selected));
@@ -144,11 +144,13 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             previewOptimizations({
                 model: selected.repository, objective, maxAccelerators: workload.maxAccelerators,
                 inputTokens: workload.inputTokens, outputTokens: workload.outputTokens,
-                forbiddenFeatures: forbidden, availableAccelerators: hardware?.usableGpuCount,
+                requiredFeatures: autoscaling ? ['autoscaling'] : [],
+                forbiddenFeatures: autoscaling ? [...new Set([...forbidden, 'pd_disaggregation'])] : forbidden,
+                availableAccelerators: hardware?.usableGpuCount,
             }).then(items => { if (active) setChoices(items); }).catch(() => { if (active) setChoices([]); });
         }, 300);
         return () => { active = false; clearTimeout(timer); };
-    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, forbidden, hardware?.usableGpuCount]);
+    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, autoscaling, forbidden, hardware?.usableGpuCount]);
     usePolling(loadClusters, { enabled: isActive });
     useEffect(() => {
         let active = true;
@@ -191,6 +193,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             requestRate: restored.requestRate,
             inputTokens: restored.inputTokens,
             outputTokens: restored.outputTokens,
+            sharedPrefixPercent: restored.sharedPrefixPercent || '',
             ttftMs: restored.ttftMs,
             tpotMs: restored.tpotMs,
             requestTtftMs: restored.requestTtftMs || '',
@@ -215,8 +218,13 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const begin = event => {
         event.preventDefault(); setError('');
         if (!cacheReady) { setError('The selected model must be ready in the selected model cache.'); return; }
-        const invalid = Object.entries(workload).find(([key, value]) => value !== '' && (key === 'requestRate' ? !(Number(value) > 0) : !/^[1-9]\d*$/.test(String(value))));
-        if (invalid) { setError(`${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
+        const invalid = Object.entries(workload).find(([key, value]) => {
+            if (value === '' || (key === 'sharedPrefixPercent' && mode !== 'manual')) return false;
+            if (key === 'requestRate') return !(Number(value) > 0);
+            if (!/^[1-9]\d*$/.test(String(value))) return true;
+            return key === 'sharedPrefixPercent' && Number(value) > 99;
+        });
+        if (invalid) { setError(invalid[0] === 'sharedPrefixPercent' ? 'sharedPrefixPercent must be a whole number between 1 and 99.' : `${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
         if (!autoscaling && allowAdmission && !(workload.requestTtftMs && workload.requestTpotMs)) { setError('SLO-aware admission needs both the TTFT and TPOT request budgets.'); return; }
         if (mode === 'agentic' && !planner.provider) { setError('Agentic planning requires an AI provider. Add one under AI Providers, or use Manual.'); return; }
         const plannerPrompt = mode === 'agentic' ? planner.prompt.trim() : '';
@@ -224,7 +232,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         try { vllmArguments = servingArguments(serving, selected.vllmArguments || []); }
         catch (failure) { setError(failure.message); return; }
         const defaults = standardRecommendation(selected, hardware);
-        const { contextLength, requestTtftMs, requestTpotMs, ...limits } = workload;
+        const { contextLength, sharedPrefixPercent, requestTtftMs, requestTpotMs, ...limits } = workload;
         setDraft({
             planningAttemptId: crypto.randomUUID(),
             modelCatalogId: selected.id, modelCatalogVersion: selected.version, modelRevision: selected.revision, servingOverrides: { ...serving },
@@ -236,9 +244,9 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             initialProvider: mode === 'agentic' ? planner.provider : '',
             initialRequirements: {
                 ...Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== '')),
-                ...(autoscaling ? { requiredFeatures: ['autoscaling'] } : {}),
+                requiredFeatures: autoscaling ? ['autoscaling'] : [],
                 ...(!autoscaling && allowAdmission ? { allowStreamingAdmission: true, requestTtftMs, requestTpotMs } : {}),
-                ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden }),
+                ...(mode === 'agentic' ? { plannerPrompt } : { forbiddenFeatures: forbidden, sharedPrefixPercent }),
             },
         });
     };
@@ -273,8 +281,8 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         setPreviousPlans(current => [...current.slice(0, -1), ...(draft && run?.id ? [{ mode, draft: { ...draft, resumeRunId: run.id } }] : [])]);
         setMode(previous.mode); setDraft(previous.draft);
     };
-    const workloadField = (key, label, placeholder) => <label key={key} className="block text-xs font-medium text-theme-text">{label}<Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} value={workload[key]} placeholder={placeholder} onChange={event => setWorkload(current => ({ ...current, [key]: event.target.value }))} /></label>;
-    const customCount = Object.values(workload).filter(Boolean).length;
+    const workloadField = (key, label, placeholder, max) => <label key={key} className="block text-xs font-medium text-theme-text">{label}<Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={workload[key]} placeholder={placeholder} onChange={event => setWorkload(current => ({ ...current, [key]: event.target.value }))} /></label>;
+    const customCount = Object.entries(workload).filter(([key, value]) => Boolean(value) && (mode === 'manual' || key !== 'sharedPrefixPercent')).length;
     const workloadDetail = [
         autoscaling && 'Automatic scaling on',
         customCount > 0 && `${customCount} custom value${customCount === 1 ? '' : 's'}`,
@@ -383,6 +391,10 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                 <div className="grid gap-4 sm:grid-cols-2">
                                     {workloadField('inputTokens', 'Mean input tokens', 'Full context')}
                                     {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
+                                    {mode === 'manual' && <div>
+                                        {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Automatic', 99)}
+                                        <p className="mt-1 text-xs text-theme-muted">Optional: enter 1–99 to set the shared-prefix ratio for joint search. Blank workload fields use synthetic defaults. Simulated latency is not a deployment SLA.</p>
+                                    </div>}
                                 </div>
                             </WorkloadGroup>
                             <WorkloadGroup title="SLA targets" hint={mode === 'manual' ? 'AIC checks each candidate topology against the TTFT and TPOT targets; the plan shows whether the selected one meets them.' : 'Requirements, not predicted results. Blank targets stay unspecified.'}>
@@ -404,7 +416,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                         <OptionSummary icon={<Layers size={15} aria-hidden="true" />} title="Optimizations"
                             detail={forbidden.length ? `${forbidden.length} turned off` : 'Core llm-d optimizations on'} />
                         <div className="deployment-workload-body space-y-3">
-                            <p className="text-xs text-theme-muted">Checked optimizations are enabled when the topology, hardware and pinned source support them; otherwise the plan reports them as degraded with a reason. Unchecked optimizations are never enabled.</p>
+                            <p className="text-xs text-theme-muted">CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements. Source and resource checks determine whether they are applied. Other checked optimizations follow the same compatibility checks; unchecked optimizations are excluded.</p>
                             <OptimizationChecklist choices={choices} forbidden={forbidden} onChange={setForbidden} locked={autoscaling ? ['pd_disaggregation'] : []} />
                         </div>
                     </details>}

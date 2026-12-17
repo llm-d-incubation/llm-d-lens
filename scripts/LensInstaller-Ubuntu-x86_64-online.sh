@@ -1047,13 +1047,14 @@ ensure_venv() {
     local stamp=".venv/.install-stamp"
     local current_hash=""
     if [[ -f apps/backend/pyproject.toml ]]; then
-        current_hash="${extra}:$(sha256_file apps/backend/pyproject.toml 2>/dev/null || true)"
+        current_hash="dynamo-1.7.1:${extra}:$(sha256_file apps/backend/pyproject.toml 2>/dev/null || true)"
     fi
 
     local check_import="import llm_d_lens, uvicorn"
     [[ "$DB_MODE" == "embedded" ]] && check_import="$check_import, pgserver"
-    if [[ -x .venv/bin/python && -f "$stamp" && "$(cat "$stamp" 2>/dev/null)" == "$current_hash" ]] \
-        && .venv/bin/python -c "$check_import" 2>/dev/null; then
+    if [[ -x .venv/bin/python && -x .venv/dynamo/bin/python && -f "$stamp" && "$(cat "$stamp" 2>/dev/null)" == "$current_hash" ]] \
+        && .venv/bin/python -c "$check_import" 2>/dev/null \
+        && .venv/dynamo/bin/python -c "import aisim, importlib.metadata; importlib.metadata.version('ai-dynamo')" 2>/dev/null; then
         ok "virtualenv already set up"
         return 0
     fi
@@ -1065,44 +1066,67 @@ ensure_venv() {
     fi
     info "installing Python dependencies (pip install -e apps/backend${extra})..."
     .venv/bin/python -m pip install --retries 10 --timeout 120 --upgrade pip >/dev/null 2>&1 || true
-    local wheel_dir aisimulate_req pip_find_args=()
+    local wheel_dir aisim_req pip_find_args=()
     wheel_dir="$(mktemp -d "${TMPDIR:-/tmp}/lens-nvidia-wheels.XXXXXX")"
-    aisimulate_req="$(.venv/bin/python -c '
+    trap 'rm -rf -- "${wheel_dir:-}"' RETURN
+    aisim_req="$(.venv/bin/python -c '
 import pathlib, re, sys, tomllib
 deps = tomllib.loads(pathlib.Path("apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", [])
-matches = [d.strip() for d in deps if isinstance(d, str) and re.match(r"^\s*aisimulate(?=$|[\s\[<>=!~;@])", d, re.IGNORECASE)]
+matches = [d.strip() for d in deps if isinstance(d, str) and re.match(r"^\s*aisim(?=$|[\s\[<>=!~;@])", d, re.IGNORECASE)]
 if len(matches) > 1:
-    sys.exit(f"Expected at most one aisimulate dependency, found {len(matches)}")
+    sys.exit(f"Expected at most one aisim dependency, found {len(matches)}")
 if matches:
     req = matches[0]
     if req.startswith("-") or any(c in req for c in ("\n", "\r", "\0")):
-        sys.exit("Invalid aisimulate requirement string")
+        sys.exit("Invalid aisim requirement string")
     print(req)
 ')" || { rm -rf -- "$wheel_dir"; fail "failed to inspect apps/backend/pyproject.toml"; exit 1; }
-    if [[ -n "$aisimulate_req" ]]; then
+    if [[ -n "$aisim_req" ]]; then
         local nvidia_index="${NVIDIA_PIP_INDEX_URL:-https://pypi.nvidia.com}"
         if ! (
             unset PIP_EXTRA_INDEX_URL
             export PIP_INDEX_URL="$nvidia_index"
             run_with_tail 5 .venv/bin/python -m pip download \
-                --retries 10 --timeout 120 --no-deps --only-binary=aisimulate \
-                --dest "$wheel_dir" -- "$aisimulate_req"
+                --retries 10 --timeout 120 --no-deps --only-binary=aisim \
+                --dest "$wheel_dir" -- "$aisim_req"
         ); then
             rm -rf -- "$wheel_dir"
-            fail "failed to download $aisimulate_req wheel from NVIDIA package index"
+            fail "failed to download $aisim_req wheel from NVIDIA package index"
             exit 1
         fi
-        pip_find_args=(--find-links "$wheel_dir" --only-binary=aisimulate)
+        pip_find_args=(--find-links "$wheel_dir" --only-binary=aisim)
+        if .venv/bin/python -m pip show aisimulate >/dev/null 2>&1; then
+            if ! .venv/bin/python -m pip uninstall -y aisimulate aisim; then
+                rm -rf -- "$wheel_dir"
+                fail "failed to replace the old aisimulate distribution"
+                exit 1
+            fi
+        fi
     fi
     local pip_rc=0
     run_with_tail 5 .venv/bin/python -m pip install --retries 10 --timeout 120 \
         "${pip_find_args[@]}" -e "apps/backend${extra}" || pip_rc=$?
-    rm -rf -- "$wheel_dir"
     if [[ "$pip_rc" -ne 0 ]]; then
+        rm -rf -- "$wheel_dir"
         fail "pip install -e apps/backend${extra} failed"
         exit 1
     fi
-    .venv/bin/python -m pip check || { fail "Python dependency check (pip check) failed"; exit 1; }
+    .venv/bin/python -m pip check || { rm -rf -- "$wheel_dir"; fail "Python dependency check (pip check) failed"; exit 1; }
+
+    info "setting up isolated AISimulate Dynamo virtualenv (.venv/dynamo)..."
+    if [[ ! -x .venv/dynamo/bin/python ]]; then
+        .venv/bin/python -m venv .venv/dynamo || { rm -rf -- "$wheel_dir"; fail "Dynamo virtualenv creation failed"; exit 1; }
+    fi
+    .venv/dynamo/bin/python -m pip install --retries 10 --timeout 120 --upgrade pip >/dev/null 2>&1 || true
+    pip_rc=0
+    run_with_tail 5 .venv/dynamo/bin/python -m pip install --retries 10 --timeout 120 \
+        --find-links "$wheel_dir" --only-binary=aisim,ai-dynamo ai-dynamo==1.7.1 || pip_rc=$?
+    rm -rf -- "$wheel_dir"
+    if [[ "$pip_rc" -ne 0 ]]; then
+        fail "pip install ai-dynamo==1.7.1 in .venv/dynamo failed"
+        exit 1
+    fi
+    .venv/dynamo/bin/python -m pip check || { fail "Dynamo dependency check (pip check) failed"; exit 1; }
     echo "$current_hash" > "$stamp"
     ok "Python dependencies installed"
 }

@@ -70,7 +70,7 @@ test('workload inputs are optional hints, not assumed traffic or compatibility g
         assert.doesNotMatch(html, />Unknown</);
         assert.match(html, /No live deployment is changed/);
         assert.match(html, /resource limit constrains the topology/);
-        assert.doesNotMatch(html, /<details[^>]* open|aria-label="Requirement steps"|>Continue</);
+        assert.doesNotMatch(html, /<details[^>]* open[^>]*><summary[^>]*>(?:Resource limit and workload|Request shape|SLA targets|Describe a goal)|aria-label="Requirement steps"|>Continue</);
         const visible = html.replace(/<details[\s\S]*?<\/details>/g, '');
         assert.doesNotMatch(visible, /<input|<textarea|<select/);
         assert.match(html, /No required parameters/);
@@ -140,9 +140,10 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.match(html, /<button[^>]*disabled=""[^>]*title="Add an AI provider to use Agentic planning."/);
     assert.match(html, /Planning mode/);
     assert.match(html, /Workload &amp; limits/);
+    assert.match(html, /id="deployment-optimizations"[\s\S]*Core llm-d optimizations on/);
+    assert.match(html, /CPU KV offload and prefix-aware routing start selected as automatic optimizations for combined or split serving, not as requirements/);
     assert.match(html, /id="deployment-workload"[\s\S]*Automatic scaling \(in-flight signal\)[\s\S]*id="deployment-optimizations"/);
     assert.doesNotMatch(html.slice(0, html.indexOf('id="deployment-workload"')), /Automatic scaling/);
-    assert.match(html, /id="deployment-optimizations"[\s\S]*Core llm-d optimizations on/);
     assert.match(html, /id="deployment-objective"[\s\S]*Optimize for[\s\S]*>Low latency<[\s\S]*>High throughput</);
     assert.match(html, /Model parameters/);
     assert.match(html, /Enable tool calling/);
@@ -215,4 +216,17 @@ test('catalog combines category, publisher and word filters with stable release 
     assert.deepEqual(filterCatalogModels(models, { category: 'Text', publisher: 'a', sort: 'oldest' }).map(model => model.name), ['Old 8B', 'New 8B', 'Undated']);
     assert.deepEqual(filterCatalogModels(models, { category: 'Text', publisher: 'a', sort: 'name' }).map(model => model.name), ['New 8B', 'Old 8B', 'Undated']);
     assert.equal(models[0].name, 'Old 8B');
+});
+
+test('DeploymentRequirementsForm excludes autoscaling from Optimizations required summary', () => {
+    const html = renderToStaticMarkup(createElement(DeploymentRequirementsForm, {
+        mode: 'manual',
+        initialValue: {
+            objective: 'balanced',
+            requiredFeatures: ['autoscaling'],
+            forbiddenFeatures: ['pd_disaggregation'],
+        },
+    }));
+    assert.match(html, /Optimizations[\s\S]*1 turned off/);
+    assert.doesNotMatch(html, /1 required/);
 });

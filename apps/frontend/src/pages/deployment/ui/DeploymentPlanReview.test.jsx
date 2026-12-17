@@ -179,13 +179,18 @@ test('creation asks for business needs and lists default-on optimizations', asyn
     const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
     const html = renderToStaticMarkup(<DeploymentRequirementsForm />);
     assert.match(html, /Manual setup/);
-    assert.match(html, /AIC decides P\/D and checks the SLA/);
+    assert.match(html, /Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements/);
     assert.match(html, /SLA targets/);
     assert.doesNotMatch(html, /P95 E2E|Shared prompts|Long inputs with short answers/);
     assert.match(html, /resource limit constrains the topology/);
     assert.match(html, /Optimizations <span[^>]*>\/ all on/);
-    assert.equal((html.match(/type="checkbox"[^>]*checked=""/g) || []).length, 4);
-    assert.doesNotMatch(html, /KV cache offload/);
+    const items = html.split('</li>');
+    assert.match(items.find(item => item.includes('KV cache offload')), /On/);
+    assert.match(items.find(item => item.includes('Prefix-aware routing')), /On/);
+    assert.doesNotMatch(items.find(item => item.includes('KV cache offload')), /Required/);
+    assert.doesNotMatch(items.find(item => item.includes('Prefix-aware routing')), /Required/);
+    assert.match(items.find(item => item.includes('Prefill / Decode separation')), /Automatic/);
+    assert.equal((html.match(/type="checkbox"[^>]*checked=""/g) || []).length, 5);
     assert.doesNotMatch(html, /placeholder="Unknown"/);
     assert.doesNotMatch(html, /Deployment method|Optimize for|General chat|1024|256/);
 });
@@ -217,6 +222,42 @@ test('optimization workflow includes all decisions and direct edit/disable actio
     assert.ok(cacheButtons.length > 0);
     assert.ok(cacheButtons.every(button => !button.includes('disabled=""')));
     assert.doesNotMatch(pd, /automatically disabled for P\/D deployments/);
+});
+
+test('P/D deployment settings allow CPU KV offload and show rejected source reasons', async (t) => {
+    await withWorkflowDom(t, async () => { throw new Error('Unexpected fetch'); }, async ({ root, doc, clickButton }) => {
+        await act(async () => {
+            root.render(
+                <DeploymentPlanReview
+                    candidate={{ provider_ref: 'pd-disaggregation', replicas: 1, tensor_parallel_size: 1, prefill_replicas: 1, prefill_tensor_parallel_size: 1, native_cpu_cache_gib: 8 }}
+                    requirements={{ requiredFeatures: [], forbiddenFeatures: [] }}
+                    onRequirementsChange={async () => true}
+                    onEdit={async () => {}}
+                    validation={{ status: 'resources_checked', coverage: { rejected: [{ candidate_id: 'pd-cache-variant', reason: 'Decode requires a supported NixlConnector.' }] } }}
+                />,
+            );
+        });
+
+        await clickButton(/^Edit plan$/);
+        let cachePreference = findElements(doc.body, (el) => el.tagName === 'SELECT' && el.parentNode?.textContent.includes('KV cache offload'))[0];
+        assert.ok(cachePreference, 'Expected a CPU KV offload preference');
+        assert.equal(reactProps(cachePreference).value, 'auto');
+        assert.equal(Boolean(reactProps(cachePreference).disabled), false);
+        await act(async () => { reactProps(cachePreference).onChange({ target: { value: 'required' } }); });
+        cachePreference = findElements(doc.body, (el) => el.tagName === 'SELECT' && el.parentNode?.textContent.includes('KV cache offload'))[0];
+        assert.equal(reactProps(cachePreference).value, 'required');
+        await clickButton(/^Cancel$/);
+
+        await clickButton(/^Edit plan$/);
+        await clickButton(/^Components$/);
+        const cacheCapacity = findElements(doc.body, (el) => el.tagName === 'INPUT' && el.parentNode?.textContent.includes('CPU KV cache'))[0];
+        assert.ok(cacheCapacity, 'Expected editable P/D CPU KV cache capacity');
+        assert.equal(Boolean(reactProps(cacheCapacity).disabled), false);
+        await clickButton(/^Cancel$/);
+
+        await clickButton(/^Checks$/);
+        assert.match(doc.body.textContent, /pd-cache-variant: Decode requires a supported NixlConnector\./);
+    });
 });
 
 test('Edit plan exposes a direct automatic scaling toggle that survives apply', async (t) => {

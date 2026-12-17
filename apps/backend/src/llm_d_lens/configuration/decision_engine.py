@@ -321,6 +321,13 @@ def optimization_choices(requirements, available_accelerators: int | None = None
     return choices
 
 
+def applied_optimization_choices(
+    choices: list[OptimizationChoice], decisions: list[OptimizationDecision]
+) -> list[OptimizationChoice]:
+    applied = {item.capability_id for item in decisions if item.status in {"enabled", "dependency"}}
+    return [choice.model_copy(update={"checked": choice.capability_id in applied}) for choice in choices]
+
+
 def candidate_mechanisms(candidate) -> set[str]:
     mechanisms = set(PROVIDER_MECHANISMS.get(candidate.provider_ref, ()))
     if candidate.prefix_routing is True:
@@ -387,9 +394,9 @@ def manual_combinations(candidates, facts, requirements):
             or candidate.provider_ref
             not in {
                 "optimized-baseline",
+                "pd-disaggregation",
                 "precise-prefix-cache-routing",
                 "predicted-latency-routing",
-                "pd-disaggregation",
             }
         ):
             continue
@@ -547,16 +554,10 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         elif manual and capability == "pd_disaggregation" and not pd_wanted:
             status, reason = "excluded", f"Auto: {pd_reason}"
         elif any(capability in candidate_mechanisms(item) for item in run.candidates):
-            if manual:
-                status, reason = (
-                    "unsupported",
-                    (
-                        "Applicable, but Lens has no source-validated adapter to add this capability to the "
-                        "selected architecture. This is an implementation limit, not a proven conflict."
-                    ),
-                )
-            else:
-                status, reason = "alternative", "Available in an alternative; not selected for this recommendation."
+            status, reason = (
+                "alternative",
+                "Available in a candidate alternative; source compatibility is checked during rendering.",
+            )
         elif capability in {"pd_disaggregation", "prefix_routing", "external_kv_cache"}:
             if rejected:
                 status, reason = "resource_limited", "; ".join(dict.fromkeys(rejected))
@@ -601,7 +602,7 @@ def resolved_plan(run, configuration: dict) -> ConfigurationPlan:
         requirements=requirements,
         selected_capabilities=sorted(item.capability_id for item in decisions if item.status == "enabled"),
         decisions=decisions,
-        optimization_choices=optimization_choices(requirements, available),
+        optimization_choices=applied_optimization_choices(optimization_choices(requirements, available), decisions),
         resource_estimate={
             "accelerators": selected.required_gpus,
             "status": "estimated",

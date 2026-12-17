@@ -26,7 +26,9 @@ Manual 仅在你填写请求长度时限制 `--max-num-seqs`，否则由 vLLM �
 **Ready for your confirmation（等待确认）**给出简洁结论；检查失败时阻止部署并提供 **Retry checks（重试检查）**。
 部署确认会重新检查当前资源。
 
-前缀亲和路由、P/D 分离和 CPU KV 卸载可以独立组合。在主机内存预算允许时，手动和 Agentic
+固定源码中的适配器支持时，前缀亲和路由、P/D 分离和 CPU KV 卸载可以独立组合。
+P/D 加 CPU 卸载时，渲染会保留 NIXL 传输，并通过 `MultiConnector` 加入源码声明的缓存连接器；
+不支持的传输或镜像会明确报错。在主机内存预算允许时，手动和 Agentic
 规划都可以考虑 P/D 与 CPU KV 卸载的组合。对该组合进行 BLIS 精确估算需要经过验证的
 `MultiConnector` 运行时配置；旧版运行时可能拒绝该组合。模拟不能代替部署检查。
 
@@ -246,7 +248,12 @@ Lens 为模型服务器 Pod 设置 **120 秒**终止宽限期和 **5 秒** preSt
 **Reset to defaults** 清除全部覆盖值。
 两种模式都不要求先填写硬件规格或选择 Guide。
 
-**Generate plan**（Manual）在兼容时启用勾选的核心优化，其中 Prefill / Decode 分离默认开启，提供请求形态时由 AIC 决定，并进入配置审阅。
+Manual 默认勾选 CPU KV offload 和前缀感知路由作为自动优化，而不是 **Required**。
+规划器会在拓扑、硬件、固定源码和资源检查支持时尝试启用；不兼容时仍可选择不含这些优化的候选。
+Prefill / Decode 分离也为 **Automatic**，因此聚合与分离服务都可参与比较。取消勾选会明确排除该优化。
+已保存方案的要求保持不变。
+
+**Generate plan**（Manual）在兼容时启用勾选的核心优化，并进入配置审阅。
 **Optimize for** 在同一入口页为两种模式提供 Balanced、Low latency、High throughput：
 Manual 据此选择拓扑，Agentic 还会据此排序优化方案。
 点击 **Generate plan with AI**（Agentic）直接进入生成的方案，没有额外问卷页。保留 Balanced 即可不填参数继续；恢复已有方案时保留其他已支持目标。
@@ -254,8 +261,10 @@ Agentic 需要 AI 提供方，没有时 Agentic 选项不可用。AI 请求失�
 可点击 **Use Manual plan** 用相同输入生成 Manual 方案。两者都不代表已经获得实测最优解。
 
 资源限制、负载、请求长度和 SLA 目标默认收起且可选。两种模式都支持平均输入/输出 token 和 P95 TTFT/TPOT SLA 目标；
-**Load target（负载目标）**开关在并发与 QPS 之间二选一（QPS 属于 Agentic 输入）；共享提示词和长输入提示由 AI 从目标推断，规划后可在 Deployment settings 中修正。Manual 另有 **Optimizations（优化）**勾选列表，取消勾选的项会成为禁止的优化。
-留空保持未指定，重新编辑时已保存的约束会展开显示。
+**Load target（负载目标）**开关在并发与 QPS 之间二选一。Agentic 的共享提示词和长输入提示由 AI 从目标推断，规划后可在 Deployment settings 中修正。Manual 另有 **Optimizations（优化）**勾选列表，取消勾选的项会成为禁止的优化。
+P/D 为 **Automatic** 时，填写请求形态可供 AIC 比较分离与合并部署；在部署设置中改为 **Required** 会排除合并部署。留空保持未指定，重新编辑时已保存的约束会展开显示。
+
+Manual 默认运行 AISimulate 联合搜索，独立比较 CPU KV offload 和 Dynamo 前缀路由。关闭其中一项优化会将其排除；同时关闭两项，或禁用引擎前缀缓存，则沿用常规 Manual 规划。**Shared input prefix (%)**（1–99）可选设置仿真的共享前缀比例；未填写的负载字段使用合成默认值，填写平均 token 数与负载目标可进一步细化搜索。多个张量并行度使用相同的主机缓存块预算，且 AISimulate 确认所生成的 KV 布局时，Lens 对每种服务拓扑和 offload 设置只搜索一次；否则逐个张量并行度搜索。P/D 候选仍对 Prefill 和 Decode 使用相同的张量并行度。**Balanced** 最大化每张加速卡的输出吞吐量，**Low latency** 最小化平均端到端延迟，**High throughput** 最大化总输出吞吐量。P95 延迟目标为可选项，填写后会约束仿真候选。源码校验会保留候选的拓扑以及其 offload 与路由选择；当选中前缀路由时，实际部署使用 llm-d 精确前缀路由（而非 Dynamo）。清单校验通过不代表部署满足延迟 SLA。
 
 方案标题突出 **Manual plan** 或 **Agentic plan**，同时显示模型和集群。
 **Change setup**返回设置，后端已有方案仍按原模式与目标保存。
@@ -344,7 +353,7 @@ Lens 自动选择 **Inference Service（推理服务）**，优先 gateway/route
 表格每项前有勾选框，勾选或取消勾选受支持的开关会重建并重新检查方案。
 量化、流水线并行等由配方控制的项目禁用勾选框，请通过其设置按钮编辑所属源码配置。
 在流程图中启用或禁用受支持的优化效果相同，两者保持同步。
-已勾选但方案未应用的优化在所在行显示状态和原因。表格同时列出随 Guide 配方启用的优化（如 token 负载评分、P/D 分离使用的 KV 传输）并附简要说明，
+仅方案实际应用的优化处于勾选状态；未应用的优化在所在行显示状态和原因。表格同时列出随 Guide 配方启用的优化（如 token 负载评分、P/D 分离使用的 KV 传输）并附简要说明，
 勾选、设置和计数方式相同。取消勾选 KV 传输会关闭 Prefill / Decode 分离；其他 Guide 优化在源码流程中切换并立即应用。
 Agentic 方案还显示 **Plan（方案）**、**Alternatives（候选方案）**和 **Benchmark tests（基准测试）**标签。候选方案比较已审阅的源码配置及证据。
 
@@ -491,9 +500,10 @@ Manual 使用上文所述源码编辑器，可明确排除前缀缓存或分块�
 补全只修改源码支持的设置，不可用选项在指南和优化列表中保留原因。
 显式运行参数优先。跨 Guide 组合支持同一固定官方版本中的“优化基线、精确路由或 NIXL P/D + 原生 CPU KV 缓存”，要求运行镜像相同。P/D 的 Prefill 和 Decode 均使用 MultiConnector，按顺序保留原 NixlConnector 并添加 OffloadingConnector，保留传输设置并为每个模型 Pod 预留本地缓存内存。同镜像初始化容器在启动前检查连接器导入及配置结构，并拒绝已知存在卸载缺陷的 vLLM 0.19.0（上游 #39500/#39617）。该检查不代表 GPU 正确性或性能验证。不支持的传输返回具体适配器错误，不支持任意连接器叠加。生成组合配置不代表性能最优。
 
-P/D 的 CPU 缓存适配器目前要求两个角色均使用 `NixlConnector` 和 `kv_both`。
-使用 `kv_producer`、`kv_consumer` 的源码仍可用于不叠加 CPU KV 卸载的 P/D 候选；
-被拒绝的仅是额外缓存组合。Lens 不会改写这些传输角色，也不会静默删除用户明确要求的缓存功能。
+P/D 的 CPU 缓存适配器接受内置 `NixlConnector` 的 `kv_both` 配置，或 Prefill 使用
+`kv_producer`、Decode 使用 `kv_consumer` 的角色匹配配置。其他连接器、自定义连接器模块、
+不匹配的源码修订或运行镜像会显示具体兼容性原因并被拒绝。Lens 会保留原传输角色，
+不会静默删除用户明确要求的缓存功能。
 
 通过节点参数按钮或 **All deployment parameters（全部部署参数）**编辑，再点击
 **Apply changes and check resources（应用修改并检查资源）**。Manual 和 Agentic 均保留

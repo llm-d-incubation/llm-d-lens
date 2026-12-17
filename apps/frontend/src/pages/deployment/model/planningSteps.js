@@ -4,7 +4,7 @@ export const PLANNING_STEPS = [
     ['Read cluster capacity', ['facts'], 'Reads nodes, accelerator types, free devices and memory.', 4],
     ['Gather performance evidence', ['public_rag', 'configuration_cases', 'aic', 'tools', 'ai'], 'Collects public benchmarks, past configuration cases and AIConfigurator estimates. Agentic also asks the AI provider.', 10],
     ['Generate candidate topologies', ['generation', 'candidate_validation'], 'Builds replica, tensor-parallel and Prefill/Decode layouts that fit the model and free capacity.', 6],
-    ['Score and select', ['scoring', 'deterministic_ranking', 'selection'], 'Ranks valid candidates against your objective and picks one.', 3],
+    ['Score and select', ['scoring', 'deterministic_ranking', 'joint_ranking', 'selection'], 'Ranks valid candidates against your objective and picks one.', 3],
     ['Compose Guides and check resources', ['resources'], 'Renders the pinned llm-d Guides (Helm and Kustomize) for each candidate, binds the model cache, then checks devices and memory. Usually the slowest step.', 45],
 ];
 const STEP_HISTORY_KEY = 'lens-planning-step-seconds';
@@ -14,9 +14,27 @@ function stepHistory() {
     try { return JSON.parse(localStorage.getItem(STEP_HISTORY_KEY) || '{}'); } catch { return {}; }
 }
 
+function collapseProgressEvents(events) {
+    const collapsed = [];
+    const positions = new Map();
+    for (const event of events) {
+        const key = event.progress_key;
+        const position = key ? positions.get(key) : undefined;
+        if (position === undefined) {
+            if (key) positions.set(key, collapsed.length);
+            collapsed.push(event);
+            continue;
+        }
+        const initial = collapsed[position];
+        collapsed[position] = { ...event, phase: initial.phase, at: initial.at };
+    }
+    return collapsed;
+}
+
 /** Per-step timing from received events (each stamped with `at`), with measured or fallback estimates. */
 export function planningTimeline(events, now = Date.now()) {
     const history = stepHistory();
+    const visibleEvents = collapseProgressEvents(events);
     const reached = Math.max(0, ...events.map(event => stepIndex(event.phase)));
     const starts = PLANNING_STEPS.map((_, index) => events.find(event => stepIndex(event.phase) === index)?.at);
     return PLANNING_STEPS.map(([label, , detail, fallback], index) => {
@@ -25,7 +43,7 @@ export function planningTimeline(events, now = Date.now()) {
         const seconds = start ? Math.max(0, Math.round(((end ?? now) - start) / 1000)) : null;
         return { label, detail, estimate: history[label] ?? fallback, measured: label in history, seconds,
             state: index < reached ? 'done' : index === reached ? 'active' : 'pending',
-            events: events.filter(event => stepIndex(event.phase) === index) };
+            events: visibleEvents.filter(event => stepIndex(event.phase) === index) };
     });
 }
 

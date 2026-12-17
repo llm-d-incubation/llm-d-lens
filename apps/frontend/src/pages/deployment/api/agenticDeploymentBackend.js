@@ -17,7 +17,11 @@ export const DEFAULT_REQUIREMENTS = {
 };
 
 export function defaultRequirements() {
-    return { ...DEFAULT_REQUIREMENTS, requiredFeatures: [], forbiddenFeatures: [] };
+    return {
+        ...DEFAULT_REQUIREMENTS,
+        requiredFeatures: [],
+        forbiddenFeatures: [],
+    };
 }
 
 export const autoscalingRequested = values => (values.requiredFeatures || []).includes('autoscaling');
@@ -101,6 +105,7 @@ export function requirementsFromRun(run) {
         plannerPrompt: request.planner_prompt?.replace(/^(?:balanced|throughput|latency|cost|reliability) priority\.(?: Compare at most \d+ candidates\.)?\s*/, '') || '',
         inputTokens: text(workload.inputTokens), outputTokens: text(workload.outputTokens),
         concurrency: text(workload.concurrency), requestRate: text(workload.requestRate),
+        ...(workload.sharedPrefixPercent == null ? {} : { sharedPrefixPercent: text(workload.sharedPrefixPercent) }),
         prefixReuse: workload.prefixReuse == null ? DEFAULT_REQUIREMENTS.prefixReuse : workload.prefixReuse ? 'yes' : 'no',
         useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : request.planning_facts?.use_case || DEFAULT_REQUIREMENTS.useCase,
         requiredFeatures: required,
@@ -137,7 +142,21 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (maxCandidates > 10 || maxDuration > 180) throw new Error('Search is limited to 10 candidates and 180 minutes.');
     const budget = number('maxAccelerators', true);
     const inputTokens = number('inputTokens', true), outputTokens = number('outputTokens', true);
+    const sharedPrefixPercent = mode === 'manual' ? number('sharedPrefixPercent', true) : null;
+    if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
+        throw new Error('Shared prefix must be between 1% and 99%.');
+    }
+    const forbiddenFeatures = new Set(values.forbiddenFeatures || []);
+    const jointRequested = mode === 'manual'
+        && !['prefix_cache', 'prefix'].some(feature => forbiddenFeatures.has(feature))
+        && (
+            !['external_kv_cache', 'cache'].some(feature => forbiddenFeatures.has(feature))
+            || !['prefix_routing', 'affinity', 'index'].some(feature => forbiddenFeatures.has(feature))
+        );
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
+    if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
+        throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
+    }
     const scaling = autoscalingRequested(values);
     const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
     if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');
@@ -148,7 +167,7 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     const prefillHeavy = ['long-inputs', 'summarization'].includes(values.useCase);
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
-    const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy };
+    const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy, ...(sharedPrefixPercent == null ? {} : { sharedPrefixPercent }) };
     const required = values.requiredFeatures || [], forbidden = values.forbiddenFeatures || [];
     const pinned = values.providerRef === 'pd-disaggregation';
     const providerRef = scaling && ['pd-disaggregation', 'predicted-latency-routing', 'precise-prefix-cache-routing'].includes(values.providerRef) ? '' : values.providerRef;
@@ -215,13 +234,14 @@ export function streamAgenticRefinement(runId, payload, onEvent, signal) {
 }
 
 /** Checked state and planning intent of the user-selectable optimizations; no cluster access. */
-export function previewOptimizations({ model, objective = 'balanced', maxAccelerators, inputTokens, outputTokens, prefixReuse, forbiddenFeatures = [], availableAccelerators }) {
+export function previewOptimizations({ model, objective = 'balanced', maxAccelerators, inputTokens, outputTokens, prefixReuse, requiredFeatures = [], forbiddenFeatures = [], availableAccelerators }) {
     const positive = value => (Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null);
     return postJson('/api/agentic-deployments/optimizations/preview', {
         requirements: {
             model, objective,
             hard_constraints: { maxAccelerators: positive(maxAccelerators) },
             workload: { inputTokens: positive(inputTokens), outputTokens: positive(outputTokens), prefixReuse: prefixReuse == null || prefixReuse === 'unknown' ? null : prefixReuse === 'yes' },
+            required_features: requiredFeatures,
             forbidden_features: forbiddenFeatures,
         },
         available_accelerators: availableAccelerators ?? null,

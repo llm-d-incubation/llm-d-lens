@@ -8,7 +8,7 @@ import { Toast } from '../../../shared/ui/Toast';
 import { useNotice } from '../../../shared/lib/useNotice';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { deploymentPreflightHeading, historicalBenchmarkLabel, publicRagMatchSummary, retrievalBranchSummaries } from '../lib/agenticPresentation';
+import { deploymentPreflightHeading, historicalBenchmarkLabel, jointSearchSummary, publicRagMatchSummary, retrievalBranchSummaries } from '../lib/agenticPresentation';
 import { useAuth } from '../../auth';
 import { getLocalDeploymentRun } from '../../optimization';
 import { DeploymentPodsLogsModal } from './DeploymentManagement/DeploymentPodsLogsModal';
@@ -979,7 +979,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
     const reset = () => { setChangingRequirements(true); setApproval(null); setAdminHandoff(null); setError(''); setEvents([]); };
     const toggleOptimization = (id, enabled) => generate({
         ...requirements,
-        requiredFeatures: requirements.requiredFeatures.filter(item => item !== id),
+        requiredFeatures: [...requirements.requiredFeatures.filter(item => item !== id), ...(enabled ? [id] : [])],
         forbiddenFeatures: enabled ? requirements.forbiddenFeatures.filter(item => item !== id) : [...new Set([...requirements.forbiddenFeatures, id])],
     });
     const toggleRow = async (id, enabled) => {
@@ -1052,6 +1052,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         <Button variant="ghost" disabled={busy || Boolean(adminHandoff?.verifying) || Boolean(adminHandoff?.generating)} onClick={() => { setApproval(null); setAdminHandoff(null); }}><ArrowLeft size={15} />Back to edit</Button>
         {manifest && <Button variant="secondary" onClick={() => downloadBlob(new Blob([manifest], { type: 'text/yaml' }), `${draft.deploymentName}.yaml`)}><Download size={15} />Download YAML</Button>}
     </div>;
+    const jointSearch = mode === 'manual' ? jointSearchSummary(run) : null;
     const content = <section className="space-y-5">
         <WorkspaceHeader title={draft.modelTitle || draft.model?.split('/').at(-1) || 'New deployment'} icon={<Box size={20} />}
             badge={<Badge tone={mode === 'manual' ? 'info' : 'violet'} size="md">{mode === 'manual' ? <SlidersHorizontal size={12} /> : <Sparkles size={12} />}{mode === 'manual' ? 'Manual' : 'Agentic'} plan</Badge>}
@@ -1087,6 +1088,7 @@ export function DeploymentWorkflow({ draft, mode = 'agentic', embedded = false, 
         {building && <PlanningProgress events={events} onCancel={!run ? () => abort.current?.abort() : undefined} />}
         <Modal isOpen={logOpen} onClose={() => setLogOpen(false)} title="Planning log" subtitle="Select a step to see what ran and what it reported." size="xl"><PlanningTimeline events={events} /></Modal>
         {run && !changingRequirements && !building && <>
+            {jointSearch && <p role="status" className="text-sm text-theme-muted">{jointSearch}</p>}
             {run.request.requirements?.workload?.interpretationSource === 'ai_goal' && <p className="text-sm text-theme-muted">AI workload interpretation: shared prompts {run.request.requirements.workload.prefixReuse == null ? 'unknown' : run.request.requirements.workload.prefixReuse ? 'yes' : 'no'}; long inputs with short answers {run.request.requirements.workload.prefillHeavy == null ? 'unknown' : run.request.requirements.workload.prefillHeavy ? 'yes' : 'no'}. Correct these in Deployment settings.</p>}
             {cleanupRequired && <Panel title="Test resources require cleanup"><p role="alert" className="text-sm">Resolve the interrupted or failed cleanup in Real benchmark tests before revising or deploying this plan.</p><Button className="mt-3" variant="secondary" disabled={busy || trialBusy || editing} onClick={() => setWorkspaceView('trials')}>Open test cleanup</Button></Panel>}
             {(() => {

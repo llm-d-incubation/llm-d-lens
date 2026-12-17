@@ -67,10 +67,10 @@ initial deployment inputs.
 ## Enter requirements
 
 Use **Generate plan** or **Generate plan with AI**; there is no Guide selector.
-The optional **Workload & limits** fields start unspecified and are the same in both
+The optional **Workload & limits** fields start unspecified in both
 modes: the context length, an accelerator usage ceiling, a **Load target** that
 switches between **Concurrency** and **QPS** (one value only), mean input and output tokens,
-and P95 TTFT/TPOT **SLA targets**. Shared prompts and
+and P95 TTFT/TPOT **SLA targets**. Manual also accepts an optional **Shared input prefix (%)** for joint search. Shared prompts and
 prefill-heavy traffic are not asked up front: Manual derives prefill-heaviness from the
 mean input and output tokens, and Agentic also infers both from the written goal. You
 can correct them after planning under **Deployment settings**.
@@ -91,16 +91,18 @@ Prefill / Decode separation and in-flight **Automatic scaling** (which reads the
 `inflight-load-producer` metric), and enabling it removes precise prefix-cache routing and the token
 load scorer.
 
-**Optimizations** (Manual) lists the core llm-d optimizations, all checked by default.
-Each row previews whether the plan will try to enable it and why. A checked
-optimization is enabled when the topology, hardware and pinned source support it;
-otherwise the plan notes that it is not used, with the reason. Unchecking one forbids
-it. Prefill / Decode separation is on by default with at least two usable accelerators.
-With mean input and output tokens, AIC compares its best P/D and combined-serving
-predictions, preferring the one that meets the SLA and then higher throughput; when AIC
-cannot evaluate the model and hardware, P/D stays on. Topologies that miss the SLA are
-ranked last. Compatible precise prefix-cache routing is composed automatically onto
-P/D and combined serving topologies during source checks.
+**Optimizations** (Manual) starts CPU KV offload and prefix-aware routing selected
+as automatic optimizations, not hard requirements; source and resource checks decide
+whether they are applied.
+Prefill / Decode separation is automatic: both combined and split serving can be
+compared, subject to hardware and pinned source support. Automatic scaling limits
+the plan to combined serving. Unchecking an optimization forbids it.
+Manual planning runs joint AISimulate search by default, evaluating the available
+on/off combinations of CPU KV offload and prefix-aware routing even when workload
+inputs are blank; the search then uses a synthetic workload. Unchecking one removes
+only that search dimension; unchecking both (or engine prefix caching) returns to
+regular Manual candidate planning. Source validation checks the planned topology,
+offload and precise prefix routing, not the simulated SLA.
 
 | Goal | Topology preference when no measured or AIC evidence exists |
 | --- | --- |
@@ -117,7 +119,7 @@ admits from free KV cache (scaled by the declared request size in Agentic) and
 `--max-num-seqs`, then prefers topologies whose replicas admit the target. In both
 modes, when AIC supports the model and hardware, its load-target recommendations size
 the topologies instead; when it does not, planning continues with this KV-capacity
-sizing. A request rate (QPS, Agentic only) still requires AIC support.
+sizing. A request rate (QPS) still requires AIC/AISimulate support in Agentic and Manual joint search.
 
 **Model parameters** shows the selected model's defaults: tool calling, tool parser,
 reasoning parser, runtime dtype, chat template and additional engine arguments.
