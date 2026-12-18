@@ -297,7 +297,12 @@ def test_agentic_planning_requires_an_ai_provider(monkeypatch):
     [
         ({}, None, True, "On by default with at least two accelerators"),
         ({"objective": "throughput"}, 1, False, "at least two accelerators"),
-        ({"workload": {"inputTokens": 8192, "outputTokens": 256}}, 4, True, "AIC compares disaggregated with aggregated serving"),
+        (
+            {"workload": {"inputTokens": 8192, "outputTokens": 256}},
+            4,
+            True,
+            "AIC compares disaggregated with aggregated serving",
+        ),
         (
             {"workload": {"aicPrefillDecode": False, "aicPrefillDecodeReason": "AIC predicts less."}},
             4,
@@ -965,6 +970,72 @@ def test_manual_joint_search_keeps_every_pd_preset_within_gpu_budget(monkeypatch
         assert prefill["tensor"] == decode["tensor"]
         assert "moe_tensor" not in prefill and "moe_expert" not in prefill
         assert config["optimization"]["constraints"]["max_candidate_gpus"] == 8
+
+
+def test_manual_joint_search_rounds_score_to_one_decimal_and_prefers_more_optimizations(monkeypatch):
+    from dataclasses import replace
+
+    from llm_d_lens.estimate_tools.aic.service import AICDynamoUnsupportedTopologyError
+
+    service = _shared_service(monkeypatch, joint_search=True)
+
+    async def resolve(_cluster, _model, requested, **kwargs):
+        return ResolvedPlanningFacts(
+            facts=replace(requested, free_gpu_count=4, vram_per_gpu_gib=48, cpu_buffer_gib=64, context_length=8192),
+            cluster_snapshot={"hardware": {"accelerators": [{"id": "nvidia", "gpuCount": 4}]}},
+        )
+
+    async def recommend(config):
+        if config["engine"]["mode"] == "disaggregated":
+            raise AICDynamoUnsupportedTopologyError("Fixture has no P/D model data.")
+        worker = config["engine"]["workers"]["aggregated"]
+        has_offload = "host_offload" in worker["kv_cache"]
+        tensor_choices = worker["parallelism"]["tensor"]["choices"]
+        if 2 not in tensor_choices:
+            return {"candidates": []}
+        return {
+            "candidates": [
+                {
+                    "status": "feasible",
+                    "used_gpus": 2,
+                    "score": (11.512845372490169 if has_offload else 11.512845372490172)
+                    if policy == "kv_router"
+                    else 11.512845372490172,
+                    "metrics": {
+                        "p95_ttft_ms": 500,
+                        "request_throughput_rps": 0.046,
+                        "goodput_request_throughput_rps": None,
+                    },
+                    "prediction_config": {
+                        "router": {"policy": policy},
+                        "engine": {
+                            "workers": {
+                                "aggregated": {
+                                    **worker,
+                                    "parallelism": {"tensor": 2, "replicas": 1},
+                                }
+                            }
+                        },
+                    },
+                }
+                for policy in config["router"]["policy"]["choices"]
+            ]
+        }
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
+    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
+    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
+    run = asyncio.run(service.create(_shared_request(joint_search=True)))
+    evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
+    assert all(row["optimization_score"] == 11.5 for row in evidence.details["candidates"])
+    assert [(item.native_cpu_cache_gib is not None, item.prefix_routing) for item in run.candidates] == [
+        (True, True),
+        (False, True),
+        (True, False),
+    ]
+    assert run.selected_candidate.native_cpu_cache_gib is not None
+    assert run.selected_candidate.prefix_routing is True
 
 
 @pytest.mark.parametrize("geometry_mismatch", [False, True])

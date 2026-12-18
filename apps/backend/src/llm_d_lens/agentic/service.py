@@ -64,6 +64,7 @@ from .facts import (
     PlanningEvidence,
     PlanningHardwareSnapshot,
     ResolvedPlanningFacts,
+    joint_candidate_rank_key,
     manual_joint_search,
     resolve_planning_facts,
     resolve_public_rag_evidence,
@@ -1342,14 +1343,7 @@ class AgenticDeploymentService:
         accepted = {tuple(getattr(item, key) for key in JOINT_TOPOLOGY_FIELDS): item for item in validated.accepted}
         # Reuse topology validation across feature variants without changing simulator rank.
         candidates = []
-        for row in sorted(
-            rows,
-            key=lambda row: (
-                -row["optimization_score"],
-                -sum((row["cache_gib"] is not None, row["prefix_routing"], row["provider_ref"] == "pd-disaggregation")),
-                row["used_gpus"],
-            ),
-        ):
+        for row in sorted(rows, key=joint_candidate_rank_key):
             item = accepted.get(tuple(row[key] for key in JOINT_TOPOLOGY_FIELDS))
             if item is None:
                 continue

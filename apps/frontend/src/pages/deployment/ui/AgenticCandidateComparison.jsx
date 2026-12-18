@@ -1,5 +1,5 @@
 import React from 'react';
-import { Badge, Button, Panel } from '../../../shared/ui';
+import { Panel } from '../../../shared/ui';
 import { historicalBenchmarkLabel } from '../lib/agenticPresentation';
 import {
     candidateLabel,
@@ -59,7 +59,20 @@ export function AgenticCandidateComparison({
                 const reasonHeading = sourceRejection
                     ? (isSelected ? 'Selected, but unavailable' : 'Why unavailable')
                     : (isSelected ? 'Why selected' : 'Why not selected');
-                return <Panel key={candidate.id} title={`Plan ${index + 1}`} className="flex min-w-0 flex-col shadow-none" actions={isSelected && <Badge tone="info">Selected</Badge>}>
+                const selectionControl = (
+                    <label className={`inline-flex items-center gap-1.5 text-xs font-medium text-theme-muted ${disabled || isSelected ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}>
+                        <input
+                            type="checkbox"
+                            className="h-4 w-4 cursor-pointer accent-slate-500 disabled:cursor-not-allowed"
+                            checked={isSelected}
+                            disabled={disabled || isSelected}
+                            aria-label={isSelected ? `Plan ${index + 1} selected` : `Select plan ${index + 1}`}
+                            onChange={() => onChoose?.(candidate.id)}
+                        />
+                        <span>{isSelected ? 'Selected' : 'Select'}</span>
+                    </label>
+                );
+                return <Panel key={candidate.id} title={`Plan ${index + 1}`} className="flex min-w-0 flex-col shadow-none" actions={selectionControl}>
                     <h4 className="text-base font-semibold">{candidateLabel(candidate)}</h4>
                     <dl className="my-4 space-y-2 text-sm">
                         <div><dt className="font-medium">Topology</dt><dd className="text-theme-muted">{candidateTopologySummary(candidate)}</dd></div>
@@ -81,14 +94,13 @@ export function AgenticCandidateComparison({
                         : candidate.slo_status === 'not_satisfied'
                             ? 'Available evidence does not meet your targets.'
                             : performanceStatus(candidate)}</p>
-                    <details className="mb-5 text-sm">
+                    <details className="text-sm">
                         <summary className="cursor-pointer text-theme-muted">Technical details and evidence</summary>
                         <p className="mt-3 break-all">{candidate.provider_ref || 'Provider not recorded.'}</p>
                         <p className="mt-2 text-theme-muted">{candidate.performance_estimate_source || 'No predicted performance values were returned.'}</p>
                         {candidate.performance_estimate && <dl className="mt-2 space-y-2">{[['TTFT (ms)', 'ttft_ms'], ['TPOT (ms)', 'tpot_ms'], ['Throughput (tokens/s)', 'throughput_tokens_per_sec']].map(([label, field]) => <div key={field}><dt className="inline text-theme-muted">{label}: </dt><dd className="inline">{Number.isFinite(candidate.performance_estimate[field]) ? candidate.performance_estimate[field].toFixed(2) : 'Unknown'}</dd></div>)}</dl>}
                         {candidate.historical_benchmarks?.length > 0 && <ul aria-label="Historical measurements" className="mt-3 space-y-2">{candidate.historical_benchmarks.map(sample => <li key={sample.benchmark_id}>{historicalBenchmarkLabel(sample)}</li>)}</ul>}
                     </details>
-                    <Button variant="secondary" className="mt-auto w-full" disabled={disabled || isSelected} onClick={() => onChoose?.(candidate.id)}>{isSelected ? 'Selected' : `Review plan ${index + 1}`}</Button>
                 </Panel>;
             })}
         </fieldset>

@@ -775,6 +775,15 @@ class _JointCandidate(TypedDict):
     metrics: dict[str, float | None]
 
 
+def joint_candidate_rank_key(row: _JointCandidate) -> tuple[float, int, int]:
+    """Order joint-search candidates by 1-decimal score, more optimizations, then fewer GPUs."""
+    return (
+        -round(row["optimization_score"], 1),
+        -sum((row["cache_gib"] is not None, row["prefix_routing"], row["provider_ref"] == "pd-disaggregation")),
+        row["used_gpus"],
+    )
+
+
 def _joint_attempt_config(
     base: dict[str, Any],
     worker: dict[str, Any],
@@ -889,7 +898,7 @@ def _joint_report_candidates(
                 "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB if host_blocks is not None else None,
                 "prefix_routing": prefix_routing,
                 "used_gpus": row["used_gpus"],
-                "optimization_score": row["score"],
+                "optimization_score": round(row["score"], 1),
                 "metrics": {
                     key: metrics.get(key)
                     for key in (
@@ -1159,7 +1168,7 @@ async def manual_joint_search(
         status="available",
         details={
             "runs": configs,
-            "candidates": sorted(results, key=lambda row: (-row["optimization_score"], row["used_gpus"])),
+            "candidates": sorted(results, key=joint_candidate_rank_key),
             "optimization_target": optimization_target,
             "simulated_p95_targets": targets,
             "deployment_router": "llm-d EPP",

@@ -28,8 +28,6 @@ from pydantic import ValidationError
 if TYPE_CHECKING:
     from aisim.config.engine import HostOffloadConfig
 
-from pydantic import ValidationError
-
 from .models import (
     AICEstimateRequest,
     AICPlanningSearchResponse,
