@@ -164,13 +164,13 @@ def test_cluster_scoped_objects_and_scc_bindings_are_for_an_administrator():
 
 
 def test_privileged_pods_and_host_paths_block_unless_acknowledged():
-    risky = deployment(hostNetwork=True)
+    risky = deployment(hostNetwork=True, hostIPC=True)
     container = risky["spec"]["template"]["spec"]["containers"][0]
     container["securityContext"] = {"privileged": True, "capabilities": {"add": ["IPC_LOCK"]}}
     risky["spec"]["template"]["spec"]["volumes"].append({"name": "dev", "hostPath": {"path": "/dev/infiniband"}})
     blocked = apply_policy([risky], PolicyContext(namespace="team-a", instance="r1"))
-    assert codes(blocked) == ["host-namespace", "host-path", "privileged"]
-    assert codes(blocked, "warning") == ["capabilities"]
+    assert codes(blocked) == ["host-namespace", "privileged"]
+    assert set(codes(blocked, "warning")) == {"capabilities", "host-namespace", "host-path"}
     allowed = apply_policy([risky], PolicyContext(namespace="team-a", instance="r1", allow_privileged=True))
     assert not codes(allowed) and {"host-path", "privileged"} <= set(codes(allowed, "warning"))
     assert all(finding.hint for finding in blocked.findings if finding.severity == "error")

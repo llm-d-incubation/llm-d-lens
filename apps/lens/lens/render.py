@@ -12,6 +12,7 @@ Either way the result is what the guide's own commands, or ``kubectl apply -k|-f
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -118,6 +119,8 @@ def render(
             elif unit.kind == "kustomize":
                 label = unit.path.resolve().relative_to(root.resolve()).as_posix()
                 documents.extend(_kustomize(unit.path, label, runner, tools)[0])
+            elif unit.kind == "inline":
+                documents.extend(copy.deepcopy(doc) for doc in unit.documents)
             else:
                 label = unit.path.resolve().relative_to(root.resolve()).as_posix()
                 documents.extend(_manifests(unit.path, label)[0])

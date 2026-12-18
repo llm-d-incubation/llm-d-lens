@@ -144,7 +144,7 @@ def load_guide(directory: Path, identifier: str) -> Guide:
 class Unit:
     """One thing a guide applies: a Helm chart, a kustomize directory, or manifest files."""
 
-    kind: str  # helm | kustomize | manifests
+    kind: str  # helm | kustomize | manifests | inline
     step: str
     path: Path | None = None
     #: For a Helm chart: the chart as the guide names it (an ``oci://`` reference or a local path).
@@ -154,6 +154,9 @@ class Unit:
     values: tuple[Path, ...] = ()
     #: ``(flag, "key=value")`` pairs: ``--set``, ``--set-string``, ``--set-json``.
     sets: tuple[tuple[str, str], ...] = ()
+    #: For an ``inline`` unit: statically synthesized Kubernetes objects and their summary.
+    documents: tuple[dict[str, Any], ...] = ()
+    summary: str = ""
 
 
 @dataclass
@@ -473,6 +476,10 @@ class _Follower:
                 return _Outcome("yours", "llmd does not create namespaces; the namespace exists already")
             if kind == "secret" and not rest:
                 return _Outcome("yours", "create the Secret yourself; the plan checks that it exists")
+            if kind == "rolebinding" and not rest:
+                if expanded is None:
+                    return _Outcome("refused", "its variables have no value")
+                return self.create_rolebinding(expanded[0], group, step)
         if len(raw) == 2 and tools == ["kubectl", "kubectl"] and _verb(first)[0] == "kustomize":
             if expanded is None:
                 return _Outcome("refused", "its variables have no value")
@@ -540,6 +547,69 @@ class _Follower:
         if not manifest_files(path):
             return _Outcome("refused", f"{shown} holds no Kubernetes manifests")
         return _Outcome("unit", f"read {shown}", [Unit("manifests", step, path=path)])
+
+    def create_rolebinding(self, words: list[str], group: str, step: str) -> _Outcome:
+        """Statically synthesize a ``RoleBinding`` from ``kubectl create rolebinding ...``."""
+        _, rest = _verb(words)
+        # Drop the ``rolebinding`` subcommand word.
+        args = rest[1:] if rest and rest[0] == "rolebinding" else rest
+        name: str | None = None
+        namespace: str | None = None
+        role_ref: dict[str, str] | None = None
+        subjects: list[dict[str, str]] = []
+        index = 0
+        while index < len(args):
+            word = args[index]
+            flag, eq_val = word.split("=", 1) if "=" in word else (word, None)
+            following = eq_val if eq_val is not None else (args[index + 1] if index + 1 < len(args) else None)
+            step_by = 1 if eq_val is not None else 2
+            if not word.startswith("-") and name is None:
+                name, index = word, index + 1
+            elif flag in ("-n", "--namespace") and following is not None:
+                namespace, index = following, index + step_by
+            elif flag in ("--role", "--clusterrole") and following is not None:
+                if role_ref is not None:
+                    return _Outcome("refused", "kubectl create rolebinding specifies multiple roles")
+                role_kind = "ClusterRole" if flag == "--clusterrole" else "Role"
+                role_ref = {"apiGroup": "rbac.authorization.k8s.io", "kind": role_kind, "name": following}
+                index += step_by
+            elif flag == "--serviceaccount" and following is not None:
+                if ":" in following:
+                    sa_ns, sa_name = following.split(":", 1)
+                    if not sa_ns or not sa_name:
+                        return _Outcome("refused", f"invalid --serviceaccount {following!r}")
+                else:
+                    sa_ns, sa_name = namespace or self.namespace, following
+                subjects.append({"kind": "ServiceAccount", "name": sa_name, "namespace": sa_ns})
+                index += step_by
+            elif flag in ("--user", "--group") and following is not None:
+                subj_kind = "User" if flag == "--user" else "Group"
+                subjects.append({"kind": subj_kind, "name": following, "apiGroup": "rbac.authorization.k8s.io"})
+                index += step_by
+            elif flag == "--dry-run" or flag in ("-o", "--output"):
+                if following is None and flag in ("-o", "--output"):
+                    return _Outcome("refused", f"kubectl create rolebinding missing value for {flag}")
+                has_val = following is not None and (eq_val is not None or not args[index + 1].startswith("-"))
+                index += step_by if has_val else 1
+            else:
+                return _Outcome("refused", f"kubectl create rolebinding {word}")
+        if not name or role_ref is None:
+            return _Outcome("refused", "kubectl create rolebinding requires a name and --role or --clusterrole")
+        if namespace not in (None, self.namespace):
+            if group != "deploy":
+                return _Outcome("admin", f"it applies to namespace {namespace}")
+            return _Outcome("refused", f"it applies to namespace {namespace}")
+        if namespace is None and group != "deploy":
+            return _Outcome("admin", "cluster-wide, for an administrator")
+        doc: dict[str, Any] = {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {"name": name, "namespace": namespace or self.namespace},
+            "roleRef": role_ref,
+            "subjects": subjects,
+        }
+        summary = f"RoleBinding/{name}"
+        return _Outcome("unit", f"synthesize {summary}", [Unit("inline", step, documents=(doc,), summary=summary)])
 
     def helm(self, words: list[str], step: str) -> _Outcome:
         rest = [word for word in words[2:] if word not in ("--install", "-i")]
@@ -635,6 +705,8 @@ def describe_unit(unit: Unit, root: Path) -> str:
         return f"kustomize build {shown(unit.path)}"
     if unit.kind == "manifests":
         return f"read {shown(unit.path)}"
+    if unit.kind == "inline":
+        return unit.summary or f"inline {len(unit.documents)} object(s)"
     chart = unit.chart
     if "://" not in chart and Path(chart).is_absolute():
         chart = shown(Path(chart))
