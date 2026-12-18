@@ -579,9 +579,11 @@ def _analyze_template(document, location, template, pods, severity, acknowledge,
     ref = object_ref(document)
     where = ref if location in ("template", "pod") else f"{ref} {location}"
     spec = template.get("spec") or {}
-    for key in ("hostNetwork", "hostPID", "hostIPC"):
+    for key in ("hostNetwork", "hostPID"):
         if spec.get(key):
             findings.append(Finding(severity, "host-namespace", f"{where} sets {key}", object=ref, hint=acknowledge))
+    if spec.get("hostIPC"):
+        findings.append(Finding("warning", "host-namespace", f"{where} sets hostIPC", object=ref))
     annotations = (template.get("metadata") or {}).get("annotations") or {}
     for network in _network_names(annotations.get(MULTUS_ANNOTATION) or ""):
         if "/" not in network:
@@ -594,11 +596,10 @@ def _analyze_template(document, location, template, pods, severity, acknowledge,
             path = (volume["hostPath"] or {}).get("path", "")
             findings.append(
                 Finding(
-                    severity,
+                    "warning",
                     "host-path",
                     f"{where} mounts hostPath {path} as volume {volume.get('name')}",
                     object=ref,
-                    hint=acknowledge,
                 )
             )
         elif "persistentVolumeClaim" in volume:

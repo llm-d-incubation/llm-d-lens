@@ -190,3 +190,41 @@ def test_a_guide_stands_up_and_is_torn_down_in_one_namespace(llmrepo, tmp_path, 
     assert "Removed 8 object(s) of demo-baseline" in capsys.readouterr().out
     assert cluster.names("team-a", "deployments.apps") == []
     assert cluster.get("team-a", "secrets", "llm-d-hf-token") is not None  # the user's Secret stays
+
+
+def test_create_rolebinding_is_synthesized_statically(tmp_path):
+    from lens.sources import Source
+
+    guide_dir = tmp_path / "guides" / "rb-demo"
+    guide_dir.mkdir(parents=True)
+    (guide_dir / "guide.yaml").write_text(
+        "name: rb-demo\n"
+        "env:\n"
+        "  static:\n"
+        "    NAMESPACE: demo-ns\n"
+        "deploy:\n"
+        "  rbac:\n"
+        "    - run: |\n"
+        "        kubectl create rolebinding fma-launcher-pod-state-writer \\\n"
+        "          --role=fma-launcher-pod-state-writer \\\n"
+        "          --serviceaccount=${NAMESPACE}:fma-launcher \\\n"
+        "          -n ${NAMESPACE} \\\n"
+        "          --dry-run=client -o yaml | kubectl apply -f -\n",
+        encoding="utf-8",
+    )
+    stack = find_stack(Source("local", str(tmp_path), tmp_path, "local"), "guides/rb-demo")
+    rendered = render(stack, runner=None, namespace="team-a")
+    assert not [f for f in rendered.findings if f.severity == "error"]
+    assert len(rendered.documents) == 1
+    rb = rendered.documents[0]
+    assert rb == {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {"name": "fma-launcher-pod-state-writer", "namespace": "team-a"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "fma-launcher-pod-state-writer",
+        },
+        "subjects": [{"kind": "ServiceAccount", "name": "fma-launcher", "namespace": "team-a"}],
+    }
