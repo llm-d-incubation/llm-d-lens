@@ -26,10 +26,11 @@ from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.hardware.resolver import resolve_by_device_class, resolve_by_resource
 from llm_d_lens.infrastructure.hostos import current_host
 from llm_d_lens.infrastructure.kubernetes import run_kubectl
-from llm_d_lens.infrastructure.process import ShellClient
+from llm_d_lens.infrastructure.process import CommandResult, ShellClient
 from llm_d_lens.infrastructure.storage.paths import prism_temp_root
 
 from .guide_planning import GuideError, overlay_root, quantity_number, select_manifest_paths
+from .providers.hardware_profile import precise_render_source
 from .remote_deploy import execute_remote_inspection
 
 
@@ -39,6 +40,14 @@ async def command_output(argv: list[str], timeout=4) -> str:
         return result.stdout.strip() if result.ok else ""
     except (OSError, TimeoutError):
         return ""
+
+
+async def command_result(argv: list[str], timeout=4) -> CommandResult:
+    """Run a command and return stdout, stderr and exit status; failures carry a reason."""
+    try:
+        return await ShellClient().run(argv, timeout=timeout)
+    except (OSError, TimeoutError) as error:
+        return CommandResult(argv=tuple(argv), returncode=1, stdout="", stderr=str(error) or type(error).__name__)
 
 
 async def require_internal_permission(request, path: str):
@@ -332,8 +341,25 @@ async def load_selected_manifests(request, body: dict) -> dict:
         base_values = source_root / "guides/recipes/router/base.values.yaml"
         if base_values.is_file():
             router_files.append(base_values)
+        extra_files = list(router_files)
+        if body.get("guide") == "precise-prefix-cache-routing":
+            render_source = precise_render_source(source_root, body.get("accelerator"))
+            if render_source is None:
+                raise GuideError("Precise routing tokenizer or render source is unavailable in the local source", 409)
+            extra_files.append(render_source)
+            calibration_sources = [
+                source_root / "guides/recipes/router/calibration" / name
+                for name in ("calibrate.sh", "calibration-peak-throughput.yaml")
+            ]
+            missing = [str(path.relative_to(source_root)) for path in calibration_sources if not path.is_file()]
+            if missing:
+                raise GuideError(
+                    "Precise routing calibration assets are unavailable in the local source: " + ", ".join(missing),
+                    409,
+                )
+            extra_files.extend(calibration_sources)
         snapshot, digest = snapshot_local_source(
-            allowed_root, input_file.parent if kustomization else input_file, router_files
+            allowed_root, input_file.parent if kustomization else input_file, extra_files
         )
         frozen_file = snapshot / input_file.relative_to(allowed_root)
         content = frozen_file.read_text()

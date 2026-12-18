@@ -1971,12 +1971,28 @@ def test_html_report_v10_system_page_per_node_and_trimming(sim_env: Path) -> Non
                 ]
                 for i in range(60)
             },
+            "pools": [
+                {
+                    "pool": {"id": "ns-a"},
+                    "per_node_series": {
+                        f"node-{i:02d}": [
+                            {"timestamp": f"2026-01-01T00:{j // 60:02d}:{j % 60:02d}Z", "cpu_usage_percent": 10.0}
+                            for j in range(500)
+                        ]
+                        for i in range(60)
+                    },
+                }
+            ],
         }
     }
     compacted = report_builder._compact_report_payload(oversized, max_points=120, max_pod_series=16)
     assert len(compacted["server_telemetry"]["per_node"]) == 16
     assert len(compacted["server_telemetry"]["per_node_series"]) == 16
     assert all(len(pts) == 120 for pts in compacted["server_telemetry"]["per_node_series"].values())
+    # Pool views downsample their own per_node_series exactly like the service view.
+    pool_series = compacted["server_telemetry"]["pools"][0]["per_node_series"]
+    assert len(pool_series) == 16
+    assert all(len(pts) == 120 for pts in pool_series.values())
 
     # Verify template & charts JS contain all required System page v10 elements and HELP_TEXTS
     assets_dir = importlib.resources.files("llm_d_lens.simulation.reporting").joinpath("assets")
@@ -27942,11 +27958,28 @@ function findByAttr(root, key, val) {
     if (!svc.text.includes(needle)) throw new Error("service scope missing: " + needle);
   }
   if (!pageText("serving").text.includes("Model Service")) throw new Error("scope bar missing on serving page");
+  const ovInitial = pageText("overview");
+  const ovInitialPool = findByAttr(ovInitial.page, "data-pool-scope", "ns-agg");
+  if (!ovInitialPool || ovInitialPool.getAttribute("disabled") !== "disabled") {
+    throw new Error("overview scope must be disabled before any pool is selected");
+  }
+  const ovInitialService = findByAttr(ovInitial.page, "data-pool-scope", "service");
+  if (!ovInitialService || !String(ovInitialService.className).includes("active")) {
+    throw new Error("overview must default to the Model Service scope");
+  }
   const btn = findByAttr(svc.page, "data-pool-scope", "ns-agg");
   if (!btn) throw new Error("pool scope button missing");
   btn._listeners.click.forEach((fn) => fn({ target: btn }));
   const pool = pageText("bottlenecks");
   if (!pool.text.includes("Agg Verdict") || !pool.text.includes("optimized-baseline finding")) throw new Error("pool verdict not shown");
+  const ov = pageText("overview");
+  const ovBtn = findByAttr(ov.page, "data-pool-scope", "ns-agg");
+  if (!ovBtn || ovBtn.getAttribute("disabled") !== "disabled") throw new Error("overview scope must be disabled");
+  if (!ov.text.includes("Overview covers the whole Model Service; pool scope applies to other tabs.")) throw new Error("overview hint missing");
+  const ovSvc = findByAttr(ov.page, "data-pool-scope", "service");
+  if (!ovSvc || !String(ovSvc.className).includes("active")) throw new Error("overview must show Model Service");
+  if (!ov.text.includes("Pool pd-disaggregation: reason")) throw new Error("overview must show the whole-Model-Service verdict");
+  if (ov.text.includes("Pool optimized-baseline")) throw new Error("overview must not show pool metrics");
   const sys = pageText("system").text;
   if (!sys.includes("node-agg") || sys.includes("node-pd")) throw new Error("system page not filtered to pool nodes");
   const req = pageText("requests");
@@ -27974,3 +28007,57 @@ function findByAttr(root, key, val) {
     assert proc.returncode == 0, (
         f"Multi-pool report runtime check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+def test_compact_report_payload_pool_per_node_limits_and_node_series_priority() -> None:
+    from llm_d_lens.simulation.reporting.builder import _compact_report_payload
+
+    ts0 = "2026-01-01T00:00:00Z"
+    pool_nodes = [
+        {
+            "node": f"pool-node-{i:02d}",
+            "devices": [{"device_id": f"dev-{j:02d}", "allocated": j == 0} for j in range(40)],
+            "network_interfaces": [
+                {
+                    "device": f"eth{j}",
+                    "rx_bytes_per_second": {"mean": float(20 - j), "max": float(20 - j)},
+                }
+                for j in range(20)
+            ],
+        }
+        for i in range(40)
+    ]
+    pool_series = {
+        "extra-node": [{"timestamp": ts0, "cpu_usage_percent": 5.0}],
+        **{
+            f"pool-node-{i:02d}": [
+                {
+                    "timestamp": f"2026-01-01T00:00:{j:02d}Z",
+                    "cpu_usage_percent": 10.0,
+                    "network_interfaces": {f"eth{k}": {"rx": 1.0, "tx": 1.0} for k in range(20)},
+                }
+                for j in range(300)
+            ]
+            for i in range(40)
+        },
+    }
+    payload = {
+        "server_telemetry": {
+            "pools": [
+                {
+                    "pool": {"id": "ns-a"},
+                    "per_node": pool_nodes,
+                    "per_node_series": pool_series,
+                }
+            ]
+        }
+    }
+    compacted = _compact_report_payload(payload, max_points=120, max_pod_series=16)
+
+    pool = compacted["server_telemetry"]["pools"][0]
+    assert len(pool["per_node"]) == 16
+    assert all(len(node["devices"]) == 32 for node in pool["per_node"])
+    assert all(len(node["network_interfaces"]) == 16 for node in pool["per_node"])
+    assert list(pool["per_node_series"]) == [f"pool-node-{i:02d}" for i in range(16)]
+    assert all(len(pts) == 120 for pts in pool["per_node_series"].values())
+    assert all(len(pt["network_interfaces"]) == 16 for pts in pool["per_node_series"].values() for pt in pts)

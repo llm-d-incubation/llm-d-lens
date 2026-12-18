@@ -36,6 +36,11 @@ def validate_storage_volume_id(value: str) -> str:
     return value
 
 
+def derived_storage_name(volume_id: str) -> str:
+    """Default PVC/PV name derived from a storage volume id (``lens-<id>``)."""
+    return f"lens-{volume_id}"
+
+
 def _validate_optional_namespace(value: str | None) -> str | None:
     """Validate an optional Kubernetes namespace (DNS-1123 label), coercing empty strings to ``None``."""
     if value is None or value == "":
@@ -211,7 +216,8 @@ class StorageVolume(StrictModel):
     pv_name: str | None = Field(default=None, alias="pvName")
     #: True when the volume reuses an administrator-provided PVC/PV that Lens
     #: did not create (no Lens ownership label). Lens never deletes or relabels
-    #: those objects or their model files; only its own satellites are removed.
+    #: those objects or their model files; only Lens-owned retained objects
+    #: (including legacy per-namespace satellites) are removed.
     adopted_foreign: bool = Field(default=False, alias="adoptedForeign")
     # Snapshot of ready+schedulable node names captured the moment a
     # ``local-disk`` volume last became ready (see ``discover_nodes``).

@@ -1647,7 +1647,7 @@ def _rendered_result(run):
                         "spec": {
                             "containers": [server],
                             "volumes": [
-                                {"name": "model-cache", "persistentVolumeClaim": {"claimName": "registered-cache"}}
+                                {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}
                             ],
                         },
                     },
@@ -2254,7 +2254,7 @@ def test_approve_publishes_configuration_then_starts_existing_deploy(monkeypatch
     assert planning_utilizations == [0.6, 0.6]
     assert run.selected_candidate.gpu_memory_utilization == 0.6
     assert saved["configuration"].content["decode"]["maxModelLen"] == 32768
-    assert saved["configuration"].content["runtime"]["image"] == "docker.io/vllm/vllm-openai:v0.30.0"
+    assert saved["configuration"].content["runtime"]["image"] == "docker.io/vllm/vllm-openai:v0.34.0"
     assert saved["configuration"].content["hardware_profile"] == "nvidia"
     assert saved["configuration"].content["decode"]["gpuMemoryUtilization"] == 0.6
     assert saved["configuration"].provenance["cluster_ref"]["session_id"] == session.id

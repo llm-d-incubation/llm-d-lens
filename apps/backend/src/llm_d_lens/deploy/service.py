@@ -863,6 +863,10 @@ class GuideAdapterDeploymentService:
                     "data_plane_warning": data_plane_warning,
                 },
             )
+            executed_artifact = provider_execution.get("_artifact")
+            if isinstance(executed_artifact, GuideDeploymentArtifact) and executed_artifact is not provider_artifact:
+                provider_artifact = executed_artifact
+                artifact = self._deployment_artifact(request, artifact_input, provider_artifact)
             provider_execution.setdefault("provenance", dict(request.provenance or {}))
             provider_execution["_artifact"] = provider_artifact
             deployment_snapshot = await adapter.diagnostics(provider_execution)
@@ -1196,19 +1200,6 @@ class GuideAdapterDeploymentService:
             from llm_d_lens.deploy.namespace_pool import is_pool_namespace  # noqa: PLC0415
 
             pool_namespace = is_pool_namespace(execution.namespace)
-            if not pool_namespace:
-                # Pool namespaces keep their Bound satellite PVC/PV as baseline
-                # storage for reuse; only volume deletion removes those objects.
-                from llm_d_lens.deploy.orphans import delete_satellite_pv  # noqa: PLC0415
-
-                cleanup = {
-                    **cleanup,
-                    "satellite_pv": await delete_satellite_pv(
-                        cluster_id,
-                        execution.namespace,
-                        _execution_storage_volume_id(execution),
-                    ),
-                }
         router_manifest = provider_execution.get("router_rendered_manifest")
         router_release = provider_execution.get("router_release_name")
         helm_releases = [router_release] if isinstance(router_release, str) and router_release else []
@@ -1428,7 +1419,8 @@ class GuideAdapterDeploymentService:
         provider_context = {
             key: value
             for key, value in snapshot.items()
-            if key.startswith(("router_", "calibration_")) or key in {"model", "calibrated_peak_prefill_throughput"}
+            if key.startswith(("router_", "calibration_"))
+            or key in {"model", "calibrated_peak_prefill_throughput", "tokenizer_deployments"}
         }
         if execution.endpoint:
             provider_context["endpoint_url"] = execution.endpoint.url

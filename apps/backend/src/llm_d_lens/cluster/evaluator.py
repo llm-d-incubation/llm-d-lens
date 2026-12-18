@@ -1211,6 +1211,9 @@ class OperationReport(BaseModel):
     #: User-owned operations whose checks are denied: they cannot be handed to
     #: an Orchestration administrator, so the user must fix access before execution.
     blocked_operations: list[dict[str, Any]] = Field(default_factory=list, alias="blockedOperations")
+    #: Optional, non-blocking maintenance operations (unverifiable versioned
+    #: prerequisites). They never affect ``status`` or ``sufficient``.
+    advisory_operations: list[dict[str, Any]] = Field(default_factory=list, alias="advisoryOperations")
     missing: list[dict[str, Any]] = Field(default_factory=list)
     marker: dict[str, Any] = Field(default_factory=dict)
     remediation: dict[str, Any] | None = None
@@ -1871,6 +1874,7 @@ async def evaluate_operations(
     handoff_namespace: str | None = None,
     runner: Any | None = None,
     use_cache: bool = True,
+    non_blocking_operation_ids: Iterable[str] = (),
 ) -> OperationReport:
     """Evaluate the catalog operations and split them into user/admin/lens.
 
@@ -1890,11 +1894,12 @@ async def evaluate_operations(
     _validate_egress(cluster_id, kubeconfig_path=kubeconfig_path, runner=runner)
 
     resolved_plan_hash = plan_hash or ""
+    non_blocking_ids = tuple(sorted({str(item) for item in non_blocking_operation_ids if str(item)}))
     operation_signatures = tuple(
         f"{operation.id}:{int(bool(getattr(operation, 'admin_only', False)))}:"
         f"{int(bool(getattr(operation, 'requires_cluster_wildcard', False)))}"
         for operation in ordered_operations
-    )
+    ) + (f"non-blocking:{','.join(non_blocking_ids)}",)
     cache_key: OperationCacheKey = (
         cluster_id,
         _kubeconfig_digest(cluster_id, kubeconfig_path),
@@ -2025,7 +2030,32 @@ async def evaluate_operations(
     user_ids -= closed_admin_ids - admin_ids
     admin_ids = closed_admin_ids
 
-    required_admin_ids = tuple(operation.id for operation in ordered_operations if operation.id in admin_ids)
+    # Unverifiable versioned operations are optional unless a blocking admin
+    # operation depends on them; only blocking admin work constrains marker
+    # completeness.
+    non_blocking = set(non_blocking_ids)
+    if non_blocking:
+        by_operation_id = {operation.id: operation for operation in ordered_operations}
+        required_admin_set: set[str] = set()
+        stack = [
+            operation.id
+            for operation in ordered_operations
+            if operation.id in admin_ids and operation.id not in non_blocking
+        ]
+        while stack:
+            op_id = stack.pop()
+            if op_id in required_admin_set or op_id not in admin_ids:
+                continue
+            required_admin_set.add(op_id)
+            op = by_operation_id.get(op_id)
+            if op is None:
+                continue
+            stack.extend(dep for dep in op.depends_on if dep in admin_ids and dep not in required_admin_set)
+        required_admin_ids = tuple(
+            operation.id for operation in ordered_operations if operation.id in required_admin_set
+        )
+    else:
+        required_admin_ids = tuple(operation.id for operation in ordered_operations if operation.id in admin_ids)
     marker_runner = runner
     if marker_runner is None and handoff_namespace:
         marker_runner = _default_runner(cluster_id)

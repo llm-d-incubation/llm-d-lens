@@ -34,7 +34,7 @@ from llm_d_lens.auth.access import (
 from llm_d_lens.auth.contracts import Principal
 from llm_d_lens.auth.policy import authorize
 from llm_d_lens.auth.settings import get_settings as get_auth_settings
-from llm_d_lens.cluster import gateway_crds, images, registry, repo_downloads, service, sessions
+from llm_d_lens.cluster import component_detection, gateway_crds, images, registry, repo_downloads, service, sessions
 from llm_d_lens.cluster.deployment_source import resolve_cluster_benchmark_source, resolve_cluster_deployment_source
 from llm_d_lens.cluster.egress import (
     EgressBlockedError,
@@ -912,9 +912,10 @@ async def _fresh_component_detections(
     from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
     from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
 
+    specs = component_detection.component_specs(state.plan)
     stored = ClusterDao().get_component_detections(cluster.id)
     if not force:
-        fresh = component_detection.fresh_components(stored, state.plan_hash)
+        fresh = component_detection.fresh_components(stored, state.plan_hash, specs=specs)
         if fresh is not None:
             return fresh
     active = runner or scoped_runner(cluster.id)
@@ -930,6 +931,9 @@ async def _fresh_component_detections(
         persist_record=True,
         handoff_namespaces=(state.plan.handoff.namespace, kubeconfig_namespace),
     )
+    # A verified Lens install can upgrade an unverified skip from a restricted
+    # identity whose kubeconfig cannot read the CRD annotations.
+    results = component_detection.merge_authoritative_results(results, stored, specs)
 
     def _persist(current: dict) -> dict:
         updated = component_detection.detection_payload(results, state.plan_hash, existing=current)
@@ -944,10 +948,32 @@ async def _fresh_component_detections(
             # a reused namespace's previous record.
             updated["recordOperationStates"] = operation_states
             updated["recordClusterId"] = cluster.id
+        else:
+            # The live record is gone or empty; a stale DB shortcut would keep
+            # claiming operations completed by a record that no longer exists.
+            updated.pop("recordOperationStates", None)
+            updated.pop("recordClusterId", None)
         return updated
 
     ClusterDao().mutate_component_detections(cluster.id, _persist)
     return {key: result.to_dict() for key, result in results.items()}
+
+
+def _invalidate_fresh_component_cache(cluster_id: str) -> None:
+    """Force the next non-forced detection to re-run against the live cluster."""
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        def _drop(current: Mapping[str, Any]) -> dict[str, Any]:
+            if not isinstance(current, Mapping):
+                return {}
+            updated = dict(current)
+            updated.pop("cache", None)
+            return updated
+
+        ClusterDao().mutate_component_detections(cluster_id, _drop)
+    except Exception:  # noqa: BLE001 - cache invalidation is best effort
+        logger.debug("Could not invalidate the fresh component cache for %s", cluster_id, exc_info=True)
 
 
 def _cluster_gateway_uid(cluster_id: str) -> str | None:
@@ -1243,6 +1269,124 @@ async def _reclassify_lens_namespace_rbac(
                 else entry
                 for entry in updated.admin_operations
             ]
+        }
+    )
+
+
+def _advisory_operation_entry(
+    entry: Mapping[str, Any],
+    operation: Any,
+    component_key: str,
+    state_info: Mapping[str, Any],
+) -> dict[str, Any]:
+    state = str(state_info.get("state") or "")
+    metadata = state_info.get("metadata") if isinstance(state_info.get("metadata"), Mapping) else {}
+    version = state_info.get("version")
+    version_source = str(metadata.get("versionSource") or state_info.get("versionSource") or "").strip()
+    admin_actionable = not (
+        component_key == "lws" and state in _HEALTHY_COMPONENT_STATES and not version and not version_source
+    )
+    return {
+        **dict(entry),
+        "id": str(entry.get("id") or operation.id),
+        "step": entry.get("step", getattr(operation, "step", "")),
+        "title": entry.get("title", getattr(operation, "title", "")),
+        "executor": "admin",
+        "missing": list(entry.get("missing") or []),
+        "advisoryReason": "version-unverified" if admin_actionable else "version-unverified-no-admin-action",
+        "adminActionable": admin_actionable,
+    }
+
+
+def _classify_advisory_operations(
+    operations: Sequence[Any],
+    report: OperationReport,
+    states: Mapping[str, Mapping[str, Any]],
+    plan: Any | None,
+) -> OperationReport:
+    """Move unverifiable versioned operations out of blocking admin/user work.
+
+    Only healthy or unknown versioned components whose current pin cannot be
+    proven become advisory. A candidate that is in the dependency closure of a
+    remaining blocking administrator operation stays blocking so the admin
+    script can order it; outdated components apply their pinned bundle normally.
+    """
+    candidate_ids = _advisory_candidate_operation_ids(operations, states, plan)
+    if not candidate_ids:
+        return report
+    by_id = {str(operation.id): operation for operation in operations}
+    blocking_admin_ids = [
+        str(entry.get("id") or "")
+        for entry in report.admin_operations
+        if str(entry.get("id") or "") and str(entry.get("id") or "") not in candidate_ids
+    ]
+    protected: set[str] = set()
+    stack = list(blocking_admin_ids)
+    seen: set[str] = set()
+    while stack:
+        operation_id = stack.pop()
+        if operation_id in seen:
+            continue
+        seen.add(operation_id)
+        operation = by_id.get(operation_id)
+        if operation is None:
+            continue
+        for dependency in operation.depends_on:
+            dependency_id = str(dependency)
+            if dependency_id in candidate_ids:
+                protected.add(dependency_id)
+            if dependency_id in by_id and dependency_id not in seen:
+                stack.append(dependency_id)
+    moved_ids = candidate_ids - protected
+    if not moved_ids:
+        return report
+    entries_by_id: dict[str, Mapping[str, Any]] = {}
+    for entry in [*report.admin_operations, *report.user_operations]:
+        entry_id = str(entry.get("id") or "")
+        if entry_id and entry_id not in entries_by_id:
+            entries_by_id[entry_id] = entry
+    admin_operations: list[dict[str, Any]] = []
+    user_operations: list[dict[str, Any]] = []
+    advisory_operations = list(report.advisory_operations)
+    existing_advisory_ids = {str(entry.get("id") or "") for entry in advisory_operations}
+    moved_in_operations_order: set[str] = set()
+    for operation in operations:
+        operation_id = str(operation.id)
+        if operation_id not in moved_ids:
+            continue
+        component_key = _versioned_operation_key(operation, plan)
+        if component_key is None:
+            continue
+        state_info = states.get(component_key) or {}
+        entry = entries_by_id.get(operation_id) or _component_report_entry(operation, "admin")
+        advisory_entry = _advisory_operation_entry(entry, operation, component_key, state_info)
+        if operation_id not in existing_advisory_ids:
+            advisory_operations.append(advisory_entry)
+            existing_advisory_ids.add(operation_id)
+        moved_in_operations_order.add(operation_id)
+    for entry in report.admin_operations:
+        if str(entry.get("id") or "") not in moved_in_operations_order:
+            admin_operations.append(entry)
+    for entry in report.user_operations:
+        if str(entry.get("id") or "") not in moved_in_operations_order:
+            user_operations.append(entry)
+    missing = [rule for rule in report.missing if str(rule.get("operationId") or "") not in moved_in_operations_order]
+    blocked = list(report.blocked_operations)
+    awaiting_admin = any(entry.get("awaitingAdmin") for entry in user_operations)
+    if blocked:
+        status = "blocked"
+    elif admin_operations or awaiting_admin:
+        status = "admin_required"
+    else:
+        status = "ready"
+    return report.model_copy(
+        update={
+            "status": status,
+            "sufficient": not admin_operations and not blocked and not awaiting_admin,
+            "user_operations": user_operations,
+            "admin_operations": admin_operations,
+            "advisory_operations": advisory_operations,
+            "missing": missing,
         }
     )
 
@@ -1622,21 +1766,227 @@ def _component_state(states: Mapping[str, Mapping[str, Any]], key: str) -> str:
     return str((states.get(key) or {}).get("state") or "")
 
 
-def _filter_skipped_component_operations(
-    operations: Sequence[Any], states: Mapping[str, Mapping[str, Any]]
-) -> list[Any]:
-    """Remove operations for healthy existing components so they are never checked or scripted."""
-    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+_VERSIONED_OPERATION_COMPONENT_KEYS = {
+    "gateway.crds": "gateway.crds",
+    "stack.crds": "stack.crds",
+    "lws.crds": "lws.crds",
+    "lws.controller": "lws",
+}
+_ADVISORY_CANDIDATE_STATES = frozenset(
+    {
+        component_detection.COMPONENT_STATE_SKIPPED,
+        component_detection.COMPONENT_STATE_RUNNING,
+        component_detection.COMPONENT_STATE_INSTALLED,
+        component_detection.COMPONENT_STATE_UNKNOWN,
+    }
+)
+_HEALTHY_COMPONENT_STATES = frozenset(
+    {
+        component_detection.COMPONENT_STATE_SKIPPED,
+        component_detection.COMPONENT_STATE_RUNNING,
+        component_detection.COMPONENT_STATE_INSTALLED,
+    }
+)
 
+
+def _versioned_keys_for_plan(plan: Any | None) -> set[str]:
+    if plan is None:
+        return set(component_detection.versioned_component_keys())
+    try:
+        return set(component_detection.versioned_component_requirements(plan))
+    except Exception:  # noqa: BLE001 - malformed plans cannot prove a version
+        return set(component_detection.versioned_component_keys())
+
+
+def _versioned_operation_key(operation: Any, plan: Any | None = None) -> str | None:
+    key = _component_key_for(operation)
+    if key is None:
+        return None
+    return key if key in _versioned_keys_for_plan(plan) else None
+
+
+def _component_proof_current(
+    plan: Any | None,
+    states: Mapping[str, Mapping[str, Any]] | None,
+    key: str | None,
+) -> bool:
+    if plan is None or not key or not states:
+        return False
+    state_info = states.get(key)
+    if not isinstance(state_info, Mapping) or not state_info:
+        return False
+    return component_detection.component_version_proof_current(plan, state_info, key=key)
+
+
+def _marker_component_proof_current(
+    plan: Any | None,
+    marker: Mapping[str, Any] | None,
+    key: str | None,
+) -> bool:
+    if plan is None or not key or not isinstance(marker, Mapping):
+        return False
+    components = marker.get("components")
+    if not isinstance(components, Mapping):
+        return False
+    entry = components.get(key)
+    if not isinstance(entry, Mapping) or not entry:
+        return False
+    return component_detection.component_version_proof_current(plan, entry, key=key)
+
+
+def _component_proof_current_with_marker(
+    plan: Any | None,
+    states: Mapping[str, Mapping[str, Any]] | None,
+    marker: Mapping[str, Any] | None,
+    key: str | None,
+) -> bool:
+    return _component_proof_current(plan, states, key) or _marker_component_proof_current(plan, marker, key)
+
+
+def _versioned_operation_proof_current(
+    operation: Any,
+    states: Mapping[str, Mapping[str, Any]] | None,
+    plan: Any | None,
+    marker: Mapping[str, Any] | None = None,
+) -> bool:
+    key = _versioned_operation_key(operation, plan)
+    if key is None:
+        return True
+    return _component_proof_current_with_marker(plan, states, marker, key)
+
+
+def _advisory_candidate_operation_ids(
+    operations: Sequence[Any],
+    states: Mapping[str, Mapping[str, Any]] | None,
+    plan: Any | None,
+) -> set[str]:
+    """Versioned operations whose current pin cannot be proven in a non-blocking state."""
+    states = states or {}
+    candidate_ids: set[str] = set()
+    for operation in operations:
+        key = _versioned_operation_key(operation, plan)
+        if key is None:
+            continue
+        state_info = states.get(key) or {}
+        state = str(state_info.get("state") or "")
+        if state not in _ADVISORY_CANDIDATE_STATES:
+            continue
+        if plan is not None and component_detection.component_version_proof_current(plan, state_info, key=key):
+            continue
+        candidate_ids.add(str(operation.id))
+    return candidate_ids
+
+
+def _unproven_versioned_operation_ids(
+    operations: Sequence[Any],
+    states: Mapping[str, Mapping[str, Any]] | None,
+    plan: Any | None,
+) -> set[str]:
+    """Versioned operations whose current pin cannot be proven from detection states."""
+    states = states or {}
+    unproven: set[str] = set()
+    for operation in operations:
+        key = _versioned_operation_key(operation, plan)
+        if key is None:
+            continue
+        if not _component_proof_current(plan, states, key):
+            unproven.add(str(operation.id))
+    return unproven
+
+
+def _versioned_operation_map(plan: Any | None, operations: Sequence[Any] | None = None) -> dict[str, str]:
+    requirements = _versioned_keys_for_plan(plan)
+    mapping = {
+        operation_id: key for operation_id, key in _VERSIONED_OPERATION_COMPONENT_KEYS.items() if key in requirements
+    }
+    for operation in operations or ():
+        key = _versioned_operation_key(operation, plan)
+        if key is not None:
+            mapping[str(operation.id)] = key
+    return mapping
+
+
+def _sanitize_versioned_marker(
+    marker: Mapping[str, Any] | None,
+    plan: Any | None = None,
+    *,
+    states: Mapping[str, Mapping[str, Any]] | None = None,
+    operations: Sequence[Any] | None = None,
+    admin_ids: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Drop unproven versioned operations from a handoff marker.
+
+    A marker component entry that proves the current pin, or live detection
+    states when the caller has them, keeps the operation. Unproven versioned
+    operations are removed from ``operations`` and ``operationStates`` so an
+    old skip cannot satisfy the current plan. When ``admin_ids`` is supplied,
+    the marker status/verified flag is recomputed from those blocking admin
+    operations only.
+    """
+    updated = dict(marker or {})
+    if not updated or plan is None:
+        return updated
+    requirements = _versioned_keys_for_plan(plan)
+    if not requirements:
+        return updated
+    components = updated.get("components") if isinstance(updated.get("components"), Mapping) else {}
+    proof_by_key: dict[str, bool] = {}
+    for key in requirements:
+        proof = False
+        entry = components.get(key) if isinstance(components, Mapping) else None
+        if isinstance(entry, Mapping) and entry:
+            proof = component_detection.component_version_proof_current(plan, entry, key=key)
+        if not proof and isinstance(states, Mapping):
+            state_info = states.get(key)
+            if isinstance(state_info, Mapping) and state_info:
+                proof = component_detection.component_version_proof_current(plan, state_info, key=key)
+        proof_by_key[key] = proof
+    operation_map = _versioned_operation_map(plan, operations)
+    unproven_ids = {operation_id for operation_id, key in operation_map.items() if not proof_by_key.get(key, False)}
+    if unproven_ids:
+        raw_operations = updated.get("operations")
+        if isinstance(raw_operations, Sequence) and not isinstance(raw_operations, (str, bytes)):
+            new_operations = [item for item in raw_operations if str(item) not in unproven_ids]
+            if list(raw_operations) != new_operations:
+                updated["operations"] = new_operations
+        raw_states = updated.get("operationStates")
+        if isinstance(raw_states, Mapping):
+            new_states = {key: value for key, value in raw_states.items() if str(key) not in unproven_ids}
+            if new_states != dict(raw_states):
+                updated["operationStates"] = new_states
+    if admin_ids is not None:
+        status = str(updated.get("status") or "")
+        if status in {"complete", "partial"}:
+            required = [str(operation_id) for operation_id in admin_ids if str(operation_id)]
+            present = {str(item) for item in (updated.get("operations") or ())}
+            if any(operation_id not in present for operation_id in required):
+                updated["status"] = "partial"
+                updated["verified"] = False
+            else:
+                updated["status"] = "complete"
+                updated["verified"] = True
+    return updated
+
+
+def _filter_skipped_component_operations(
+    operations: Sequence[Any],
+    states: Mapping[str, Mapping[str, Any]],
+    plan: Any | None = None,
+) -> list[Any]:
+    """Remove operations for healthy existing components so they are never checked or scripted.
+
+    Versioned components (CRD bundles and the LWS controller) are skipped only
+    when their current pinned version is proven; an unverified existing
+    component stays in the evaluation so it can become advisory or blocking.
+    """
     skipped_ids = {
         operation.id
         for operation in operations
-        if _component_state(states, _component_key_for(operation) or "")
-        in {
-            component_detection.COMPONENT_STATE_SKIPPED,
-            component_detection.COMPONENT_STATE_RUNNING,
-            component_detection.COMPONENT_STATE_INSTALLED,
-        }
+        if _component_state(states, _component_key_for(operation) or "") in _HEALTHY_COMPONENT_STATES
+        and (
+            _versioned_operation_key(operation, plan) is None
+            or _versioned_operation_proof_current(operation, states, plan)
+        )
     }
     if not skipped_ids:
         return list(operations)
@@ -1657,8 +2007,14 @@ def _filter_record_satisfied_operations(
     operations: Sequence[Any],
     states: Mapping[str, str],
     component_states: Mapping[str, Mapping[str, Any]] | None = None,
+    plan: Any | None = None,
 ) -> list[Any]:
-    """Remove operations the administrator record already completed for this namespace."""
+    """Remove operations the administrator record already completed for this namespace.
+
+    A versioned operation is satisfied by the record only when the current pin
+    is proven; a metadata-less skipped-existing versioned component is never
+    considered satisfied.
+    """
     component_states = component_states or {}
     satisfied = {
         operation.id
@@ -1667,6 +2023,10 @@ def _filter_record_satisfied_operations(
         and _record_may_satisfy(operation)
         and _component_state(component_states, _component_key_for(operation) or "")
         not in _RECORD_BLOCKED_BY_DETECTION_STATES
+        and (
+            _versioned_operation_key(operation, plan) is None
+            or _versioned_operation_proof_current(operation, component_states, plan)
+        )
     }
     if not satisfied:
         return list(operations)
@@ -1706,6 +2066,7 @@ def _apply_component_states(
     existing_admin = {str(entry["id"]): entry for entry in report.admin_operations if entry.get("id")}
     existing_lens = {str(entry["id"]): entry for entry in report.lens_operations if entry.get("id")}
     existing_blocked = {str(entry["id"]): entry for entry in report.blocked_operations if entry.get("id")}
+    existing_advisory = {str(entry["id"]): entry for entry in report.advisory_operations if entry.get("id")}
 
     unknown_entries: dict[str, dict[str, Any]] = {}
     blocked_entries: dict[str, dict[str, Any]] = {}
@@ -1742,7 +2103,9 @@ def _apply_component_states(
     seed_admin_ids = [op.id for op in ordered_ops if op.id in admin_seed_set]
     seed_admin_ids.extend(op_id for op_id in existing_admin if op_id in admin_seed_set and op_id not in by_id)
 
-    known_report_ids = set(existing_user) | set(existing_admin) | set(existing_lens) | set(existing_blocked)
+    known_report_ids = (
+        set(existing_user) | set(existing_admin) | set(existing_lens) | set(existing_blocked) | set(existing_advisory)
+    )
     completed_ids = {op.id for op in ordered_ops if op.id not in known_report_ids}
     closed_admin_ids = promote_admin_dependencies(
         ordered_ops,
@@ -1804,12 +2167,15 @@ def _apply_component_states(
         entry for entry in report.blocked_operations if entry.get("id") not in by_id and entry.get("id") in blocked_set
     )
 
+    if not unknown_entries and not blocked_entries:
+        return report
     return report.model_copy(
         update={
             "user_operations": user,
             "admin_operations": admin,
             "lens_operations": lens,
             "blocked_operations": blocked,
+            "advisory_operations": list(report.advisory_operations),
             "status": "blocked" if blocked else "admin_required" if admin else "ready",
             "sufficient": not admin and not blocked,
         }
@@ -1852,6 +2218,26 @@ async def _reclassify_admin_granted_secret_operations(
     )
 
 
+_VERSIONED_OPERATION_IDS = frozenset(_VERSIONED_OPERATION_COMPONENT_KEYS)
+
+
+def _clear_stored_admin_record_states(cluster_id: str) -> None:
+    try:
+        from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
+
+        def _drop(current: Mapping[str, Any]) -> dict[str, Any]:
+            if not isinstance(current, Mapping):
+                return {}
+            updated = dict(current)
+            updated.pop("recordOperationStates", None)
+            updated.pop("recordClusterId", None)
+            return updated
+
+        ClusterDao().mutate_component_detections(cluster_id, _drop)
+    except Exception:  # noqa: BLE001 - clearing the stale shortcut is best effort
+        logger.debug("Could not clear stored admin record states for %s", cluster_id, exc_info=True)
+
+
 def _stored_admin_record_operation_states(cluster_id: str) -> dict[str, str]:
     from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
 
@@ -1867,14 +2253,14 @@ def _stored_admin_record_operation_states(cluster_id: str) -> dict[str, str]:
     if not isinstance(raw, Mapping):
         return {}
     return {
-        str(operation_id): str(state) for operation_id, state in raw.items() if str(state) in _RECORD_SATISFIED_STATES
+        str(operation_id): str(state)
+        for operation_id, state in raw.items()
+        if str(state) in _RECORD_SATISFIED_STATES and str(operation_id) not in _VERSIONED_OPERATION_IDS
     }
 
 
 async def _load_admin_record_operation_states(cluster: registry.Cluster, state: Any) -> dict[str, str]:
-    stored = _stored_admin_record_operation_states(cluster.id)
-    if stored:
-        return stored
+    """Read per-operation record states live first; use the cached shortcut only on read failure."""
     try:
         from llm_d_lens.cluster import component_detection  # noqa: PLC0415
         from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
@@ -1888,13 +2274,21 @@ async def _load_admin_record_operation_states(cluster: registry.Cluster, state: 
             state.plan,
             handoff_namespaces=(state.plan.handoff.namespace, kubeconfig_namespace),
         )
-        return component_detection.read_record_operation_states(
+        if not evidence:
+            _clear_stored_admin_record_states(cluster.id)
+            return {}
+        live_states = component_detection.read_record_operation_states(
             evidence,
             cluster_id=cluster.id,
             gateway_uid=_cluster_gateway_uid(cluster.id),
         )
-    except Exception:  # noqa: BLE001 - record reuse is an optimisation
-        return {}
+        if not live_states:
+            # An empty record cannot prove old cached completions either.
+            _clear_stored_admin_record_states(cluster.id)
+            return {}
+        return live_states
+    except Exception:  # noqa: BLE001 - an unreadable record falls back to the last live cache
+        return _stored_admin_record_operation_states(cluster.id)
 
 
 async def _evaluate_plan_operations(
@@ -1919,9 +2313,19 @@ async def _evaluate_plan_operations(
         component_states = (
             states if states is not None else await _plan_component_states(cluster, state, force=not use_cache)
         )
-        plan_operations = _filter_skipped_component_operations(plan_operations, component_states)
+        plan_operations = _filter_skipped_component_operations(
+            plan_operations,
+            component_states,
+            plan=state.plan,
+        )
         record_states = await _load_admin_record_operation_states(cluster, state)
-        plan_operations = _filter_record_satisfied_operations(plan_operations, record_states, component_states)
+        plan_operations = _filter_record_satisfied_operations(
+            plan_operations,
+            record_states,
+            component_states,
+            plan=state.plan,
+        )
+        non_blocking_ids = _advisory_candidate_operation_ids(plan_operations, component_states, state.plan)
         report = await evaluate_operations(
             cluster.id,
             plan_operations,
@@ -1929,6 +2333,7 @@ async def _evaluate_plan_operations(
             plan_version=state.plan_version,
             handoff_namespace=state.plan.handoff.namespace,
             use_cache=use_cache,
+            non_blocking_operation_ids=non_blocking_ids,
         )
         report = _apply_component_states(plan_operations, report, component_states)
         report = await _reclassify_admin_granted_secret_operations(cluster, state, report)
@@ -1939,6 +2344,16 @@ async def _evaluate_plan_operations(
             state=state,
             operations=plan_operations,
         )
+        report = _classify_advisory_operations(plan_operations, report, component_states, state.plan)
+        sanitized_marker = _sanitize_versioned_marker(
+            report.marker,
+            state.plan,
+            states=component_states,
+            operations=plan_operations,
+            admin_ids=[str(entry.get("id") or "") for entry in report.admin_operations if entry.get("id")],
+        )
+        if sanitized_marker != report.marker:
+            report = report.model_copy(update={"marker": sanitized_marker})
     except EgressBlockedError as error:
         raise _egress_blocked(error) from None
     except CapabilityCheckUnavailable as error:
@@ -2007,11 +2422,11 @@ async def _plan_evaluation(
 
 
 _COMPLETED_OPERATION_STATUSES = frozenset(
-    {"user_done", "admin_done", "lens_done", "lens_warning", "succeeded", "satisfied_detection"}
+    {"user_done", "admin_done", "lens_done", "lens_warning", "succeeded", "satisfied_detection", "advisory"}
 )
 SATISFIED_DETECTION_STATUS = "satisfied_detection"
 _DONE_BY_LEDGER = frozenset(
-    {"user_done", "admin_done", "lens_done", "lens_warning", "succeeded", SATISFIED_DETECTION_STATUS}
+    {"user_done", "admin_done", "lens_done", "lens_warning", "succeeded", SATISFIED_DETECTION_STATUS, "advisory"}
 )
 _SATISFIED_BY_DETECTION_STATES = frozenset({"skipped-existing", "running", "installed"})
 _SATISFIED_OPERATION_STATUSES = frozenset(
@@ -2030,7 +2445,7 @@ _LEDGER_STATUS_BY_CLASSIFICATION = {
 #: Non-lens operations a token-less completion may treat as already satisfied.
 #: ``done-ledger`` is deliberately absent: it means a user/admin ran the
 #: operation under an execution token, whose expiry must not be bypassed.
-_TOKENLESS_COMPLETABLE_STATUSES = frozenset({"done-marker", "satisfied-detection", "satisfied-record"})
+_TOKENLESS_COMPLETABLE_STATUSES = frozenset({"done-marker", "satisfied-detection", "satisfied-record", "advisory"})
 
 #: Operations whose effect is the same for every Lens cluster that reuses a
 #: namespace and therefore remains valid when an administrator record proves it.
@@ -2059,7 +2474,15 @@ _RECORD_SATISFIABLE_OPERATION_IDS = frozenset(
 # the op state to this cluster id and live detection did not report it absent or
 # unhealthy.
 _RECORD_SATISFIABLE_PREFIXES = ("gateway.provider.", "accelerator.")
-_RECORD_BLOCKED_BY_DETECTION_STATES = frozenset({"absent", "version-mismatch", "version-unknown", "unhealthy"})
+_RECORD_BLOCKED_BY_DETECTION_STATES = frozenset(
+    {
+        component_detection.COMPONENT_STATE_ABSENT,
+        component_detection.COMPONENT_STATE_OUTDATED,
+        component_detection.COMPONENT_STATE_VERSION_MISMATCH,
+        component_detection.COMPONENT_STATE_VERSION_UNKNOWN,
+        component_detection.COMPONENT_STATE_UNHEALTHY,
+    }
+)
 
 
 def _record_may_satisfy(operation: Any) -> bool:
@@ -2087,6 +2510,8 @@ async def _resolve_lens_fallback_operations(
     cluster: Any,
     state: Any,
     operations: Sequence[Any],
+    *,
+    states: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, str]:
     """Resolve every ``lens_fallback`` operation to ``lens`` or ``admin``.
 
@@ -2106,6 +2531,7 @@ async def _resolve_lens_fallback_operations(
             plan_version=state.plan_version,
             handoff_namespace=state.plan.handoff.namespace,
             use_cache=True,
+            non_blocking_operation_ids=_advisory_candidate_operation_ids(operations, states, state.plan),
         )
     except Exception as error:  # noqa: BLE001 - unresolved means "not proven Lens"
         logger.warning("Could not resolve lens-fallback operations for %s: %s", cluster.id, error)
@@ -2124,19 +2550,20 @@ def _operation_satisfaction(
     trust_marker: bool = False,
     record_states: Mapping[str, str] | None = None,
     lens_fallback_resolution: Mapping[str, str] | None = None,
+    plan: Any | None = None,
 ) -> dict[str, str]:
     """The single source of truth for every plan operation's satisfaction.
 
     Statuses: ``done-ledger``, ``done-marker``, ``satisfied-detection``,
-    ``satisfied-record``, ``lens``, ``pending-user``, ``pending-admin`` or
-    ``blocked``.
+    ``satisfied-record``, ``lens``, ``advisory``, ``pending-user``,
+    ``pending-admin`` or ``blocked``.
 
     The evaluation report already removes operations the marker and ledger
     proved complete, so an explicit pending classification in the report wins
-    over a stale ledger entry. Verification and completion trust a verified
-    marker for admin operations; permission checks require the ledger to have
-    recorded it first. Operations absent from the report fall back to the
-    ledger, then the verified marker, then live component detection.
+    over a stale ledger entry. Versioned operations (CRD bundles and the LWS
+    controller) are proved done only by a current-pin version proof; an old
+    record, ledger entry, marker entry or metadata-less skipped detection is
+    never enough and leaves the operation advisory when non-blocking.
     """
     ledger = ledger or {}
     marker_verified = bool((marker or {}).get("verified"))
@@ -2147,6 +2574,7 @@ def _operation_satisfaction(
     report_user = {str(entry.get("id") or "") for entry in (report.user_operations if report else ())}
     report_lens = {str(entry.get("id") or "") for entry in (report.lens_operations if report else ())}
     report_blocked = {str(entry.get("id") or "") for entry in (report.blocked_operations if report else ())}
+    report_advisory = {str(entry.get("id") or "") for entry in (report.advisory_operations if report else ())}
     record_states = record_states or {}
     statuses: dict[str, str] = {}
     for operation in operations:
@@ -2160,35 +2588,66 @@ def _operation_satisfaction(
         is_lens = (
             operation.executor == "lens" or getattr(operation.apply, "kind", None) == "lens" or lens_fallback_is_lens
         )
+        component_key = _component_key_for(operation) or ""
+        versioned_key = _versioned_operation_key(operation, plan)
+        proof_current = (
+            True if versioned_key is None else _component_proof_current_with_marker(plan, states, marker, versioned_key)
+        )
+        component_state = _component_state(states, component_key)
+        is_advisory_candidate = versioned_key is not None and component_state in _ADVISORY_CANDIDATE_STATES
         record_satisfied = (
             operation_id not in report_user
             and _record_may_satisfy(operation)
             and record_states.get(operation_id) in {"done", "skipped-existing", "running", "installed"}
-            and _component_state(states, _component_key_for(operation) or "") not in _RECORD_BLOCKED_BY_DETECTION_STATES
+            and component_state not in _RECORD_BLOCKED_BY_DETECTION_STATES
+            and proof_current
         )
         if record_satisfied:
             statuses[operation_id] = "satisfied-record"
-        elif report is not None and operation_id in report_admin:
-            if trust_marker and operation_id in marker_operations and _is_promotable_to_admin(operation):
+            continue
+        if report is not None and operation_id in report_admin:
+            if (
+                trust_marker
+                and operation_id in marker_operations
+                and _is_promotable_to_admin(operation)
+                and proof_current
+            ):
                 statuses[operation_id] = "done-marker"
             else:
                 statuses[operation_id] = "pending-admin"
-        elif report is not None and operation_id in report_blocked:
+            continue
+        if report is not None and operation_id in report_blocked:
             statuses[operation_id] = "blocked"
-        elif report is not None and operation_id in report_lens:
+            continue
+        if report is not None and operation_id in report_lens:
             statuses[operation_id] = "lens"
-        elif report is not None and operation_id in report_user:
+            continue
+        if report is not None and operation_id in report_user:
             statuses[operation_id] = "pending-user"
-        elif ledger.get(operation_id) in _DONE_BY_LEDGER:
+            continue
+        ledger_status = ledger.get(operation_id)
+        if ledger_status == "advisory":
+            statuses[operation_id] = "advisory"
+            continue
+        if ledger_status in _DONE_BY_LEDGER and proof_current:
             statuses[operation_id] = "done-ledger"
-        elif operation_id in marker_operations and _is_promotable_to_admin(operation):
+            continue
+        if operation_id in marker_operations and _is_promotable_to_admin(operation) and proof_current:
             statuses[operation_id] = "done-marker"
-        elif _component_state(states, _component_key_for(operation) or "") in _SATISFIED_BY_DETECTION_STATES:
+            continue
+        if component_state in _SATISFIED_BY_DETECTION_STATES and proof_current:
             statuses[operation_id] = "satisfied-detection"
-        elif is_lens:
+            continue
+        if report is not None and operation_id in report_advisory:
+            statuses[operation_id] = "advisory"
+            continue
+        if report is None and is_advisory_candidate:
+            statuses[operation_id] = "advisory"
+            continue
+        if is_lens:
             statuses[operation_id] = "lens"
-        else:
-            statuses[operation_id] = "pending-user"
+            continue
+        statuses[operation_id] = "pending-user"
     return statuses
 
 
@@ -2202,6 +2661,7 @@ def _prune_satisfied_report(report: OperationReport, statuses: Mapping[str, str]
     user = _keep(report.user_operations)
     lens = _keep(report.lens_operations)
     blocked = _keep(report.blocked_operations)
+    advisory = _keep(report.advisory_operations)
     status = "blocked" if blocked else "admin_required" if admin else "ready"
     return report.model_copy(
         update={
@@ -2211,8 +2671,15 @@ def _prune_satisfied_report(report: OperationReport, statuses: Mapping[str, str]
             "admin_operations": admin,
             "lens_operations": lens,
             "blocked_operations": blocked,
+            "advisory_operations": advisory,
         }
     )
+
+
+def _excluded_admin_operation_ids(report: OperationReport | None) -> set[str]:
+    if report is None:
+        return set()
+    return {str(entry.get("id") or "") for entry in report.advisory_operations if entry.get("id")}
 
 
 def _reclassified_admin_operation_ids(
@@ -2220,13 +2687,16 @@ def _reclassified_admin_operation_ids(
     operations: Sequence[Any],
     *,
     current_admin_ids: Iterable[str] = (),
+    excluded_ids: Iterable[str] = (),
 ) -> list[str]:
     ledger = _execution().operations(cluster_id) or {}
     current = set(current_admin_ids)
+    excluded = {str(item) for item in excluded_ids if str(item)}
     return [
         operation.id
         for operation in operations
-        if (
+        if operation.id not in excluded
+        and (
             ledger.get(operation.id) == "failed_permission"
             or (ledger.get(operation.id) == "admin_done" and operation.id not in current)
         )
@@ -2242,40 +2712,54 @@ def _effective_admin_operation_ids(
     extra_admin_ids: Iterable[str] = (),
     blocked_ids: Iterable[str] = (),
     satisfied_ids: Iterable[str] = (),
+    excluded_ids: Iterable[str] = (),
 ) -> tuple[list[str], list[str], set[str]]:
     ledger = _execution().operations(cluster_id) or {}
     completed_ids = {op_id for op_id, status in ledger.items() if status in _COMPLETED_OPERATION_STATUSES} | {
         str(operation_id) for operation_id in satisfied_ids
     }
-    current_tuple = tuple(current_admin_ids)
+    excluded_set = {str(item) for item in excluded_ids if str(item)}
+    current_tuple = tuple(operation_id for operation_id in current_admin_ids if str(operation_id) not in excluded_set)
     current_set = set(current_tuple)
     by_id = {operation.id: operation for operation in operations}
     reclassified = _reclassified_admin_operation_ids(
         cluster_id,
         operations,
         current_admin_ids=current_tuple,
+        excluded_ids=excluded_set,
     )
-    extra_valid = [op_id for op_id in extra_admin_ids if op_id not in by_id or _is_promotable_to_admin(by_id[op_id])]
+    extra_valid = [
+        op_id
+        for op_id in extra_admin_ids
+        if str(op_id) not in excluded_set and (op_id not in by_id or _is_promotable_to_admin(by_id[op_id]))
+    ]
     for op_id in extra_valid:
         if op_id not in current_set and op_id not in reclassified:
             reclassified.append(op_id)
-    seed_ids = list(dict.fromkeys([*current_tuple, *reclassified, *extra_valid]))
+    seed_ids = [
+        op_id for op_id in dict.fromkeys([*current_tuple, *reclassified, *extra_valid]) if op_id not in excluded_set
+    ]
     closed_admin_ids = list(
         promote_admin_dependencies(
             operations,
             seed_ids,
             completed_ids=completed_ids,
-            blocked_ids=blocked_ids,
+            blocked_ids={*blocked_ids, *excluded_set},
         )
     )
     return closed_admin_ids, reclassified, completed_ids
 
 
-def _normalize_handoff_marker(marker: Mapping[str, Any], admin_ids: Sequence[str]) -> dict[str, Any]:
+def _normalize_handoff_marker(
+    marker: Mapping[str, Any],
+    admin_ids: Sequence[str],
+    *,
+    excluded_ids: Iterable[str] = (),
+) -> dict[str, Any]:
     updated = dict(marker)
     if (
         updated
-        and _remaining_admin_operations(updated, list(admin_ids))
+        and _remaining_admin_operations(updated, list(admin_ids), excluded_ids=excluded_ids)
         and (bool(updated.get("verified")) or updated.get("status") == "complete")
     ):
         updated["status"] = "partial"
@@ -2283,7 +2767,12 @@ def _normalize_handoff_marker(marker: Mapping[str, Any], admin_ids: Sequence[str
     return updated
 
 
-def _handoff_completed_operation_ids(cluster_id: str, marker: Mapping[str, Any]) -> set[str]:
+def _handoff_completed_operation_ids(
+    cluster_id: str,
+    marker: Mapping[str, Any],
+    *,
+    excluded_ids: Iterable[str] = (),
+) -> set[str]:
     """Admin operations a verified handoff already completed for the current plan.
 
     The marker is only ``verified`` when its plan hash matches the evaluated
@@ -2293,7 +2782,8 @@ def _handoff_completed_operation_ids(cluster_id: str, marker: Mapping[str, Any])
     """
     if not marker.get("verified"):
         return set()
-    marked = {str(item) for item in (marker.get("operations") or []) if item}
+    excluded = {str(item) for item in excluded_ids if str(item)}
+    marked = {str(item) for item in (marker.get("operations") or []) if item and str(item) not in excluded}
     if not marked:
         return set()
     ledger = _execution().operations(cluster_id) or {}
@@ -2335,18 +2825,32 @@ def _report_with_reclassified_operations(
     cluster_id: str,
     operations: list[Any],
     report: OperationReport,
+    *,
+    excluded_operation_ids: Iterable[str] = (),
 ) -> OperationReport:
-    current_admin_ids = tuple(entry["id"] for entry in report.admin_operations)
-    blocked_ids = tuple(entry["id"] for entry in report.blocked_operations)
+    excluded_ids = set(_excluded_admin_operation_ids(report)) | {
+        str(item) for item in excluded_operation_ids if str(item)
+    }
+    current_admin_ids = tuple(
+        str(entry["id"])
+        for entry in report.admin_operations
+        if entry.get("id") and str(entry["id"]) not in excluded_ids
+    )
+    blocked_ids = tuple(str(entry["id"]) for entry in report.blocked_operations if entry.get("id"))
     closed_admin_ids, reclassified, _completed_ids = _effective_admin_operation_ids(
         cluster_id,
         operations,
         current_admin_ids=current_admin_ids,
         blocked_ids=blocked_ids,
+        excluded_ids=excluded_ids,
     )
-    normalized_marker = _normalize_handoff_marker(report.marker, closed_admin_ids)
-    completed_ids = _handoff_completed_operation_ids(cluster_id, normalized_marker)
-    remaining_admin_ids = [operation_id for operation_id in closed_admin_ids if operation_id not in completed_ids]
+    normalized_marker = _normalize_handoff_marker(report.marker, closed_admin_ids, excluded_ids=excluded_ids)
+    completed_ids = _handoff_completed_operation_ids(cluster_id, normalized_marker, excluded_ids=excluded_ids)
+    remaining_admin_ids = [
+        operation_id
+        for operation_id in closed_admin_ids
+        if operation_id not in completed_ids and operation_id not in excluded_ids
+    ]
     if tuple(remaining_admin_ids) == current_admin_ids and not reclassified:
         if normalized_marker != report.marker:
             report = report.model_copy(update={"marker": normalized_marker})
@@ -2363,7 +2867,11 @@ def _report_with_reclassified_operations(
             admin_operations.append({**existing_user[operation_id], "executor": "admin"})
         else:
             admin_operations.append({"id": operation_id, "executor": "admin"})
-    missing = [rule for rule in report.missing if rule.get("operationId") not in completed_ids]
+    missing = [
+        rule
+        for rule in report.missing
+        if rule.get("operationId") not in completed_ids and rule.get("operationId") not in excluded_ids
+    ]
     awaiting = _awaiting_admin_entries(report)
     if report.blocked_operations:
         status = "blocked"
@@ -2384,9 +2892,101 @@ def _report_with_reclassified_operations(
     return _block_awaiting_admin_after_verified_marker(updated)
 
 
-def _remaining_admin_operations(marker: dict[str, Any], admin_ids: list[str]) -> list[str]:
+def _remaining_admin_operations(
+    marker: dict[str, Any],
+    admin_ids: list[str],
+    *,
+    excluded_ids: Iterable[str] = (),
+) -> list[str]:
     completed = set(marker.get("operations") or [])
-    return [operation_id for operation_id in admin_ids if operation_id not in completed]
+    excluded = {str(item) for item in excluded_ids if str(item)}
+    return [
+        operation_id for operation_id in admin_ids if operation_id not in completed and operation_id not in excluded
+    ]
+
+
+def _plan_advisory_remediation(
+    operations: Sequence[Any],
+    admin_ids: Sequence[str],
+    advisory_entries: Sequence[Mapping[str, Any]],
+    statuses: Mapping[str, str],
+    completed_ids: Iterable[str],
+    blocked_ids: Iterable[str],
+) -> tuple[list[str], list[str]]:
+    """Return the scriptable administrator and advisory operation ids.
+
+    Advisory maintenance is optional. A dependency that is already satisfied
+    goes to ``completed_operation_ids``; a promotable pending dependency joins
+    the administrator seed set; an advisory operation whose dependency is
+    non-promotable, blocked, missing or part of a non-actionable advisory item
+    is dropped instead of failing script rendering with a 400.
+    """
+    base_admin_ids = [str(operation_id) for operation_id in admin_ids if str(operation_id)]
+    entries: dict[str, Mapping[str, Any]] = {}
+    for entry in advisory_entries:
+        operation_id = str(entry.get("id") or "")
+        if operation_id:
+            entries[operation_id] = entry
+    actionable = {
+        operation_id
+        for operation_id, entry in entries.items()
+        if entry.get("adminActionable") is not False
+        and str(entry.get("advisoryReason") or "") != "version-unverified-no-admin-action"
+        and statuses.get(operation_id) not in _DONE_OPERATION_STATUSES
+    }
+    if not actionable:
+        return base_admin_ids, []
+    operation_list = list(operations)
+    by_id = {operation.id: operation for operation in operation_list}
+    all_advisory_ids = set(entries)
+    completed = {str(operation_id) for operation_id in completed_ids if str(operation_id)}
+    completed |= {operation_id for operation_id, status in statuses.items() if status in _DONE_OPERATION_STATUSES}
+    blocked = {str(operation_id) for operation_id in blocked_ids if str(operation_id)}
+    blocked |= {operation_id for operation_id, status in statuses.items() if status == "blocked"}
+    scriptable = set(actionable)
+    while scriptable:
+        seeds = [*base_admin_ids, *[operation.id for operation in operation_list if operation.id in scriptable]]
+        closed = promote_admin_dependencies(
+            operation_list,
+            seeds,
+            completed_ids=completed,
+            blocked_ids=blocked | (all_advisory_ids - scriptable),
+        )
+        scripted_admin = [operation_id for operation_id in closed if operation_id not in scriptable]
+        allowed = set(scripted_admin) | scriptable | completed
+        dropped: set[str] = set()
+        for operation_id in scriptable:
+            operation = by_id.get(operation_id)
+            if operation is None:
+                dropped.add(operation_id)
+                continue
+            for dependency in operation.depends_on:
+                dependency_id = str(dependency)
+                if dependency_id in allowed:
+                    continue
+                if dependency_id in all_advisory_ids or dependency_id in blocked:
+                    dropped.add(operation_id)
+                    break
+                dependency_operation = by_id.get(dependency_id)
+                if dependency_operation is None or not _is_promotable_to_admin(dependency_operation):
+                    dropped.add(operation_id)
+                    break
+                # A promotable dependency that was not promoted cannot be ordered.
+                dropped.add(operation_id)
+                break
+        if not dropped:
+            base_admin_set = set(base_admin_ids)
+            promoted = [operation_id for operation_id in scripted_admin if operation_id not in base_admin_set]
+            allowed_admin_ids = base_admin_set | set(promoted)
+            final_admin_ids = [operation_id for operation_id in closed if operation_id in allowed_admin_ids]
+            # Keep any seed IDs that were absent from the catalog in their original order.
+            for operation_id in base_admin_ids:
+                if operation_id not in final_admin_ids:
+                    final_admin_ids.append(operation_id)
+            advisory_order = [operation.id for operation in operation_list if operation.id in scriptable]
+            return final_admin_ids, advisory_order
+        scriptable -= dropped
+    return base_admin_ids, []
 
 
 def _marker_read_role_name(cluster_id: str, plan: Any) -> str:
@@ -2589,6 +3189,7 @@ async def _admin_handoff_state(
 ) -> tuple[list[Any], OperationReport, list[str], dict[str, Any], list[str], list[str], dict[str, str]]:
     all_operations, filtered_operations, report, states = await _plan_evaluation(cluster, state, force=True)
     report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
+    excluded_ids = _excluded_admin_operation_ids(report)
     # Split with the evaluation's own admin/blocked sets so a marker-proven or
     # detection-satisfied operation is not mistaken for a reclassified failure.
     admin_ids, reclassified, _completed_ids = _effective_admin_operation_ids(
@@ -2596,6 +3197,7 @@ async def _admin_handoff_state(
         filtered_operations,
         current_admin_ids=tuple(entry["id"] for entry in report.admin_operations),
         blocked_ids=tuple(entry["id"] for entry in report.blocked_operations),
+        excluded_ids=excluded_ids,
     )
     marker = await _reconcile_marker_live_prometheus(
         cluster,
@@ -2604,7 +3206,14 @@ async def _admin_handoff_state(
         admin_ids,
     )
     real_admin_ids, _pool_admin = _split_pool_admin(admin_ids)
-    marker = _normalize_handoff_marker(marker, real_admin_ids)
+    marker = _sanitize_versioned_marker(
+        marker,
+        state.plan,
+        states=states,
+        operations=filtered_operations,
+        admin_ids=real_admin_ids,
+    )
+    marker = _normalize_handoff_marker(marker, real_admin_ids, excluded_ids=excluded_ids)
     ledger = _execution().operations(cluster.id) or {}
     statuses = _operation_satisfaction(
         all_operations,
@@ -2614,13 +3223,15 @@ async def _admin_handoff_state(
         report=report,
         trust_marker=True,
         record_states=await _load_admin_record_operation_states(cluster, state),
+        plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
     real_admin_ids = [
         operation_id for operation_id in real_admin_ids if statuses.get(operation_id) != "satisfied-record"
     ]
     admin_ids = [operation_id for operation_id in admin_ids if statuses.get(operation_id) != "satisfied-record"]
-    remaining = _remaining_admin_operations(marker, real_admin_ids)
+    excluded_ids = _excluded_admin_operation_ids(report)
+    remaining = _remaining_admin_operations(marker, real_admin_ids, excluded_ids=excluded_ids)
     return all_operations, report, admin_ids, marker, remaining, reclassified, statuses
 
 
@@ -2630,7 +3241,7 @@ async def _read_handoff_marker(cluster: registry.Cluster, state: Any) -> dict[st
     from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
 
     try:
-        return await evaluator._read_marker(  # noqa: SLF001 - same package's marker reader
+        marker = await evaluator._read_marker(  # noqa: SLF001 - same package's marker reader
             runner=scoped_runner(cluster.id),
             cluster_id=cluster.id,
             handoff_namespace=state.plan.handoff.namespace,
@@ -2640,6 +3251,7 @@ async def _read_handoff_marker(cluster: registry.Cluster, state: Any) -> dict[st
     except Exception:  # noqa: BLE001 - detection may still satisfy every operation
         logger.debug("Could not read the handoff marker for %s", cluster.id, exc_info=True)
         return {}
+    return _sanitize_versioned_marker(marker, state.plan)
 
 
 async def _pool_admin_pending(cluster_id: str) -> bool:
@@ -2865,9 +3477,12 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
         _statuses,
     ) = await _admin_handoff_state(cluster, state)
     marker_role = _marker_read_role_name(cluster.id, state.plan)
+    excluded_ids = _excluded_admin_operation_ids(report)
     real_admin_ids, pool_admin = _split_pool_admin(admin_ids)
     real_admin_ids, synthetic_admin_ids = _split_synthetic_rbac_admin(real_admin_ids)
-    marker_operations = set(marker.get("operations") or [])
+    marker_operations = {
+        operation_id for operation_id in (marker.get("operations") or []) if operation_id not in excluded_ids
+    }
     marker_synthetic_ids = (
         sorted(
             operation_id
@@ -2915,7 +3530,11 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
             [
                 *real_admin_ids,
                 *marker_synthetic_ids,
-                *(op.id for op in operations if op.id in marker_operations and _is_promotable_to_admin(op)),
+                *(
+                    op.id
+                    for op in operations
+                    if op.id in marker_operations and op.id not in excluded_ids and _is_promotable_to_admin(op)
+                ),
             ]
         )
     )
@@ -2997,6 +3616,7 @@ async def verify_admin_handoff(cluster_id: str, request: Request) -> AdminHandof
                 title="Execution in progress",
             )
     clear_capability_cache()
+    _invalidate_fresh_component_cache(cluster.id)
 
     from llm_d_lens.auth.service import default_service  # noqa: PLC0415 - keeps the router import light
 
@@ -3161,6 +3781,15 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
             list(operations),
             report.model_copy(update={"marker": reconciled_marker}),
         )
+    sanitized_marker = _sanitize_versioned_marker(
+        report.marker,
+        state.plan,
+        states=states,
+        operations=operations,
+        admin_ids=[str(entry.get("id") or "") for entry in report.admin_operations if entry.get("id")],
+    )
+    if sanitized_marker != report.marker:
+        report = report.model_copy(update={"marker": sanitized_marker})
     ledger = _execution().operations(cluster.id) or {}
     statuses = _operation_satisfaction(
         all_operations,
@@ -3169,6 +3798,7 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
         marker=report.marker,
         report=report,
         record_states=await _load_admin_record_operation_states(cluster, state),
+        plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
     report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
@@ -4099,7 +4729,7 @@ async def generate_cluster_permission_remediation(
     if state.requires_resave:
         raise _plan_resave_required()
 
-    all_operations, operations, report, states = await _plan_evaluation(cluster, state, force=False)
+    all_operations, operations, report, states = await _plan_evaluation(cluster, state, force=True)
     report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     ledger = _execution().operations(cluster.id) or {}
     statuses = _operation_satisfaction(
@@ -4109,15 +4739,18 @@ async def generate_cluster_permission_remediation(
         marker=report.marker,
         report=report,
         record_states=await _load_admin_record_operation_states(cluster, state),
+        plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
     blocked_ids = tuple(entry["id"] for entry in report.blocked_operations)
+    excluded_ids = tuple(sorted(_excluded_admin_operation_ids(report)))
     effective_admin_ids, reclassified, completed_ids = _effective_admin_operation_ids(
         cluster.id,
         operations,
         current_admin_ids=tuple(entry["id"] for entry in report.admin_operations),
         blocked_ids=blocked_ids,
         satisfied_ids=(operation_id for operation_id, status in statuses.items() if status == "satisfied-record"),
+        excluded_ids=excluded_ids,
     )
     pending_admin_ids = {operation_id for operation_id, status in statuses.items() if status == "pending-admin"}
     reclassified_set = set(reclassified)
@@ -4131,6 +4764,18 @@ async def generate_cluster_permission_remediation(
     ]
     admin_ids, _pool_admin = _split_pool_admin(effective_admin_ids)
     admin_ids, synthetic_rbac_ids = _split_synthetic_rbac_admin(admin_ids)
+    completed_ids = {
+        *completed_ids,
+        *(operation_id for operation_id, status in statuses.items() if status in _DONE_OPERATION_STATUSES),
+    }
+    admin_ids, advisory_ids = _plan_advisory_remediation(
+        operations,
+        admin_ids,
+        report.advisory_operations,
+        statuses,
+        completed_ids,
+        blocked_ids,
+    )
     params = inspect.signature(render_admin_operations_script).parameters
     accepts_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
     pool_script: str | None = None
@@ -4169,6 +4814,8 @@ async def generate_cluster_permission_remediation(
         remediation_kwargs["pool_script"] = pool_script
     if completed_ids and ("completed_operation_ids" in params or accepts_var_kw):
         remediation_kwargs["completed_operation_ids"] = completed_ids
+    if advisory_ids and ("advisory_operation_ids" in params or accepts_var_kw):
+        remediation_kwargs["advisory_operation_ids"] = advisory_ids
     if state.plan.storage.kind != "none":
         storage_ns = state.plan.storage.namespace or state.plan.lens_namespace
         if {"storage.pvc", "model-cache.token-secret", "model-cache.job"} & (set(admin_ids) | set(blocked_ids)):
@@ -4288,7 +4935,7 @@ async def generate_cluster_permission_remediation(
             remediation_kwargs["monitoring_rbac_grants"] = monitoring_grants
     if synthetic_rbac_ids and ("synthetic_done_operation_ids" in params or accepts_var_kw):
         remediation_kwargs["synthetic_done_operation_ids"] = tuple(sorted(synthetic_rbac_ids))
-    if not admin_ids and not pool_script and not synthetic_rbac_ids:
+    if not admin_ids and not pool_script and not synthetic_rbac_ids and not advisory_ids:
         raise ClusterOverviewError(
             "This plan has no Orchestration administrator operations",
             status_code=409,
@@ -4387,7 +5034,7 @@ async def generate_cluster_permission_remediation(
         target_type="cluster",
         target_id=cluster.id,
         detail={
-            "adminOperations": admin_ids,
+            "adminOperations": [*admin_ids, *advisory_ids],
             "marker": generated.marker,
             "planHash": generated.plan_hash,
             "sourceDigests": dict(generated.source_digests),
@@ -5009,6 +5656,7 @@ async def execute_cluster_operation(
         marker=report.marker,
         report=report,
         record_states=await _load_admin_record_operation_states(cluster, state),
+        plan=state.plan,
     )
     # A completed or unnecessary operation is a no-op replay even when live
     # detection, the marker or the ledger already removed it from the report.
@@ -5041,6 +5689,7 @@ async def execute_cluster_operation(
         ),
         blocked_ids=tuple(entry["id"] for entry in report.blocked_operations),
         satisfied_ids=(operation_id for operation_id, status in statuses.items() if status == "satisfied-record"),
+        excluded_ids=_excluded_admin_operation_ids(report),
     )
     admin_ids = [admin_id for admin_id in admin_ids if statuses.get(admin_id) != "satisfied-record"]
     missing_admin: list[str] = []
@@ -5235,14 +5884,17 @@ async def execute_cluster_operation(
                         marker=fresh.marker,
                         report=fresh,
                         record_states=await _load_admin_record_operation_states(cluster, state),
+                        plan=state.plan,
                     )
                     fresh = _prune_satisfied_report(fresh, fresh_statuses)
                     fresh_admin_ids = tuple(entry["id"] for entry in fresh.admin_operations)
                     fresh_blocked_ids = tuple(entry["id"] for entry in fresh.blocked_operations)
+                    fresh_excluded_ids = tuple(sorted(_excluded_admin_operation_ids(fresh)))
                 except Exception:  # noqa: BLE001 - the permission error is still the primary response
                     fresh_operations = []
                     fresh_admin_ids = ()
                     fresh_blocked_ids = ()
+                    fresh_excluded_ids = ()
                 admin_ids, _reclassified, _completed_ids = _effective_admin_operation_ids(
                     cluster.id,
                     list(fresh_operations),
@@ -5252,6 +5904,7 @@ async def execute_cluster_operation(
                     satisfied_ids=(
                         operation_id for operation_id, status in fresh_statuses.items() if status == "satisfied-record"
                     ),
+                    excluded_ids=fresh_excluded_ids,
                 )
                 return problem(
                     403,
@@ -5497,6 +6150,7 @@ async def complete_cluster_execution(
             logger.warning("Component detection before token-less completion failed for %s: %s", cluster.id, error)
             component_states = {}
         marker = await _read_handoff_marker(cluster, state)
+        marker = _sanitize_versioned_marker(marker, state.plan, states=component_states)
         recorded = _execution().operations(cluster.id) or {}
         # A prior completion writes ``satisfied_detection`` for ops it proved
         # without running them; exclude that from the ledger so this check
@@ -5504,7 +6158,9 @@ async def complete_cluster_execution(
         gate_ledger = {
             operation_id: state for operation_id, state in recorded.items() if state != SATISFIED_DETECTION_STATUS
         }
-        lens_fallback_resolution = await _resolve_lens_fallback_operations(cluster, state, operations)
+        lens_fallback_resolution = await _resolve_lens_fallback_operations(
+            cluster, state, operations, states=component_states
+        )
         statuses = _operation_satisfaction(
             operations,
             states=component_states,
@@ -5514,6 +6170,7 @@ async def complete_cluster_execution(
             trust_marker=True,
             record_states=await _load_admin_record_operation_states(cluster, state),
             lens_fallback_resolution=lens_fallback_resolution,
+            plan=state.plan,
         )
         for operation in operations:
             if operation.executor == "lens":
@@ -5702,7 +6359,10 @@ async def _complete_execution_run(
         logger.warning("Component detection before completion failed for %s: %s", cluster.id, error)
         component_states = {}
     marker = await _read_handoff_marker(cluster, state)
-    lens_fallback_resolution = await _resolve_lens_fallback_operations(cluster, state, operations)
+    marker = _sanitize_versioned_marker(marker, state.plan, states=component_states)
+    lens_fallback_resolution = await _resolve_lens_fallback_operations(
+        cluster, state, operations, states=component_states
+    )
     statuses = _operation_satisfaction(
         operations,
         states=component_states,
@@ -5712,6 +6372,7 @@ async def _complete_execution_run(
         trust_marker=True,
         record_states=await _load_admin_record_operation_states(cluster, state),
         lens_fallback_resolution=lens_fallback_resolution,
+        plan=state.plan,
     )
     statuses_to_record: dict[str, str] = {}
     marker_operations = (
@@ -5720,7 +6381,11 @@ async def _complete_execution_run(
     for operation in operations:
         if operation.executor == "lens" or recorded.get(operation.id) in _DONE_BY_LEDGER:
             continue
-        if operation.id in marker_operations and _is_promotable_to_admin(operation):
+        if (
+            operation.id in marker_operations
+            and _is_promotable_to_admin(operation)
+            and _versioned_operation_proof_current(operation, component_states, state.plan, marker)
+        ):
             statuses_to_record[operation.id] = "admin_done"
         elif statuses.get(operation.id) in {"satisfied-detection", "satisfied-record"}:
             statuses_to_record[operation.id] = SATISFIED_DETECTION_STATUS
@@ -5741,7 +6406,8 @@ async def _complete_execution_run(
         and not (
             bool(getattr(operation, "lens_fallback", False)) and lens_fallback_resolution.get(operation.id) == "lens"
         )
-        and statuses.get(operation.id) not in {"done-ledger", "done-marker", "satisfied-detection", "satisfied-record"}
+        and statuses.get(operation.id)
+        not in {"done-ledger", "done-marker", "satisfied-detection", "satisfied-record", "advisory"}
     ]
     if missing:
         detail = f"Run the remaining user operations first: {', '.join(missing)}"
@@ -5802,7 +6468,7 @@ async def _complete_execution_run(
     ran_monitoring_lens = False
     report("detection", "Refreshing component detections before Lens operations")
     try:
-        await _fresh_component_detections(cluster, state)
+        await _fresh_component_detections(cluster, state, force=True)
     except Exception as error:  # noqa: BLE001 - detection is best effort before the lens ops
         logger.warning("Component detection before completion failed for %s: %s", cluster.id, error)
     try:

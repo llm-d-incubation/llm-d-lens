@@ -18,6 +18,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 from uuid import uuid4
@@ -1509,20 +1510,195 @@ def _record_namespace_ownership(cluster_id: str, namespace: str, *, created_by_l
         logger.warning("Could not record namespace ownership for %s", namespace, exc_info=True)
 
 
+def _component_spec_for_operation(cluster_id: str, operation: Any) -> Any | None:
+    """The detection spec for an operation, when the stored plan can supply it."""
+    from llm_d_lens.cluster import component_detection, guard  # noqa: PLC0415
+
+    key = getattr(operation, "component_key", None) or component_detection.operation_component_key(operation)
+    if not key:
+        return None
+    try:
+        state = guard.load_plan(cluster_id)
+    except Exception:  # noqa: BLE001 - metadata derivation is best effort
+        return None
+    plan = getattr(state, "plan", None)
+    if plan is None:
+        return None
+    try:
+        specs = component_detection.component_specs(plan, cluster_id=cluster_id)
+    except Exception:  # noqa: BLE001 - a plan without detection must not fail an install
+        return None
+    return next((spec for spec in specs if spec.key == str(key)), None)
+
+
+def _crd_install_metadata(
+    cluster_id: str, operation: Any, detected: Mapping[str, Any]
+) -> tuple[dict[str, Any], str | None] | None:
+    """Authoritative CRD metadata after Lens applied the pinned manifests."""
+    from llm_d_lens.cluster import component_detection  # noqa: PLC0415
+
+    raw_metadata = detected.get("metadata") if isinstance(detected.get("metadata"), Mapping) else {}
+    raw_required = raw_metadata.get("requiredCrdVersions")
+    if raw_required is None:
+        raw_required = detected.get("requiredCrdVersions")
+    required = component_detection._decode_crd_version_map(raw_required)
+    raw_bundles = raw_metadata.get("bundles") if isinstance(raw_metadata.get("bundles"), Mapping) else {}
+    bundles: dict[str, dict[str, Any]] = {}
+    for bundle, info in raw_bundles.items():
+        bundle_info = dict(info) if isinstance(info, Mapping) else {}
+        required_version = str(bundle_info.get("requiredVersion") or "").strip()
+        if required_version:
+            bundle_info["version"] = required_version
+            bundle_info["requiredVersion"] = required_version
+        bundle_info["status"] = "match"
+        bundles[str(bundle)] = bundle_info
+
+    captured_crd_metadata = bool(required) or "requiredCrdVersions" in raw_metadata or "requiredCrdVersions" in detected
+    crd_operation = str(getattr(operation, "id", "") or "") in {"gateway.crds", "stack.crds", "lws.crds"} or bool(
+        component_detection.operation_installs_crds(operation)
+    )
+    spec = None
+    needs_spec = not required or not bundles or any(not info.get("requiredVersion") for info in bundles.values())
+    if needs_spec and (crd_operation or captured_crd_metadata):
+        spec = _component_spec_for_operation(cluster_id, operation)
+    if spec is not None:
+        if not required:
+            required = {str(name): str(pinned) for name, pinned in spec.crd_versions if pinned is not None}
+        if not bundles and spec.crd_bundles:
+            for bundle, names in spec.crd_bundles:
+                required_version = next((required[name] for name in names if name in required), None)
+                bundles[bundle] = {
+                    "version": required_version,
+                    "requiredVersion": required_version,
+                    "status": "match",
+                }
+        elif spec.crd_bundles:
+            bundle_names = dict(spec.crd_bundles)
+            for bundle, info in bundles.items():
+                if info.get("requiredVersion"):
+                    continue
+                required_version = next(
+                    (required[name] for name in bundle_names.get(bundle, ()) if name in required), None
+                )
+                if required_version:
+                    info["version"] = required_version
+                    info["requiredVersion"] = required_version
+    if not required:
+        return None
+    version = next(iter(required.values()))
+    if spec is not None:
+        version = next((required[name] for name, _ in spec.crd_versions if name in required), version)
+    metadata = {
+        "source": "lens",
+        "versionVerified": True,
+        "versionSource": "lens-apply",
+        "crdVersions": dict(required),
+        "requiredCrdVersions": dict(required),
+        "bundles": bundles,
+    }
+    return metadata, version
+
+
+def _helm_argv_with_namespace(argv: Any, namespace: str) -> tuple[str, ...]:
+    """Return helm argv with its namespace flag value replaced by ``namespace``."""
+    arguments = [str(argument) for argument in (argv or ())]
+    found = False
+    for index, argument in enumerate(arguments):
+        if argument in {"--namespace", "-n"} and index + 1 < len(arguments):
+            arguments[index + 1] = namespace
+            found = True
+        elif argument.startswith("--namespace="):
+            arguments[index] = "--namespace=" + namespace
+            found = True
+        elif argument.startswith("-n="):
+            arguments[index] = "-n=" + namespace
+            found = True
+    if not found:
+        arguments.extend(["--namespace", namespace])
+    return tuple(arguments)
+
+
+def _resolve_owned_target_namespace(operation: Any, detected: Mapping[str, Any]) -> Any:
+    """Resolve the owned namespace an existing component must be upgraded in.
+
+    Only operations with ``owned_namespaces`` and a helm apply participate. A
+    detected namespace outside the static target and owned namespaces fails
+    closed; an absent component or missing detected namespace keeps the static
+    plan namespace.
+    """
+    apply = getattr(operation, "apply", None)
+    owned = tuple(getattr(apply, "owned_namespaces", ()) or ())
+    if not owned or getattr(apply, "kind", None) != "helm":
+        return operation
+    static = getattr(apply, "namespace", None) or getattr(operation, "namespace", None)
+    operation_id = str(getattr(operation, "id", "") or "operation")
+    if not static:
+        raise OperationExecutionError(
+            f"operation {operation_id!r} has owned target namespaces without a static namespace",
+            status_code=409,
+            code="component_detection_failed",
+            operation_id=operation_id,
+        )
+    allowed = tuple(dict.fromkeys((str(static), *(str(namespace) for namespace in owned))))
+    state = str((detected or {}).get("state") or "")
+    detected_namespace = str((detected or {}).get("namespace") or "").strip()
+    if state == "absent" or not detected_namespace:
+        return operation
+    if detected_namespace not in allowed:
+        raise OperationExecutionError(
+            f"operation {operation_id!r} refuses to target namespace {detected_namespace!r}: "
+            "not a Lens-owned namespace",
+            status_code=409,
+            code="component_detection_failed",
+            operation_id=operation_id,
+        )
+    if detected_namespace == str(static):
+        return operation
+    waits = tuple(
+        replace(wait, namespace=detected_namespace)
+        if getattr(wait, "kind", None) == "helm" or getattr(wait, "namespace", None)
+        else wait
+        for wait in (getattr(apply, "wait", ()) or ())
+    )
+    new_apply = replace(
+        apply,
+        argv=_helm_argv_with_namespace(getattr(apply, "argv", ()), detected_namespace),
+        namespace=detected_namespace,
+        wait=waits,
+    )
+    return replace(operation, namespace=detected_namespace, apply=new_apply)
+
+
 def _record_component_installed(cluster_id: str, operation: Any, detected: Mapping[str, Any]) -> None:
     """Persist the installed component location separately from the short-lived cache."""
     key = getattr(operation, "component_key", None)
     if not key:
         return
+    from llm_d_lens.cluster.component_detection import VERSIONED_COMPONENT_KEYS  # noqa: PLC0415
+
+    crd_install = _crd_install_metadata(cluster_id, operation, detected)
+    crd_metadata = crd_install[0] if crd_install is not None else None
+    crd_version = crd_install[1] if crd_install is not None else None
+    required_version = detected.get("requiredVersion")
+    metadata: dict[str, Any] | None = crd_metadata
+    is_crd_component = str(key).endswith(".crds") or str(getattr(operation, "id", "")).endswith(".crds")
+    if metadata is None and key in VERSIONED_COMPONENT_KEYS and not is_crd_component:
+        if not required_version:
+            spec = _component_spec_for_operation(cluster_id, operation)
+            if spec is not None and spec.required_version:
+                required_version = spec.required_version
+        metadata = {"versionVerified": True, "versionSource": "lens-apply"}
     try:
         entry = {
             "namespace": getattr(operation, "namespace", None) or detected.get("namespace"),
-            "version": detected.get("requiredVersion") or detected.get("version"),
-            "requiredVersion": detected.get("requiredVersion"),
+            "version": crd_version if crd_metadata is not None else (required_version or detected.get("version")),
+            "requiredVersion": required_version,
             "state": "installed",
             "source": "lens",
             "updatedAt": datetime.now(UTC).isoformat(),
         }
+        if metadata is not None:
+            entry["metadata"] = metadata
 
         def _record(stored: dict[str, Any]) -> dict[str, Any]:
             authoritative = stored.get("authoritative")
@@ -1534,6 +1710,10 @@ def _record_component_installed(cluster_id: str, operation: Any, detected: Mappi
             authoritative[key] = merged
             updated = dict(stored)
             updated["authoritative"] = authoritative
+            if metadata is not None:
+                # A cached ``outdated`` result must not mask the completed
+                # upgrade for the rest of the detection TTL.
+                updated.pop("cache", None)
             return updated
 
         ClusterDao().mutate_component_detections(cluster_id, _record)
@@ -1675,19 +1855,20 @@ async def execute_user_operation(
     active_runner = runner or _operation_runner(cluster_id)
     component_key = getattr(operation, "component_key", None)
     detected: Mapping[str, Any] = {}
+    detection_state = ""
     if component_key and detections is not None:
         detected = detections.get(component_key) or {}
-        state = str(detected.get("state") or "")
-        if state in {"running", "skipped-existing", "installed"}:
+        detection_state = str(detected.get("state") or "")
+        if detection_state in {"running", "skipped-existing", "installed"}:
             return
-        if state in {"", "unknown"}:
+        if detection_state in {"", "unknown"}:
             # Undeterminable components must never fall through to a blind install.
             ledger = ClusterDao().get_execution_operations(cluster_id) or {}
             if ledger.get(operation.id) == "admin_done":
                 return
             raise OperationPermissionError(operation.id)
-        if state in {"version-mismatch", "version-unknown", "unhealthy"}:
-            detail = detected.get("detail") or state
+        if detection_state in {"version-mismatch", "version-unknown", "unhealthy"}:
+            detail = detected.get("detail") or detection_state
             raise OperationExecutionError(
                 str(detail),
                 status_code=409,
@@ -1715,6 +1896,38 @@ async def execute_user_operation(
                 should_skip = False
         if should_skip:
             return
+    operation = _resolve_owned_target_namespace(operation, detected)
+    if detection_state == "outdated" and getattr(operation.apply, "owned_namespaces", ()):
+        helm_target = extract_helm_upgrade_target(list(getattr(operation.apply, "argv", ()) or ()))
+        if helm_target is None:
+            raise OperationExecutionError(
+                f"operation {operation.id!r} has owned target namespaces but no helm upgrade target",
+                status_code=409,
+                code="component_detection_failed",
+                operation_id=operation.id,
+            )
+        release, target_namespace = helm_target
+        try:
+            status_result = await active_runner.run(
+                ["helm", "status", release, "--namespace", target_namespace],
+                timeout=30,
+            )
+        except (FileNotFoundError, TimeoutError, OSError) as error:
+            raise OperationExecutionError(
+                f"operation {operation.id!r} could not verify the existing Helm release {release!r} "
+                f"in namespace {target_namespace!r}: {error}",
+                status_code=409,
+                code="component_detection_failed",
+                operation_id=operation.id,
+            ) from error
+        if not isinstance(status_result, CommandResult) or status_result.returncode != 0:
+            raise OperationExecutionError(
+                f"existing LWS controller was found in namespace {target_namespace!r} without a Helm release "
+                f"named {release!r}; Lens refuses to create a duplicate",
+                status_code=409,
+                code="component_detection_failed",
+                operation_id=operation.id,
+            )
     should_invalidate_discovery = operation.apply.kind == "manifests_from_chart" or any(
         getattr(wait, "kind", None) == "crd-established" for wait in (operation.apply.wait or ())
     )
@@ -2354,19 +2567,6 @@ async def execute_lens_operation(
             # pool status; creation does not fail because an administrator still
             # has to authorize some namespaces.
             logger.info("Deployment namespace pool for %s needs an administrator script", cluster_id)
-    elif action == "storage-satellites":
-        # Permission-driven operation: Lens applies it directly when the
-        # kubeconfig may; otherwise the same operation is rendered into the
-        # Orchestration administrator script.
-        await _execute_operation_apply(
-            cluster_id,
-            operation,
-            runner=active_runner,
-            secret_values={},
-        )
-        from llm_d_lens.storage.service import invalidate_satellite_readiness_cache  # noqa: PLC0415
-
-        invalidate_satellite_readiness_cache(cluster_id)
     elif action is None and getattr(operation, "lens_fallback", False):
         # Permission-driven fallback without a dedicated handler, for example
         # gateway.authz: apply the operation's own manifests through the shared

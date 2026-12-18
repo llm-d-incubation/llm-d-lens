@@ -1,7 +1,10 @@
 import asyncio
 import json
+import re
+import tarfile
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -36,7 +39,14 @@ def workload(args=None, *, name="engine", role="serving", replicas=1):
     }
 
 
-BINDING = {"model": "example/model", "revision": "pinned", "pvcName": "weights", "namespace": "cache"}
+BINDING = {
+    "model": "example/model",
+    "revision": "pinned",
+    "storageVolumeId": "volume",
+    "namespace": "cache",
+    "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+    "pvcName": "weights",
+}
 
 
 def test_single_node_disaggregated_roles_preserve_controller_and_use_requested_sizing():
@@ -324,11 +334,55 @@ def test_model_binding_is_idempotent_and_preserves_user_resources():
     assert parsed == once
     pod = parsed[0]["spec"]["template"]["spec"]
     assert len(pod["volumes"]) == 1
+    assert pod["volumes"][0] == {
+        "name": "lens-model-cache",
+        **BINDING["volumeSource"],
+    }
     assert pod["containers"][0]["args"][0] == "example/model"
     assert "--revision=pinned" in pod["containers"][0]["args"]
+    assert pod["containers"][0]["volumeMounts"] == [
+        {"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}
+    ]
     pod["containers"][0]["volumeMounts"][0]["readOnly"] = False
     with pytest.raises(GuideError, match="Conflicting"):
         composition.bind_model(parsed, BINDING)
+
+
+def test_bind_model_replaces_matching_legacy_pvc_and_rejects_other_claims():
+    parsed = [workload()]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+        }
+    ]
+    pod["containers"][0]["volumeMounts"] = [{"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}]
+    composition.bind_model(parsed, BINDING)
+    assert pod["volumes"] == [{"name": "lens-model-cache", **BINDING["volumeSource"]}]
+
+    legacy = [workload()]
+    legacy_pod = legacy[0]["spec"]["template"]["spec"]
+    legacy_pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": "another-claim"},
+        }
+    ]
+    with pytest.raises(GuideError, match="Conflicting lens-model-cache volume"):
+        composition.bind_model(legacy, BINDING)
+
+    unresolved = [workload()]
+    unresolved_pod = unresolved[0]["spec"]["template"]["spec"]
+    unresolved_pod["volumes"] = [
+        {
+            "name": "lens-model-cache",
+            "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+        }
+    ]
+    binding_without_claim = {key: value for key, value in BINDING.items() if key != "pvcName"}
+    with pytest.raises(GuideError, match="Conflicting lens-model-cache volume"):
+        composition.bind_model(unresolved, binding_without_claim)
 
 
 def test_effective_facts_are_role_scoped_and_not_runtime_success():
@@ -586,6 +640,243 @@ def test_source_checkout_is_extracted_once_per_commit(source_tree, monkeypatch):
 
     asyncio.run(run())
     assert sum(argv[:2] == ["git", "-C"] for argv in archives) == 1
+
+
+SOURCE_ARCHIVE_ERROR = "Source archive contains escaping paths or unsupported links."
+
+
+def _symlink_source_repo(root, links, *, directories=()):
+    root.mkdir(parents=True)
+    shell.run_sync(["git", "-C", str(root), "init", "-q"])
+    (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    for directory in directories:
+        path = root / directory
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "README.md").write_text(f"# {directory}\n", encoding="utf-8")
+    for link, target in links.items():
+        link_path = root / link
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(target)
+    shell.run_sync(["git", "-C", str(root), "add", "."])
+    result = shell.run_sync(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "symlinks",
+        ]
+    )
+    assert result.ok
+    return shell.run_sync(["git", "-C", str(root), "rev-parse", "HEAD"]).stdout.strip()
+
+
+def test_source_checkout_keeps_internal_symlinks(tmp_path, monkeypatch):
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / "source"
+    head = _symlink_source_repo(
+        repo,
+        {
+            "CLAUDE.md": "AGENTS.md",
+            ".github/copilot-instructions.md": "../AGENTS.md",
+            "docs": "guides",
+        },
+        directories=("guides",),
+    )
+
+    checkout = asyncio.run(composition.source_checkout(repo, head))
+
+    assert (checkout / "CLAUDE.md").is_symlink()
+    assert (checkout / "CLAUDE.md").read_text(encoding="utf-8") == "# Agents\n"
+    assert (checkout / ".github/copilot-instructions.md").is_symlink()
+    assert (checkout / ".github/copilot-instructions.md").read_text(encoding="utf-8") == "# Agents\n"
+    assert (checkout / "CLAUDE.md").resolve() == (checkout / "AGENTS.md").resolve()
+    assert (checkout / "docs").is_symlink()
+    assert (checkout / "docs/README.md").read_text(encoding="utf-8") == "# guides\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "links"),
+    [
+        ("escaping", {"escape.md": "../outside.md"}),
+        ("absolute", {"absolute.md": "/etc/passwd"}),
+        ("dangling", {"dangling.md": "missing.md"}),
+        ("chain", {"a.md": "b.md", "b.md": "AGENTS.md"}),
+        ("loop", {"a.md": "b.md", "b.md": "a.md"}),
+        ("directory-cycle", {"a/loop": "."}),
+        ("mutual-directory-cycle", {"a/to_b": "../b", "b/to_a": "../a"}),
+    ],
+)
+def test_source_checkout_rejects_unsafe_symlinks(tmp_path, monkeypatch, name, links):
+    monkeypatch.setenv("LENS_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("LENS_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / name
+    head = _symlink_source_repo(repo, links)
+
+    with pytest.raises(composition.GuideError, match=re.escape(SOURCE_ARCHIVE_ERROR)):
+        asyncio.run(composition.source_checkout(repo, head))
+
+
+def _tar_member(name, kind=tarfile.REGTYPE, linkname=""):
+    member = tarfile.TarInfo(name)
+    member.type = kind
+    member.linkname = linkname
+    return member
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param([_tar_member("hardlink", tarfile.LNKTYPE, "AGENTS.md")], id="hardlink"),
+        pytest.param([_tar_member("pipe", tarfile.FIFOTYPE)], id="fifo"),
+        pytest.param([_tar_member("/etc/passwd")], id="absolute"),
+        pytest.param([_tar_member("../escape")], id="parent-escape"),
+        pytest.param(
+            [
+                _tar_member("real", tarfile.DIRTYPE),
+                _tar_member("link", tarfile.SYMTYPE, "real"),
+                _tar_member("link/child"),
+            ],
+            id="under-symlink",
+        ),
+        pytest.param([_tar_member("a"), _tar_member("a")], id="duplicate"),
+        pytest.param(
+            [_tar_member("a/", tarfile.DIRTYPE), _tar_member("a")],
+            id="duplicate-dir-file",
+        ),
+        pytest.param([_tar_member("a//b"), _tar_member("a/b")], id="duplicate-normalized"),
+        pytest.param([_tar_member("a"), _tar_member("a/b")], id="file-parent-conflict"),
+        pytest.param(
+            [
+                _tar_member("a", tarfile.DIRTYPE),
+                _tar_member("a/loop", tarfile.SYMTYPE, "."),
+            ],
+            id="directory-cycle",
+        ),
+        pytest.param(
+            [
+                _tar_member("a", tarfile.DIRTYPE),
+                _tar_member("b", tarfile.DIRTYPE),
+                _tar_member("a/to_b", tarfile.SYMTYPE, "../b"),
+                _tar_member("b/to_a", tarfile.SYMTYPE, "../a"),
+            ],
+            id="mutual-directory-cycle",
+        ),
+        pytest.param(
+            [
+                _tar_member("sub", tarfile.DIRTYPE),
+                _tar_member("f"),
+                _tar_member("d", tarfile.SYMTYPE, "sub"),
+                _tar_member("x", tarfile.SYMTYPE, "d/../f"),
+            ],
+            id="traverses-symlink-component",
+        ),
+        pytest.param(
+            [
+                _tar_member("p", tarfile.DIRTYPE),
+                _tar_member("p/q", tarfile.DIRTYPE),
+                _tar_member("p/r", tarfile.DIRTYPE),
+                _tar_member("p/z"),
+                _tar_member("p/q/a", tarfile.SYMTYPE, "../r"),
+                _tar_member("x", tarfile.SYMTYPE, "p/q/a/../../z"),
+            ],
+            id="traverses-symlink-before-parent",
+        ),
+        pytest.param(
+            [
+                _tar_member("AGENTS.md"),
+                _tar_member("link", tarfile.SYMTYPE, "AGENTS.md/"),
+            ],
+            id="trailing-slash-file",
+        ),
+    ],
+)
+def test_validate_source_archive_rejects_unsafe_members(members):
+    with pytest.raises(composition.GuideError, match=re.escape(SOURCE_ARCHIVE_ERROR)):
+        composition._validate_source_archive(members)
+
+
+def test_validate_source_archive_accepts_safe_symlinks():
+    composition._validate_source_archive(
+        [
+            _tar_member("AGENTS.md"),
+            _tar_member("guides", tarfile.DIRTYPE),
+            _tar_member("guides/README.md"),
+            _tar_member("CLAUDE.md", tarfile.SYMTYPE, "AGENTS.md"),
+            _tar_member("docs", tarfile.SYMTYPE, "guides"),
+            _tar_member(".github/copilot-instructions.md", tarfile.SYMTYPE, "../AGENTS.md"),
+            _tar_member("root-instructions.md", tarfile.SYMTYPE, ".github/../AGENTS.md"),
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_compose_binds_only_the_precise_tokenizer_pool_and_rebinds_edited_yaml(source_tree, monkeypatch):
+    catalog = await catalog_module.inventory(source_tree)
+    monkeypatch.setattr(composition, "authorized_inventory", AsyncMock(return_value=(source_tree, catalog)))
+    monkeypatch.setattr(composition, "model_binding", AsyncMock(return_value=BINDING))
+    monkeypatch.setattr(composition, "check_target", AsyncMock(return_value={"warnings": []}))
+
+    pool = workload(name="tokenizer")
+    template = pool["spec"]["template"]
+    template["metadata"]["labels"] = {
+        "app.kubernetes.io/component": "tokenizer",
+        "app.kubernetes.io/part-of": "precise-prefix-cache-routing",
+    }
+    template["spec"] = {
+        "containers": [
+            {
+                "name": "tokenizer",
+                "image": "cpu:pinned",
+                "command": ["vllm", "launch", "render"],
+                "args": ["original/model", "--renderer-num-workers=4"],
+                "env": [{"name": "HF_HOME", "value": "/tmp/hf"}],
+                "volumeMounts": [{"name": "hf-cache", "mountPath": "/tmp/hf"}],
+            }
+        ],
+        "volumes": [{"name": "hf-cache", "emptyDir": {}}],
+    }
+    other = deepcopy(pool)
+    other["metadata"]["name"] = "other-tokenizer"
+    other["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/part-of"] = "other-guide"
+    body = {
+        "commit": catalog["commit"],
+        "clusterId": "fixture",
+        "namespace": "cache",
+        "units": [{"path": "guides/optimized-baseline/modelserver/overlay"}],
+        "sourcePlan": {"documents": [pool, other]},
+    }
+    result = await composition.compose(None, body)
+    docs = composition.documents(result["files"][0]["content"])
+    pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in docs if d["kind"] == "Deployment"}
+    tokenizer = pods["tokenizer"]["containers"][0]
+    assert tokenizer["args"] == [
+        BINDING["model"],
+        "--renderer-num-workers=4",
+        f"--revision={BINDING['revision']}",
+    ]
+    assert tokenizer["image"] == "cpu:pinned"
+    assert pods["tokenizer"]["volumes"] == pods["engine"]["volumes"]
+    assert tokenizer["volumeMounts"] == [{"name": "lens-model-cache", "mountPath": "/model-cache", "readOnly": True}]
+    env = {item["name"]: item["value"] for item in tokenizer["env"]}
+    assert env["HF_HOME"] == "/model-cache"
+    assert env["HF_HUB_OFFLINE"] == env["TRANSFORMERS_OFFLINE"] == "1"
+    assert pods["other-tokenizer"] == other["spec"]["template"]["spec"]
+
+    tokenizer["args"][0] = "stale/model"
+    pods["tokenizer"]["volumes"][0] = {
+        "name": "lens-model-cache",
+        "persistentVolumeClaim": {"claimName": BINDING["pvcName"]},
+    }
+    body["finalConfiguration"] = {"baseChecksum": result["compositionChecksum"], "content": composition.dump(docs)}
+    edited = await composition.compose(None, body)
+    assert edited["files"][0]["content"] == result["files"][0]["content"]
 
 
 def test_python_composition_round_trip_and_stale_edits(source_tree, monkeypatch):
@@ -1304,9 +1595,10 @@ def test_discover_remote_environment_device_classes_verification_and_401(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
+async def test_model_binding_resolves_inline_sources_across_namespaces(monkeypatch):
     from llm_d_lens.model_cache import router as model_cache_router
     from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
 
     async def fake_require_internal(_request, _path):
         return None
@@ -1321,25 +1613,43 @@ async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
             "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
         }
 
+    def no_runner(_cluster_id):
+        raise FileNotFoundError("no kubeconfig")
+
     monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
     monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
-
-    for volume_payload in (
-        {
-            "id": "vol-1",
-            "clusterId": "cluster-1",
-            "status": "ready",
-            "pvcName": "prism-storage-vol-1",
-            "localDisk": {"hostPath": "/data/models", "namespace": "lens-edit"},
-        },
-        {
-            "id": "vol-1",
-            "clusterId": "cluster-1",
-            "status": "ready",
-            "pvcName": "prism-storage-vol-1",
-            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
-        },
-    ):
+    monkeypatch.setattr(storage_service, "scoped_runner", no_runner)
+    cases = (
+        (
+            {
+                "id": "vol-1",
+                "clusterId": "cluster-1",
+                "name": "models",
+                "status": "ready",
+                "kind": "local-disk",
+                "capacity": "10Gi",
+                "readOnly": True,
+                "purposes": ["model-cache"],
+                "localDisk": {"hostPath": "/data/models", "namespace": "lens-edit"},
+            },
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+        ),
+        (
+            {
+                "id": "vol-1",
+                "clusterId": "cluster-1",
+                "name": "models",
+                "status": "ready",
+                "kind": "nfs",
+                "capacity": "10Gi",
+                "readOnly": True,
+                "purposes": ["model-cache"],
+                "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+            },
+            {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+        ),
+    )
+    for volume_payload, expected_source in cases:
 
         async def fake_get_volume(_volume_id, _request, _payload=volume_payload):
             return _payload
@@ -1347,10 +1657,207 @@ async def test_model_binding_resolves_local_disk_and_nfs_namespace(monkeypatch):
         monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
         binding = await composition.model_binding(
             None,
-            {"clusterId": "cluster-1", "namespace": "lens-edit", "modelCacheEntryId": "mc-1"},
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
         )
-        assert binding["namespace"] == "lens-edit"
-        assert binding["pvcName"] == "prism-storage-vol-1"
+        assert binding["namespace"] == "deploy-ns"
+        assert binding["volumeSource"] == expected_source
+        assert binding["storageVolumeId"] == "vol-1"
+        assert "pvcName" not in binding
+
+
+@pytest.mark.asyncio
+async def test_model_binding_reports_storage_auth_failure_as_401(monkeypatch):
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.model_cache import router as model_cache_router
+    from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
+
+    async def fake_require_internal(_request, _path):
+        return None
+
+    async def fake_get_entry(entry_id, _request):
+        return {
+            "id": entry_id,
+            "clusterId": "cluster-1",
+            "storageVolumeId": "vol-1",
+            "status": "ready",
+            "nodeProgress": [{"node": "*", "status": "ready"}],
+            "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
+        }
+
+    async def fake_get_volume(_volume_id, _request):
+        return {
+            "id": "vol-1",
+            "clusterId": "cluster-1",
+            "name": "models",
+            "status": "ready",
+            "kind": "nfs",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+
+    async def unauthorized(*_args, **_kwargs):
+        raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+    monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
+    monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
+    monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
+    monkeypatch.setattr(storage_service, "resolve_mount_source", unauthorized)
+    response = await source_response(
+        composition.model_binding(
+            None,
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
+        )
+    )
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("level", "volume", "allowed"),
+    [
+        ("baseline", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, True),
+        (
+            "baseline",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+        ("restricted", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, False),
+        (
+            "restricted",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+    ],
+)
+def test_check_target_enforces_pod_security_for_inline_storage(monkeypatch, level, volume, allowed):
+    parsed = [workload(replicas=1)]
+    pod = parsed[0]["spec"]["template"]["spec"]
+    pod["volumes"] = [{"name": "model-cache", **volume}]
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl(args, **kwargs):
+        if args[:2] == ["get", "namespace"]:
+            return SimpleNamespace(
+                ok=True,
+                stdout=json.dumps(
+                    {
+                        "metadata": {
+                            "name": "lens-deploy-1",
+                            "labels": {"pod-security.kubernetes.io/enforce": level},
+                        }
+                    }
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl)
+    body = {"clusterId": "fixture", "clusterSessionId": "session", "namespace": "lens-deploy-1"}
+    if allowed:
+        result = asyncio.run(composition.check_target(None, body, parsed))
+        assert result["demand"] == {}
+        assert not any("Pod Security" in warning for warning in result["warnings"])
+    else:
+        with pytest.raises(GuideError, match="Pod Security"):
+            asyncio.run(composition.check_target(None, body, parsed))
+
+
+def test_check_target_uses_planned_namespace_labels_and_warns_when_unreadable(monkeypatch):
+    parsed = [
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "lens-deploy-1",
+                "labels": {"pod-security.kubernetes.io/enforce": "restricted"},
+            },
+        },
+        workload(replicas=1),
+    ]
+    parsed[1]["spec"]["template"]["spec"]["volumes"] = [
+        {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}
+    ]
+
+    async def session(*_):
+        return SimpleNamespace(server_id="fixture")
+
+    async def kubectl_403(args, **kwargs):
+        if args[:2] == ["get", "namespace"]:
+            return SimpleNamespace(ok=False, stdout="", stderr="Error from server (Forbidden): is forbidden")
+        return SimpleNamespace(ok=True, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(composition, "validate_planning_session", session)
+    monkeypatch.setattr(composition, "run_kubectl", kubectl_403)
+    body = {"clusterId": "fixture", "clusterSessionId": "session", "namespace": "lens-deploy-1"}
+    with pytest.raises(GuideError, match="Pod Security"):
+        asyncio.run(composition.check_target(None, body, parsed))
+
+    parsed[0]["metadata"]["labels"] = {}
+    result = asyncio.run(composition.check_target(None, body, parsed))
+    assert any("could not be read" in warning for warning in result["warnings"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry_override",
+    [
+        {"pendingSyncNodes": ["node-2"]},
+        {"nodeProgress": [{"node": "node-1", "status": "ready"}, {"node": "node-2", "status": "downloading"}]},
+        {"status": "downloading"},
+    ],
+)
+async def test_model_binding_rejects_pending_sync_and_unready_entries(monkeypatch, entry_override):
+    from llm_d_lens.model_cache import router as model_cache_router
+    from llm_d_lens.storage import router as storage_router
+    from llm_d_lens.storage import service as storage_service
+
+    async def fake_require_internal(_request, _path):
+        return None
+
+    entry = {
+        "id": "mc-1",
+        "clusterId": "cluster-1",
+        "storageVolumeId": "vol-1",
+        "status": "ready",
+        "nodeProgress": [{"node": "*", "status": "ready"}],
+        "source": {"kind": "huggingface", "huggingface": {"repoId": "org/model", "revision": "main"}},
+        **entry_override,
+    }
+    volume = {
+        "id": "vol-1",
+        "clusterId": "cluster-1",
+        "name": "models",
+        "status": "ready",
+        "kind": "nfs",
+        "capacity": "10Gi",
+        "readOnly": True,
+        "purposes": ["model-cache"],
+        "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+    }
+
+    async def fake_get_entry(_entry_id, _request):
+        return entry
+
+    async def fake_get_volume(_volume_id, _request):
+        return volume
+
+    monkeypatch.setattr(composition, "require_internal_permission", fake_require_internal)
+    monkeypatch.setattr(model_cache_router, "get_entry", fake_get_entry)
+    monkeypatch.setattr(storage_router, "get_volume", fake_get_volume)
+    monkeypatch.setattr(
+        storage_service, "scoped_runner", lambda _cluster_id: (_ for _ in ()).throw(FileNotFoundError("missing"))
+    )
+    with pytest.raises(GuideError, match="ready and synchronized") as error:
+        await composition.model_binding(
+            None,
+            {"clusterId": "cluster-1", "namespace": "deploy-ns", "modelCacheEntryId": "mc-1"},
+        )
+    assert error.value.status == 409
 
 
 @pytest.mark.asyncio
@@ -1406,6 +1913,131 @@ async def test_render_router_applies_provider_transport_after_overrides(tmp_path
     }
     await composition.render_router(catalog, override_set_body)
     assert calls[-1][-4:] == expected_transport
+
+
+@pytest.mark.asyncio
+async def test_render_router_marks_namespaced_rbac_only(tmp_path, monkeypatch):
+    from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+
+    archive = tmp_path / "llm-d-router-standalone-1.0.0.tgz"
+    archive.write_bytes(b"tgz")
+    chart_labels = {"app.kubernetes.io/component": "router"}
+    chart_annotations = {"chart.example/keep": "true"}
+    rendered = [
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": {"app.kubernetes.io/name": "router"},
+                "annotations": chart_annotations,
+            },
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "rel-epp"},
+            "subjects": [{"kind": "ServiceAccount", "name": "rel-epp", "namespace": "models"}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": "rel-auth", "labels": chart_labels, "annotations": chart_annotations},
+            "rules": [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": "rel-auth", "labels": chart_labels, "annotations": chart_annotations},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": "rel-auth",
+            },
+            "subjects": [{"kind": "ServiceAccount", "name": "rel-epp", "namespace": "models"}],
+        },
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "rel-epp",
+                "namespace": "models",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "spec": {"template": {"spec": {"containers": [{"name": "epp", "image": "router:pinned"}]}}},
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "rel-config", "namespace": "models", "labels": chart_labels},
+            "data": {"key": "value"},
+        },
+    ]
+    rendered_text = composition.dump(rendered)
+
+    async def fake_chart_archive(chart, version):
+        return archive
+
+    async def fake_command(argv, timeout=90):
+        return rendered_text
+
+    monkeypatch.setattr(composition, "chart_archive", fake_chart_archive)
+    monkeypatch.setattr(composition, "command", fake_command)
+    catalog = {"assets": [{"path": "router.yaml", "kind": "values", "content": "router: {}\n"}]}
+    body = {
+        "namespace": "models",
+        "router": {"mode": "standalone", "release": "rel", "values": [{"path": "router.yaml"}]},
+    }
+
+    docs = await composition.render_router(catalog, body)
+    by_ref = {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+    marker = deployment_rbac_labels("models")
+    assert by_ref[("ServiceAccount", "rel-epp")]["metadata"]["labels"] == {
+        "app.kubernetes.io/name": "router",
+        **marker,
+    }
+    for kind, name in (("Role", "rel-epp"), ("RoleBinding", "rel-epp")):
+        metadata = by_ref[(kind, name)]["metadata"]
+        assert metadata["annotations"] == chart_annotations
+        assert metadata["labels"] == {**chart_labels, **marker}
+    assert by_ref[("ServiceAccount", "rel-epp")]["metadata"]["annotations"] == chart_annotations
+    for kind, name in (("ClusterRole", "rel-auth"), ("ClusterRoleBinding", "rel-auth")):
+        metadata = by_ref[(kind, name)]["metadata"]
+        assert metadata == {
+            "name": name,
+            "labels": chart_labels,
+            "annotations": chart_annotations,
+        }
+    assert by_ref[("Deployment", "rel-epp")]["metadata"] == {
+        "name": "rel-epp",
+        "namespace": "models",
+        "labels": chart_labels,
+        "annotations": chart_annotations,
+    }
+    assert by_ref[("ConfigMap", "rel-config")]["metadata"] == {
+        "name": "rel-config",
+        "namespace": "models",
+        "labels": chart_labels,
+    }
 
 
 @pytest.mark.asyncio

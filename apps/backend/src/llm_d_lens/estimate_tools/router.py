@@ -13,8 +13,6 @@ from .models import (
     BatchResult,
     EstimateRequest,
     OptimizeRequest,
-    RecommendationRequest,
-    RecommendationResult,
     ToolSupport,
 )
 from .service import activate_managed_blis, default_estimator
@@ -100,7 +98,7 @@ async def install_managed_blis_endpoint(request: Request, payload: ManagedBlisIn
     summary="Check selected tools against an exact request.",
     description=(
         "Return independent support evidence for the selected tools without execution. "
-        "Omitted selection defaults to AISimulate. This endpoint does not probe dual-tool recommendation."
+        "Omitted selection defaults to AISimulate."
     ),
 )
 async def support_endpoint(payload: EstimateRequest | OptimizeRequest, request: Request) -> list[ToolSupport]:
@@ -124,21 +122,6 @@ async def support_endpoint(payload: EstimateRequest | OptimizeRequest, request: 
 )
 async def estimate_endpoint(payload: EstimateRequest, request: Request) -> BatchResult:
     return await _connected(request, default_estimator().estimate(payload))
-
-
-@router.post(
-    "/recommend",
-    response_model=RecommendationResult,
-    operation_id="recommend_estimate_tools_configurations",
-    summary="Search AISimulate and BLIS concurrently and combine their candidates.",
-    description=(
-        "Run a bounded aggregated search at a fixed workload with both tools. Return the candidate union, "
-        "deduplicated by effective configuration, with generating tools, independent evidence and per-tool status. "
-        "No cross-tool ranking, metric averaging or cross-evaluation is performed."
-    ),
-)
-async def recommend_endpoint(payload: RecommendationRequest, request: Request) -> RecommendationResult:
-    return await _connected(request, default_estimator().recommend(payload))
 
 
 @router.post(

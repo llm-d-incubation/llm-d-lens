@@ -38,6 +38,38 @@ def serving_arguments(model: dict[str, Any], component: dict[str, Any]) -> dict[
     return result
 
 
+def set_rendering_model(documents: list[dict[str, Any]], model: str) -> int:
+    """Point every rendered vLLM render/tokenizer Deployment at ``model``.
+
+    Upstream tokenizer/render overlays pin the Guide's reference model in
+    ``args[0]`` (``vllm launch render <model>``). The EPP sends its
+    ``token-producer`` ``modelName`` on every render and vLLM rejects a
+    mismatch, so the pool must carry the configured model instead.
+
+    Only the model argument is rewritten; the overlay's vLLM/CPU image pairing
+    is left to upstream release metadata rather than hardcoded here. (llm-d
+    v1.1.0's XPU tokenizer overlay still pins vllm-openai-cpu:v0.30.0 while its
+    model-server base is v0.34.0; that vendor image skew, if any, is upstream's
+    to fix -- Lens must not guess a replacement image tag.)
+
+    Returns the number of render containers patched.
+    """
+    patched = 0
+    for document in documents:
+        if not isinstance(document, dict) or document.get("kind") != "Deployment":
+            continue
+        containers = ((document.get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") or []
+        for container in containers:
+            command = [str(item) for item in container.get("command") or []]
+            if command[:3] != ["vllm", "launch", "render"]:
+                continue
+            args = container.get("args")
+            if isinstance(args, list) and args:
+                args[0] = model
+                patched += 1
+    return patched
+
+
 def set_vllm_argument(args: list[str], name: str, value: object) -> list[str]:
     """Replace all occurrences, including the two-token form used by Guides."""
     boolean = name in {"enable-auto-tool-choice", "enable-prefix-caching", "enforce-eager"} and str(value).lower() in {

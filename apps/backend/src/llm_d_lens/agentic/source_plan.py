@@ -20,6 +20,7 @@ from llm_d_lens.configuration.models import RenderRequest
 from llm_d_lens.configuration.plan_models import DeploymentRequirements, OptimizationDecision
 from llm_d_lens.configuration.service import render_configuration
 from llm_d_lens.deploy.contracts import DeploymentRunCreateRequest, RuntimeBinding
+from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
 from llm_d_lens.deploy.source_catalog import DEFINITION
 from llm_d_lens.deploy.source_composition import (
     GuideError,
@@ -209,7 +210,6 @@ def source_configuration(run, bundle, endpoint):
                     "modelServer": "vllm",
                     "modelSource": "cached-readonly",
                     "storageVolumeId": binding["storageVolumeId"],
-                    "modelPvcClaimName": binding["pvcName"],
                     "namespaceLabels": next(
                         (doc["metadata"].get("labels", {}) for doc in parsed if doc["kind"] == "Namespace"), {}
                     ),
@@ -538,6 +538,10 @@ async def render_source_plan(service, run_id, payload, request):
                     rendered_candidate,
                 )
             except (GuideError, ValueError) as error:
+                if isinstance(error, ClusterInventoryAuthError) or (
+                    isinstance(error, GuideError) and error.status == 401
+                ):
+                    raise
                 logger.warning("Source candidate %s rejected: %s", proposal.candidate_id, error)
                 outcome = str(error)
             timing_logger.info(
@@ -548,9 +552,19 @@ async def render_source_plan(service, run_id, payload, request):
             )
             return outcome
 
-    async with asyncio.timeout(original.request.execution_policy.max_total_duration_minutes * 60):
-        async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(evaluate(proposal)) for proposal in payload.candidates]
+    try:
+        async with asyncio.timeout(original.request.execution_policy.max_total_duration_minutes * 60):
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(evaluate(proposal)) for proposal in payload.candidates]
+    except BaseExceptionGroup as group_error:
+        auth_errors = [
+            error
+            for error in group_error.exceptions
+            if isinstance(error, ClusterInventoryAuthError) or (isinstance(error, GuideError) and error.status == 401)
+        ]
+        if auth_errors:
+            raise auth_errors[0] from None
+        raise
     accepted, rejected = {}, []
     updated: dict[str, PlannedCandidate] = {}
     for proposal, task in zip(payload.candidates, tasks, strict=True):

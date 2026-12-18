@@ -21,6 +21,9 @@ from llm_d_lens.model_service.contracts import ModelServiceGroup, ModelServiceMe
 from llm_d_lens.model_service.gateway_contracts import GatewayOperation
 from llm_d_lens.model_service.gateway_ops import REWRITE_CRD_ANNOTATION, GatewayOpsService
 from llm_d_lens.model_service.gateway_providers import (
+    AUTHZ_SERVICE_NAME,
+    AUTHZ_SERVICE_PORT,
+    AUTHZ_TLS_DR_NAME,
     CLUSTER_LABEL,
     MANAGED_LABEL,
     MANAGED_VALUE,
@@ -187,6 +190,146 @@ class _BusyPortRunner(_FakeRunner):
                 stdout='{"items":[{"metadata":{"namespace":"other","name":"other-svc"},'
                 '"spec":{"ports":[{"nodePort":30999}]}}]}'
             )
+        return await super().run(argv, cwd=cwd, env=env, input=input, timeout=timeout)
+
+
+_AUTHZ_HOST = "10.0.0.9"
+_AUTHZ_PORT = 3001
+_AUTHZ_NAMESPACE = "lens-gateway"
+
+
+def _authz_service_document(target_port: int) -> dict:
+    return {
+        "kind": "Service",
+        "metadata": {"name": AUTHZ_SERVICE_NAME, "namespace": _AUTHZ_NAMESPACE},
+        "spec": {"ports": [{"name": "http", "port": AUTHZ_SERVICE_PORT, "targetPort": target_port, "protocol": "TCP"}]},
+    }
+
+
+def _authz_endpoints_document(host: str = _AUTHZ_HOST, port: int = _AUTHZ_PORT) -> dict:
+    return {
+        "kind": "Endpoints",
+        "metadata": {"name": AUTHZ_SERVICE_NAME, "namespace": _AUTHZ_NAMESPACE},
+        "subsets": [
+            {
+                "addresses": [{"ip": host}],
+                "ports": [{"name": "http", "port": port, "protocol": "TCP"}],
+            }
+        ],
+    }
+
+
+def _authz_destination_rule_document(*, tls_insecure: bool, namespace: str = _AUTHZ_NAMESPACE) -> dict:
+    traffic_policy: dict = {}
+    if tls_insecure:
+        traffic_policy["tls"] = {"mode": "SIMPLE", "insecureSkipVerify": True}
+    return {
+        "kind": "DestinationRule",
+        "metadata": {"name": AUTHZ_TLS_DR_NAME, "namespace": namespace},
+        "spec": {
+            "host": f"{AUTHZ_SERVICE_NAME}.{namespace}.svc.cluster.local",
+            "trafficPolicy": traffic_policy,
+        },
+    }
+
+
+def _authz_policy_document(cluster_id: str) -> dict:
+    return {
+        "kind": "EnvoyFilter",
+        "metadata": {"name": "lens-inference-gateway-authz", "namespace": _AUTHZ_NAMESPACE},
+        "spec": {
+            "configPatches": [
+                {
+                    "patch": {
+                        "value": {
+                            "typed_config": {
+                                "http_service": {
+                                    "path_prefix": f"/api/v1/internal/model-gateway/authorize/cluster/{cluster_id}"
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+    }
+
+
+def _not_found_result(resource: str) -> _Result:
+    return _Result(returncode=1, stderr=f'Error from server (NotFound): {resource} "{AUTHZ_SERVICE_NAME}" not found')
+
+
+def _forbidden_result(resource: str) -> _Result:
+    return _Result(
+        returncode=1, stderr=f'Error from server (Forbidden): {resource} "{AUTHZ_SERVICE_NAME}" is forbidden'
+    )
+
+
+_UNSET = object()
+
+
+class _AuthzRunner(_FakeRunner):
+    """Fake kubectl serving authz policy and live backend resource reads."""
+
+    def __init__(
+        self,
+        calls: list,
+        *,
+        cluster_id: str,
+        service=_UNSET,
+        endpoints=_UNSET,
+        destination_rule=_UNSET,
+        policy=_UNSET,
+        record: dict | None = None,
+        repair_on_apply: bool = False,
+    ) -> None:
+        super().__init__(calls)
+        self.service = _authz_service_document(_AUTHZ_PORT) if service is _UNSET else service
+        self.endpoints = _authz_endpoints_document() if endpoints is _UNSET else endpoints
+        self.destination_rule = (
+            _authz_destination_rule_document(tls_insecure=False) if destination_rule is _UNSET else destination_rule
+        )
+        self.policy = _authz_policy_document(cluster_id) if policy is _UNSET else policy
+        self.record = record
+        self.repair_on_apply = repair_on_apply
+
+    @staticmethod
+    def _reply(value):
+        if isinstance(value, _Result):
+            return value
+        return _Result(stdout=json.dumps(value))
+
+    async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
+        args = [str(item) for item in argv]
+        if args[:4] == ["kubectl", "get", "service", AUTHZ_SERVICE_NAME]:
+            self.calls.append((argv, input))
+            return self._reply(self.service)
+        if args[:4] == ["kubectl", "get", "endpoints", AUTHZ_SERVICE_NAME]:
+            self.calls.append((argv, input))
+            return self._reply(self.endpoints)
+        if args[:4] == ["kubectl", "get", "destinationrule.networking.istio.io", AUTHZ_TLS_DR_NAME]:
+            self.calls.append((argv, input))
+            return self._reply(self.destination_rule)
+        if args[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+            self.calls.append((argv, input))
+            return self._reply(self.policy)
+        if self.record is not None and args[:4] == ["kubectl", "get", "configmap", "lens-admin-verification"]:
+            self.calls.append((argv, input))
+            return _Result(stdout=json.dumps({"data": self.record}))
+        if self.repair_on_apply and args[:3] == ["kubectl", "apply", "-f"] and input:
+            try:
+                documents = [doc for doc in yaml.safe_load_all(input) if isinstance(doc, dict)]
+            except yaml.YAMLError:
+                documents = []
+            for document in documents:
+                kind = document.get("kind")
+                name = (document.get("metadata") or {}).get("name")
+                if kind == "Service" and name == AUTHZ_SERVICE_NAME:
+                    self.service = document
+                elif kind == "Endpoints" and name == AUTHZ_SERVICE_NAME:
+                    self.endpoints = document
+                elif kind == "DestinationRule" and name == AUTHZ_TLS_DR_NAME:
+                    self.destination_rule = document
         return await super().run(argv, cwd=cwd, env=env, input=input, timeout=timeout)
 
 
@@ -2689,25 +2832,285 @@ async def test_model_rewrite_available_trusts_discovery_not_found_over_the_recor
 
 @pytest.mark.asyncio
 async def test_gateway_authz_state_rejects_an_empty_policy_path(monkeypatch):
-    monkeypatch.setattr(gateway_ops_module, "resolve_authz_endpoint", lambda _value: ("10.0.0.9", 3003))
-
-    class _Runner:
-        async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
-            return _Result(stdout=json.dumps({"spec": {"configPatches": []}}))
-
-    service = GatewayOpsService(runner_factory=lambda _cid: _Runner())
-    cluster = SimpleNamespace(gateway_authz_host="10.0.0.9")
+    monkeypatch.setattr(gateway_ops_module, "resolve_authz_endpoint", lambda _value: (_AUTHZ_HOST, _AUTHZ_PORT))
+    runner = _AuthzRunner([], cluster_id="cluster-a", policy={"spec": {"configPatches": []}})
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+    cluster = SimpleNamespace(gateway_authz_host=_AUTHZ_HOST)
 
     assert (
         await service._gateway_authz_state_for_cluster(
             "cluster-a",
             cluster,
-            namespace="lens-gateway",
+            namespace=_AUTHZ_NAMESPACE,
             gateway_name="lens-inference-gateway",
             provider="istio",
         )
         == "stale"
     )
+
+
+def _patch_authz_backend(
+    monkeypatch, *, host: str = _AUTHZ_HOST, port: int | None = _AUTHZ_PORT, tls_insecure: bool = False
+):
+    monkeypatch.setattr(gateway_ops_module, "resolve_authz_endpoint", lambda _value: (host, port))
+    monkeypatch.delenv("LENS_MODEL_GATEWAY_AUTHZ_TLS_INSECURE", raising=False)
+    monkeypatch.setattr(gateway_ops_module.hostinfo, "current_serving_tls", lambda: tls_insecure)
+
+
+@pytest.mark.asyncio
+async def test_gateway_authz_state_matches_live_service_endpoints_and_destination_rule(monkeypatch):
+    _patch_authz_backend(monkeypatch)
+    runner = _AuthzRunner([], cluster_id="cluster-authz-match")
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        "cluster-authz-match",
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "matches"
+
+
+@pytest.mark.asyncio
+async def test_gateway_authz_state_matches_insecure_destination_rule(monkeypatch):
+    _patch_authz_backend(monkeypatch, tls_insecure=True)
+    runner = _AuthzRunner(
+        [],
+        cluster_id="cluster-authz-tls-match",
+        destination_rule=_authz_destination_rule_document(tls_insecure=True),
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        "cluster-authz-tls-match",
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "matches"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service_doc", "endpoints_doc"),
+    [
+        (_authz_service_document(3003), _UNSET),
+        (_UNSET, _authz_endpoints_document(host="10.0.0.10")),
+        (_UNSET, _authz_endpoints_document(port=3003)),
+        (_not_found_result("services"), _UNSET),
+        (_UNSET, _not_found_result("endpoints")),
+    ],
+    ids=[
+        "service-target-port",
+        "endpoints-host",
+        "endpoints-port",
+        "service-missing",
+        "endpoints-missing",
+    ],
+)
+async def test_gateway_authz_state_detects_live_backend_resource_drift(monkeypatch, service_doc, endpoints_doc):
+    _patch_authz_backend(monkeypatch)
+    runner = _AuthzRunner(
+        [],
+        cluster_id="cluster-authz-drift",
+        service=service_doc,
+        endpoints=endpoints_doc,
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        "cluster-authz-drift",
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "stale"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tls_insecure", "destination_rule"),
+    [
+        (True, _not_found_result("destinationrules")),
+        (True, _authz_destination_rule_document(tls_insecure=False)),
+        (False, _authz_destination_rule_document(tls_insecure=True)),
+    ],
+    ids=["insecure-desired-missing", "insecure-desired-plaintext", "plaintext-desired-simple"],
+)
+async def test_gateway_authz_state_detects_destination_rule_tls_drift(monkeypatch, tls_insecure, destination_rule):
+    _patch_authz_backend(monkeypatch, tls_insecure=tls_insecure)
+    runner = _AuthzRunner(
+        [],
+        cluster_id="cluster-authz-tls-drift",
+        destination_rule=destination_rule,
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        "cluster-authz-tls-drift",
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "stale"
+
+
+@pytest.mark.asyncio
+async def test_gateway_authz_backend_drift_reads_service_endpoints_and_destination_rule_concurrently(monkeypatch):
+    import asyncio
+
+    _patch_authz_backend(monkeypatch)
+    cluster_id = "cluster-authz-concurrent"
+    started = 0
+    all_started = asyncio.Event()
+    timed_out = False
+
+    class _ConcurrentAuthzRunner(_AuthzRunner):
+        async def run(self, argv, *, cwd=None, env=None, input=None, timeout=10):  # noqa: A002
+            nonlocal started, timed_out
+            args = [str(item) for item in argv]
+            is_authz_read = (
+                args[:4] == ["kubectl", "get", "service", AUTHZ_SERVICE_NAME]
+                or args[:4] == ["kubectl", "get", "endpoints", AUTHZ_SERVICE_NAME]
+                or args[:4] == ["kubectl", "get", "destinationrule.networking.istio.io", AUTHZ_TLS_DR_NAME]
+            )
+            if is_authz_read:
+                started += 1
+                if started == 3:
+                    all_started.set()
+                try:
+                    await asyncio.wait_for(all_started.wait(), timeout=1)
+                except TimeoutError:
+                    timed_out = True
+            return await super().run(argv, cwd=cwd, env=env, input=input, timeout=timeout)
+
+    runner = _ConcurrentAuthzRunner([], cluster_id=cluster_id, service=_authz_service_document(3003))
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        cluster_id,
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert started == 3
+    assert timed_out is False
+    assert state == "stale"
+
+
+@pytest.mark.asyncio
+async def test_gateway_authz_state_with_unknown_port_keeps_policy_only_matching(monkeypatch):
+    _patch_authz_backend(monkeypatch, port=None)
+    runner = _AuthzRunner(
+        [],
+        cluster_id="cluster-authz-unknown-port",
+        service=_not_found_result("services"),
+        endpoints=_not_found_result("endpoints"),
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        "cluster-authz-unknown-port",
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "matches"
+    assert not any(list(call[0][:4]) == ["kubectl", "get", "service", AUTHZ_SERVICE_NAME] for call in runner.calls)
+    assert not any(list(call[0][:4]) == ["kubectl", "get", "endpoints", AUTHZ_SERVICE_NAME] for call in runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_gateway_authz_state_skips_unreadable_backend_resources(monkeypatch):
+    _patch_authz_backend(monkeypatch)
+    runner = _AuthzRunner(
+        [],
+        cluster_id="cluster-authz-unreadable",
+        service=_forbidden_result("services"),
+        endpoints=_forbidden_result("endpoints"),
+        destination_rule=_forbidden_result("destinationrules"),
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        "cluster-authz-unreadable",
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "matches"
+
+
+@pytest.mark.asyncio
+async def test_gateway_authz_state_readable_backend_drift_beats_unreadable_policy_and_record(monkeypatch):
+    _patch_authz_backend(monkeypatch)
+    cluster_id = "cluster-authz-drift-record"
+    runner = _AuthzRunner(
+        [],
+        cluster_id=cluster_id,
+        service=_authz_service_document(3003),
+        policy=_forbidden_result("envoyfilters.networking.istio.io"),
+        record={
+            "clusterId": cluster_id,
+            "component.gateway.authz.key": "gateway.authz",
+            "component.gateway.authz.state": "installed",
+            "component.gateway.authz.clusterId": cluster_id,
+        },
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        cluster_id,
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "stale"
+
+
+@pytest.mark.asyncio
+async def test_gateway_authz_state_unreadable_policy_without_drift_still_uses_record_proof(monkeypatch):
+    _patch_authz_backend(monkeypatch)
+    cluster_id = "cluster-authz-record-proof"
+    runner = _AuthzRunner(
+        [],
+        cluster_id=cluster_id,
+        policy=_forbidden_result("envoyfilters.networking.istio.io"),
+        record={
+            "clusterId": cluster_id,
+            "component.gateway.authz.key": "gateway.authz",
+            "component.gateway.authz.state": "installed",
+            "component.gateway.authz.clusterId": cluster_id,
+        },
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+
+    state = await service._gateway_authz_state_for_cluster(
+        cluster_id,
+        SimpleNamespace(gateway_authz_host=_AUTHZ_HOST),
+        namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        provider="istio",
+    )
+
+    assert state == "matches"
 
 
 @pytest.mark.asyncio
@@ -3536,6 +3939,164 @@ async def test_reconcile_accepts_unreadable_authz_with_same_cluster_record_evide
 
 
 @pytest.mark.asyncio
+async def test_reconcile_non_admin_stale_authz_endpoints_hands_off_repair_with_desired_manifest(monkeypatch):
+    cluster_id = "cluster-authz-ep-drift"
+    _seed_member(cluster_id)
+    cluster = SimpleNamespace(
+        id=cluster_id,
+        gateway_provider="istio",
+        gateway_namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host=_AUTHZ_HOST,
+        gateway_port=None,
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: None)
+    monkeypatch.setattr(gateway_ops_module, "cluster_kubeconfig_namespace", lambda _cid: None)
+    _patch_authz_backend(monkeypatch)
+    runner = _AuthzRunner(
+        [],
+        cluster_id=cluster_id,
+        endpoints=_authz_endpoints_document(host="10.0.0.10"),
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+    monkeypatch.setattr(
+        service,
+        "probe_capabilities",
+        AsyncMock(
+            return_value=gateway_ops_module.ClusterGatewayCapabilities(
+                can_manage_gateway_infra=False,
+                can_reconcile_routes=False,
+                access_mode="non_admin",
+                permitted_member_namespaces=frozenset(),
+                probe_conclusive=True,
+            )
+        ),
+    )
+
+    operation = await service.reconcile_cluster_gateway(cluster_id)
+
+    assert operation.status == "succeeded", operation.message
+    handoff = service.handoff_from_operation(operation)
+    assert handoff is not None
+    assert handoff["mode"] == "gateway_repair"
+    assert operation.detail_json["mode"] == "gateway_repair"
+    assert operation.detail_json["authzState"] == "stale"
+    script = handoff["adminScript"]
+    assert "kind: Service" in script
+    assert "targetPort: 3001" in script
+    assert "kind: Endpoints" in script
+    assert "ip: 10.0.0.9" in script
+    assert "port: 3001" in script
+    assert "kind: DestinationRule" in script
+    assert AUTHZ_TLS_DR_NAME in script
+
+
+@pytest.mark.asyncio
+async def test_reconcile_admin_stale_authz_backend_installs_current_authz_manifest(monkeypatch):
+    cluster_id = "cluster-authz-admin-drift"
+    _seed_member(cluster_id)
+    cluster = SimpleNamespace(
+        id=cluster_id,
+        gateway_provider="istio",
+        gateway_namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host=_AUTHZ_HOST,
+        gateway_port=None,
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: None)
+    monkeypatch.setattr(gateway_ops_module, "cluster_kubeconfig_namespace", lambda _cid: None)
+    _patch_authz_backend(monkeypatch)
+    runner = _AuthzRunner(
+        [],
+        cluster_id=cluster_id,
+        service=_authz_service_document(3003),
+        repair_on_apply=True,
+    )
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+    admin_caps = gateway_ops_module.ClusterGatewayCapabilities(
+        can_manage_gateway_infra=True,
+        can_manage_gateway_config=True,
+        can_reconcile_routes=True,
+        access_mode="admin",
+        can_read_gateway_namespace=True,
+        can_port_forward_gateway=True,
+        permitted_member_namespaces=frozenset(),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=admin_caps))
+
+    operation = await service.reconcile_cluster_gateway(cluster_id)
+
+    assert operation.status == "succeeded"
+    applied_authz_docs: dict[tuple[str, str], dict] = {}
+    for argv, body in runner.calls:
+        if list(argv[:3]) != ["kubectl", "apply", "-f"] or not body:
+            continue
+        for document in yaml.safe_load_all(body):
+            if not isinstance(document, dict):
+                continue
+            kind = document.get("kind")
+            name = (document.get("metadata") or {}).get("name")
+            if kind in {"Service", "Endpoints", "DestinationRule"} and name in {
+                AUTHZ_SERVICE_NAME,
+                AUTHZ_TLS_DR_NAME,
+            }:
+                applied_authz_docs[(kind, name)] = document
+    service_doc = applied_authz_docs[("Service", AUTHZ_SERVICE_NAME)]
+    endpoints_doc = applied_authz_docs[("Endpoints", AUTHZ_SERVICE_NAME)]
+    assert service_doc["spec"]["ports"][0]["targetPort"] == _AUTHZ_PORT
+    assert endpoints_doc["subsets"][0]["addresses"][0]["ip"] == _AUTHZ_HOST
+    assert endpoints_doc["subsets"][0]["ports"][0]["port"] == _AUTHZ_PORT
+    assert ("DestinationRule", AUTHZ_TLS_DR_NAME) in applied_authz_docs
+
+
+@pytest.mark.asyncio
+async def test_reconcile_route_only_matching_authz_skips_shared_gateway_update(monkeypatch):
+    cluster_id = "cluster-authz-route-only"
+    _seed_member(cluster_id)
+    cluster = SimpleNamespace(
+        id=cluster_id,
+        gateway_provider="istio",
+        gateway_namespace=_AUTHZ_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host=_AUTHZ_HOST,
+        gateway_port=None,
+    )
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: None)
+    monkeypatch.setattr(gateway_ops_module, "cluster_kubeconfig_namespace", lambda _cid: None)
+    _patch_authz_backend(monkeypatch)
+    runner = _AuthzRunner([], cluster_id=cluster_id)
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+    caps = gateway_ops_module.ClusterGatewayCapabilities(
+        can_manage_gateway_infra=False,
+        can_manage_gateway_config=False,
+        can_reconcile_routes=True,
+        access_mode="non_admin",
+        can_read_gateway_namespace=True,
+        permitted_member_namespaces=frozenset(),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+    install = AsyncMock(side_effect=AssertionError("shared Gateway update should be skipped"))
+    monkeypatch.setattr(service, "install_inference_gateway", install)
+    logs: list[str] = []
+
+    async def on_log(message: str) -> None:
+        logs.append(message)
+
+    operation = await service.reconcile_cluster_gateway(cluster_id, on_log=on_log)
+
+    assert operation.status == "succeeded"
+    assert operation.detail_json["authzState"] == "matches"
+    assert operation.detail_json["routes"] == 1
+    install.assert_not_awaited()
+    assert any("Skipping shared Gateway update" in message for message in logs)
+
+
+@pytest.mark.asyncio
 async def test_gateway_repair_script_grants_authz_read_and_writes_the_record(monkeypatch):
     import subprocess
 
@@ -3636,6 +4197,7 @@ async def test_gateway_authz_state_matches_a_recorded_legacy_cluster_path(monkey
         gateway_authz_host="10.0.0.9",
         gateway_port=None,
     )
+    _patch_authz_backend(monkeypatch)
     monkeypatch.setattr(gateway_ops_module, "legacy_authz_cluster_ids", lambda _cid: ("deleted-old",))
 
     class _Runner:
@@ -3643,6 +4205,12 @@ async def test_gateway_authz_state_matches_a_recorded_legacy_cluster_path(monkey
             argv = [str(item) for item in argv]
             if "jsonpath={.metadata.uid}" in " ".join(argv):
                 return _Result(stdout=str(uuid.uuid4()))
+            if argv[:4] == ["kubectl", "get", "service", AUTHZ_SERVICE_NAME]:
+                return _Result(stdout=json.dumps(_authz_service_document(_AUTHZ_PORT)))
+            if argv[:4] == ["kubectl", "get", "endpoints", AUTHZ_SERVICE_NAME]:
+                return _Result(stdout=json.dumps(_authz_endpoints_document()))
+            if argv[:4] == ["kubectl", "get", "destinationrule.networking.istio.io", AUTHZ_TLS_DR_NAME]:
+                return _Result(stdout=json.dumps(_authz_destination_rule_document(tls_insecure=False)))
             if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
                 return _Result(
                     stdout=json.dumps(

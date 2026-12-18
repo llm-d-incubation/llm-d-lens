@@ -1,4 +1,5 @@
 import hashlib
+import json
 import shlex
 from pathlib import Path
 from types import SimpleNamespace
@@ -418,10 +419,16 @@ async def test_helm_kustomize_deploy_wires_post_renderer_for_direct_and_bundle(t
 
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    direct_commands: list[list[str]] = []
+
+    async def direct_bundle_runner(command):
+        direct_commands.append(command)
+        return 0, "kind: Deployment\n", ""
 
     # __new__-constructed adapter (no _environment)
     adapter = HelmKustomizeGuideAdapter.__new__(HelmKustomizeGuideAdapter)
     adapter._runner = ok_runner
+    adapter._bundle_command_runner = direct_bundle_runner
     adapter._namespace_prefix = "llmd-"
     adapter._helm_path = Path("helm")
     adapter._kubectl_path = Path("/opt/kubectl")
@@ -443,6 +450,8 @@ async def test_helm_kustomize_deploy_wires_post_renderer_for_direct_and_bundle(t
         artifact,
         {"namespace": "llmd-run", "provenance": {"cluster_server_id": "cluster-hk"}},
     )
+    assert direct_commands[0][:2] == ["helm", "template"]
+    assert "--post-renderer" not in direct_commands[0]
     assert "--post-renderer" in spawned[0]
     deployment_bundle.resolve_helm_rbac_mode.assert_awaited_with(
         "llmd-run",
@@ -492,3 +501,79 @@ async def test_helm_kustomize_deploy_wires_post_renderer_for_direct_and_bundle(t
     assert spawned[0][-2:] == ["--post-renderer", "strip-metrics-auth-rbac"]
     assert spawn_envs[0] is not None
     assert "HELM_PLUGINS" in spawn_envs[0]
+
+
+@pytest.mark.asyncio
+async def test_direct_deploy_reconciles_namespaced_rbac_before_upgrade(tmp_path: Path, monkeypatch):
+    import llm_d_lens.deploy.providers.helm_kustomize as hk
+    from llm_d_lens.deploy import capabilities
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=False))
+    namespace = "llmd-run"
+    rendered_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "router-epp", "namespace": namespace},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+    }
+    live_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": "router-epp",
+            "namespace": namespace,
+            "labels": capabilities.deployment_rbac_labels(namespace),
+        },
+        "rules": rendered_role["rules"],
+    }
+    commands: list[list[str]] = []
+
+    async def bundle_runner(command):
+        commands.append(command)
+        if command[:2] == ["helm", "template"]:
+            return 0, yaml.safe_dump(rendered_role, sort_keys=False), ""
+        if command[:3] == ["kubectl", "get", "role/router-epp"]:
+            return 0, json.dumps(live_role), ""
+        if command[:2] == ["kubectl", "delete"]:
+            return 0, "deleted", ""
+        return 0, "ok", ""
+
+    async def fake_spawn(command, **kwargs):
+        commands.append(command)
+        proc = Mock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    monkeypatch.setattr(hk, "spawn", fake_spawn)
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    adapter = HelmKustomizeGuideAdapter.__new__(HelmKustomizeGuideAdapter)
+    adapter._runner = AsyncMock(return_value=(0, "ok", ""))
+    adapter._bundle_command_runner = bundle_runner
+    adapter._namespace_prefix = "llmd-"
+    adapter._helm_path = Path("helm")
+    adapter._kubectl_path = Path("kubectl")
+    adapter._descriptor = SimpleNamespace(
+        guide_id="tiered-prefix-cache",
+        release_name="tiered-prefix-cache",
+        router_chart="oci://chart",
+        router_version="1.0.0",
+        router_values=(),
+        data_plane_kind="external",
+    )
+    artifact = GuideDeploymentArtifact("tiered-prefix-cache", "hash", manifest_ref=str(manifest), source_ref="a" * 40)
+
+    await adapter.deploy(artifact, {"namespace": namespace})
+
+    template_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "template"])
+    get_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "get", "role/router-epp"]
+    )
+    delete_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "delete", "role/router-epp"]
+    )
+    upgrade_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "upgrade"])
+    assert template_index < get_index < delete_index < upgrade_index
+    assert "--post-renderer" not in commands[template_index]
+    assert commands[template_index][2:] == commands[upgrade_index][3:]

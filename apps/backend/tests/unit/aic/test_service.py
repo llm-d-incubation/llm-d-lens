@@ -151,6 +151,54 @@ def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch, re
     assert "per_request" not in result["replay_metrics"]
 
 
+def test_estimate_offload_defaults_omitted_vllm_block_size_to_64(monkeypatch):
+    from types import SimpleNamespace
+
+    from aisim import capacity
+
+    captured = []
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+        def run(self, spec, *, output_requirements):
+            assert output_requirements.capture_per_request
+            captured.append(spec)
+            return SimpleNamespace(
+                metrics={
+                    "num_requests": 32,
+                    "completed_requests": 32,
+                    "num_ttft_samples": 32,
+                    "num_tpot_samples": 32,
+                    "num_itl_samples": 32,
+                    "duration_ms": 1000.0,
+                    "mean_ttft_ms": 50.0,
+                    "mean_tpot_ms": 15.0,
+                    "output_throughput_tok_s": 120.0,
+                },
+                metadata={"native_report": {"per_request": []}},
+            )
+
+    monkeypatch.setattr("aisim.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 163840)
+
+    service.estimate_sync(
+        estimate_request(
+            model_name="test/model",
+            scenario="inference_scheduling",
+            tp=2,
+            gpu_count=2,
+            offload_bytes=163840 * 64 * 128,
+            engine_settings={},
+        )
+    )
+    assert len(captured) == 1
+    agg_args = captured[0].backend_deployment.agg_engine_args
+    assert agg_args["native_host_offload"]["num_host_blocks"] == 128
 def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
     from aisimulate import capacity
 

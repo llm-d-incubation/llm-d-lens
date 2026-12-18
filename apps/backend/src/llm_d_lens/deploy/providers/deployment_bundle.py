@@ -980,6 +980,254 @@ def materialize_deployment_bundle(
     )
 
 
+_SERVER_METADATA_FIELDS = frozenset(
+    {
+        "uid",
+        "resourceVersion",
+        "generation",
+        "creationTimestamp",
+        "managedFields",
+        "selfLink",
+        "deletionTimestamp",
+        "deletionGracePeriodSeconds",
+    }
+)
+_LAST_APPLIED_CONFIGURATION = "kubectl.kubernetes.io/last-applied-configuration"
+_RECONCILED_RBAC_KINDS = frozenset({"Role", "RoleBinding", "ServiceAccount"})
+_RECONCILED_RBAC_DELETE_ORDER = {"RoleBinding": 0, "Role": 1, "ServiceAccount": 2}
+
+
+def _rendered_namespaced_rbac(rendered_manifest: str, namespace: str) -> list[tuple[str, str, dict[str, Any]]]:
+    if not isinstance(rendered_manifest, str):
+        raise ValueError("rendered Helm manifest must be text")
+    try:
+        documents = [doc for doc in yaml.safe_load_all(rendered_manifest) if doc is not None]
+    except yaml.YAMLError as error:
+        raise ValueError(f"rendered Helm manifest is invalid YAML: {error}") from error
+    candidates: list[tuple[str, str, dict[str, Any]]] = []
+    seen: set[tuple[str, str]] = set()
+    for document in _flatten(documents):
+        if not isinstance(document, dict):
+            raise ValueError("rendered Helm manifest documents must be Kubernetes objects")
+        kind = document.get("kind")
+        if kind not in _RECONCILED_RBAC_KINDS:
+            continue
+        metadata = document.get("metadata")
+        if not isinstance(metadata, dict):
+            raise ValueError(f"rendered Helm {kind} has invalid metadata")
+        name = metadata.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"rendered Helm {kind} requires a name")
+        document_namespace = metadata.get("namespace")
+        if document_namespace is not None and document_namespace != namespace:
+            continue
+        key = (kind, name)
+        if key in seen:
+            raise ValueError(f"rendered Helm manifest contains duplicate {kind}/{name}")
+        seen.add(key)
+        candidates.append((kind, name, document))
+    return candidates
+
+
+async def _read_live_namespaced_rbac(
+    command_runner: CommandRunner,
+    namespace: str,
+    kind: str,
+    name: str,
+) -> dict[str, Any] | None:
+    resource = f"{kind.lower()}/{name}"
+    status, stdout, stderr = await command_runner(
+        ["kubectl", "get", resource, "--namespace", namespace, "--ignore-not-found=true", "-o", "json"]
+    )
+    if status != 0:
+        detail = (stderr or stdout or "kubectl get failed").strip()
+        raise RuntimeError(f"Could not inspect existing {resource} in namespace {namespace}: {detail}")
+    output = (stdout or "").strip()
+    if not output or output == "null":
+        return None
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Existing {resource} in namespace {namespace} returned invalid JSON") from error
+    if not isinstance(payload, dict):
+        raise ValueError(f"Existing {resource} in namespace {namespace} is not a Kubernetes object")
+    metadata = payload.get("metadata")
+    if (
+        payload.get("kind") != kind
+        or not isinstance(metadata, dict)
+        or metadata.get("name") != name
+        or metadata.get("namespace") != namespace
+    ):
+        raise ValueError(f"Existing {resource} in namespace {namespace} has an unexpected identity")
+    return payload
+
+
+def _legacy_rbac_matches(rendered: dict[str, Any], live: dict[str, Any], namespace: str) -> bool:
+    if rendered.get("apiVersion") != live.get("apiVersion") or rendered.get("kind") != live.get("kind"):
+        return False
+    rendered_metadata = rendered.get("metadata")
+    live_metadata = live.get("metadata")
+    if not isinstance(rendered_metadata, dict) or not isinstance(live_metadata, dict):
+        return False
+    if rendered_metadata.get("name") != live_metadata.get("name"):
+        return False
+    rendered_namespace = namespace if rendered_metadata.get("namespace") is None else rendered_metadata.get("namespace")
+    live_namespace = namespace if live_metadata.get("namespace") is None else live_metadata.get("namespace")
+    if rendered_namespace != namespace or live_namespace != namespace:
+        return False
+    rendered_labels = rendered_metadata.get("labels") or {}
+    live_labels = live_metadata.get("labels") or {}
+    if not isinstance(rendered_labels, dict) or not isinstance(live_labels, dict) or rendered_labels != live_labels:
+        return False
+    rendered_annotations = rendered_metadata.get("annotations") or {}
+    live_annotations = live_metadata.get("annotations") or {}
+    if not isinstance(rendered_annotations, dict) or not isinstance(live_annotations, dict):
+        return False
+    rendered_annotations = dict(rendered_annotations)
+    live_annotations = dict(live_annotations)
+    rendered_annotations.pop(_LAST_APPLIED_CONFIGURATION, None)
+    live_annotations.pop(_LAST_APPLIED_CONFIGURATION, None)
+    if rendered_annotations != live_annotations:
+        return False
+    if (rendered_metadata.get("ownerReferences") or []) != (live_metadata.get("ownerReferences") or []):
+        return False
+    ignored_metadata = _SERVER_METADATA_FIELDS | {
+        "name",
+        "namespace",
+        "labels",
+        "annotations",
+        "ownerReferences",
+    }
+    rendered_extra = {key: value for key, value in rendered_metadata.items() if key not in ignored_metadata}
+    live_extra = {key: value for key, value in live_metadata.items() if key not in ignored_metadata}
+    if rendered_extra != live_extra:
+        return False
+    rendered_body = {key: value for key, value in rendered.items() if key not in {"apiVersion", "kind", "metadata"}}
+    live_body = {key: value for key, value in live.items() if key not in {"apiVersion", "kind", "metadata"}}
+    if rendered.get("kind") == "ServiceAccount" and "secrets" not in rendered_body:
+        live_body.pop("secrets", None)
+    return rendered_body == live_body
+
+
+def _classify_live_rbac_collision(
+    rendered: dict[str, Any],
+    live: dict[str, Any],
+    *,
+    namespace: str,
+    release_name: str,
+) -> str:
+    from llm_d_lens.deploy.capabilities import DEPLOY_ROLE_NAME, is_deployment_rbac_owned
+
+    kind = str(rendered["kind"])
+    name = str(rendered["metadata"]["name"])
+    metadata = live.get("metadata")
+    if not isinstance(metadata, dict):
+        raise ValueError(f"Existing {kind}/{name} has invalid metadata")
+    labels = metadata.get("labels") or {}
+    annotations = metadata.get("annotations") or {}
+    if not isinstance(labels, dict) or not isinstance(annotations, dict):
+        raise ValueError(f"Existing {kind}/{name} has invalid labels or annotations")
+    managed_by = labels.get("app.kubernetes.io/managed-by")
+    if name == DEPLOY_ROLE_NAME or managed_by == "lens":
+        raise ValueError(f"Existing {kind}/{name} is deployment authorization; refusing to reconcile")
+    has_helm_ownership = (
+        managed_by == "Helm"
+        or "meta.helm.sh/release-name" in annotations
+        or "meta.helm.sh/release-namespace" in annotations
+    )
+    if has_helm_ownership:
+        if (
+            managed_by == "Helm"
+            and annotations.get("meta.helm.sh/release-name") == release_name
+            and annotations.get("meta.helm.sh/release-namespace") == namespace
+        ):
+            return "keep"
+        raise ValueError(f"Existing {kind}/{name} has conflicting or partial Helm ownership; refusing to reconcile")
+    if is_deployment_rbac_owned(live, namespace=namespace):
+        return "delete"
+    if managed_by == "llm-d-prism" or "llm-d-prism.io/namespace" in labels:
+        raise ValueError(f"Existing {kind}/{name} has partial Lens deployment ownership; refusing to reconcile")
+    if _legacy_rbac_matches(rendered, live, namespace):
+        return "delete"
+    raise ValueError(f"Existing {kind}/{name} does not match the rendered chart object; refusing to reconcile")
+
+
+async def reconcile_namespaced_helm_rbac(
+    rendered_manifest: str,
+    *,
+    namespace: str,
+    release_name: str,
+    command_runner: CommandRunner,
+) -> list[str]:
+    """Remove provably stale namespaced RBAC colliding with a router Helm release."""
+    if not isinstance(namespace, str) or not _DNS1123_LABEL.fullmatch(namespace):
+        raise ValueError("namespaced RBAC reconciliation requires a valid DNS-1123 namespace")
+    if not isinstance(release_name, str) or not release_name.strip():
+        raise ValueError("namespaced RBAC reconciliation requires a release name")
+    candidates = _rendered_namespaced_rbac(rendered_manifest, namespace)
+    deletions: list[tuple[str, str]] = []
+    for kind, name, rendered in candidates:
+        live = await _read_live_namespaced_rbac(command_runner, namespace, kind, name)
+        if live is None:
+            continue
+        if _classify_live_rbac_collision(rendered, live, namespace=namespace, release_name=release_name) == "delete":
+            deletions.append((kind, name))
+    deletions.sort(key=lambda item: _RECONCILED_RBAC_DELETE_ORDER[item[0]])
+    deleted: list[str] = []
+    for kind, name in deletions:
+        resource = f"{kind.lower()}/{name}"
+        status, stdout, stderr = await command_runner(
+            ["kubectl", "delete", resource, "--namespace", namespace, "--ignore-not-found=true"]
+        )
+        if status != 0:
+            detail = (stderr or stdout or "kubectl delete failed").strip()
+            raise RuntimeError(f"Could not delete stale {resource} in namespace {namespace}: {detail}")
+        deleted.append(resource)
+    return deleted
+
+
+async def reconcile_deployment_bundle_namespaced_rbac(
+    bundle: dict[str, Any],
+    *,
+    guide: str,
+    source_commit: str,
+    namespace: str,
+    command_runner: CommandRunner,
+) -> list[str]:
+    """Render a frozen deployment bundle's chart and reconcile colliding namespaced RBAC."""
+    materialized = materialize_deployment_bundle(bundle, guide, source_commit)
+    effective_values = materialized.effective_values
+    chart = materialized.chart
+    if bundle.get("frozen"):
+        chart = str(frozen_chart(bundle, effective_values.parent, namespace))
+    status, rendered, stderr = await command_runner(
+        [
+            "helm",
+            "template",
+            materialized.release_name,
+            chart,
+            "--namespace",
+            namespace,
+            "--version",
+            materialized.version,
+            "--values",
+            str(effective_values),
+        ]
+    )
+    if status != 0:
+        raise RuntimeError((stderr or rendered or "saved Router Helm render failed").strip())
+    if bundle.get("frozen") and list(yaml.safe_load_all(rendered)) != list(
+        yaml.safe_load_all(bundle["frozen"]["manifest"])
+    ):
+        raise ValueError("Router render differs from the reviewed plan")
+    return await reconcile_namespaced_helm_rbac(
+        rendered,
+        namespace=namespace,
+        release_name=materialized.release_name,
+        command_runner=command_runner,
+    )
+
+
 async def install_deployment_bundle(
     bundle: dict[str, Any],
     *,
@@ -1033,6 +1281,12 @@ async def install_deployment_bundle(
         yaml.safe_load_all(bundle["frozen"]["manifest"])
     ):
         raise ValueError("Router render differs from the reviewed plan")
+    await reconcile_namespaced_helm_rbac(
+        rendered,
+        namespace=namespace,
+        release_name=materialized.release_name,
+        command_runner=command_runner,
+    )
     for resource in materialized.resources:
         status, stdout, stderr = await command_runner(
             [

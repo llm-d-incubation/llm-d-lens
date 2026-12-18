@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -29,6 +30,8 @@ from llm_d_lens.deploy.providers.deployment_bundle import (
     helm_metrics_auth_post_renderer,
     helm_post_renderer_root,
     install_deployment_bundle,
+    reconcile_deployment_bundle_namespaced_rbac,
+    reconcile_namespaced_helm_rbac,
     resolve_helm_rbac_mode,
     strip_validated_metrics_auth_rbac,
     subprocess_bundle_runner,
@@ -1113,3 +1116,569 @@ async def test_subprocess_bundle_runner_and_install_append_helm_v4_post_renderer
         )
     assert str(custom_install_exc.value).count(expected_detail) == 1
     assert "strip-metrics-auth-rbac" in str(custom_install_exc.value)
+
+
+def _rendered_role(namespace: str = "llmd-run", name: str = "router-epp") -> dict:
+    return {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"app.kubernetes.io/instance": "optimized-baseline"},
+        },
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+    }
+
+
+def _rendered_role_binding(namespace: str = "llmd-run", name: str = "router-epp") -> dict:
+    return {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"app.kubernetes.io/instance": "optimized-baseline"},
+        },
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+        "subjects": [{"kind": "ServiceAccount", "name": name, "namespace": namespace}],
+    }
+
+
+def _rendered_service_account(namespace: str = "llmd-run", name: str = "router-epp") -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"app.kubernetes.io/instance": "optimized-baseline"},
+        },
+    }
+
+
+def _rendered_rbac_manifest(*, reverse: bool = False) -> str:
+    documents = [_rendered_role(), _rendered_role_binding(), _rendered_service_account()]
+    if reverse:
+        documents.reverse()
+    return yaml.safe_dump_all(documents, sort_keys=False)
+
+
+def _legacy_live(rendered: dict) -> dict:
+    live = copy.deepcopy(rendered)
+    live["metadata"].update(
+        {
+            "uid": "uid-1",
+            "resourceVersion": "42",
+            "generation": 1,
+            "creationTimestamp": "2026-01-01T00:00:00Z",
+            "managedFields": [],
+            "annotations": {"kubectl.kubernetes.io/last-applied-configuration": '{"kind":"old"}'},
+        }
+    )
+    if live["kind"] == "ServiceAccount":
+        live["secrets"] = [{"name": "router-epp-token"}]
+    return live
+
+
+def _marker_live(kind: str, name: str, namespace: str = "llmd-run") -> dict:
+    return {
+        "apiVersion": "v1" if kind == "ServiceAccount" else "rbac.authorization.k8s.io/v1",
+        "kind": kind,
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": capabilities.deployment_rbac_labels(namespace),
+        },
+    }
+
+
+def _reconcile_runner(
+    *,
+    rendered: str = "",
+    live: dict[str, dict] | None = None,
+    get_failures: set[str] | None = None,
+    delete_failures: set[str] | None = None,
+):
+    live = live or {}
+    get_failures = get_failures or set()
+    delete_failures = delete_failures or set()
+    commands: list[list[str]] = []
+
+    async def runner(command: list[str]) -> tuple[int, str, str]:
+        commands.append(command)
+        if command[0] == "helm" and command[1] == "template":
+            return 0, rendered, ""
+        if command[0] == "kubectl" and command[1] == "get":
+            resource = command[2]
+            if resource in get_failures:
+                return 1, "", "forbidden"
+            item = live.get(resource)
+            return (0, json.dumps(item), "") if item is not None else (0, "", "")
+        if command[0] == "kubectl" and command[1] == "delete":
+            resource = command[2]
+            if resource in delete_failures:
+                return 1, "", "forbidden"
+            return 0, "deleted", ""
+        return 0, "ok", ""
+
+    return runner, commands
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_absent_is_noop():
+    runner, commands = _reconcile_runner()
+    deleted = await reconcile_namespaced_helm_rbac(
+        _rendered_rbac_manifest(),
+        namespace="llmd-run",
+        release_name="optimized-baseline",
+        command_runner=runner,
+    )
+    assert deleted == []
+    assert [command[1] for command in commands] == ["get", "get", "get"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_keeps_helm_owned_same_release():
+    rendered = _rendered_rbac_manifest()
+    live = {}
+    for document in yaml.safe_load_all(rendered):
+        item = copy.deepcopy(document)
+        item["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "Helm"
+        item["metadata"]["annotations"] = {
+            "meta.helm.sh/release-name": "optimized-baseline",
+            "meta.helm.sh/release-namespace": "llmd-run",
+        }
+        live[f"{item['kind'].lower()}/{item['metadata']['name']}"] = item
+    runner, commands = _reconcile_runner(live=live)
+    deleted = await reconcile_namespaced_helm_rbac(
+        rendered,
+        namespace="llmd-run",
+        release_name="optimized-baseline",
+        command_runner=runner,
+    )
+    assert deleted == []
+    assert [command[1] for command in commands] == ["get", "get", "get"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {
+                "meta.helm.sh/release-name": "other-release",
+                "meta.helm.sh/release-namespace": "llmd-run",
+            },
+        },
+        {"labels": {"app.kubernetes.io/managed-by": "Helm"}},
+        {
+            "annotations": {
+                "meta.helm.sh/release-name": "optimized-baseline",
+                "meta.helm.sh/release-namespace": "llmd-run",
+            }
+        },
+        {
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {
+                "meta.helm.sh/release-name": "optimized-baseline",
+                "meta.helm.sh/release-namespace": "other-ns",
+            },
+        },
+    ],
+)
+async def test_reconcile_namespaced_helm_rbac_fails_on_other_or_partial_helm_metadata(metadata):
+    live = _legacy_live(_rendered_role())
+    live["metadata"].pop("annotations", None)
+    live["metadata"].pop("labels", None)
+    live["metadata"].update(metadata)
+    runner, commands = _reconcile_runner(live={"role/router-epp": live})
+    with pytest.raises(ValueError, match="Helm ownership"):
+        await reconcile_namespaced_helm_rbac(
+            yaml.safe_dump(_rendered_role(), sort_keys=False),
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert "delete" not in [command[1] for command in commands]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_deletes_marker_owned_stale_rbac_in_order():
+    runner, commands = _reconcile_runner(
+        live={
+            "role/router-epp": _marker_live("Role", "router-epp"),
+            "rolebinding/router-epp": _marker_live("RoleBinding", "router-epp"),
+            "serviceaccount/router-epp": _marker_live("ServiceAccount", "router-epp"),
+        }
+    )
+    deleted = await reconcile_namespaced_helm_rbac(
+        _rendered_rbac_manifest(reverse=True),
+        namespace="llmd-run",
+        release_name="optimized-baseline",
+        command_runner=runner,
+    )
+    assert deleted == [
+        "rolebinding/router-epp",
+        "role/router-epp",
+        "serviceaccount/router-epp",
+    ]
+    delete_commands = [command for command in commands if command[1] == "delete"]
+    assert [command[2] for command in delete_commands] == [
+        "rolebinding/router-epp",
+        "role/router-epp",
+        "serviceaccount/router-epp",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_deletes_legacy_exact_match_ignoring_server_metadata():
+    rendered_docs = [_rendered_role(), _rendered_role_binding(), _rendered_service_account()]
+    live = {f"{doc['kind'].lower()}/{doc['metadata']['name']}": _legacy_live(doc) for doc in rendered_docs}
+    runner, commands = _reconcile_runner(live=live)
+    deleted = await reconcile_namespaced_helm_rbac(
+        yaml.safe_dump_all(rendered_docs, sort_keys=False),
+        namespace="llmd-run",
+        release_name="optimized-baseline",
+        command_runner=runner,
+    )
+    assert deleted == [
+        "rolebinding/router-epp",
+        "role/router-epp",
+        "serviceaccount/router-epp",
+    ]
+    assert [command[1] for command in commands].count("delete") == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda live: live["rules"][0].update(verbs=["get", "list"]),
+        lambda live: live["metadata"]["labels"].update({"extra": "label"}),
+        lambda live: live["metadata"].update(
+            {"ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": "other", "uid": "uid-2"}]}
+        ),
+        lambda live: live["metadata"]["labels"].update({"app.kubernetes.io/managed-by": "lens"}),
+    ],
+)
+async def test_reconcile_namespaced_helm_rbac_fails_closed_on_modified_role_without_deletes(mutate):
+    rendered_docs = [_rendered_role_binding(), _rendered_role(), _rendered_service_account()]
+    live = {f"{doc['kind'].lower()}/{doc['metadata']['name']}": _legacy_live(doc) for doc in rendered_docs}
+    mutate(live["role/router-epp"])
+    runner, commands = _reconcile_runner(live=live)
+    with pytest.raises(ValueError):
+        await reconcile_namespaced_helm_rbac(
+            yaml.safe_dump_all(rendered_docs, sort_keys=False),
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert "delete" not in [command[1] for command in commands]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_fails_closed_on_modified_binding_subject_without_deletes():
+    rendered_docs = [_rendered_role_binding(), _rendered_role(), _rendered_service_account()]
+    live = {f"{doc['kind'].lower()}/{doc['metadata']['name']}": _legacy_live(doc) for doc in rendered_docs}
+    live["rolebinding/router-epp"]["subjects"][0]["name"] = "other"
+    runner, commands = _reconcile_runner(live=live)
+    with pytest.raises(ValueError, match="does not match"):
+        await reconcile_namespaced_helm_rbac(
+            yaml.safe_dump_all(rendered_docs, sort_keys=False),
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert "delete" not in [command[1] for command in commands]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_rejects_deployment_operator_role_without_deletes():
+    role = _rendered_role(name=capabilities.DEPLOY_ROLE_NAME)
+    live = _legacy_live(role)
+    runner, commands = _reconcile_runner(live={f"role/{capabilities.DEPLOY_ROLE_NAME}": live})
+    with pytest.raises(ValueError, match="deployment authorization"):
+        await reconcile_namespaced_helm_rbac(
+            yaml.safe_dump(role, sort_keys=False),
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert "delete" not in [command[1] for command in commands]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rendered", "metadata"),
+    [
+        (
+            _rendered_role(name=capabilities.DEPLOY_ROLE_NAME),
+            {
+                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                "annotations": {
+                    "meta.helm.sh/release-name": "optimized-baseline",
+                    "meta.helm.sh/release-namespace": "llmd-run",
+                },
+            },
+        ),
+        (
+            _rendered_role(),
+            {
+                "labels": {"app.kubernetes.io/managed-by": "lens"},
+                "annotations": {
+                    "meta.helm.sh/release-name": "optimized-baseline",
+                    "meta.helm.sh/release-namespace": "llmd-run",
+                },
+            },
+        ),
+    ],
+)
+async def test_reconcile_namespaced_helm_rbac_rejects_protected_objects_before_helm_keep(rendered, metadata):
+    live = _legacy_live(rendered)
+    live["metadata"].pop("labels", None)
+    live["metadata"].pop("annotations", None)
+    live["metadata"].update(metadata)
+    resource = f"{rendered['kind'].lower()}/{rendered['metadata']['name']}"
+    runner, commands = _reconcile_runner(live={resource: live})
+    with pytest.raises(ValueError, match="deployment authorization"):
+        await reconcile_namespaced_helm_rbac(
+            yaml.safe_dump(rendered, sort_keys=False),
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert "delete" not in [command[1] for command in commands]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"app.kubernetes.io/managed-by": "llm-d-prism"},
+        {"llm-d-prism.io/namespace": "llmd-run"},
+        {"app.kubernetes.io/managed-by": "llm-d-prism", "llm-d-prism.io/namespace": "other-ns"},
+    ],
+)
+async def test_reconcile_namespaced_helm_rbac_rejects_partial_lens_marker_without_deletes(labels):
+    live = _legacy_live(_rendered_role())
+    live["metadata"]["labels"] = labels
+    runner, commands = _reconcile_runner(live={"role/router-epp": live})
+    with pytest.raises(ValueError, match="partial Lens deployment ownership"):
+        await reconcile_namespaced_helm_rbac(
+            yaml.safe_dump(_rendered_role(), sort_keys=False),
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert "delete" not in [command[1] for command in commands]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_reports_forbidden_get_and_delete_errors():
+    rendered = yaml.safe_dump(_rendered_role(), sort_keys=False)
+    runner, commands = _reconcile_runner(get_failures={"role/router-epp"})
+    with pytest.raises(RuntimeError, match="Could not inspect existing role/router-epp"):
+        await reconcile_namespaced_helm_rbac(
+            rendered,
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert "delete" not in [command[1] for command in commands]
+
+    runner, commands = _reconcile_runner(
+        live={"role/router-epp": _marker_live("Role", "router-epp")},
+        delete_failures={"role/router-epp"},
+    )
+    with pytest.raises(RuntimeError, match="Could not delete stale role/router-epp"):
+        await reconcile_namespaced_helm_rbac(
+            rendered,
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert [command[1] for command in commands] == ["get", "delete"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_namespaced_helm_rbac_is_two_phase_with_no_partial_delete():
+    rendered_docs = [_rendered_service_account(), _rendered_role()]
+    live_sa = _marker_live("ServiceAccount", "router-epp")
+    live_role = _legacy_live(_rendered_role())
+    live_role["rules"][0]["verbs"] = ["get", "list"]
+    runner, commands = _reconcile_runner(live={"serviceaccount/router-epp": live_sa, "role/router-epp": live_role})
+    with pytest.raises(ValueError, match="does not match"):
+        await reconcile_namespaced_helm_rbac(
+            yaml.safe_dump_all(rendered_docs, sort_keys=False),
+            namespace="llmd-run",
+            release_name="optimized-baseline",
+            command_runner=runner,
+        )
+    assert [command[1] for command in commands] == ["get", "get"]
+
+
+@pytest.mark.asyncio
+async def test_install_deployment_bundle_reconciles_between_template_and_upgrade(tmp_path: Path):
+    bundle = _bundle()
+    bundle["resources"] = []
+    rendered = yaml.safe_dump(_rendered_service_account(), sort_keys=False)
+    live = _marker_live("ServiceAccount", "router-epp")
+    commands: list[list[str]] = []
+
+    async def runner(command: list[str]) -> tuple[int, str, str]:
+        commands.append(command)
+        if command[0] == "helm" and command[1] == "template":
+            return 0, rendered, ""
+        if command[0] == "kubectl" and command[1] == "get":
+            return (0, json.dumps(live), "") if command[2] == "serviceaccount/router-epp" else (0, "", "")
+        if command[0] == "kubectl" and command[1] == "delete":
+            return 0, "deleted", ""
+        if command[0] == "helm" and command[1] == "upgrade":
+            return 0, "ok", ""
+        if command[0] == "helm" and command[1:3] == ["get", "manifest"]:
+            return 0, rendered, ""
+        return 0, "ok", ""
+
+    await install_deployment_bundle(
+        bundle,
+        guide="optimized-baseline",
+        source_commit="a" * 40,
+        namespace="llmd-run",
+        command_runner=runner,
+        output_root=tmp_path,
+    )
+    template_index = next(
+        index for index, command in enumerate(commands) if command[0] == "helm" and command[1] == "template"
+    )
+    get_index = next(
+        index
+        for index, command in enumerate(commands)
+        if command[:3] == ["kubectl", "get", "serviceaccount/router-epp"]
+    )
+    delete_index = next(
+        index
+        for index, command in enumerate(commands)
+        if command[:3] == ["kubectl", "delete", "serviceaccount/router-epp"]
+    )
+    upgrade_index = next(
+        index for index, command in enumerate(commands) if command[0] == "helm" and command[1] == "upgrade"
+    )
+    assert template_index < get_index < delete_index < upgrade_index
+
+
+@pytest.mark.asyncio
+async def test_install_and_reconcile_frozen_bundle_reconcile_namespaced_rbac(tmp_path: Path):
+    rendered = yaml.safe_dump(_rendered_role(), sort_keys=False)
+
+    async def freeze_runner(command: list[str]) -> tuple[int, str, str]:
+        if command[1] == "pull":
+            (Path(command[-1]) / "router.tgz").write_bytes(b"frozen")
+            return 0, "", ""
+        if command[1] == "template":
+            return 0, rendered, ""
+        return 0, "ok", ""
+
+    frozen = await freeze_deployment_bundle(
+        _bundle(),
+        guide="optimized-baseline",
+        source_commit="a" * 40,
+        namespace="llmd-run",
+        command_runner=freeze_runner,
+        effective_values="router:\n  setting: saved\n",
+    )
+    live = _marker_live("Role", "router-epp")
+
+    async def install_runner(command: list[str]) -> tuple[int, str, str]:
+        if command[0] == "helm" and command[1] == "template":
+            return 0, rendered, ""
+        if command[0] == "kubectl" and command[1] == "get":
+            return (0, json.dumps(live), "") if command[2] == "role/router-epp" else (0, "", "")
+        if command[0] == "kubectl" and command[1] == "delete":
+            return 0, "deleted", ""
+        if command[0] == "helm" and command[1] == "upgrade":
+            return 0, "ok", ""
+        if command[0] == "helm" and command[1:3] == ["get", "manifest"]:
+            return 0, rendered, ""
+        return 0, "ok", ""
+
+    commands: list[list[str]] = []
+
+    async def recording_runner(command: list[str]) -> tuple[int, str, str]:
+        commands.append(command)
+        return await install_runner(command)
+
+    await install_deployment_bundle(
+        frozen,
+        guide="optimized-baseline",
+        source_commit="a" * 40,
+        namespace="llmd-run",
+        command_runner=recording_runner,
+        output_root=tmp_path / "install",
+    )
+    template_cmd = next(command for command in commands if command[0] == "helm" and command[1] == "template")
+    assert template_cmd[3].endswith("router-frozen.tgz")
+    template_index = commands.index(template_cmd)
+    delete_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "delete", "role/router-epp"]
+    )
+    upgrade_index = next(
+        index for index, command in enumerate(commands) if command[0] == "helm" and command[1] == "upgrade"
+    )
+    assert template_index < delete_index < upgrade_index
+
+    commands.clear()
+    deleted = await reconcile_deployment_bundle_namespaced_rbac(
+        frozen,
+        guide="optimized-baseline",
+        source_commit="a" * 40,
+        namespace="llmd-run",
+        command_runner=recording_runner,
+    )
+    assert deleted == ["role/router-epp"]
+    template_cmd = next(command for command in commands if command[0] == "helm" and command[1] == "template")
+    assert template_cmd[3].endswith("router-frozen.tgz")
+
+
+@pytest.mark.asyncio
+async def test_reconcile_frozen_bundle_rejects_render_mismatch_without_deletes(tmp_path: Path):
+    frozen_rendered = yaml.safe_dump(_rendered_role(), sort_keys=False)
+
+    async def freeze_runner(command: list[str]) -> tuple[int, str, str]:
+        if command[1] == "pull":
+            (Path(command[-1]) / "router.tgz").write_bytes(b"frozen")
+            return 0, "", ""
+        if command[1] == "template":
+            return 0, frozen_rendered, ""
+        return 0, "ok", ""
+
+    frozen = await freeze_deployment_bundle(
+        _bundle(),
+        guide="optimized-baseline",
+        source_commit="a" * 40,
+        namespace="llmd-run",
+        command_runner=freeze_runner,
+        effective_values="router:\n  setting: saved\n",
+    )
+    live = _marker_live("Role", "router-epp")
+    commands: list[list[str]] = []
+
+    async def runner(command: list[str]) -> tuple[int, str, str]:
+        commands.append(command)
+        if command[0] == "helm" and command[1] == "template":
+            return 0, yaml.safe_dump(_rendered_service_account(), sort_keys=False), ""
+        if command[0] == "kubectl" and command[1] == "get":
+            return (0, json.dumps(live), "") if command[2] == "role/router-epp" else (0, "", "")
+        return 0, "ok", ""
+
+    with pytest.raises(ValueError, match="differs from the reviewed plan"):
+        await reconcile_deployment_bundle_namespaced_rbac(
+            frozen,
+            guide="optimized-baseline",
+            source_commit="a" * 40,
+            namespace="llmd-run",
+            command_runner=runner,
+        )
+    assert [command[0] for command in commands] == ["helm"]
+    assert "delete" not in [command[1] for command in commands]

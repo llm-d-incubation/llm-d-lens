@@ -104,6 +104,7 @@ def _entry(
     namespace: str | None = LENS_NAMESPACE,
     version: str | None = None,
     required_version: str | None = None,
+    metadata: dict | None = None,
 ) -> dict:
     entry: dict = {"key": key, "state": state}
     if namespace:
@@ -112,7 +113,24 @@ def _entry(
         entry["version"] = version
     if required_version:
         entry["requiredVersion"] = required_version
+    if metadata:
+        entry["metadata"] = dict(metadata)
     return entry
+
+
+def _crd_metadata(
+    spec,
+    *,
+    verified: bool = True,
+    versions: dict[str, str] | None = None,
+) -> dict:
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    return {
+        "crdVersions": dict(versions) if versions is not None else pinned,
+        "requiredCrdVersions": pinned,
+        "versionVerified": verified,
+        "versionSource": "admin-record" if verified else "crd-annotation",
+    }
 
 
 def _record_data(
@@ -135,6 +153,14 @@ def _record_data(
             value = entry.get(field)
             if value:
                 data[f"component.{safe}.{field}"] = str(value)
+        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        for field in ("crdVersions", "requiredCrdVersions"):
+            if metadata.get(field):
+                data[f"component.{safe}.{field}"] = component_detection._encode_crd_version_map(metadata[field])
+        if "versionVerified" in metadata:
+            data[f"component.{safe}.versionVerified"] = "true" if metadata["versionVerified"] is True else "false"
+        if metadata.get("versionSource"):
+            data[f"component.{safe}.versionSource"] = str(metadata["versionSource"])
     for operation_id, state in (operation_states or {}).items():
         data[f"op.{operation_id}.state"] = state
     for pvc_name, source in (storage_sources or {}).items():
@@ -227,7 +253,25 @@ def _authz_runner(path_prefix: str):
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE}}]}),
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE},
+                                    "spec": {
+                                        "ports": [
+                                            {
+                                                "name": "http",
+                                                "port": 8081,
+                                                "targetPort": 8084,
+                                                "protocol": "TCP",
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "endpoints"]:
@@ -239,7 +283,12 @@ def _authz_runner(path_prefix: str):
                             "items": [
                                 {
                                     "metadata": {"name": "lens-authz", "namespace": LENS_NAMESPACE},
-                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                    "subsets": [
+                                        {
+                                            "addresses": [{"ip": "10.0.0.9"}],
+                                            "ports": [{"name": "http", "port": 8084, "protocol": "TCP"}],
+                                        }
+                                    ],
                                 }
                             ]
                         }
@@ -254,7 +303,8 @@ def _authz_runner(path_prefix: str):
 
 
 @pytest.mark.asyncio
-async def test_reused_namespace_gateway_authz_policy_path_must_belong_to_the_current_record():
+async def test_reused_namespace_gateway_authz_policy_path_must_belong_to_the_current_record(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
     plan = _plan(CLUSTER_C)
 
     stale = await component_detection.detect_components(
@@ -342,12 +392,14 @@ def test_reused_namespace_keeps_cluster_wide_components_satisfied_from_older_rec
     components = {}
     for key in cluster_wide:
         spec = specs[key]
+        metadata = _crd_metadata(spec) if spec.crd_version_required else None
         components[key] = _entry(
             key,
             "skipped-existing",
             namespace=spec.namespace,
             version=spec.required_version,
             required_version=spec.required_version,
+            metadata=metadata,
         )
 
     unknown = {
@@ -373,9 +425,49 @@ def test_reused_namespace_keeps_cluster_wide_components_satisfied_from_older_rec
 
     for key in cluster_wide:
         assert merged[key].is_skipped, key
+    assert merged["gateway.crds"].metadata["versionVerified"] is True
+    assert merged["stack.crds"].metadata["versionVerified"] is True
     # The shared Gateway's authz stays per-record: an entry written for record A
     # must not prove record C even though the top-level record clusterId matches.
     assert merged["gateway.authz"].state == component_detection.COMPONENT_STATE_UNKNOWN
+
+
+@pytest.mark.parametrize("record_kind", ["versionless", "old-pin"])
+def test_crd_record_without_current_pin_proof_is_unverified_skip_not_admin(record_kind):
+    plan = _plan(CLUSTER_C)
+    specs = {spec.key: spec for spec in component_detection.component_specs(plan, cluster_id=CLUSTER_C)}
+    spec = specs["gateway.crds"]
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    if record_kind == "versionless":
+        entry = _entry("gateway.crds", "skipped-existing", namespace=LENS_NAMESPACE)
+    else:
+        old_versions = dict.fromkeys(pinned, "v1.0.0")
+        entry = _entry(
+            "gateway.crds",
+            "skipped-existing",
+            namespace=LENS_NAMESPACE,
+            metadata=_crd_metadata(spec, versions=old_versions),
+        )
+    unknown = {
+        spec.key: component_detection.ComponentDetection(
+            key=spec.key,
+            title=spec.title,
+            state=component_detection.COMPONENT_STATE_UNKNOWN,
+            namespace=spec.namespace,
+        )
+    }
+    merged = component_detection.merge_admin_record_results(
+        unknown,
+        _record_data(CLUSTER_A, {"gateway.crds": entry}),
+        [spec],
+        cluster_id=CLUSTER_C,
+    )
+    result = merged["gateway.crds"]
+    assert result.state == component_detection.COMPONENT_STATE_SKIPPED
+    assert result.is_skipped
+    assert result.metadata["versionVerified"] is False
+    assert result.metadata["requiredCrdVersions"] == pinned
+    assert result.action() == "skip"
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +502,6 @@ async def test_pool_marker_from_an_old_identity_still_covers_epp_for_a_scoped_ed
         namespace_exists=True,
         marker=marker,
         epp_service_accounts=["optimized-baseline-epp"],
-        satellite_storage=None,
         epp_coverage=None,
     )
 
@@ -445,7 +536,6 @@ async def test_pool_bootstrap_marker_from_an_older_cluster_record_authorizes_dep
         namespace_exists=True,
         marker=marker,
         epp_service_accounts=["optimized-baseline-epp"],
-        satellite_storage=None,
         epp_coverage=None,
     )
     assert next(op for op in specs if op["id"] == "deploy.epp_auth_delegator")["required"] is False
@@ -478,11 +568,12 @@ async def test_pool_bootstrap_marker_from_an_older_cluster_record_authorizes_dep
 
 
 # ---------------------------------------------------------------------------
-# (d) satellites labelled with the retained volume's older id are accepted
+# (d) legacy satellites are tolerated but no longer created or detected
 # ---------------------------------------------------------------------------
 
 
-def test_satellite_storage_labelled_with_an_older_volume_id_is_accepted_via_owner_aliases():
+def test_legacy_satellite_owner_aliases_are_tolerated_without_active_satellites(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
     cluster = registry.create_cluster("satellite-alias", "", "kubeconfig: {}", draft=True)
     ClusterDao().mutate_component_detections(
         cluster.id,
@@ -492,43 +583,33 @@ def test_satellite_storage_labelled_with_an_older_volume_id_is_accepted_via_owne
         },
     )
     plan = _plan(cluster.id)
-    spec = next(
-        item
-        for item in component_detection.component_specs(plan, cluster_id=cluster.id)
-        if item.key == "storage-satellites:storage-new"
-    )
-    assert "storage-old" in spec.storage_owner_ids
+    specs = component_detection.component_specs(plan, cluster_id=cluster.id)
+    assert not any(spec.key.startswith("storage-satellites:") for spec in specs)
+    assert not any(spec.kind == "satellite-storage" for spec in specs)
+    operations = {operation.id: operation for operation in build_operations(plan, cluster_id=cluster.id)}
+    assert "storage.satellites" not in operations
+    legacy_record = {
+        "status": "complete",
+        "clusterId": cluster.id,
+        "component.storage-satellites-storage-old.state": "installed",
+        "op.storage.satellites.state": "done",
+        "satelliteStorage": "applied",
+    }
+    merged = component_detection.merge_admin_record_results({}, legacy_record, specs)
+    assert not any(key.startswith("storage-satellites:") for key in merged)
 
-    class _SatelliteRunner:
-        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
-            namespace = str(argv[argv.index("--namespace") + 1])
-            return CommandResult(
-                tuple(str(item) for item in argv),
-                0,
-                json.dumps(
-                    {
-                        "items": [
-                            {
-                                "metadata": {
-                                    "name": spec.storage_pvc_name,
-                                    "namespace": namespace,
-                                    "labels": {"prism.ai/storage-volume-id": "storage-old"},
-                                },
-                                "status": {"phase": "Bound"},
-                            }
-                        ]
-                    }
-                ),
-                "",
-            )
 
-    result = asyncio.run(
-        component_detection.detect_component(
-            component_detection._Inventory(_SatelliteRunner()),
-            spec,
-        )
-    )
-    assert result.state == component_detection.COMPONENT_STATE_SKIPPED
+def test_model_cache_storage_generates_lens_names_without_satellite_operations(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 8084)
+    cluster = registry.create_cluster("satellite-legacy-name", "", "kubeconfig: {}", draft=True)
+    plan = _plan(cluster.id)
+    specs = component_detection.component_specs(plan, cluster_id=cluster.id)
+    assert not any(spec.key.startswith("storage-satellites:") for spec in specs)
+
+    operations = {operation.id: operation for operation in build_operations(plan, cluster_id=cluster.id)}
+    assert operations["storage.pv"].apply.manifests[0]["metadata"]["name"] == "lens-storage-new"
+    assert operations["storage.pvc"].apply.manifests[0]["metadata"]["name"] == "lens-storage-new"
+    assert "storage.satellites" not in operations
 
 
 # ---------------------------------------------------------------------------
@@ -756,7 +837,25 @@ def _legacy_authz_runner(namespace: str, old_id: str, *, policy_readable: bool =
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": namespace},
+                                    "spec": {
+                                        "ports": [
+                                            {
+                                                "name": "http",
+                                                "port": 8081,
+                                                "targetPort": 8084,
+                                                "protocol": "TCP",
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "endpoints"]:
@@ -768,7 +867,12 @@ def _legacy_authz_runner(namespace: str, old_id: str, *, policy_readable: bool =
                             "items": [
                                 {
                                     "metadata": {"name": "lens-authz", "namespace": namespace},
-                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                    "subsets": [
+                                        {
+                                            "addresses": [{"ip": "10.0.0.9"}],
+                                            "ports": [{"name": "http", "port": 8084, "protocol": "TCP"}],
+                                        }
+                                    ],
                                 }
                             ]
                         }
@@ -843,7 +947,25 @@ async def test_draft_reusing_a_uid_keyed_authz_policy_needs_no_admin_op(monkeypa
                 return CommandResult(
                     tuple(argv),
                     0,
-                    json.dumps({"items": [{"metadata": {"name": "lens-authz", "namespace": namespace}}]}),
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"name": "lens-authz", "namespace": namespace},
+                                    "spec": {
+                                        "ports": [
+                                            {
+                                                "name": "http",
+                                                "port": 8081,
+                                                "targetPort": 8084,
+                                                "protocol": "TCP",
+                                            }
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    ),
                     "",
                 )
             if argv[:3] == ["kubectl", "get", "endpoints"]:
@@ -855,7 +977,12 @@ async def test_draft_reusing_a_uid_keyed_authz_policy_needs_no_admin_op(monkeypa
                             "items": [
                                 {
                                     "metadata": {"name": "lens-authz", "namespace": namespace},
-                                    "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+                                    "subsets": [
+                                        {
+                                            "addresses": [{"ip": "10.0.0.9"}],
+                                            "ports": [{"name": "http", "port": 8084, "protocol": "TCP"}],
+                                        }
+                                    ],
                                 }
                             ]
                         }
@@ -1120,6 +1247,190 @@ def test_gateway_authz_operation_is_a_permission_driven_lens_fallback(monkeypatc
     assert authz.lens_fallback is True
     rendered = "\n".join(json.dumps(document) for document in authz.apply.manifests)
     assert "__LENS_GATEWAY_UID__" in rendered
+
+
+def _drifted_authz_runner(
+    cluster_id: str,
+    *,
+    stale_port: int = 3003,
+    authz_host: str = "10.0.0.9",
+    live_uid: str = "11111111-1111-1111-1111-111111111111",
+):
+    """Live authz policy matches the record but its Service/Endpoints point at an old port."""
+    namespace = LENS_NAMESPACE
+    policy = {
+        "metadata": {"name": "lens-inference-gateway-authz", "namespace": namespace},
+        "spec": {
+            "workloadSelector": {"labels": {"gateway.networking.k8s.io/gateway-name": "lens-inference-gateway"}},
+            "configPatches": [
+                {
+                    "patch": {
+                        "value": {
+                            "typed_config": {
+                                "http_service": {
+                                    "path_prefix": f"/api/v1/internal/model-gateway/authorize/cluster/{cluster_id}"
+                                }
+                            }
+                        }
+                    }
+                }
+            ],
+        },
+    }
+    service = {
+        "metadata": {"name": "lens-authz", "namespace": namespace},
+        "spec": {"ports": [{"name": "http", "port": 8081, "targetPort": stale_port, "protocol": "TCP"}]},
+    }
+    endpoints = {
+        "metadata": {"name": "lens-authz", "namespace": namespace},
+        "subsets": [
+            {
+                "addresses": [{"ip": authz_host}],
+                "ports": [{"name": "http", "port": stale_port, "protocol": "TCP"}],
+            }
+        ],
+    }
+    destination_rule = {
+        "metadata": {"name": "lens-authz-tls", "namespace": namespace},
+        "spec": {"host": f"lens-authz.{namespace}.svc.cluster.local", "trafficPolicy": {}},
+    }
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps({"groups": [{"name": "networking.istio.io"}, {"name": "gateway.networking.k8s.io"}]}),
+                    "",
+                )
+            if argv[:3] == ["kubectl", "get", "envoyfilters.networking.istio.io"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": [policy]}), "")
+            if argv[:4] == ["kubectl", "get", "destinationrule.networking.istio.io", "lens-authz-tls"]:
+                return CommandResult(tuple(argv), 0, json.dumps(destination_rule), "")
+            if argv[:3] == ["kubectl", "get", "destinationrules.networking.istio.io"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[:4] == ["kubectl", "get", "service", "lens-authz"]:
+                return CommandResult(tuple(argv), 0, json.dumps(service), "")
+            if argv[:4] == ["kubectl", "get", "endpoints", "lens-authz"]:
+                return CommandResult(tuple(argv), 0, json.dumps(endpoints), "")
+            if argv[:3] == ["kubectl", "get", "services"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": [service]}), "")
+            if argv[:3] == ["kubectl", "get", "endpoints"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"items": [endpoints]}), "")
+            if argv[:3] == ["kubectl", "get", "gateway"]:
+                if any("metadata.uid" in item for item in argv):
+                    return CommandResult(tuple(argv), 0, live_uid, "")
+                if any(".status.conditions" in item for item in argv):
+                    return CommandResult(tuple(argv), 0, "True|True", "")
+                if any(".status.addresses" in item for item in argv):
+                    return CommandResult(tuple(argv), 0, "", "")
+                return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+            if argv[:2] == ["helm", "list"]:
+                return CommandResult(tuple(argv), 0, "[]", "")
+            return CommandResult(tuple(argv), 0, json.dumps({"items": []}), "")
+
+    return _Runner()
+
+
+@pytest.mark.asyncio
+async def test_drifted_authz_backend_detection_and_admin_script_apply_live_serving_port(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3001)
+    monkeypatch.setattr(hostinfo, "current_serving_tls", lambda: False)
+    plan = _plan(CLUSTER_C)
+    runner = _drifted_authz_runner(CLUSTER_C, stale_port=3003)
+
+    results = await component_detection.detect_components(runner, plan, cluster_id=CLUSTER_C)
+
+    authz = results["gateway.authz"]
+    assert not authz.is_skipped
+    assert authz.state == component_detection.COMPONENT_STATE_ABSENT
+    assert "Service targetPort" in (authz.detail or "")
+    assert "Endpoints host/port" in (authz.detail or "")
+
+    operations = {operation.id: operation for operation in build_operations(plan, cluster_id=CLUSTER_C)}
+    manifests = operations["gateway.authz"].apply.manifests
+    by_kind = {document["kind"]: document for document in manifests}
+    assert by_kind["Service"]["spec"]["ports"][0]["port"] == 8081
+    assert by_kind["Service"]["spec"]["ports"][0]["targetPort"] == 3001
+    assert by_kind["Endpoints"]["subsets"][0]["addresses"] == [{"ip": "10.0.0.9"}]
+    assert by_kind["Endpoints"]["subsets"][0]["ports"][0]["port"] == 3001
+
+    import base64
+
+    from llm_d_lens.cluster.remediation import _heredoc_name, render_admin_operations_script
+
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_C,
+        plan=plan,
+        operations=list(operations.values()),
+        admin_operation_ids=["gateway.authz"],
+        completed_operation_ids=("gateway.crds", "gateway.provider.0", "gateway.manifests"),
+    )
+    delimiter = _heredoc_name("LENS_BASE64", "gateway.authz")
+    match = re.search(rf"<<'{delimiter}'\n([A-Za-z0-9+/=\n]+)\n{delimiter}", generated.script)
+    assert match is not None
+    decoded = base64.b64decode(match.group(1)).decode("utf-8")
+    assert "targetPort: 3001" in decoded
+    assert "kind: Endpoints" in decoded
+    assert "ip: 10.0.0.9" in decoded
+    assert "port: 3001" in decoded
+
+
+@pytest.mark.asyncio
+async def test_drifted_authz_backend_reconcile_and_status_require_gateway_repair(monkeypatch):
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3001)
+    monkeypatch.setattr(hostinfo, "current_serving_tls", lambda: False)
+    cluster = registry.create_cluster(
+        "drifted-authz-repair",
+        "",
+        "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.0.0.80:6443}}]\n",
+        draft=False,
+        lens_namespace=LENS_NAMESPACE,
+        gateway_provider="istio",
+        gateway_namespace=LENS_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host="10.0.0.9",
+    )
+    _seed_model_service(cluster.id)
+    monkeypatch.setattr(gateway_ops_module, "get_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(gateway_ops_module, "read_kubeconfig", lambda _cid: None)
+    monkeypatch.setattr(gateway_ops_module, "cluster_kubeconfig_namespace", lambda _cid: None)
+    runner = _drifted_authz_runner(cluster.id, stale_port=3003)
+    service = GatewayOpsService(runner_factory=lambda _cid: runner)
+    caps = ClusterGatewayCapabilities(
+        can_manage_gateway_infra=False,
+        can_manage_gateway_config=False,
+        can_reconcile_routes=False,
+        access_mode="non_admin",
+        can_read_gateway_namespace=False,
+        can_read_authz_policy=True,
+        permitted_member_namespaces=frozenset(),
+        probe_conclusive=True,
+    )
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+
+    operation = await service.reconcile_cluster_gateway(cluster.id, actor=None)
+
+    assert operation.status == "succeeded", operation.message
+    assert operation.detail_json["authzState"] == "stale"
+    assert operation.detail_json["mode"] == "gateway_repair"
+    handoff = service.handoff_from_operation(operation)
+    assert handoff is not None
+    assert handoff["mode"] == "gateway_repair"
+    script = handoff["adminScript"]
+    assert "kind: Service" in script
+    assert "targetPort: 3001" in script
+    assert "kind: Endpoints" in script
+    assert "ip: 10.0.0.9" in script
+    assert "port: 3001" in script
+
+    status = await service.status(cluster_id=cluster.id)
+    cluster_status = status.clusters[0]
+    assert cluster_status.authz_state == "stale"
+    assert cluster_status.gateway_repair_required is True
+    assert cluster_status.handoff_mode == "gateway_repair"
 
 
 def test_storage_source_resolves_from_the_admin_record_when_the_pv_is_unreadable(monkeypatch):
@@ -1620,6 +1931,11 @@ class TestAdminPreparedPlainLlmDNamespace:
         assert results["gateway.manifests"].is_skipped
         assert results["gateway.crds"].is_skipped
         assert "API discovery" in (results["gateway.crds"].detail or "")
+        crds = results["gateway.crds"]
+        assert crds.state == component_detection.COMPONENT_STATE_SKIPPED
+        assert crds.metadata["versionVerified"] is False
+        assert crds.metadata["versionSource"] == "api-discovery"
+        assert crds.action() == "skip"
         assert runner.mutations == []
 
     @pytest.mark.asyncio
@@ -1738,6 +2054,9 @@ _KIND_RESOURCES = {
     "HTTPRoute": "httproutes",
     "InferenceModelRewrite": "inferencemodelrewrites",
     "InferencePool": "inferencepools",
+    "LeaderWorkerSet": "leaderworkersets",
+    "DisaggregatedSet": "disaggregatedsets",
+    "DisaggregatedSetRoleScaler": "disaggregatedsetrolescalers",
     "Job": "jobs",
     "Lease": "leases",
     "Namespace": "namespaces",
@@ -1770,6 +2089,12 @@ _RESOURCE_ALIASES = {
     "httproute": "httproutes",
     "inferencemodelrewrite": "inferencemodelrewrites",
     "inferencepool": "inferencepools",
+    "leaderworkerset": "leaderworkersets",
+    "leaderworkersets": "leaderworkersets",
+    "disaggregatedset": "disaggregatedsets",
+    "disaggregatedsets": "disaggregatedsets",
+    "disaggregatedsetrolescaler": "disaggregatedsetrolescalers",
+    "disaggregatedsetrolescalers": "disaggregatedsetrolescalers",
     "namespace": "namespaces",
     "node": "nodes",
     "persistentvolume": "persistentvolumes",
@@ -1821,6 +2146,9 @@ _DISCOVERY_KINDS = {
     "referencegrants": "ReferenceGrant",
     "inferencepools": "InferencePool",
     "inferencemodelrewrites": "InferenceModelRewrite",
+    "leaderworkersets": "LeaderWorkerSet",
+    "disaggregatedsets": "DisaggregatedSet",
+    "disaggregatedsetrolescalers": "DisaggregatedSetRoleScaler",
     "prometheuses": "Prometheus",
     "servicemonitors": "ServiceMonitor",
 }
@@ -1830,6 +2158,8 @@ _DISCOVERY_RESOURCES = {
     "gateway.networking.k8s.io/v1beta1": ["referencegrants"],
     "inference.networking.k8s.io/v1": ["inferencepools"],
     "llm-d.ai/v1alpha2": ["inferencemodelrewrites"],
+    "leaderworkerset.x-k8s.io/v1": ["leaderworkersets"],
+    "disaggregatedset.x-k8s.io/v1": ["disaggregatedsets", "disaggregatedsetrolescalers"],
     "monitoring.coreos.com/v1": ["prometheuses", "servicemonitors"],
 }
 
@@ -2400,6 +2730,21 @@ class _StrictScopedKubectl:
         return self._ok(argv, "")
 
     def _auth(self, argv, positionals, flags):
+        if len(positionals) >= 2 and positionals[1] == "whoami":
+            return self._ok(
+                argv,
+                json.dumps(
+                    {
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "WhoAmI",
+                        "status": {
+                            "userInfo": {
+                                "username": "system:serviceaccount:lens-edit:lens-edit",
+                            }
+                        },
+                    }
+                ),
+            )
         if len(positionals) < 4 or positionals[1] != "can-i":
             self.unknown.append(argv)
             raise AssertionError(f"strict scoped fake does not recognise command: {argv!r}")
@@ -2474,6 +2819,7 @@ def _seed_strict_live_objects(runner: _StrictScopedKubectl, gateway_uid: str, le
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
+            "spec": {"ports": [{"name": "http", "port": 8081, "targetPort": 3003, "protocol": "TCP"}]},
         }
     )
     runner.seed(
@@ -2481,7 +2827,12 @@ def _seed_strict_live_objects(runner: _StrictScopedKubectl, gateway_uid: str, le
             "apiVersion": "v1",
             "kind": "Endpoints",
             "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
-            "subsets": [{"addresses": [{"ip": "10.0.0.9"}], "ports": [{"port": 8084}]}],
+            "subsets": [
+                {
+                    "addresses": [{"ip": "10.0.0.9"}],
+                    "ports": [{"name": "http", "port": 3003, "protocol": "TCP"}],
+                }
+            ],
         }
     )
     runner.seed(
@@ -2660,6 +3011,7 @@ async def test_scoped_identity_full_lifecycle_never_needs_cluster_scope(monkeypa
             namespace=spec.namespace,
             version=spec.required_version,
             required_version=spec.required_version,
+            metadata=_crd_metadata(spec) if spec.crd_version_required else None,
         )
         for spec in specs
     }
@@ -2797,3 +3149,625 @@ async def test_scoped_identity_full_lifecycle_never_needs_cluster_scope(monkeypa
     # cluster-scoped write was attempted at all.
     assert runner.unknown == []
     _assert_only_known_cluster_scope_fallbacks(runner.forbidden)
+
+
+# ---------------------------------------------------------------------------
+# (strict) administrator handoff lifecycle for a namespace-scoped identity
+# ---------------------------------------------------------------------------
+
+_STRICT_ALL_POOL_NAMESPACES = tuple(f"lens-deploy-{number:02d}" for number in range(1, 21))
+
+
+def _strict_admin_chain_plan_payload() -> dict:
+    return _plan_payload(
+        lensNamespace=STRICT_LENS_NAMESPACE,
+        gateway={
+            "provider": "istio",
+            "namespace": STRICT_LENS_NAMESPACE,
+            "namespaceMode": "existing",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        },
+        accelerators=[],
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "namespace": STRICT_LENS_NAMESPACE,
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+            "hostPath": "/data/models",
+            "volumeId": "storage-80b3b205",
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-c37cec8b",
+                "pvName": "prism-storage-storage-c37cec8b",
+                "ownerId": "storage-c37cec8b",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        },
+        hfTokenSecret={
+            "tokenSource": "existing-secret:hf-token-kept",
+            "secretName": "hf-token-kept",
+            "secretNamespace": STRICT_LENS_NAMESPACE,
+            "secretNamespaceMode": "existing",
+        },
+        modelCache={"enabled": False},
+        monitoring={"enabled": True, "mode": "existing", "namespace": STRICT_MONITORING_NAMESPACE},
+        stack={"lwsEnabled": True, "lwsVersion": "v1.1.0", "crdsEnabled": True, "imagePrepullEnabled": False},
+        runtime={"inotifyEnabled": False},
+        spec={"replicas": 1},
+    )
+
+
+def _strict_admin_chain_state(plan, old_cluster_id: str):
+    from llm_d_lens.deploy.capabilities import BOOTSTRAP_CONTRACT_VERSION, pool_bootstrap_digest
+    from tests.unit.cluster import test_remediation as remediation_suite
+
+    state, url_crds, lws_crd_yaml = remediation_suite._admin_chain_state(
+        plan,
+        pool_namespaces=[STRICT_POOL_NAMESPACE],
+    )
+    pvc_name = "prism-storage-storage-c37cec8b"
+    pv_name = f"{pvc_name}-mnt-{STRICT_POOL_NAMESPACE}"
+    # Cluster A left a legacy satellite PV behind without a PVC and with a
+    # stale claimRef; cluster B adopts the old home PV/PVC label while the
+    # legacy satellite resources stay untouched as baseline.
+    state["pvcs"].pop(f"{STRICT_POOL_NAMESPACE}/{pvc_name}", None)
+    satellite_pv = state["pvs"][pv_name]
+    satellite_pv["status"] = {"phase": "Released"}
+    satellite_pv["spec"]["claimRef"] = {
+        "namespace": STRICT_POOL_NAMESPACE,
+        "name": pvc_name,
+        "uid": "stale-satellite-uid",
+    }
+    for namespace in (STRICT_MONITORING_NAMESPACE, STRICT_KUBECONFIG_NAMESPACE, *_STRICT_ALL_POOL_NAMESPACES):
+        state["namespaces"].setdefault(
+            namespace,
+            {
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": namespace},
+                "status": {"phase": "Active"},
+            },
+        )
+    state.setdefault("serviceaccounts", {})
+    for namespace in (
+        STRICT_LENS_NAMESPACE,
+        STRICT_MONITORING_NAMESPACE,
+        STRICT_KUBECONFIG_NAMESPACE,
+        *_STRICT_ALL_POOL_NAMESPACES,
+    ):
+        state["serviceaccounts"][f"{namespace}/default"] = {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {"name": "default", "namespace": namespace},
+        }
+
+    def bootstrap_marker(namespace: str) -> dict:
+        return {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "lens-deployment-bootstrap", "namespace": namespace},
+            "data": {
+                "clusterId": old_cluster_id,
+                "namespace": namespace,
+                "status": "completed",
+                "bootstrapContract": BOOTSTRAP_CONTRACT_VERSION,
+                "poolBootstrapDigest": pool_bootstrap_digest(namespace),
+                "eppAuthDelegator": "applied",
+                "eppSubjectScope": "namespace_serviceaccounts",
+                "eppServiceAccounts": "",
+                "managedNamespaceLabels": "{}",
+            },
+        }
+
+    extra = {
+        "serviceaccounts": dict(state["serviceaccounts"]),
+        "gateways": {
+            f"{STRICT_LENS_NAMESPACE}/lens-inference-gateway": {
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {
+                    "name": "lens-inference-gateway",
+                    "namespace": STRICT_LENS_NAMESPACE,
+                    "uid": "strict-gateway-uid",
+                },
+                "spec": {"gatewayClassName": "istio"},
+                "status": {
+                    "conditions": [
+                        {"type": "Accepted", "status": "True"},
+                        {"type": "Programmed", "status": "True"},
+                    ]
+                },
+            }
+        },
+        "envoyfilters": {
+            f"{STRICT_LENS_NAMESPACE}/lens-inference-gateway-authz": {
+                "apiVersion": "networking.istio.io/v1",
+                "kind": "EnvoyFilter",
+                "metadata": {
+                    "name": "lens-inference-gateway-authz",
+                    "namespace": STRICT_LENS_NAMESPACE,
+                },
+                "spec": {
+                    "workloadSelector": {
+                        "labels": {"gateway.networking.k8s.io/gateway-name": "lens-inference-gateway"}
+                    },
+                    "configPatches": [
+                        {
+                            "patch": {
+                                "value": {
+                                    "typed_config": {
+                                        "http_service": {
+                                            "path_prefix": (
+                                                f"/api/v1/internal/model-gateway/authorize/cluster/{old_cluster_id}"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                },
+            }
+        },
+        "services": {
+            f"{STRICT_LENS_NAMESPACE}/lens-authz": {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
+                "spec": {"ports": [{"name": "http", "port": 8081, "targetPort": 3003, "protocol": "TCP"}]},
+            },
+            f"{STRICT_MONITORING_NAMESPACE}/prometheus-operated": {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "prometheus-operated", "namespace": STRICT_MONITORING_NAMESPACE},
+                "spec": {"ports": [{"name": "web", "port": 9090, "targetPort": 9090, "nodePort": 30900}]},
+            },
+            f"{STRICT_MONITORING_NAMESPACE}/grafana": {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "grafana", "namespace": STRICT_MONITORING_NAMESPACE},
+                "spec": {"ports": [{"name": "http", "port": 3000, "targetPort": 3000, "nodePort": 30300}]},
+            },
+        },
+        "endpoints": {
+            f"{STRICT_LENS_NAMESPACE}/lens-authz": {
+                "apiVersion": "v1",
+                "kind": "Endpoints",
+                "metadata": {"name": "lens-authz", "namespace": STRICT_LENS_NAMESPACE},
+                "subsets": [
+                    {
+                        "addresses": [{"ip": "10.0.0.9"}],
+                        "ports": [{"name": "http", "port": 3003, "protocol": "TCP"}],
+                    }
+                ],
+            },
+            f"{STRICT_MONITORING_NAMESPACE}/prometheus-operated": {
+                "apiVersion": "v1",
+                "kind": "Endpoints",
+                "metadata": {"name": "prometheus-operated", "namespace": STRICT_MONITORING_NAMESPACE},
+                "subsets": [{"addresses": [{"ip": "10.0.0.20"}], "ports": [{"port": 9090}]}],
+            },
+            f"{STRICT_MONITORING_NAMESPACE}/grafana": {
+                "apiVersion": "v1",
+                "kind": "Endpoints",
+                "metadata": {"name": "grafana", "namespace": STRICT_MONITORING_NAMESPACE},
+                "subsets": [{"addresses": [{"ip": "10.0.0.21"}], "ports": [{"port": 3000}]}],
+            },
+        },
+        "prometheuses": {
+            f"{STRICT_MONITORING_NAMESPACE}/prometheus": {
+                "apiVersion": "monitoring.coreos.com/v1",
+                "kind": "Prometheus",
+                "metadata": {"name": "prometheus", "namespace": STRICT_MONITORING_NAMESPACE},
+                "spec": {"replicas": 1},
+                "status": {"availableReplicas": 1},
+            }
+        },
+        "deployments": {
+            f"{STRICT_LENS_NAMESPACE}/lens-ipp": {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "lens-ipp", "namespace": STRICT_LENS_NAMESPACE},
+                "spec": {
+                    "replicas": 1,
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "ipp",
+                                    "image": "ghcr.io/llm-d/inference-payload-processor:v1.0.0",
+                                }
+                            ]
+                        }
+                    },
+                },
+                "status": {"readyReplicas": 1},
+            },
+            f"{STRICT_MONITORING_NAMESPACE}/grafana": {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "grafana", "namespace": STRICT_MONITORING_NAMESPACE},
+                "spec": {"replicas": 1},
+                "status": {"readyReplicas": 1},
+            },
+        },
+        "configmaps": {
+            f"{namespace}/lens-deployment-bootstrap": bootstrap_marker(namespace)
+            for namespace in _STRICT_ALL_POOL_NAMESPACES
+        },
+    }
+    return state, extra, url_crds, lws_crd_yaml, pvc_name, pv_name
+
+
+def _strict_admin_chain_runner(state, extra) -> _StrictScopedKubectl:
+    runner = _StrictScopedKubectl(
+        allowed_namespaces={
+            STRICT_LENS_NAMESPACE,
+            STRICT_MONITORING_NAMESPACE,
+            STRICT_KUBECONFIG_NAMESPACE,
+            *_STRICT_ALL_POOL_NAMESPACES,
+        }
+    )
+    for section in (
+        "deployments",
+        "services",
+        "endpoints",
+        "crds",
+        "pvcs",
+        "pvs",
+        "configmaps",
+        "namespaces",
+        "serviceaccounts",
+        "objects",
+    ):
+        for manifest in (state.get(section) or {}).values():
+            if isinstance(manifest, dict) and manifest.get("kind"):
+                runner.seed(manifest)
+    for manifests in extra.values():
+        for manifest in manifests.values():
+            if isinstance(manifest, dict) and manifest.get("kind"):
+                runner.seed(manifest)
+    return runner
+
+
+def _run_strict_admin_script(tmp_path, script_text: str, state: dict, url_crds: dict) -> dict:
+    import os
+    import subprocess
+    import sys
+
+    from tests.unit.cluster import test_remediation as remediation_suite
+
+    scenario = tmp_path / "strict-admin-chain"
+    bindir = scenario / "bin"
+    bindir.mkdir(parents=True)
+    state_file = scenario / "state.json"
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    kubectl_log = scenario / "kubectl.log"
+    helm_log = scenario / "helm.log"
+    mutation_log = scenario / "mutations.log"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(remediation_suite._ADMIN_CHAIN_KUBECTL.replace("__PY__", sys.executable), encoding="utf-8")
+    kubectl.chmod(0o755)
+    helm = bindir / "helm"
+    helm.write_text(remediation_suite._ADMIN_CHAIN_HELM.replace("__PY__", sys.executable), encoding="utf-8")
+    helm.chmod(0o755)
+    script = scenario / "admin.sh"
+    script.write_text(script_text, encoding="utf-8")
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "STATE_FILE": str(state_file),
+        "KUBECTL_LOG": str(kubectl_log),
+        "HELM_LOG": str(helm_log),
+        "MUTATION_LOG": str(mutation_log),
+        "URL_CRDS": json.dumps(url_crds),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=180)
+    return {
+        "result": result,
+        "state": json.loads(state_file.read_text(encoding="utf-8")),
+        "kubectl_log": kubectl_log.read_text(encoding="utf-8") if kubectl_log.exists() else "",
+        "helm_log": helm_log.read_text(encoding="utf-8") if helm_log.exists() else "",
+        "mutation_log": mutation_log.read_text(encoding="utf-8") if mutation_log.exists() else "",
+    }
+
+
+def test_scoped_identity_admin_handoff_reuses_verified_lws_and_adopted_storage(tmp_path, monkeypatch):
+    from llm_d_lens.cluster import execution, guard, remediation
+    from llm_d_lens.monitoring import prometheus as prometheus_module
+    from llm_d_lens.storage import service as storage_service
+
+    monkeypatch.setattr(hostinfo, "current_serving_port", lambda: 3003)
+    monkeypatch.setattr(
+        namespace_pool,
+        "standard_pool_namespaces",
+        lambda _cluster_id: [STRICT_POOL_NAMESPACE],
+    )
+
+    async def healthy(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(prometheus_module, "check_prometheus_health", healthy)
+
+    old = registry.create_cluster("strict-admin-chain-old", "", "kubeconfig: {}", draft=False)
+    old_id = old.id
+    registry.delete_cluster(old_id)
+    registry.invalidate_legacy_authz_index()
+
+    cluster = registry.create_cluster(
+        "strict-admin-chain",
+        "",
+        "apiVersion: v1\nkind: Config\nclusters: [{name: c, cluster: {server: https://10.0.0.80:6443}}]\n",
+        draft=True,
+        lens_namespace=STRICT_LENS_NAMESPACE,
+        gateway_provider="istio",
+        gateway_namespace=STRICT_LENS_NAMESPACE,
+        gateway_name="lens-inference-gateway",
+        gateway_authz_host="10.0.0.9",
+    )
+    payload = _strict_admin_chain_plan_payload()
+    plan = normalize_plan(payload, cluster_id=cluster.id)
+    state, extra, url_crds, lws_crd_yaml, pvc_name, pv_name = _strict_admin_chain_state(plan, old_id)
+    runner_holder = {"runner": _strict_admin_chain_runner(state, extra)}
+
+    def current_runner(_cluster_id: str | None = None):
+        return runner_holder["runner"]
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", current_runner)
+    for module_name in (
+        "llm_d_lens.cluster.router",
+        "llm_d_lens.cluster.execution",
+        "llm_d_lens.cluster.images",
+        "llm_d_lens.cluster.gateway_crds",
+        "llm_d_lens.cluster.service",
+        "llm_d_lens.deploy.capabilities",
+        "llm_d_lens.deploy.namespace_pool",
+        "llm_d_lens.storage.service",
+    ):
+        module = importlib.import_module(module_name)
+        if hasattr(module, "scoped_runner"):
+            monkeypatch.setattr(module, "scoped_runner", current_runner)
+    monkeypatch.setattr(
+        remediation,
+        "resolve_chart_crds",
+        lambda _source: remediation.ResolvedChartCRDs(yaml=lws_crd_yaml, digest="sha256:" + "a" * 64),
+    )
+
+    with TestClient(app) as client:
+        saved = client.put(f"/api/cluster/clusters/{cluster.id}/plan", json=payload)
+        assert saved.status_code == 200, saved.text
+        stored = saved.json()
+        plan_state = guard.load_plan(cluster.id)
+        assert plan_state is not None
+        plan = plan_state.plan
+        assert plan.handoff.namespace == STRICT_LENS_NAMESPACE
+
+        # Initial live detection through the restricted identity: CRDs and LWS
+        # are unverifiable (advisory), never reused from a record yet.
+        detected = asyncio.run(component_detection.detect_components(current_runner(), plan, cluster_id=cluster.id))
+        assert detected["lws"].state == component_detection.COMPONENT_STATE_UNKNOWN
+        assert detected["lws"].metadata["versionVerified"] is False
+        assert "Reused" not in (detected["lws"].detail or "")
+        for key in ("gateway.crds", "stack.crds", "lws.crds"):
+            assert detected[key].state == component_detection.COMPONENT_STATE_SKIPPED
+            assert detected[key].metadata["versionVerified"] is False
+        assert "storage-satellites:storage-80b3b205" not in detected
+        assert detected["gateway.authz"].is_skipped
+        assert registry.legacy_authz_cluster_ids(cluster.id) == (old_id,)
+
+        initial_check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert initial_check.status_code == 200, initial_check.text
+        body = initial_check.json()
+        assert body["status"] == "ready"
+        assert body["sufficient"] is True
+        assert body["adminOperations"] == []
+        advisory = {entry["id"]: entry for entry in body["advisoryOperations"]}
+        assert {"gateway.crds", "stack.crds", "lws.crds", "lws.controller"} <= set(advisory)
+        assert all(entry["advisoryReason"] == "version-unverified" for entry in advisory.values())
+        assert all(entry["adminActionable"] is True for entry in advisory.values())
+        assert body["userOperations"] == []
+        assert {entry["id"] for entry in body["lensOperations"]} >= {
+            "cluster.pool",
+            "gateway.exposure",
+            "monitoring.dashboards",
+            "monitoring.verify",
+        }
+
+        remediation_response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert remediation_response.status_code == 200, remediation_response.text
+        generated = remediation_response.json()
+        assert generated["marker"]["namespace"] == STRICT_LENS_NAMESPACE
+        assert set(generated["adminOperations"]) == {
+            "gateway.crds",
+            "stack.crds",
+            "lws.crds",
+            "lws.controller",
+        }
+        script = generated["script"]
+        for operation_id in (
+            "gateway.crds",
+            "stack.crds",
+            "lws.crds",
+            "lws.controller",
+        ):
+            assert f"# operation: {operation_id} -" in script
+        assert "storage.satellites" not in script
+        assert "ACCEPTED_STORAGE_VOLUME_IDS" not in script
+        assert f"PVC_NAME={pvc_name}" not in script
+        assert "helm upgrade --install lws " in script
+        assert "--version v1.1.0" in script
+        assert "--skip-crds" in script and "--wait" in script
+
+        chain = _run_strict_admin_script(tmp_path, script, state, url_crds)
+        result = chain["result"]
+        assert result.returncode == 0, result.stderr
+        assert "Refusing to" not in (result.stdout + result.stderr)
+        final_state = chain["state"]
+
+        helm_log = chain["helm_log"]
+        assert "helm status lws --namespace lws-system" in helm_log
+        upgrades = [line for line in helm_log.splitlines() if line.startswith("helm upgrade")]
+        assert len(upgrades) == 1
+        assert upgrades[0].startswith("helm upgrade --install lws ")
+        assert "--namespace lws-system" in upgrades[0]
+        assert "--version v1.1.0" in upgrades[0]
+        assert "--skip-crds" in upgrades[0] and "--wait" in upgrades[0]
+        assert (
+            final_state["deployments"]["lws-system/lws-controller-manager"]["metadata"]["labels"][
+                "app.kubernetes.io/version"
+            ]
+            == "v1.1.0"
+        )
+        assert final_state["helm"]["lws-system/lws"]["app_version"] == "v1.1.0"
+
+        specs = {spec.key: spec for spec in component_detection.component_specs(plan, cluster_id=cluster.id)}
+        for name, _version in specs["lws.crds"].crd_versions:
+            crd = final_state["crds"][name]
+            assert any(
+                item.get("type") == "Established" and item.get("status") == "True"
+                for item in crd["status"]["conditions"]
+            )
+        for name, version in specs["gateway.crds"].crd_versions:
+            crd = final_state["crds"][name]
+            assert version in (crd["metadata"].get("annotations") or {}).values()
+
+        # The legacy satellite PV/PVC is tolerated as baseline: no PVC is
+        # recreated and the released PV keeps its stale claimRef.
+        assert f"{STRICT_POOL_NAMESPACE}/{pvc_name}" not in final_state["pvcs"]
+        legacy_pv = final_state["pvs"][pv_name]
+        assert legacy_pv["status"]["phase"] == "Released"
+        assert legacy_pv["spec"]["claimRef"]["uid"] == "stale-satellite-uid"
+        mutations = chain["mutation_log"]
+        for verb_kind in (
+            "apply PersistentVolume ",
+            "apply PersistentVolumeClaim ",
+            "patch PersistentVolume ",
+            "delete PersistentVolume ",
+            "delete PersistentVolumeClaim ",
+        ):
+            assert verb_kind not in mutations
+
+        marker_name = generated["marker"]["name"]
+        marker_data = final_state["configmaps"][f"{STRICT_LENS_NAMESPACE}/{marker_name}"]["data"]
+        assert marker_data["status"] == "complete"
+        assert set(generated["adminOperations"]) <= set(marker_data["operations"].split(","))
+        assert "op.storage.satellites.state" not in marker_data
+        assert "component.storage-satellites-storage-80b3b205.state" not in marker_data
+        assert marker_data["component.lws.state"] == "installed"
+        assert marker_data["component.lws.namespace"] == "lws-system"
+        assert marker_data["component.lws.version"] == "v1.1.0"
+        assert marker_data["component.lws.versionVerified"] == "true"
+        assert marker_data["component.lws.versionSource"] == "lens-apply"
+        record_data = final_state["configmaps"][f"{STRICT_LENS_NAMESPACE}/lens-admin-verification"]["data"]
+        assert record_data["status"] == "complete"
+        assert "op.storage.satellites.state" not in record_data
+        assert "component.storage-satellites-storage-80b3b205.state" not in record_data
+        assert record_data["component.lws.versionVerified"] == "true"
+        assert record_data["component.lws.versionSource"] == "lens-apply"
+        assert record_data["component.lws.namespace"] == "lws-system"
+
+        # The post-script live state goes back through the restricted identity.
+        final_runner = _strict_admin_chain_runner(final_state, extra)
+        runner_holder["runner"] = final_runner
+        merged, evidence = asyncio.run(
+            component_detection.detect_components_with_admin_record_and_record(
+                final_runner,
+                plan,
+                cluster_id=cluster.id,
+                handoff_namespaces=(STRICT_LENS_NAMESPACE, STRICT_KUBECONFIG_NAMESPACE),
+            )
+        )
+        assert evidence is not None
+        lws = merged["lws"]
+        assert lws.state == component_detection.COMPONENT_STATE_SKIPPED
+        assert lws.version == "v1.1.0"
+        assert lws.metadata["versionVerified"] is True
+        assert lws.metadata["versionSource"] == "lens-apply"
+        assert "Reused from the administrator verification" in (lws.detail or "")
+        for key in ("gateway.crds", "stack.crds", "lws.crds"):
+            assert merged[key].metadata["versionVerified"] is True
+        assert "storage-satellites:storage-80b3b205" not in merged
+
+        verified = client.post(f"/api/cluster/clusters/{cluster.id}/admin-handoff/verify")
+        assert verified.status_code == 200, verified.text
+        verification = verified.json()
+        assert verification["status"] == "complete"
+        assert verification["marker"]["verified"] is True
+        assert set(generated["adminOperations"]) <= set(verification["adminOperations"])
+        token = verification["token"]
+        assert token
+        recorded = execution.operations(cluster.id)
+        assert "storage.satellites" not in recorded
+        assert recorded["lws.controller"] == "admin_done"
+
+        recheck = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        assert recheck.status_code == 200, recheck.text
+        recheck_body = recheck.json()
+        assert recheck_body["status"] == "ready"
+        assert recheck_body["sufficient"] is True
+        assert recheck_body["adminOperations"] == []
+        assert recheck_body["advisoryOperations"] == []
+        assert recheck_body["userOperations"] == []
+        assert recheck_body["missing"] == []
+        assert {entry["id"] for entry in recheck_body["lensOperations"]} >= {
+            "cluster.pool",
+            "gateway.exposure",
+            "monitoring.verify",
+        }
+        assert all(
+            entry["id"] != "storage.satellites"
+            for entry in recheck_body["lensOperations"] + recheck_body["adminOperations"]
+        )
+
+        complete = client.post(
+            f"/api/cluster/clusters/{cluster.id}/execution/complete",
+            headers={"X-Lens-Plan-Hash": stored["planHash"], "X-Lens-Execution-Token": token},
+        )
+        assert complete.status_code == 204, complete.text
+
+        stored_detections = ClusterDao().get_component_detections(cluster.id) or {}
+        assert stored_detections.get("storageOwnerAliases", {}).get("storage-80b3b205") == ["storage-c37cec8b"]
+        volume = storage_service.default_store().get("storage-80b3b205")
+        assert volume is not None
+        assert volume.cluster_id == cluster.id
+        assert volume.pvc_name == pvc_name
+        assert storage_service._storage_owner_aliases(cluster.id, "storage-80b3b205") == ["storage-c37cec8b"]
+        merged_after, _evidence = asyncio.run(
+            component_detection.detect_components_with_admin_record_and_record(
+                final_runner,
+                plan,
+                cluster_id=cluster.id,
+                handoff_namespaces=(STRICT_LENS_NAMESPACE, STRICT_KUBECONFIG_NAMESPACE),
+            )
+        )
+        assert "storage-satellites:storage-80b3b205" not in merged_after
+
+        deploy_check = client.post(
+            "/api/v1/deployments/permission-check",
+            json={
+                "clusterId": cluster.id,
+                "namespace": STRICT_POOL_NAMESPACE,
+                "usesStorage": True,
+                "storageVolumeId": "storage-80b3b205",
+                "usesRouter": True,
+            },
+        )
+        assert deploy_check.status_code == 200, deploy_check.text
+        deploy_body = deploy_check.json()
+        assert deploy_body["status"] == "sufficient"
+        assert deploy_body["sufficient"] is True
+        assert deploy_body["adminOperations"] == []
+        assert deploy_body["usesStorage"] is True
+        assert deploy_body["usesPvcResources"] is False
+        assert deploy_body["storageVolumeId"] == "storage-80b3b205"
+        assert "satelliteStorage" not in deploy_body
+        assert all(entry["id"] != "deploy.satellite_storage" for entry in deploy_body["adminOperations"])
+        assert deploy_body["marker"]["namespace"] == STRICT_POOL_NAMESPACE
+        assert deploy_body["marker"]["verified"] is True
+
+    assert final_runner.unknown == []

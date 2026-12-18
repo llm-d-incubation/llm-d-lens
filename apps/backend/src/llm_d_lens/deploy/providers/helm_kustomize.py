@@ -252,10 +252,7 @@ class HelmKustomizeGuideAdapter:
                 strip_metrics_auth_rbac=strip_rbac,
             )
         else:
-            helm_command = [
-                str(self._helm_path),
-                "upgrade",
-                "--install",
+            helm_args = [
                 self._descriptor.release_name,
                 self._descriptor.router_chart,
                 "--namespace",
@@ -264,8 +261,18 @@ class HelmKustomizeGuideAdapter:
                 self._descriptor.router_version,
             ]
             for values in self._descriptor.router_values:
-                helm_command.extend(["--values", str(values)])
-            helm_command.extend(self._data_plane_args(execution_context))
+                helm_args.extend(["--values", str(values)])
+            helm_args.extend(self._data_plane_args(execution_context))
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *helm_args])
+            if status:
+                raise RuntimeError((stderr or rendered or "Router render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=namespace,
+                release_name=self._descriptor.release_name,
+                command_runner=self._bundle_command_runner,
+            )
+            helm_command = [str(self._helm_path), "upgrade", "--install", *helm_args]
             if strip_rbac:
                 with deployment_bundle.helm_metrics_auth_post_renderer(
                     namespace, helm_bin=self._helm_path

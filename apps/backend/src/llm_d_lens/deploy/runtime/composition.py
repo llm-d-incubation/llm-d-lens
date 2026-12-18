@@ -561,6 +561,8 @@ class RestrictedKubectlRunner:
             raise RuntimeConfigurationError("Kubernetes command namespace is outside the configured allowlist")
         if command == ["kubectl", "get", "namespace", namespace, "--namespace", namespace, "-o", "json"]:
             return
+        if _is_namespaced_rbac_reconcile_command(command, namespace):
+            return
         is_router_rbac = len(command) > 2 and re.fullmatch(
             rf"(?:clusterrole|clusterrolebinding)/{re.escape(namespace)}-router-auth-[a-f0-9]{{12}}", command[2]
         )
@@ -990,6 +992,8 @@ class RegisteredGuideCommandRunner:
         )
         if namespace is None or not self._kubectl.allows_namespace(namespace):
             raise RuntimeConfigurationError("Kubernetes command namespace is outside the configured allowlist")
+        if _is_namespaced_rbac_reconcile_command(command, namespace):
+            return
         rollout = (
             "kubectl",
             "rollout",
@@ -1116,6 +1120,9 @@ class RegisteredGuideCommandRunner:
             ),
         )
         if command == uninstall:
+            return None
+        template_bases = [["helm", "template", *base[3:]] for base in (install, neutral_install)]
+        if any(command == [*base, *suffix] for base in template_bases for suffix in suffixes):
             return None
         candidate_command = command
         plugins_dir: Path | None = None
@@ -1674,6 +1681,18 @@ def _argument_after(command: list[str], argument: str) -> str | None:
         return command[command.index(argument) + 1]
     except (ValueError, IndexError):
         return None
+
+
+def _is_namespaced_rbac_reconcile_command(command: list[str], namespace: str) -> bool:
+    if not isinstance(namespace, str) or len(command) < 3:
+        return False
+    if not re.fullmatch(r"(?:role|rolebinding|serviceaccount)/[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?", command[2]):
+        return False
+    if command[1] == "get":
+        return command[3:] == ["--namespace", namespace, "--ignore-not-found=true", "-o", "json"]
+    if command[1] == "delete":
+        return command[3:] == ["--namespace", namespace, "--ignore-not-found=true"]
+    return False
 
 
 def _diagnostic_origin(value: str | None) -> str | None:

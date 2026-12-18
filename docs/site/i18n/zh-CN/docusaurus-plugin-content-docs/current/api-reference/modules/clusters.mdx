@@ -125,14 +125,14 @@ import TabItem from '@theme/TabItem';
 
     ```json
     {
-      "llm_d": "v1.0.0",
+      "llm_d": "v1.1.0",
       "min_k8s_version": "v1.32.0",
-      "llm_d_router": "v1.0.0",
+      "llm_d_router": "v1.1.0",
       "llm_d_lensmark": "v1.0.0",
       "llm_d_inference_payload_processor": "v1.0.0",
-      "k8s_gateway_api": "v1.6.2",
+      "k8s_gateway_api": "v1.7.0",
       "k8s_gateway_api_inference_extension": "v1.6.2",
-      "k8s_lws": "v1.0.0",
+      "k8s_lws": "1.1.0",
       "gateway_providers": {
         "istio": "1.29.10",
         "envoy_gateway": "v1.8.1",
@@ -648,6 +648,38 @@ plan 是 Lens 状态；保存它不会变更目标集群。
     （`true`/`false` 已证明，`null` 无法判断时客户端保留当前选择）。证据优先级为实时检测 →
     `lens-admin-verification` → 最新的已完成旧 handoff marker；旧 marker 只读回退，
     绝不能证明命名空间创建。
+
+    版本化前置组件（`gateway.crds`、`stack.crds`、`lws.crds` 和 LWS controller
+    `lws`）会返回 `metadata`。CRD 组件包含 `versionVerified`（`boolean`）、
+    `versionSource`（`crd-annotation` | `api-discovery` | `admin-record` |
+    `legacy-marker` | `lens-apply`）、`crdVersions`（CRD 名称 → 已安装版本）、
+    `requiredCrdVersions`（CRD 名称 → 固定版本），以及 `bundles`，以 `gateway_api`、
+    `gateway_api_inference_extension` 和 `llm_d_router` 为键，每项为
+    `{version, requiredVersion, status}`，`status` 为 `match`、`older`、`newer`、
+    `mismatch`、`unverified` 或 `missing`。LWS controller 返回 `version`、
+    `requiredVersion`、`versionVerified` 和 `versionSource`
+    （`lws-deployment-label` | `lws-helm-release` | `lws-image-tag` |
+    `admin-record` | `legacy-marker` | `lens-apply`）。Lens 拥有的 controller
+    命名空间包括计划统一的 Lens 命名空间（`plan.lens_namespace`）和旧版固定命名空间
+    `lws-system`：位于其中任一命名空间的已有 controller 在健康且版本匹配固定版本时
+    复用，较旧时在同一命名空间中原位升级（不迁移，也不产生重复 release 或
+    controller）；位于其他真正外部命名空间的 controller 保持 fail-closed
+    `version-mismatch`；两个拥有命名空间中都存在 controller 时 fail closed 为
+    `unhealthy` 并同时列出两者。其版本信号优先级为 Deployment 标签
+    `app.kubernetes.io/version` → 检测到的 controller 命名空间中 Helm release
+    `appVersion` → 容器镜像 tag；全新安装以计划 Lens 命名空间为目标。已安装版本匹配时
+    可复用（`state: "skipped-existing"`、`versionVerified: true`、bundle 状态
+    `match`）。已安装 bundle 或 controller 比固定版本旧时产生
+    `state: "outdated"`、`action: "upgrade"`，并在集群前置条件行和现有组件检测面板中
+    显示 **Will upgrade**；Lens 会在 Execute 阶段应用固定清单（非降级）。已安装版本比
+    固定版本新或无法解析时为阻塞性的 `state: "version-mismatch"` 错误；Lens 绝不降级。无法验证的 presence——kubeconfig 无法列出 CRD 且 API
+    discovery 仅能证明存在、可读 CRD 缺少 bundle-version 注解、健康 LWS controller
+    没有可读版本信号，或较旧/无版本的管理员记录或权威记录早于当前固定版本验证——
+    仍为 `state: "skipped-existing"`、`action: "skip"`、`versionVerified: false`，
+    bundle 状态 `unverified`。它显示为普通中性 **Version unverified** 状态（不是
+    警告色），不阻塞、绝不显示 **Reused**，并由权限检查报告为非阻塞 advisory
+    operation。只有当前固定版本的证明才能满足复用；旧版/无版本记录、marker、ledger
+    条目和缓存状态永远不能。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     该路由组合 `component_detection.detect_components_with_admin_record_and_record`
@@ -662,10 +694,38 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 检测顺序为实时状态 → Lens 命名空间中的 `lens-admin-verification` ConfigMap → `unknown`。
 管理员记录条目只有在组件 key 和版本与当前计划匹配时才会使用，版本比较与实时检测相同；
 命名空间相等性只对 Lens 在计划/Lens 命名空间中拥有的组件强制，集群级或外部安装组件以记录中
-实际命名空间为准。无版本的 CRD/NodeFeatureRule 记录仅凭状态即可接受；其他无版本组件要求
-记录的 `requiredVersion` 匹配。来自该记录的组件带有 `metadata.source: "admin-record"`，
-UI 标记为 **Reused admin verification**。拥有完整可见权限的身份验证所有组件后，Lens 会写入
-该记录，管理员脚本会把结果合并进现有记录而不是替换它。内嵌集群 ID 的条目
+实际命名空间为准。管理员验证 ConfigMap 中，CRD 前置条目包含
+`component.<key>.crdVersions`、`component.<key>.requiredCrdVersions`、
+`component.<key>.versionVerified` 和 `component.<key>.versionSource`；LWS controller
+条目包含 `component.<key>.version`、`component.<key>.requiredVersion`、
+`component.<key>.versionVerified` 和 `component.<key>.versionSource`。没有
+`requiredCrdVersions` 的 CRD 条目，或没有当前固定版本 `versionVerified: true` 证明的
+版本化条目，不能证明当前固定版本；在重新验证前，它只产生未被验证的 presence
+（`versionVerified: false`、bundle 状态 `unverified`）。旧版或无版本的管理员记录、
+marker、执行 ledger 条目和缓存检测状态永远不能满足未验证的版本化前置条件。管理员脚本
+（使用管理员凭据）读取可用版本信号：LWS controller Deployment 标签
+`app.kubernetes.io/version` → 检测到的 controller 命名空间 Helm release
+`appVersion` → 容器镜像 tag；Gateway API
+`gateway.networking.k8s.io/bundle-version`、Gateway API Inference Extension
+`inference.networking.k8s.io/bundle-version` 和 llm-d Router
+`llm-d.ai/bundle-version`。较旧版本，或存在但其注解缺失/无法证明的 CRD 前置条件
+（包括没有 bundle-version 注解的 LWS CRD），由幂等 server-side apply 应用固定 bundle
+（`kubectl apply --server-side --force-conflicts`）；较新/不匹配版本或不可读的
+CRD/LWS 工作负载 fail closed；已验证匹配则跳过。对于 LWS controller，脚本从检测到的
+组件命名空间解析目标命名空间，只允许计划 Lens 命名空间和拥有命名空间
+（`lws-system`），拒绝其他命名空间；当检测到 `lws-system` 中已有 controller 时，脚本
+以 server-side apply 应用固定 `lws.crds` 并运行 `helm upgrade --install lws ...
+--namespace lws-system --skip-crds ...` 原位升级。升级已有组件前，脚本会用
+`helm status` 在该命名空间校验名为 `lws` 的 Helm release，缺失时拒绝创建重复安装。
+成功应用 pinned bundle 会写入 `versionVerified=true` 和
+`versionSource=lens-apply`（含固定版本及检测到的命名空间，例如 `lws-system`）；
+re-check 复用该证明，advisory 条目随之消失。直接执行也会解析相同的目标命名空间，对已有
+controller 应用相同的 `helm status` release 校验，并在该命名空间中记录相同的证明元数据。
+无版本的 NodeFeatureRule 记录仍仅凭状态即可接受；其他无版本组件要求记录的
+`requiredVersion` 匹配。来自已验证记录的组件带有 `metadata.source: "admin-record"`，
+UI 标记为 **Reused admin verification**；未被验证的版本化 presence 显示为中性的
+**Version unverified**，绝不显示 **Reused**。拥有完整可见权限的身份验证所有组件后，
+Lens 会写入该记录，管理员脚本会把结果合并进现有记录而不是替换它。内嵌集群 ID 的条目
 （`gateway.authz`）携带 `clusterId`，只对同一集群记录接受；集群级条目可跨记录使用。
 
 记录只能满足命名空间稳定或集群级 operation（命名空间/CRD/LWS/controller/监控栈/provider/
@@ -676,10 +736,10 @@ PV/PVC、Secret、Job、镜像预拉取、池、监控验证/dashboard）。`gat
 0 个管理员 operation；同一身份重新注册到保留命名空间且组件匹配时无需管理员。命名空间检查
 在 SSAR 前归一化并去重，因此 cluster-admin 通配符不会产生错误的 `lens-namespace.rbac`
 operation。当共享 Gateway 位于 Lens 命名空间时，operator Role 还授予 HTTPRoute 和 ConfigMap 写入；复用缺少
-这些权限的命名空间会加入 `lens-namespace.rbac` 管理员 operation。planned/
-adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` operation，它是
-`lens_fallback`：所有必需检查通过且 evaluator 解析为 `lens` 时由 Lens 执行，否则提升到
-管理员脚本。该脚本中内嵌 pool 块先于 satellite 块运行。
+这些权限的命名空间会加入 `lens-namespace.rbac` 管理员 operation。planned/adopted 的 model-cache
+`local-disk`/`nfs` 卷在 serving Pod 中内联挂载，不会加入 `storage.satellites` operation；
+组件检测也没有 `storage-satellites:*` spec。已存储的旧 satellite operation 和组件会被忽略，
+因此现有 draft 会重新计算而不会阻塞。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -702,8 +762,32 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
     }
     ```
 
-    版本不一致或不健康的组件出现在 `errors` 中；Lens 无法检查的组件出现在
-    `adminRequired` 中，由管理员脚本重新检测。
+    版本化前置组件响应包含 `metadata`。CRD 前置（`gateway.crds`、`stack.crds`、
+    `lws.crds`）包含 `versionVerified`（`boolean`）、`versionSource`
+    （`crd-annotation` | `api-discovery` | `admin-record` | `legacy-marker` |
+    `lens-apply`）、`crdVersions`（CRD 名称 → 已安装版本）、`requiredCrdVersions`
+    （CRD 名称 → 固定版本），以及 `bundles`，以 `gateway_api`、
+    `gateway_api_inference_extension` 和 `llm_d_router` 为键，每项为
+    `{version, requiredVersion, status}`，`status` 为 `match`、`older`、`newer`、
+    `mismatch`、`unverified` 或 `missing`。LWS controller（`lws`）包含 `version`、
+    `requiredVersion`、`versionVerified` 和 `versionSource`
+    （`lws-deployment-label` | `lws-helm-release` | `lws-image-tag` |
+    `admin-record` | `legacy-marker` | `lens-apply`）；其版本信号优先级为
+    Deployment 标签 `app.kubernetes.io/version` → 检测到的 controller 命名空间中
+    Helm release `appVersion` → 容器镜像 tag。Lens 拥有的 controller 命名空间包括
+    计划统一的 Lens 命名空间和旧版固定 `lws-system`：位于其中的健康匹配版本复用，较旧
+    controller 在同一命名空间中原位升级，位于其他真正外部命名空间的 controller 保持
+    fail-closed `version-mismatch`，两个拥有命名空间中都存在 controller 时 fail
+    closed 为 `unhealthy` 并同时列出两者。全新安装以计划 Lens 命名空间为目标。已安装
+    bundle 或 controller 比固定版本旧时为 `state: "outdated"`、
+    `action: "upgrade"`（显示为 **Will upgrade**；Lens 会在 Execute 阶段应用固定清单），
+    `detection_summary` 会在 install 列表中包含 `action: "upgrade"`（沿用现有
+    schema）。无法验证的 presence 仍为
+    `state: "skipped-existing"`、`action: "skip"`、`versionVerified: false`、bundle
+    状态 `unverified`，UI 显示为中性的 **Version unverified**（不是警告），绝不显示
+    **Reused**；它不阻塞，并由权限检查报告为 advisory operation。较新或不匹配版本为
+    阻塞性的 `version-mismatch` 错误；Lens 绝不降级。版本不一致或不健康的组件出现在
+    `errors` 中；Lens 无法检查的组件出现在 `adminRequired` 中，由管理员脚本重新检测。
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -726,11 +810,21 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
     **`POST /api/cluster/clusters/{cluster_id}/permission-check`**
 
     返回 `OperationReport`：
-    `{planHash, planVersion, plan, status, sufficient, userOperations, adminOperations, lensOperations, blockedOperations, missing, marker, remediation}`。
+    `{planHash, planVersion, plan, status, sufficient, userOperations, adminOperations, lensOperations, blockedOperations, advisoryOperations, missing, marker, remediation}`。
     `status` 为 `ready`、`admin_required` 或 `blocked`。该检查绝不会变更目标
     Kubernetes 集群。它会先跨命名空间检测组件：版本符合要求且健康的组件会从拆分中
     移除，版本不一致或不健康的组件变为 blocked，无法判断的组件变为需要管理员先检测的
-    operation。部署命名空间池待处理时会追加合成的 `namespace-pool.admin` 管理员
+    operation。无法验证当前固定版本的版本化前置条件（`gateway.crds`、`stack.crds`、
+    `lws.crds` 与 `lws` controller）会从阻塞的 admin/user/blocked/missing 工作中
+    移到 `advisoryOperations`。每个 advisory 条目镜像管理员 operation 条目
+    （`id`、`step`、`title`、`executor: "admin"`、`missing`），并额外包含
+    `advisoryReason`（`version-unverified` 或
+    `version-unverified-no-admin-action`）与 `adminActionable`（`boolean`）。
+    advisory operation 绝不改变 `status` 或 `sufficient`，绝不是验证、执行或完成
+    所必需的，也绝不显示 **Reused**。位于阻塞性管理员 operation 依赖闭包内的候选
+    仍保持阻塞；较旧/outdated 组件正常应用固定 bundle，较新/不匹配/不健康组件仍是
+    错误。旧版/无版本的管理员记录、marker、ledger 条目或缓存检测状态永远不能满足
+    未验证的版本化前置条件。部署命名空间池待处理时会追加合成的 `namespace-pool.admin` 管理员
     operation。复用的监控/Grafana 命名空间中被拒绝的 Lens 监控 operation 会追加
     合成的 `monitoring.rbac` operation，其按集群命名的
     `lens-monitoring-operator-<sha256(lens namespace)[:8]>` Role 只授予 `pods` get/list、
@@ -786,8 +880,26 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
     `{filename, script, instructions, planHash, adminOperations, marker, warnings}`。
     当 `adminOperations` 仅为合成的 `lens-namespace.rbac` 时，脚本可能只包含 RBAC
     与完成 marker；marker 位于 Lens 命名空间时使用 `lens-namespace-operator`，
-    否则使用按集群命名的 `lens-marker-reader-<cluster8>` Role。ready 计划返回
-    `409 admin_operations_not_required`；pinned chart 来源无法解析时返回
+    否则使用按集群命名的 `lens-marker-reader-<cluster8>` Role。当仅存在可执行的
+    advisory operation（例如未验证的版本化前置条件）时，该路由返回可选的前置条件
+    升级脚本（状态 `200`），而不是 `409 admin_operations_not_required`；脚本头部
+    用 `# adminOperations:` 与 `# advisoryOperations:` 区分，响应中的
+    `adminOperations` 列表包含 advisory id。只有不可执行的 advisory 条目时仍返回
+    `409 admin_operations_not_required`。管理员脚本使用管理员凭据检查版本化前置条件
+    （LWS controller Deployment 标签 → 检测到的 controller 命名空间 Helm
+    `appVersion` → 镜像 tag；Gateway/stack CRD bundle-version 注解）：较旧版本，或存在
+    但注解缺失/无法证明的 CRD 前置条件（包括没有 bundle-version 注解的 LWS CRD），
+    使用固定 bundle 以幂等 server-side apply 应用（`kubectl apply --server-side
+    --force-conflicts`）；较新/不匹配版本或不可读 CRD/LWS 工作负载 fail closed；已验证
+    匹配则跳过。对于 LWS controller，脚本从检测到的组件命名空间解析目标命名空间，只允许
+    计划 Lens 命名空间和拥有命名空间（`lws-system`），拒绝任何其他命名空间。检测到
+    `lws-system` 中已有 controller 时原位升级：脚本以 server-side apply 应用固定
+    `lws.crds` 并运行 `helm upgrade --install lws ... --namespace lws-system
+    --skip-crds ...`。升级已有组件前，脚本会用 `helm status` 在该命名空间校验名为
+    `lws` 的 Helm release，缺失时拒绝创建重复安装。成功应用会把当前固定版本证明写入
+    `lens-admin-verification` 与 marker（`versionVerified=true`、
+    `versionSource=lens-apply`，含固定版本及检测到的命名空间，例如 `lws-system`），
+    Re-check 复用该证明后 advisory 条目消失。pinned chart 来源无法解析时返回
     `503 admin_script_source_unavailable`。
   </TabItem>
   <TabItem value="python-api" label="Python API">
@@ -806,7 +918,9 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
     `marker.readerRole` 指出应让编辑身份读取 marker 的 Role（marker 位于 Lens
     命名空间时为 `lens-namespace-operator`，否则为 `lens-marker-reader-<cluster8>`）。
     只读。返回 `{planHash, status, adminOperations, remainingOperations, marker,
-    warnings, monitoring}`，不写 ledger 或审计。`marker.operationStates` 报告管理员
+    warnings, monitoring}`，不写 ledger 或审计。`adminOperations` 与
+    `remainingOperations` 只包含阻塞性管理员工作；advisory operation 绝不是必需的，
+    仅有 advisory 的计划报告 `status: "ready"` 且管理员列表为空。`marker.operationStates` 报告管理员
     脚本的逐步骤进度（`op.<id>.state`/`.at`/`.detail`，整体为 `in-progress`、
     `complete` 或 `failed`），因此 Re-check 可显示正在运行或失败的步骤。`monitoring`（存在时）包含
     `prometheusUrl`、`grafanaUrl`、`prometheusNodePort`、`grafanaNodePort`、
@@ -832,7 +946,11 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
     `grafanaNodePort`、`host`、`checked` 和 `healthy`。
     后续 user operations 复用该 token。若已验证 marker 的 operations 包含
     `lens-namespace.rbac`，即使权限报告不再列出管理员 operation 也会接受，并把该
-    合成条目记录为 `admin_done`。未完成返回 `409 admin_handoff_incomplete`，
+    合成条目记录为 `admin_done`。advisory operation 不是验证或 marker 完整性所必需；
+    版本化前置条件的 marker 条目只有在具备当前固定版本 `versionVerified: true`
+    证明时才接受，旧版或无版本条目会被丢弃。已验证的 LWS 证明保留其检测到的拥有
+    命名空间（例如 `lws-system`），而不是强制迁移到计划 Lens 命名空间。未完成返回
+    `409 admin_handoff_incomplete`，
     过期返回 `admin_handoff_stale`，不可读返回 `admin_handoff_unconfirmed`。
   </TabItem>
   <TabItem value="python-api" label="Python API">
@@ -1038,7 +1156,7 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
 
 ### 获取 LeaderWorkerSet 状态
 
-报告集群上是否存在固定版本的 LeaderWorkerSet CRD 和控制器。`namespace` 是检测到的控制器命名空间（通常为统一 Lens 命名空间；复用已有安装时可能是其他命名空间）。受限身份无法读取 CRD 时回退到 API discovery；控制器读取被拒绝时使用健康的 `lws` 管理员记录，否则报告 `unknown`，绝不报告 `missing`。
+报告集群上是否存在固定版本的 LeaderWorkerSet CRD 和控制器。`namespace` 是检测到的控制器命名空间（全新安装以统一 Lens 命名空间为目标；位于拥有命名空间中的健康已有安装会在其自身命名空间（包括旧版固定 `lws-system`）复用并原地升级）。位于其他真正外部命名空间的 LeaderWorkerSet controller 保持 fail-closed `version-mismatch`，两个拥有命名空间中都存在 controller 时 fail closed 为 `unhealthy` 并同时列出两者。受限身份无法读取 CRD 时回退到 API discovery；控制器读取被拒绝时使用健康的 `lws` 管理员记录，否则报告 `unknown`，绝不报告 `missing`。
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1049,7 +1167,7 @@ adopted 的 model-cache `local-disk`/`nfs` 卷会加入 `storage.satellites` ope
       "ready": true,
       "crd": "ready",
       "controller": "ready",
-      "version": "v1.0.0",
+      "version": "1.1.0",
       "namespace": "lens-system-1234abcd",
       "message": ""
     }

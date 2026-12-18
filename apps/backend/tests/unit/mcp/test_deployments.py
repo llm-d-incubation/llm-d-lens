@@ -35,7 +35,7 @@ def test_deployment_tools_declare_honest_annotations():
 def test_serving_image_reads_modelserver_container():
     plan = load_plan()
     assert serving_image(plan["plannedDeployment"]["content"], plan["deployment"]["readinessDeployments"]) == (
-        "ghcr.io/llm-d/llm-d-xpu:v1.0.0"
+        "ghcr.io/llm-d/llm-d-xpu:v1.1.0"
     )
 
 
@@ -121,7 +121,7 @@ async def test_plan_infers_accelerator_and_repeats_guide_image_in_render(api, ct
     assert payload["resolved_configuration"]["accelerator"] == "xpu"
     assert payload["resolved_configuration"]["guideVariant"] == "base"
     (render,) = api.called("POST", "/configurations/render")
-    assert render["candidate_config"]["runtime"]["image"] == "ghcr.io/llm-d/llm-d-xpu:v1.0.0"
+    assert render["candidate_config"]["runtime"]["image"] == "ghcr.io/llm-d/llm-d-xpu:v1.1.0"
     assert render["candidate_config"]["candidate_source"] == {"name": "manual"}
     assert api.called("POST", "/deployments/runs") == []
 
@@ -135,7 +135,7 @@ async def test_plan_passes_runtime_image_override_to_guide_and_render(api, ctx):
         assert body["runtimeImage"] == image
         plan = load_plan()
         plan["plannedDeployment"]["content"] = plan["plannedDeployment"]["content"].replace(
-            "ghcr.io/llm-d/llm-d-xpu:v1.0.0", image
+            "ghcr.io/llm-d/llm-d-xpu:v1.1.0", image
         )
         return plan
 
@@ -521,6 +521,12 @@ async def test_plan_needs_the_model_in_a_model_cache_volume_and_records_it(api, 
     plan_routes(api)
     payload, is_error = await call_tool(ctx, "deployment_plan", ARGS)
     assert not is_error and payload["resolved_configuration"]["storageVolumeId"] == "storage-1"
+    plan_body = api.called("POST", "/guide-planning/plan")[0]
+    assert plan_body["storageVolumeId"] == "storage-1"
+    assert "modelPvcClaimName" not in plan_body
+    render_body = api.called("POST", "/configurations/render")[0]
+    assert render_body["candidate_config"]["runtime"]["storageVolumeId"] == "storage-1"
+    assert "modelPvcClaimName" not in render_body["candidate_config"]["runtime"]
     api.on("GET", "/model-cache/entries", {"items": []})
     payload, is_error = await call_tool(ctx, "deployment_plan", ARGS)
     assert not is_error and payload["status"] == "invalid"

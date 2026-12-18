@@ -629,6 +629,12 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str, lens_namespace:
         pv_name = _exact_optional(adopt.pv_name, "storage.adoptExisting.pvName")
         if pv_name is not None:
             pv_name = _required_subdomain(pv_name, "storage.adoptExisting.pvName")
+        owner_id = _exact_optional(adopt.owner_id, "storage.adoptExisting.ownerId")
+        if owner_id is not None:
+            try:
+                validate_storage_volume_id(owner_id)
+            except ValueError as exc:
+                raise PlanValidationError(str(exc)) from exc
         capacity = _validate_capacity(adopt.capacity or storage.capacity or "100Gi")
         access_mode = adopt.access_mode or storage.access_mode or "ReadWriteMany"
         if access_mode not in ACCESS_MODES:
@@ -675,6 +681,7 @@ def _normalize_storage(storage: StoragePlan, *, cluster_id: str, lens_namespace:
                     update={
                         "pvc_name": pvc_name,
                         "pv_name": pv_name,
+                        "owner_id": owner_id,
                         "capacity": capacity,
                         "access_mode": access_mode,
                     }

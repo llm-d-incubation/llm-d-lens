@@ -28,6 +28,8 @@ from pydantic import ValidationError
 if TYPE_CHECKING:
     from aisim.config.engine import HostOffloadConfig
 
+from pydantic import ValidationError
+
 from .models import (
     AICEstimateRequest,
     AICPlanningSearchResponse,
@@ -296,12 +298,12 @@ def search_sync(
         concurrency = request.target_concurrency
         if concurrency is not None and not concurrency.is_integer():
             raise AICError("Engine replay requires an integer concurrency target")
-        request_count = max(request.num_requests, 2 * int(concurrency or 1))
+        min_request_count = 2 * int(concurrency or 1)
         if load_domain is not None:
             field, choices = load_domain
-            request_count = max(request.num_requests, 2 * max(choices) if field == "concurrency" else 0)
+            min_request_count = 2 * max(choices) if field == "concurrency" else 0
         workload_options = {key: value for key, value in (workload_options or {}).items() if value is not None}
-        request_count = workload_options.get("request_count", request_count)
+        request_count = max(workload_options.pop("request_count", request.num_requests), min_request_count)
         if request_count > 100000:
             raise AICError("Engine replay request count exceeds 100000")
         workload = {
@@ -765,7 +767,9 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                             "KV cache bytes per token must be a positive integer for offload",
                             public=True,
                         )
-                    block_size = settings.get("block_size", 16)
+                    block_size = settings.get("block_size")
+                    if block_size is None:
+                        block_size = {"vllm": 64, "sglang": 1, "trtllm": 32}.get(backend, 64)
                     if isinstance(block_size, bool) or not isinstance(block_size, int | float) or int(block_size) <= 0:
                         raise AICError("KV cache block_size must be a positive integer for offload", public=True)
                     num_host_blocks = payload.offload_bytes // (int(kv_bytes_per_token) * int(block_size))

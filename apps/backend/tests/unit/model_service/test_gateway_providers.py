@@ -11,11 +11,14 @@ from llm_d_lens.model_service.gateway_providers import (
     DEFAULT_PROVIDER,
     PROVIDER_SPECS,
     PoolBinding,
+    authz_destination_rule_matches,
+    authz_endpoints_match,
     authz_gateway_path,
     authz_path_cluster_id,
     authz_path_gateway_uid,
     authz_policy_matches_cluster,
     authz_policy_targets_gateway,
+    authz_service_matches,
     available_providers,
     default_pool_name,
     document_content_hash,
@@ -415,8 +418,112 @@ def test_ext_auth_service_port_is_stable_while_endpoints_track_lens_port():
     ]
     service = next(doc for doc in docs if doc["kind"] == "Service")
     assert service["spec"]["ports"][0]["port"] == 8081
+    assert service["spec"]["ports"][0]["targetPort"] == 8084
+    assert authz_service_matches(service, desired_port=8084)
     endpoints = next(doc for doc in docs if doc["kind"] == "Endpoints")
+    assert endpoints["subsets"][0]["addresses"] == [{"ip": "10.0.0.9"}]
     assert endpoints["subsets"][0]["ports"][0]["port"] == 8084
+    assert authz_endpoints_match(endpoints, desired_host="10.0.0.9", desired_port=8084)
+
+
+def test_authz_service_matches_target_port_and_defaults():
+    def service(*ports: dict) -> dict:
+        return {"spec": {"ports": list(ports)}}
+
+    assert authz_service_matches(service({"port": 8081, "targetPort": 3001}), desired_port=3001)
+    assert not authz_service_matches(service({"port": 8081, "targetPort": 3001}), desired_port=3003)
+    # Missing or null targetPort defaults to the service port (8081).
+    assert authz_service_matches(service({"port": 8081}), desired_port=8081)
+    assert authz_service_matches(service({"port": 8081, "targetPort": None}), desired_port=8081)
+    assert not authz_service_matches(service({"port": 8081}), desired_port=3001)
+    assert not authz_service_matches(service({"port": 8082, "targetPort": 3001}), desired_port=3001)
+    assert not authz_service_matches(service(), desired_port=3001)
+    assert not authz_service_matches(service({"port": 8081, "targetPort": "not-a-port"}), desired_port=3001)
+    assert not authz_service_matches(None, desired_port=3001)
+    assert not authz_service_matches({"spec": {"ports": "bad"}}, desired_port=3001)
+    assert authz_service_matches(service({"port": 8081, "targetPort": "3001"}), desired_port=3001)
+    assert authz_service_matches(service({"port": "8081", "targetPort": "3001"}), desired_port=3001)
+
+
+def test_authz_endpoints_matches_requires_host_and_port_in_same_subset():
+    def endpoints(*subsets: dict) -> dict:
+        return {"subsets": list(subsets)}
+
+    matching = endpoints(
+        {
+            "addresses": [{"ip": "10.0.0.9"}],
+            "ports": [{"port": 3001}],
+        }
+    )
+    assert authz_endpoints_match(matching, desired_host="10.0.0.9", desired_port=3001)
+    assert authz_endpoints_match(
+        endpoints({"addresses": [{"hostname": "lens.local"}], "ports": [{"port": "3001"}]}),
+        desired_host="lens.local",
+        desired_port=3001,
+    )
+    assert not authz_endpoints_match(matching, desired_host="10.0.0.10", desired_port=3001)
+    assert not authz_endpoints_match(matching, desired_host="10.0.0.9", desired_port=3003)
+    split = endpoints(
+        {"addresses": [{"ip": "10.0.0.9"}]},
+        {"addresses": [{"ip": "10.0.0.10"}], "ports": [{"port": 3001}]},
+    )
+    assert not authz_endpoints_match(split, desired_host="10.0.0.9", desired_port=3001)
+    assert not authz_endpoints_match(
+        endpoints({"addresses": [], "ports": [{"port": 3001}]}), desired_host="10.0.0.9", desired_port=3001
+    )
+    assert not authz_endpoints_match(endpoints({"ports": [{"port": 3001}]}), desired_host="10.0.0.9", desired_port=3001)
+    assert not authz_endpoints_match(endpoints(), desired_host="10.0.0.9", desired_port=3001)
+    assert not authz_endpoints_match(None, desired_host="10.0.0.9", desired_port=3001)
+    assert not authz_endpoints_match(
+        endpoints({"addresses": [{}], "ports": [{"port": 3001}]}),
+        desired_host="",
+        desired_port=3001,
+    )
+
+
+def test_authz_destination_rule_matches_tls_modes():
+    namespace = "lens-gateway"
+    host = f"lens-authz.{namespace}.svc.cluster.local"
+
+    def rule(traffic_policy: dict | None = None, rule_host: str = host) -> dict:
+        spec: dict = {"host": rule_host}
+        if traffic_policy is not None:
+            spec["trafficPolicy"] = traffic_policy
+        return {"spec": spec}
+
+    insecure = rule({"tls": {"mode": "SIMPLE", "insecureSkipVerify": True}})
+    assert authz_destination_rule_matches(insecure, namespace=namespace, tls_insecure=True)
+    assert not authz_destination_rule_matches(None, namespace=namespace, tls_insecure=True)
+    assert not authz_destination_rule_matches(rule(), namespace=namespace, tls_insecure=True)
+    assert not authz_destination_rule_matches(
+        rule({"tls": {"mode": "MUTUAL", "insecureSkipVerify": True}}),
+        namespace=namespace,
+        tls_insecure=True,
+    )
+    assert not authz_destination_rule_matches(
+        rule({"tls": {"mode": "SIMPLE", "insecureSkipVerify": False}}),
+        namespace=namespace,
+        tls_insecure=True,
+    )
+    assert not authz_destination_rule_matches(
+        rule({"tls": {"mode": "SIMPLE", "insecureSkipVerify": True}}, rule_host="other.local"),
+        namespace=namespace,
+        tls_insecure=True,
+    )
+
+    assert authz_destination_rule_matches(None, namespace=namespace, tls_insecure=False)
+    assert authz_destination_rule_matches(rule(), namespace=namespace, tls_insecure=False)
+    assert authz_destination_rule_matches(rule({"tls": {"mode": "DISABLE"}}), namespace=namespace, tls_insecure=False)
+    assert authz_destination_rule_matches(rule({"tls": {"mode": ""}}), namespace=namespace, tls_insecure=False)
+    assert authz_destination_rule_matches(rule({"tls": {}}), namespace=namespace, tls_insecure=False)
+    assert authz_destination_rule_matches(rule({"tls": {"mode": "disable"}}), namespace=namespace, tls_insecure=False)
+    assert not authz_destination_rule_matches(insecure, namespace=namespace, tls_insecure=False)
+    assert not authz_destination_rule_matches(
+        rule({"tls": {"mode": "ISTIO_MUTUAL"}}), namespace=namespace, tls_insecure=False
+    )
+    assert not authz_destination_rule_matches(rule(rule_host="other.local"), namespace=namespace, tls_insecure=False)
+    assert not authz_destination_rule_matches({}, namespace=namespace, tls_insecure=False)
+    assert not authz_destination_rule_matches("bad", namespace=namespace, tls_insecure=False)  # type: ignore[arg-type]
 
 
 def test_render_inference_gateway_requires_authz_port_when_host_is_set():

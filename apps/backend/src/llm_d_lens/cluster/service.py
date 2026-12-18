@@ -23,6 +23,7 @@ from uuid import uuid4
 
 import httpx
 import yaml
+from kubernetes.aio.config.config_exception import ConfigException
 
 from llm_d_lens.cluster import plan as cluster_plan
 from llm_d_lens.cluster import registry, sessions
@@ -77,6 +78,9 @@ def _is_unauthorized_output(result: CommandResult) -> bool:
     return command_result_is_unauthorized(result)
 
 
+_KUBECONFIG_PROBE_ERRORS = (FileNotFoundError, TimeoutError, OSError, ConfigException)
+
+
 async def cluster_is_ready(cluster: registry.Cluster) -> bool:
     """Probe a cluster's API server to determine whether it is reachable and authenticated.
 
@@ -90,7 +94,7 @@ async def cluster_is_ready(cluster: registry.Cluster) -> bool:
         return False
     try:
         result = await run_kubectl(["get", "--raw=/readyz"], cluster_id=cluster.id, timeout=5)
-    except (FileNotFoundError, TimeoutError, OSError):
+    except _KUBECONFIG_PROBE_ERRORS:
         return False
     if result.returncode == 0 and "ok" in (result.stdout or "").lower():
         return True
@@ -107,7 +111,7 @@ async def cluster_is_ready(cluster: registry.Cluster) -> bool:
         can_i_args.extend(["-n", ns])
     try:
         probe = await run_kubectl(can_i_args, cluster_id=cluster.id, timeout=5)
-    except (FileNotFoundError, TimeoutError, OSError):
+    except _KUBECONFIG_PROBE_ERRORS:
         return False
     if _is_unauthorized_output(probe):
         return False
@@ -128,7 +132,7 @@ async def cluster_is_ready(cluster: registry.Cluster) -> bool:
                 cluster_id=cluster.id,
                 timeout=5,
             )
-        except (FileNotFoundError, TimeoutError, OSError):
+        except _KUBECONFIG_PROBE_ERRORS:
             return False
         if _is_unauthorized_output(pods_probe):
             return False
@@ -6874,8 +6878,8 @@ async def _delete_storage_volumes(
 
     The volume's PVC/PV must go with it: dropping only the Lens record leaves
     the Kubernetes objects bound on the cluster with no record left to reach
-    them from (observed live as hundreds of orphaned ``prism-storage-*``
-    PVC/PVs accumulated from cancelled wizard runs).
+    them from (observed live as hundreds of orphaned storage satellite PVC/PVs
+    accumulated from cancelled wizard runs).
 
     ``keep_model_files=True`` preserves the previous data semantics -- Model
     Cache records are dropped but downloaded weights on the underlying

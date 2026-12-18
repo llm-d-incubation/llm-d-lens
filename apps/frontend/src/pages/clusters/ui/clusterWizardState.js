@@ -182,6 +182,78 @@ export function createResumeGate() {
     };
 }
 
+/** True when an operation entry itself is an advisory-only, non-blocking item. */
+export function isAdvisoryOperation(entry) {
+    return entry?.status === 'advisory' || entry?.state === 'advisory';
+}
+
+export function advisoryOperationsFromReport(report) {
+    const raw = report?.advisoryOperations ?? report?.advisory_operations;
+    return Array.isArray(raw) ? raw : [];
+}
+
+export function blockingAdminEntries(entries) {
+    return (Array.isArray(entries) ? entries : []).filter((entry) => !isAdvisoryOperation(entry));
+}
+
+export function blockingAdminOperations(report) {
+    return blockingAdminEntries(report?.adminOperations);
+}
+
+export function blockingBlockedOperations(report) {
+    return blockingAdminEntries(report?.blockedOperations);
+}
+
+export function blockingUserOperations(report) {
+    return blockingAdminEntries(report?.userOperations);
+}
+
+/**
+ * Advisory operations are optional maintenance for unverifiable versioned
+ * prerequisites. Accept both camelCase and snake_case report shapes, and fold
+ * in legacy entries marked with an explicit `"advisory"` status so they never
+ * get treated as blocking administrator work.
+ */
+export function reportAdvisoryOperations(report) {
+    const explicit = advisoryOperationsFromReport(report);
+    const inline = [
+        ...(report?.adminOperations || []),
+        ...(report?.blockedOperations || []),
+        ...(report?.userOperations || []),
+    ].filter(isAdvisoryOperation);
+    const seen = new Set();
+    const result = [];
+    for (const entry of [...explicit, ...inline]) {
+        const id = typeof entry === 'string' ? entry : entry?.id;
+        if (id) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+        }
+        result.push(entry);
+    }
+    return result;
+}
+
+/** Whether an advisory entry has an administrator runnable maintenance step. */
+export function advisoryOperationActionable(entry) {
+    if (typeof entry?.adminActionable === 'boolean') return entry.adminActionable;
+    if (typeof entry?.admin_actionable === 'boolean') return entry.admin_actionable;
+    const reason = entry?.advisoryReason ?? entry?.advisory_reason;
+    return reason !== 'version-unverified-no-admin-action';
+}
+
+/** True when a report has advisory work and nothing blocking the user. */
+export function permissionAdvisoryOnly(report) {
+    return Boolean(
+        report
+        && report.status === 'ready'
+        && report.sufficient !== false
+        && reportAdvisoryOperations(report).length > 0
+        && blockingAdminOperations(report).length === 0
+        && blockingBlockedOperations(report).length === 0
+    );
+}
+
 /** Return true when the permission handoff/blocker panel will mount for a report. */
 export function permissionPanelVisible(report) {
     return Boolean(
@@ -189,8 +261,9 @@ export function permissionPanelVisible(report) {
         && (
             report.status === 'admin_required'
             || report.status === 'blocked'
-            || (report.adminOperations || []).length > 0
-            || (report.blockedOperations || []).length > 0
+            || blockingAdminOperations(report).length > 0
+            || blockingBlockedOperations(report).length > 0
+            || reportAdvisoryOperations(report).length > 0
         ),
     );
 }
@@ -199,7 +272,7 @@ export function permissionPanelVisible(report) {
 export function shouldLoadHandoff(report) {
     const status = report?.status;
     if (status !== 'admin_required' && status !== 'blocked') return false;
-    return (report?.adminOperations || []).length > 0;
+    return blockingAdminOperations(report).length > 0;
 }
 
 /**
@@ -225,14 +298,14 @@ export function canExecuteOperationRun({
 }
 
 export function operationDone(ledger, operationId) {
-    return ['user_done', 'admin_done', 'lens_done', 'lens_warning', 'satisfied_detection'].includes(ledger?.[operationId]);
+    return ['user_done', 'admin_done', 'lens_done', 'lens_warning', 'satisfied_detection', 'advisory'].includes(ledger?.[operationId]);
 }
 
 /** Whether the report progress or ledger already proves an operation complete. */
 export function operationSatisfied({ ledger = {}, statuses = [], operationId } = {}) {
     if (operationDone(ledger, operationId)) return true;
     return (statuses || []).some(
-        (row) => row?.key === operationId && row?.state === 'done',
+        (row) => row?.key === operationId && (row?.state === 'done' || row?.state === 'advisory'),
     );
 }
 
@@ -250,7 +323,7 @@ export function operationSkipped({
 /** Drop in-memory not_required skips that a manual Re-check lists as required again. */
 export function reconcileNotRequiredSkips(skips, report) {
     const required = new Set(
-        (report?.userOperations || [])
+        blockingUserOperations(report)
             .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
             .filter(Boolean),
     );
@@ -265,7 +338,7 @@ export function operationProgressForLedger(report, ledger = {}, marker = null) {
         : {};
     const seen = new Set();
     const combined = [];
-    for (const entry of [...(report?.adminOperations || []), ...(report?.userOperations || [])]) {
+    for (const entry of [...blockingAdminOperations(report), ...blockingUserOperations(report)]) {
         const operation = typeof entry === 'string' ? { id: entry } : entry;
         if (!operation?.id || seen.has(operation.id)) continue;
         seen.add(operation.id);
@@ -274,14 +347,14 @@ export function operationProgressForLedger(report, ledger = {}, marker = null) {
     return combined.map((operation) => {
         const status = ledger?.[operation.id];
         const step = markerStates[operation.id];
-        const stepDone = step?.state === 'done' || step?.state === 'skipped-existing';
+        const stepDone = step?.state === 'done' || step?.state === 'skipped-existing' || step?.state === 'advisory';
         const stepFailed = step?.state === 'failed';
         return {
             key: operation.id,
             label: operation.title || operation.id,
             state: status === 'lens_warning'
                 ? 'warning'
-                : ['user_done', 'admin_done', 'lens_done', 'satisfied_detection'].includes(status)
+                : ['user_done', 'admin_done', 'lens_done', 'satisfied_detection', 'advisory'].includes(status)
                     ? 'done'
                     : stepFailed
                         ? 'failed'
@@ -362,7 +435,7 @@ export function adminVerificationReady(handoff) {
 export function shouldAutoVerifyHandoff(handoff, { hasToken = false, ledger = {}, force = false } = {}) {
     if (!adminVerificationReady(handoff)) return false;
     if (force || !hasToken) return true;
-    const adminIds = (handoff?.adminOperations || [])
+    const adminIds = blockingAdminEntries(handoff?.adminOperations)
         .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
         .filter(Boolean);
     return adminIds.some((id) => ledger?.[id] !== 'admin_done');
@@ -876,7 +949,7 @@ export function storageSpecValid(state = {}) {
     if (!storageNamespaceValid(namespace)) return false;
     // A retained Lens PVC/PV already has its source; an unreadable PV leaves the
     // source unknown, so the operator must supply the hostPath/NFS coordinates
-    // before a deployment can create a namespace-local satellite.
+    // before Model Cache serving Pods can mount the storage inline.
     if (text(state.storageAdoptExisting?.pvcName)) {
         if (!state.storageAdoptSourceUnknown) return true;
         if (state.storageKind === 'local-disk') return text(state.hostPath).startsWith('/');
@@ -895,9 +968,15 @@ export function storageSpecValid(state = {}) {
 /** Component states that prove an existing component can be reused as-is. */
 export const REUSED_COMPONENT_STATES = new Set(['skipped-existing', 'running', 'installed']);
 
-/** True when the inspection proves the named component already exists and can be reused. */
+/**
+ * True when the inspection proves the named component already exists and can be
+ * reused. This is a component-wide check with no bundle context, so a versioned
+ * CRD component whose overall verification is incomplete stays non-reusable here;
+ * per-bundle reuse uses `reuseComponentLabel(..., { bundle })` instead.
+ */
 export function componentReused(inspection, componentKey) {
     const component = (inspection?.components || []).find((entry) => entry?.key === componentKey);
+    if (component?.metadata?.versionVerified === false) return false;
     return Boolean(component && REUSED_COMPONENT_STATES.has(component.state));
 }
 
@@ -1005,15 +1084,46 @@ export function preferredStorageCandidate(inspection = {}) {
     return candidates.find((candidate) => candidate.modelCacheSuitable && candidate.bound) || null;
 }
 
+// A matching CRD bundle is reusable even when the component as a whole also has
+// outdated bundles; error, absent and unknown component states are not reusable.
+const CRD_BUNDLE_REUSABLE_COMPONENT_STATES = new Set([
+    'skipped-existing',
+    'running',
+    'installed',
+    'outdated',
+]);
+
+/** Find the component carrying metadata for a CRD bundle, preferring the row's key. */
+function crdBundleComponent(components, componentKey, bundle) {
+    const preferred = components.find((entry) => entry?.key === componentKey) || null;
+    if (!bundle) return { component: preferred, bundle: null };
+    const ordered = [preferred, ...components.filter((entry) => entry !== preferred)];
+    for (const entry of ordered) {
+        if (!entry) continue;
+        const info = entry.metadata?.bundles?.[bundle];
+        if (info) return { component: entry, bundle: info };
+    }
+    return { component: preferred, bundle: null };
+}
+
 /** A short Stack-step label for a component the inspection proved already exists. */
-export function reuseComponentLabel(inspection, componentKey) {
-    const component = (inspection?.components || []).find((entry) => entry?.key === componentKey);
-    if (!component || !REUSED_COMPONENT_STATES.has(component.state)) return null;
-    const verified = text(component.verifiedAt).slice(0, 10);
-    if (component.source === 'legacy-marker') {
+export function reuseComponentLabel(inspection, componentKey, { bundle } = {}) {
+    const components = inspection?.components || [];
+    const { component, bundle: bundleInfo } = crdBundleComponent(components, componentKey, bundle);
+    if (!component) return null;
+    const metadata = component.metadata || {};
+    if (bundleInfo) {
+        if (bundleInfo.status !== 'match') return null;
+        if (!CRD_BUNDLE_REUSABLE_COMPONENT_STATES.has(component.state)) return null;
+    } else if (metadata.versionVerified === false || !REUSED_COMPONENT_STATES.has(component.state)) {
+        return null;
+    }
+    const source = component.source || metadata.source;
+    const verified = text(component.verifiedAt || metadata.verifiedAt).slice(0, 10);
+    if (source === 'legacy-marker') {
         return verified ? `Reused (earlier admin handoff on ${verified})` : 'Reused (earlier admin handoff)';
     }
-    if (component.source === 'admin-record') {
+    if (source === 'admin-record') {
         return verified ? `Reused (verified by administrator on ${verified})` : 'Reused (verified by administrator)';
     }
     return 'Reused';
@@ -1856,6 +1966,124 @@ function stackRowStatus(state, label, tone, { spinning = false, errorMessage = n
     return { state, label, tone, spinning, errorMessage, tooltip };
 }
 
+function unverifiedRowStatus(tooltip = 'Presence is proven, but the installed version could not be verified') {
+    return stackRowStatus('unverified', 'Version unverified', 'neutral', { tooltip });
+}
+
+/**
+ * Map one component-detection report entry to its badge tone and action label.
+ * Blocking/upgrade/install actions win over `metadata.versionVerified === false`;
+ * unverified metadata only neutralizes existing/skip and unreadable admin cases.
+ */
+export function componentReportRendering(component = {}) {
+    const unverified = component?.metadata?.versionVerified === false;
+    if (component?.action === 'error') return { tone: 'danger', label: 'Error' };
+    if (component?.action === 'upgrade') return { tone: 'info', label: 'Will upgrade' };
+    if (component?.action === 'install') return { tone: 'info', label: 'Will install' };
+    if (unverified) return { tone: 'neutral', label: 'Version unverified' };
+    if (component?.action === 'skip') {
+        return {
+            tone: 'success',
+            label: component?.metadata?.source === 'admin-record'
+                ? 'Reused admin verification'
+                : 'Skip (existing)',
+        };
+    }
+    return { tone: 'warning', label: 'Needs admin' };
+}
+
+function crdComponentStateRowStatus(component, row, { required = '' } = {}) {
+    const detail = text(component.detail);
+    switch (component.state) {
+        case 'version-mismatch':
+            return stackRowStatus('failed', 'Version mismatch', 'danger', {
+                tooltip: detail || `Installed version does not match pinned ${required || 'version'}`,
+            });
+        case 'version-unknown':
+        case 'unhealthy':
+            return stackRowStatus('failed', 'Failed', 'danger', {
+                tooltip: detail || 'Existing component is unhealthy or its version could not be verified',
+            });
+        case 'absent':
+            return stackRowStatus('to_be_installed', 'To be installed', 'info', {
+                tooltip: 'Will be installed during Execute',
+            });
+        case 'unknown':
+            return unverifiedRowStatus(detail || 'Presence and installed version could not be verified');
+        default:
+            return null;
+    }
+}
+
+const LWS_UNVERIFIED_COMPONENT_STATES = new Set(['unknown', 'unreadable']);
+
+function lwsComponentStateRowStatus(component, row = {}) {
+    const detail = text(component.detail);
+    const installed = text(component.version);
+    const required = text(component.requiredVersion) || text(row.value);
+    switch (component.state) {
+        case 'version-mismatch':
+            return stackRowStatus('failed', 'Version mismatch', 'danger', {
+                tooltip: detail || `Installed version does not match pinned ${required || 'version'}`,
+            });
+        case 'version-unknown':
+        case 'unhealthy':
+            return stackRowStatus('failed', 'Failed', 'danger', {
+                tooltip: detail || 'Existing component is unhealthy or its version could not be verified',
+            });
+        case 'outdated':
+            return stackRowStatus('to_be_upgraded', 'Will upgrade', 'info', {
+                tooltip: detail || `Update required: installed ${installed || 'an older version'}; Lens will apply pinned ${required || 'version'} during Execute`,
+            });
+        default:
+            return null;
+    }
+}
+
+
+
+function crdBundleRowStatus(row, inspection) {
+    const components = inspection?.components || [];
+    const { component, bundle } = crdBundleComponent(components, row.reuseKey, row.crd);
+    if (!component) return null;
+    const metadata = component.metadata || {};
+    const installed = text(bundle?.version);
+    const required = text(bundle?.requiredVersion) || text(row.value);
+    // Specific blocking bundle errors keep their dedicated labels.
+    if (bundle?.status === 'newer') {
+        return stackRowStatus('failed', 'Newer version installed', 'danger', {
+            tooltip: `Installed ${installed || 'a newer version'} is newer than pinned ${required || 'version'}; Lens never downgrades`,
+        });
+    }
+    if (bundle?.status === 'mismatch') {
+        return stackRowStatus('failed', 'Version mismatch', 'danger', {
+            tooltip: `Installed ${installed || 'version'} does not match pinned ${required || 'version'}`,
+        });
+    }
+    // A component-level error (for example a served-API version mismatch) wins
+    // over non-blocking bundle statuses such as older/unverified/missing/match.
+    const componentStatus = crdComponentStateRowStatus(component, row, { required });
+    if (componentStatus) return componentStatus;
+    if (bundle) {
+        if (bundle.status === 'older') {
+            return stackRowStatus('to_be_upgraded', 'Will upgrade', 'info', {
+                tooltip: `Update required: installed ${installed || 'an older version'}; Lens will apply pinned ${required || 'version'} during Execute`,
+            });
+        }
+        if (bundle.status === 'unverified') return unverifiedRowStatus();
+        if (bundle.status === 'missing') {
+            return stackRowStatus('to_be_installed', 'To be installed', 'info', {
+                tooltip: 'Will be installed during Execute',
+            });
+        }
+        if (bundle.status === 'match') return stackRowStatus('ready', 'Installed', 'success');
+    }
+    // Without a definitive per-bundle status, a component-wide unverified
+    // version marker keeps the row neutral instead of claiming Installed.
+    if (metadata.versionVerified === false) return unverifiedRowStatus();
+    return null;
+}
+
 /**
  * Resolve the status badge and optional error/tooltip metadata for a row in the
  * Create Cluster wizard Step 4 (`llm-d stack`) table.
@@ -1867,6 +2095,7 @@ export function resolveStackRowStatus(
         versionsDownloadStatus = null,
         crdStatus = null,
         lwsStatus = null,
+        inspection = null,
     } = {},
 ) {
     if (!row || typeof row !== 'object') return null;
@@ -1900,6 +2129,8 @@ export function resolveStackRowStatus(
     }
 
     if (row.crd) {
+        const inspected = crdBundleRowStatus(row, inspection);
+        if (inspected) return inspected;
         const value = crdStatus?.[row.crd];
         if (!value) return null;
         if (value === 'ready') return stackRowStatus('ready', 'Installed', 'success');
@@ -1916,13 +2147,33 @@ export function resolveStackRowStatus(
     }
 
     if (row.lws) {
-        if (!lwsStatus) return null;
-        if (lwsStatus.installing) return stackRowStatus('installing', 'Installing', 'warning', { spinning: true });
-        if (lwsStatus.ready) return stackRowStatus('ready', 'Installed', 'success');
-        if (lwsStatus.failed || lwsStatus.state === 'failed') {
+        const component = (inspection?.components || []).find((entry) => entry?.key === 'lws') || null;
+        if (component) {
+            const stateStatus = lwsComponentStateRowStatus(component, row);
+            if (stateStatus) return stateStatus;
+        }
+        if (lwsStatus?.failed || lwsStatus?.state === 'failed') {
             const msg = lwsStatus.message || null;
             return stackRowStatus('failed', 'Failed', 'danger', { errorMessage: msg, tooltip: msg });
         }
+        if (lwsStatus?.upgrade || lwsStatus?.outdated || lwsStatus?.state === 'outdated') {
+            return stackRowStatus('to_be_upgraded', 'Will upgrade', 'info', {
+                tooltip: lwsStatus.message || 'Update required: Lens will apply the pinned version during Execute',
+            });
+        }
+        if (component) {
+            const metadata = component.metadata || {};
+            if (
+                metadata.versionVerified === false
+                || metadata.unreadable === true
+                || LWS_UNVERIFIED_COMPONENT_STATES.has(text(component.state))
+            ) {
+                return unverifiedRowStatus(text(component.detail) || undefined);
+            }
+        }
+        if (!lwsStatus) return null;
+        if (lwsStatus.installing) return stackRowStatus('installing', 'Installing', 'warning', { spinning: true });
+        if (lwsStatus.ready) return stackRowStatus('ready', 'Installed', 'success');
         return stackRowStatus('to_be_installed', 'To be installed', 'info', {
             tooltip: lwsStatus.message || 'Will be installed during Execute',
         });

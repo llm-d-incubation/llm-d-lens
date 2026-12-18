@@ -989,10 +989,12 @@ def _driver_ready_clauses(target: str) -> list[str]:
     return clauses
 
 
-def _render_wait(wait: OperationWait) -> list[str]:
+def _render_wait(wait: OperationWait, *, namespace_expr: str | None = None) -> list[str]:
     kind = wait.kind
+    if namespace_expr is not None and kind != "helm":
+        raise AdminScriptValidationError(f"dynamic wait namespace is only supported for helm waits, not {kind!r}")
     timeout = _timeout_arg(wait.timeout_seconds)
-    namespace = _namespace_arg(wait.namespace)
+    namespace = f" --namespace {namespace_expr}" if namespace_expr is not None else _namespace_arg(wait.namespace)
     if kind in {"rollout", "crd-established", "pvc-bound", "job-complete", "gateway-programmed", "kubectl-wait"}:
         if kind == "rollout":
             target = _validate_target(wait.target, "rollout target")
@@ -1123,10 +1125,11 @@ def _render_helm_command_with_nfd_coexistence(
     *,
     ext_var: str,
     coexistence: NfdCoexistence,
+    namespace_expr: str | None = None,
 ) -> list[str]:
     if apply.stdin is None:
         raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use values stdin")
-    base_lines = _render_command(apply, operation_id)
+    base_lines = _render_command(apply, operation_id, namespace_expr=namespace_expr)
     if len(base_lines) < 2:
         raise AdminScriptValidationError(f"admin helm operation {operation_id!r} must use values stdin")
     setup_lines = base_lines[:-1]
@@ -1440,10 +1443,50 @@ def _istioctl_helper_lines() -> list[str]:
     ]
 
 
-def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
+_HELM_NAMESPACE_PLACEHOLDER = "__LENS_HELM_NAMESPACE_TARGET__"
+_HELM_STDIN_PLACEHOLDER = "__LENS_STDIN_FILE__"
+
+
+def _helm_namespace_argv(argv: list[str], placeholder: str) -> list[str]:
+    """Return a copy of helm ``argv`` with its namespace value replaced by ``placeholder``.
+
+    When the command has no namespace flag at all, append one so a dynamic
+    target namespace cannot diverge from the release guard that checked it.
+    """
+    rewritten = list(argv)
+    found = False
+    for index, argument in enumerate(rewritten):
+        if argument in {"--namespace", "-n"} and index + 1 < len(rewritten):
+            rewritten[index + 1] = placeholder
+            found = True
+        elif argument.startswith("--namespace="):
+            rewritten[index] = "--namespace=" + placeholder
+            found = True
+        elif argument.startswith("-n="):
+            rewritten[index] = "-n=" + placeholder
+            found = True
+    if not found:
+        rewritten.extend(["--namespace", placeholder])
+    return rewritten
+
+
+def _helm_argv_has_explicit_namespace(argv: tuple[str, ...] | list[str]) -> bool:
+    return any(argument in {"--namespace", "-n"} or argument.startswith(("--namespace=", "-n=")) for argument in argv)
+
+
+def _render_command(
+    apply: OperationApply,
+    operation_id: str,
+    *,
+    namespace_expr: str | None = None,
+) -> list[str]:
     if not apply.argv:
         raise AdminScriptValidationError(f"admin command operation {operation_id!r} has no argv")
     argv = [_text(argument, "command argument") for argument in apply.argv]
+    if namespace_expr is not None and argv[0] != "helm":
+        raise AdminScriptValidationError(
+            f"admin operation {operation_id!r} cannot override the namespace of a non-helm command"
+        )
     istioctl_version = _resolve_command_tool(apply, operation_id, argv)
     helm_target: tuple[str, str] | None = None
     if argv[0] == "helm":
@@ -1462,14 +1505,16 @@ def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
     if istioctl_version is not None:
         lines.append(f"ensure_istioctl {shlex.quote(istioctl_version)}")
         command_str = '"$LENS_ISTIOCTL_BIN"' if len(argv) == 1 else f'"$LENS_ISTIOCTL_BIN" {shlex.join(argv[1:])}'
+    elif namespace_expr is not None:
+        command_str = shlex.join(_helm_namespace_argv(argv, _HELM_NAMESPACE_PLACEHOLDER))
+        command_str = command_str.replace(shlex.quote(_HELM_NAMESPACE_PLACEHOLDER), namespace_expr)
     else:
         command_str = shlex.join(argv)
     if apply.stdin is None:
         if helm_target is not None:
             release, namespace = helm_target
-            lines.append(
-                f"recover_pending_helm_release {_quote(release, 'helm release')} {_quote(namespace, 'helm namespace')}"
-            )
+            namespace_arg = namespace_expr if namespace_expr is not None else _quote(namespace, "helm namespace")
+            lines.append(f"recover_pending_helm_release {_quote(release, 'helm release')} {namespace_arg}")
         lines.append(command_str)
         return lines
     stdin = _text_stripped(apply.stdin, f"{operation_id} stdin")
@@ -1496,15 +1541,19 @@ def _render_command(apply: OperationApply, operation_id: str) -> list[str]:
             )
         if helm_target is not None:
             release, namespace = helm_target
-            lines.append(
-                f"recover_pending_helm_release {_quote(release, 'helm release')} {_quote(namespace, 'helm namespace')}"
-            )
-        placeholder = "__LENS_STDIN_FILE__"
-        rewritten = [
-            placeholder if argv[index - 1] in {"--values", "-f"} and argv[index] == "-" else argv[index]
-            for index in range(len(argv))
-        ]
-        command = shlex.join(rewritten).replace(shlex.quote(placeholder), f'"${{{variable}}}"')
+            namespace_arg = namespace_expr if namespace_expr is not None else _quote(namespace, "helm namespace")
+            lines.append(f"recover_pending_helm_release {_quote(release, 'helm release')} {namespace_arg}")
+        stdin_indexes = {
+            index for index in range(1, len(argv)) if argv[index] == "-" and argv[index - 1] in {"--values", "-f"}
+        }
+        rewritten = (
+            _helm_namespace_argv(argv, _HELM_NAMESPACE_PLACEHOLDER) if namespace_expr is not None else list(argv)
+        )
+        for index in stdin_indexes:
+            rewritten[index] = _HELM_STDIN_PLACEHOLDER
+        command = shlex.join(rewritten).replace(shlex.quote(_HELM_STDIN_PLACEHOLDER), f'"${{{variable}}}"')
+        if namespace_expr is not None:
+            command = command.replace(shlex.quote(_HELM_NAMESPACE_PLACEHOLDER), namespace_expr)
         lines.append(command)
     else:
         lines.append(f'{command_str} < "${{{variable}}}"')
@@ -2055,6 +2104,7 @@ def render_admin_operations_script(
     plan: ProvisioningPlan,
     operations: Iterable[Operation],
     admin_operation_ids: Iterable[str],
+    advisory_operation_ids: Iterable[str] = (),
     completed_operation_ids: Iterable[str] = (),
     resolver: ChartResolver | None = None,
     warnings: Iterable[str] = (),
@@ -2078,16 +2128,26 @@ def render_admin_operations_script(
 
     cluster = _validate_cluster_id(cluster_id)
     admin_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in admin_operation_ids))
+    advisory_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in advisory_operation_ids))
     # A standalone Grafana install runs after monitoring.stack. Discover both
     # Services only after Grafana exists; otherwise its marker entries are empty.
     separate_grafana_admin = "monitoring.grafana" in admin_ids
     synthetic_done_ids = tuple(dict.fromkeys(_validate_operation_id(value) for value in synthetic_done_operation_ids))
-    if not admin_ids and not pool_script and not synthetic_done_ids:
+    overlap = (set(admin_ids) | set(synthetic_done_ids)) & set(advisory_ids)
+    if overlap:
+        raise AdminScriptValidationError(
+            f"advisory operations must be disjoint from administrator operations: {', '.join(sorted(overlap))}"
+        )
+    if not admin_ids and not advisory_ids and not pool_script and not synthetic_done_ids:
         raise AdminScriptValidationError("at least one admin operation is required")
     marker_namespace = _validate_namespace(plan.handoff.namespace, "handoff namespace")
     digest = plan_hash(plan)
     marker_name = f"lens-admin-handoff-{plan_hash16(plan)}"
-    ordered = _order_admin_operations(operations, admin_ids, completed_operation_ids=completed_operation_ids)
+    ordered = _order_admin_operations(
+        operations,
+        (*admin_ids, *advisory_ids),
+        completed_operation_ids=completed_operation_ids,
+    )
     chart_resolver = resolver or resolve_chart_crds
     warning_list = list(warnings)
 
@@ -2163,12 +2223,15 @@ def render_admin_operations_script(
             role_name=marker_rbac_role_name or marker_reader_role_name(cluster),
         )
 
+    script_operation_ids = (*admin_ids, *synthetic_done_ids, *advisory_ids)
     lines: list[str] = [
         "#!/usr/bin/env bash",
         "# Lens Orchestration administrator operation script.",
         f"# cluster: {cluster}",
         f"# planHash: {digest}",
-        f"# operations: {','.join((*admin_ids, *synthetic_done_ids))}",
+        f"# operations: {','.join(script_operation_ids)}",
+        f"# adminOperations: {','.join((*admin_ids, *synthetic_done_ids))}",
+        f"# advisoryOperations: {','.join(advisory_ids)}",
         "#",
         "# Run this with an Orchestration administrator kubeconfig. The script contains no",
         "# Lens identity, kubeconfig, user secret, or Lens-local operation.",
@@ -2189,15 +2252,30 @@ def render_admin_operations_script(
         "",
     ]
     from .component_detection import (  # noqa: PLC0415
+        _encode_crd_version_map,
         component_specs,
         operation_component_key,
         operation_installs_crds,
         render_admin_detection_lines,
+        versioned_component_keys,
     )
 
     detection_specs = component_specs(plan, cluster_id=cluster_id)
     detection_keys = {spec.key for spec in detection_specs}
+    versioned_detection_keys = {spec.key for spec in detection_specs if spec.key in set(versioned_component_keys())}
     detection_required = {spec.key: spec.required_version or "" for spec in detection_specs}
+    detection_install_metadata: dict[str, str] = {}
+    for spec in detection_specs:
+        if spec.kind == "crds":
+            pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+            if not pinned:
+                continue
+            encoded = _encode_crd_version_map(pinned)
+            detection_install_metadata[spec.key] = (
+                f"crdVersions={encoded};requiredCrdVersions={encoded};versionVerified=true;versionSource=lens-apply;"
+            )
+        elif spec.key in versioned_detection_keys and spec.required_version:
+            detection_install_metadata[spec.key] = "versionVerified=true;versionSource=lens-apply;"
     lines.extend(render_admin_detection_lines(detection_specs, cluster_id=cluster_id))
     uses_helm = False
     uses_istioctl = any(
@@ -2225,8 +2303,8 @@ def render_admin_operations_script(
         body_lines.extend(["lens_check_stale_istio_webhooks", ""])
     pool_block: list[str] = []
     if pool_script:
-        # Pool namespaces must exist before the storage-satellite operation
-        # applies claims into them, so the embedded pool script runs first.
+        # Pool namespaces must exist before operations that target them, so the
+        # embedded pool script runs first.
         pool_delimiter = f"LENS_POOL_SCRIPT_{hashlib.sha256(pool_script.encode()).hexdigest()[:12].upper()}"
         pool_block = [
             "# --- deployment namespace pool initialization ---",
@@ -2274,6 +2352,62 @@ def render_admin_operations_script(
         ext_var: str | None = None
         bun_var: str | None = None
         resolved_yaml_for_crds: str | None = None
+        detection_key = operation_component_key(operation)
+        target_namespace_lines: list[str] = []
+        target_namespace_expr: str | None = None
+        if apply.owned_namespaces:
+            if not detection_key or detection_key not in detection_keys:
+                raise AdminScriptValidationError(
+                    f"admin operation {operation.id!r} has owned target namespaces without a detected component key"
+                )
+            if not apply.namespace:
+                raise AdminScriptValidationError(
+                    f"admin operation {operation.id!r} has owned target namespaces without an apply namespace"
+                )
+            helm_target = extract_helm_upgrade_target(list(apply.argv)) if apply.argv else None
+            if helm_target is None:
+                raise AdminScriptValidationError(
+                    f"admin operation {operation.id!r} has owned target namespaces but is not a helm upgrade operation"
+                )
+            static_namespace = _validate_namespace(apply.namespace, "apply namespace")
+            if _helm_argv_has_explicit_namespace(apply.argv) and helm_target[1] != static_namespace:
+                raise AdminScriptValidationError(
+                    f"admin operation {operation.id!r} has owned target namespaces but its helm namespace "
+                    f"{helm_target[1]!r} does not match apply namespace {static_namespace!r}"
+                )
+            allowed_namespaces = tuple(
+                dict.fromkeys(
+                    (
+                        static_namespace,
+                        *(_validate_namespace(namespace, "owned namespace") for namespace in apply.owned_namespaces),
+                    )
+                )
+            )
+            safe_id = hashlib.sha256(f"{operation.id}:namespace".encode()).hexdigest()[:12]
+            target_ns_var = f"LENS_TARGET_NS_{safe_id.upper()}"
+            component_var = _bash_component_var(detection_key)
+            target_namespace_expr = f'"${{{target_ns_var}}}"'
+            target_namespace_lines.extend(
+                [
+                    f'{target_ns_var}="${{{component_var}_NS:-{static_namespace}}}"',
+                    f'case "${{{target_ns_var}}}" in',
+                    *[f"  {namespace}) ;;" for namespace in allowed_namespaces],
+                    f'  *) die "Refusing to target namespace ${{{target_ns_var}}} for operation {operation.id}: '
+                    'not a Lens-owned namespace" ;;',
+                    "esac",
+                    f'if [[ "${{{component_var}}}" != "absent" ]]; then',
+                    (
+                        f"  if ! helm status {_quote(helm_target[0], 'helm release')} "
+                        f'--namespace "${{{target_ns_var}}}" >/dev/null 2>&1; then'
+                    ),
+                    (
+                        f'    die "Existing LWS controller was found in namespace ${{{target_ns_var}}} '
+                        f'without a Helm release named {helm_target[0]}; Lens refuses to create a duplicate"'
+                    ),
+                    "  fi",
+                    "fi",
+                ]
+            )
         coexistence = apply.nfd_coexistence
         if coexistence is not None:
             if apply.kind != "helm":
@@ -2402,16 +2536,19 @@ def render_admin_operations_script(
                 field_manager=source.field_manager,
             )
         elif apply.kind == "helm" and coexistence is not None and ext_var is not None:
+            op_lines.extend(target_namespace_lines)
             op_lines.extend(
                 _render_helm_command_with_nfd_coexistence(
                     apply,
                     operation.id,
                     ext_var=ext_var,
                     coexistence=coexistence,
+                    namespace_expr=target_namespace_expr,
                 )
             )
         elif apply.kind in {"helm", "command"}:
-            op_lines.extend(_render_command(apply, operation.id))
+            op_lines.extend(target_namespace_lines)
+            op_lines.extend(_render_command(apply, operation.id, namespace_expr=target_namespace_expr))
             if (
                 apply.kind == "command"
                 and apply.argv
@@ -2432,7 +2569,7 @@ def render_admin_operations_script(
             if wait.kind == "gateway-programmed" and operation.id == "gateway.manifests":
                 wait_lines.extend(_render_gateway_programmed_wait(wait, operation))
             else:
-                wait_lines.extend(_render_wait(wait))
+                wait_lines.extend(_render_wait(wait, namespace_expr=target_namespace_expr))
         apply_lines = list(op_lines)
         if operation_installs_crds(operation):
             crd_key = _quote(
@@ -2484,24 +2621,45 @@ def render_admin_operations_script(
             quoted_required = (
                 _quote(required_version_value, "component required version") if required_version_value else "''"
             )
+            install_metadata_value = detection_install_metadata.get(detection_key, "")
+            metadata_arg = (
+                f" {_quote(install_metadata_value, 'component install metadata')}" if install_metadata_value else ""
+            )
             var = _bash_component_var(detection_key)
             state_expr = "${" + var + "}"
             detail_expr = "${" + var + "_DETAIL:-}"
             ns_expr = "${" + var + "_NS:-}"
+            meta_expr = "${" + var + "_META:-}"
             is_last = operation.id == component_operation_ids[detection_key][-1]
+            skip_branch = ['if lens_state_is_skip "' + state_expr + '"; then']
+            if detection_key in versioned_detection_keys:
+                skip_branch.extend(
+                    [
+                        f'  if [[ "{meta_expr}" != *"versionVerified=true"* ]]; then',
+                        f'    die "Component {detection_key} exists but its version could not be verified"',
+                        "  fi",
+                    ]
+                )
+            skip_branch.append(
+                f"  printf 'Component %s already exists and is healthy; skipping install.\\n' {quoted_key} >&2"
+            )
             wrapper = [
-                'if lens_state_is_skip "' + state_expr + '"; then',
-                f"  printf 'Component %s already exists and is healthy; skipping install.\\n' {quoted_key} >&2",
+                *skip_branch,
                 'elif lens_state_is_error "' + state_expr + '"; then',
                 f'  die "Component {detection_key} exists but cannot be used: {detail_expr}"',
                 "else",
             ]
             if detection_key not in component_decided:
                 wrapper.insert(0, f"lens_component_decide {quoted_key} {var}")
+                if detection_key in versioned_detection_keys:
+                    wrapper.insert(
+                        1,
+                        f'printf -v "{var}_META" "%s" "${{LENS_DETECT_META:-}}"',
+                    )
                 component_decided.add(detection_key)
             body_lines[block_start:block_start] = wrapper
             if is_last:
-                body_lines.append(f'lens_component_installed {quoted_key} {quoted_required} "{ns_expr}"')
+                body_lines.append(f'lens_component_installed {quoted_key} {quoted_required} "{ns_expr}"{metadata_arg}')
             body_lines.append("fi")
             if (
                 is_last
@@ -2615,7 +2773,7 @@ def render_admin_operations_script(
         script="\n".join(lines),
         instructions=instructions,
         plan_hash=digest,
-        admin_operations=(*admin_ids, *synthetic_done_ids),
+        admin_operations=script_operation_ids,
         marker={"namespace": marker_namespace, "name": marker_name},
         warnings=tuple(warning_list),
         source_digests=source_digests,

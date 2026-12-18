@@ -57,6 +57,7 @@ from llm_d_lens.infrastructure.kubernetes import (
     BASELINE_CONTROL_PLANE_TOLERATIONS,
     ClusterUnschedulableError,
     PortForwardError,
+    command_result_is_object_not_found,
     common_cluster_static_tolerations,
     ensure_cluster_schedulable,
     ensure_port_forward,
@@ -86,6 +87,7 @@ from llm_d_lens.model_service.gateway_contracts import (
 )
 from llm_d_lens.model_service.gateway_providers import (
     AUTHZ_DOC_ANNOTATION,
+    AUTHZ_SERVICE_NAME,
     AUTHZ_TLS_DR_NAME,
     CLUSTER_LABEL,
     CONTENT_HASH_ANNOTATION,
@@ -99,7 +101,10 @@ from llm_d_lens.model_service.gateway_providers import (
     MODEL_SERVICE_LABEL,
     REWRITE_MANAGED_LABEL,
     PoolBinding,
+    authz_destination_rule_matches,
+    authz_endpoints_match,
     authz_policy_matches_cluster,
+    authz_service_matches,
     authz_tls_insecure_enabled,
     default_pool_name,
     document_content_hash,
@@ -7361,6 +7366,86 @@ class GatewayOpsService:
             )
             return payload
 
+    async def _gateway_authz_backend_drift(
+        self,
+        cluster_id: str,
+        authz_host: str | None,
+        authz_port: int | None,
+        *,
+        namespace: str,
+        provider: str,
+        tls_insecure: bool,
+    ) -> str | None:
+        """Return a reason when live authz backend resources drifted from the serving host/port/TLS.
+
+        Unreadable resources are skipped, never reported as drift.
+        """
+        if not authz_host or authz_port is None:
+            return None
+
+        async def _read(args: list[str]) -> tuple[str, Mapping[str, Any] | None]:
+            try:
+                result = await self._kubectl(cluster_id, args, timeout=15)
+            except (FileNotFoundError, TimeoutError, OSError):
+                return "unreadable", None
+            if result is None:
+                return "unreadable", None
+            if getattr(result, "returncode", 1) == 0:
+                try:
+                    payload = json.loads(getattr(result, "stdout", "") or "")
+                except (TypeError, ValueError):
+                    return "unreadable", None
+                if not isinstance(payload, Mapping):
+                    return "unreadable", None
+                return "ok", payload
+            if command_result_is_object_not_found(result) or _is_missing_crd_or_kind_error(result):
+                return "absent", None
+            return "unreadable", None
+
+        reads = [
+            _read(["get", "service", AUTHZ_SERVICE_NAME, "-n", namespace, "-o", "json"]),
+            _read(["get", "endpoints", AUTHZ_SERVICE_NAME, "-n", namespace, "-o", "json"]),
+        ]
+        if provider == "istio":
+            reads.append(
+                _read(
+                    [
+                        "get",
+                        "destinationrule.networking.istio.io",
+                        AUTHZ_TLS_DR_NAME,
+                        "-n",
+                        namespace,
+                        "-o",
+                        "json",
+                    ]
+                )
+            )
+        results = await asyncio.gather(*reads)
+
+        status, service = results[0]
+        if status == "absent":
+            return f"{AUTHZ_SERVICE_NAME} Service is missing"
+        if status == "ok" and not authz_service_matches(service, desired_port=authz_port):
+            return "lens-authz Service targetPort does not match live serving port"
+
+        status, endpoints = results[1]
+        if status == "absent":
+            return f"{AUTHZ_SERVICE_NAME} Endpoints is missing"
+        if status == "ok" and not authz_endpoints_match(endpoints, desired_host=authz_host, desired_port=authz_port):
+            return "lens-authz Endpoints host/port does not match live serving port"
+
+        if provider != "istio":
+            return None
+
+        status, rule = results[2]
+        if status == "unreadable":
+            return None
+        if status == "absent":
+            rule = None
+        if not authz_destination_rule_matches(rule, namespace=namespace, tls_insecure=tls_insecure):
+            return "lens-authz-tls DestinationRule TLS does not match serving TLS"
+        return None
+
     async def _gateway_authz_state_for_cluster(
         self,
         cluster_id: str,
@@ -7371,15 +7456,10 @@ class GatewayOpsService:
         provider: str,
         caps: ClusterGatewayCapabilities | None = None,
     ) -> Literal["matches", "stale", "unknown"]:
-        """Whether the ext_authz policy targets this cluster, is stale, or is unknown.
-
-        A reused Lens namespace may still carry an earlier cluster record's
-        EnvoyFilter/SecurityPolicy. Unreadable policies are allowed only when this
-        cluster's administrator record proves the authz policy was verified.
-        """
+        """Whether the ext_authz policy and backend resources match this cluster."""
         if provider == "gke":
             return "matches"
-        authz_host, _ = resolve_authz_endpoint(getattr(cluster, "gateway_authz_host", None))
+        authz_host, authz_port = resolve_authz_endpoint(getattr(cluster, "gateway_authz_host", None))
         if not authz_host:
             return "matches"
         target = _AUTHZ_POLICY_RESOURCES.get(provider)
@@ -7391,6 +7471,18 @@ class GatewayOpsService:
         if gateway_uid and set(cluster_ids_for_gateway_uid(gateway_uid)) - {cluster_id}:
             # Another finalized record owns this live Gateway; reusing its
             # authz policy here would be a real conflict.
+            return "stale"
+        tls_insecure = authz_tls_insecure_enabled()
+        drift = await self._gateway_authz_backend_drift(
+            cluster_id,
+            authz_host,
+            authz_port,
+            namespace=namespace,
+            provider=provider,
+            tls_insecure=tls_insecure,
+        )
+        if drift is not None:
+            logger.debug("gateway authz backend drift on cluster %s: %s", cluster_id, drift)
             return "stale"
         if caps is not None and not caps.can_read_authz_policy:
             state: Literal["matches", "stale", "unknown"] = "unknown"
@@ -7414,17 +7506,15 @@ class GatewayOpsService:
                     return "unknown"
                 payload = document if isinstance(document, Mapping) else {}
                 legacy_ids = legacy_authz_cluster_ids(cluster_id)
-                return (
-                    "matches"
-                    if authz_policy_matches_cluster(
-                        payload,
-                        provider,
-                        cluster_id,
-                        gateway_uid,
-                        legacy_cluster_ids=legacy_ids,
-                    )
-                    else "stale"
-                )
+                if not authz_policy_matches_cluster(
+                    payload,
+                    provider,
+                    cluster_id,
+                    gateway_uid,
+                    legacy_cluster_ids=legacy_ids,
+                ):
+                    return "stale"
+                state = "matches"
             elif _is_missing_crd_or_kind_error(result):
                 return "stale"
             else:

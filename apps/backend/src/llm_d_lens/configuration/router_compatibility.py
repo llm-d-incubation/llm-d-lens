@@ -87,8 +87,10 @@ def configure_slice_routing(values: dict, mode: str, chart_version: str) -> dict
     epp = result.get("router", {}).get("epp", {})
     image = epp.get("image") or {}
     version = str(image.get("tag") or chart_version)
-    if not re.fullmatch(r"v?1\.0\.\d+", version):
-        raise ValueError("Slice routing requires a validated Router 1.0 release")
+    # Router v1.1.0 keeps the topology-extractor, topology-affinity-scorer and
+    # topology-affinity-filter plugins with the same parameters.
+    if not re.fullmatch(r"v?1\.[01]\.\d+", version):
+        raise ValueError("Slice routing requires a validated Router 1.0 or 1.1 release")
     key = epp.get("pluginsConfigFile")
     custom = epp.get("pluginsCustomConfig") or {}
     document = yaml.safe_load(custom.get(key, ""))

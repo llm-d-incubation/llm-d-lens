@@ -1986,6 +1986,9 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
     kinds = [(doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace")) for doc in docs]
     assert ("Role", storage_role, storage_ns) in kinds
     assert ("RoleBinding", storage_role, storage_ns) in kinds
+    generated_name = f"lens-{plan.storage.volume_id}"
+    assert ("PersistentVolume", generated_name, None) in kinds
+    assert ("PersistentVolumeClaim", generated_name, storage_ns) in kinds
     rb_doc = next(doc for doc in docs if doc["kind"] == "RoleBinding")
     assert rb_doc["subjects"] == [{"kind": "ServiceAccount", "name": "runner-sa", "namespace": "team-inference"}]
 
@@ -2054,6 +2057,37 @@ def test_render_admin_operations_script_emits_storage_rbac_for_sa_user_group_and
             storage_rbac_namespace=storage_ns,
             storage_rbac_subject={"kind": "User", "name": "bad; $(id)"},
         )
+
+
+def test_admin_script_omits_legacy_storage_satellites_operation():
+    plan = _plan(
+        storage={
+            "kind": "local-disk",
+            "hostPath": "/data/models",
+            "namespaceMode": "existing",
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-old",
+                "pvName": "prism-storage-storage-old",
+                "ownerId": "storage-old",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+    operations = _operations(plan)
+    assert "storage.satellites" not in {operation.id for operation in operations}
+    with pytest.raises(AdminScriptValidationError, match="unknown admin operations"):
+        _render(plan, ["storage.satellites"])
+
+    script = _render(plan, ["gateway.manifests"]).script
+    assert "Pre-creating Model Cache satellites" not in script
+    assert "ACCEPTED_STORAGE_VOLUME_IDS" not in script
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
+    assert syntax.returncode == 0, syntax.stderr
 
 
 @pytest.mark.parametrize(
@@ -5256,6 +5290,126 @@ def test_istio_webhook_template_skips_url_only_webhooks_with_kubectl():
     assert "istiod-default-validator|validation.istio.io|istio-system|istiod" in service_target.stdout
 
 
+def _crd_plan_with_gateway_crds():
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "istio", "namespace": LENS_NAMESPACE, "name": "lens-inference-gateway"},
+    )
+    spec = next(
+        spec for spec in component_detection.component_specs(plan, cluster_id=CLUSTER_ID) if spec.key == "gateway.crds"
+    )
+    pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+    return plan, pinned
+
+
+def _run_gateway_crds_admin_script(scenario_dir: Path, plan, annotations: dict[str, str]):
+    import yaml
+
+    scenario_dir.mkdir(parents=True)
+    bindir = scenario_dir / "bin"
+    bindir.mkdir()
+    annot_file = scenario_dir / "annotations.txt"
+    annot_file.write_text(
+        "".join(f"{name}|{version}\n" for name, version in annotations.items()),
+        encoding="utf-8",
+    )
+    log_file = scenario_dir / "kubectl.log"
+    marker_capture = scenario_dir / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'%s\\n\' "$args" >> "$KUBECTL_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "crd" ]]; then\n'
+        '  if [[ "$3" == "-o" ]]; then exit 0; fi\n'
+        '  if [[ "$args" == *"-o name"* ]]; then\n'
+        "    printf 'customresourcedefinition.apiextensions.k8s.io/%s\\n' \"$3\"\n"
+        "    exit 0\n"
+        "  fi\n"
+        '  if [[ "$args" == *"status.conditions"* ]]; then printf \'True\'; exit 0; fi\n'
+        '  if [[ "$args" == *"spec.versions"* ]]; then printf \'true\'; exit 0; fi\n'
+        '  if [[ "$args" == *"metadata.annotations"* ]]; then\n'
+        '    awk -F\'|\' -v n="$3" \'$1 == n { printf "%s", $2 }\' "$ANNOT_FILE"\n'
+        "    exit 0\n"
+        "  fi\n"
+        "fi\n"
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = scenario_dir / "admin.sh"
+    script.write_text(_render(plan, ["gateway.crds"]).script, encoding="utf-8")
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(log_file),
+        "MARKER_CAPTURE": str(marker_capture),
+        "ANNOT_FILE": str(annot_file),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    log = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8")) if marker_capture.exists() else None
+    return result, log, marker
+
+
+def test_gateway_crds_admin_script_upgrades_outdated_and_blocks_newer_and_skips_unverified(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan, pinned = _crd_plan_with_gateway_crds()
+    gateway_name = "gateways.gateway.networking.k8s.io"
+    inference_pools = "inferencepools.inference.networking.k8s.io"
+    assert gateway_name in pinned
+    script = _render(plan, ["gateway.crds"]).script
+    assert r"metadata.annotations.gateway\.networking\.k8s\.io/bundle-version" in script
+    assert r"metadata.annotations.inference\.networking\.k8s\.io/bundle-version" in script
+    assert r"metadata.annotations.llm-d\.ai/bundle-version" in script
+    encoded = component_detection._encode_crd_version_map(pinned)
+    install_line = next(
+        line for line in script.splitlines() if line.startswith("lens_component_installed gateway.crds ")
+    )
+    assert f"crdVersions={encoded};" in install_line
+    assert f"requiredCrdVersions={encoded};" in install_line
+    assert "versionVerified=true;versionSource=lens-apply;" in install_line
+
+    older = dict(pinned)
+    older[gateway_name] = "v0.0.1"
+    result, log, marker = _run_gateway_crds_admin_script(tmp_path / "outdated", plan, older)
+    assert result.returncode == 0, result.stderr
+    assert "cannot be used" not in result.stderr
+    assert "--server-side" in log
+    data = marker["data"]
+    assert data["component.gateway.crds.state"] == "installed"
+    assert data["component.gateway.crds.versionVerified"] == "true"
+    assert data["component.gateway.crds.versionSource"] == "lens-apply"
+    assert data["component.gateway.crds.crdVersions"] == encoded
+    assert data["component.gateway.crds.requiredCrdVersions"] == encoded
+
+    newer = dict(pinned)
+    newer[gateway_name] = "v999.0.0"
+    result, log, _marker = _run_gateway_crds_admin_script(tmp_path / "newer", plan, newer)
+    assert result.returncode != 0
+    assert "exists but cannot be used" in result.stderr
+    assert "never downgrades" in result.stderr
+    assert "--server-side" not in log
+
+    unverified = dict(pinned)
+    unverified.pop(inference_pools, None)
+    result, log, marker = _run_gateway_crds_admin_script(tmp_path / "unverified", plan, unverified)
+    assert result.returncode == 0, result.stderr
+    assert "already exists and is healthy; skipping install." not in result.stderr
+    assert "--server-side" in log
+    data = marker["data"]
+    assert data["component.gateway.crds.state"] == "installed"
+    assert data["component.gateway.crds.versionVerified"] == "true"
+    assert data["component.gateway.crds.versionSource"] == "lens-apply"
+    assert data["component.gateway.crds.crdVersions"] == encoded
+    assert data["component.gateway.crds.requiredCrdVersions"] == encoded
+
+
 def test_gateway_repair_handoff_reuses_the_stale_webhook_preflight():
     from llm_d_lens.infrastructure.kubernetes import render_istio_webhook_preflight_function
     from llm_d_lens.model_service.gateway_ops import GatewayOpsService
@@ -5296,3 +5450,2352 @@ def test_gateway_repair_handoff_reuses_the_stale_webhook_preflight():
     routes = render("routes")
     assert "lens_check_stale_istio_webhooks" not in routes
     assert "lens_istio_webhook_targets" not in routes
+
+
+def test_fresh_component_detection_persist_clears_record_shortcut_when_record_is_missing(monkeypatch):
+    import asyncio
+    import importlib
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.plan import plan_hashes
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+
+    plan = _plan(gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"})
+    hashes = plan_hashes(plan)
+    state = SimpleNamespace(plan=plan, plan_hash=hashes.plan_hash)
+
+    class _Dao:
+        def __init__(self):
+            self.stored = {
+                "cache": {"planHash": hashes.plan_hash, "computedAt": "2026-01-01T00:00:00Z", "components": {}},
+                "recordOperationStates": {"gateway.manifests": "done"},
+                "recordClusterId": CLUSTER_ID,
+            }
+
+        def get_component_detections(self, _cluster_id):
+            return dict(self.stored)
+
+        def mutate_component_detections(self, _cluster_id, mutator):
+            self.stored = dict(mutator(dict(self.stored)))
+            return dict(self.stored)
+
+    dao = _Dao()
+
+    async def no_record(*_args, **_kwargs):
+        return {}, None
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: dao)
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", no_record)
+
+    results = asyncio.run(
+        cluster_router._fresh_component_detections(
+            SimpleNamespace(id=CLUSTER_ID),
+            state,
+            runner=object(),
+            force=True,
+        )
+    )
+    assert results == {}
+    assert "recordOperationStates" not in dao.stored
+    assert "recordClusterId" not in dao.stored
+
+
+def test_admin_script_accepts_advisory_only_operations_and_rejects_overlap():
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    operations = _operations(plan)
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=operations,
+        admin_operation_ids=(),
+        advisory_operation_ids=("lws.controller",),
+        completed_operation_ids=("lws.namespace", "lws.crds"),
+    )
+    assert generated.admin_operations == ("lws.controller",)
+    lines = generated.script.splitlines()
+    assert "# operations: lws.controller" in lines
+    assert "# adminOperations: " in lines
+    assert "# advisoryOperations: lws.controller" in lines
+    assert "# operation: lws.controller" in generated.script
+
+    with pytest.raises(AdminScriptValidationError, match="advisory operations must be disjoint"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=operations,
+            admin_operation_ids=("lws.controller",),
+            advisory_operation_ids=("lws.controller",),
+        )
+
+
+def test_lws_controller_script_records_verified_install_metadata_and_rejects_unverified_skip(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=("lws.namespace", "lws.crds", "lws.controller"),
+        resolver=_fake_resolver,
+    )
+    install_line = next(
+        line for line in generated.script.splitlines() if line.startswith("lens_component_installed lws ")
+    )
+    assert "versionVerified=true;versionSource=lens-apply;" in install_line
+    assert 'printf -v "LENS_COMPONENT_LWS_META" "%s" "${LENS_DETECT_META:-}"' in generated.script
+    assert 'if [[ "${LENS_COMPONENT_LWS_META:-}" != *"versionVerified=true"* ]]; then' in generated.script
+    assert 'die "Component lws exists but its version could not be verified"' in generated.script
+    assert generated.script.index('die "Component lws exists but its version could not be verified"') < (
+        generated.script.index("append_done lws.controller")
+    )
+    assert generated.source_digests["lws.crds"] == "sha256:" + "a" * 64
+
+    scenario = tmp_path / "lws-unverified-skip"
+    scenario.mkdir(parents=True)
+    bindir = scenario / "bin"
+    bindir.mkdir()
+    log_file = scenario / "kubectl.log"
+    marker_capture = scenario / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'%s\\n\' "$args" >> "$KUBECTL_LOG"\n'
+        'if [[ "$args" == *"get deployments --all-namespaces"* ]]; then exit 1; fi\n'
+        'if [[ "$args" == *"get deployments -n"* ]]; then exit 0; fi\n'
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = scenario / "admin.sh"
+    script.write_text(
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=_operations(plan),
+            admin_operation_ids=(),
+            advisory_operation_ids=("lws.controller",),
+            completed_operation_ids=("lws.namespace", "lws.crds"),
+        ).script,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(log_file),
+        "MARKER_CAPTURE": str(marker_capture),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    assert "Component lws exists but its version could not be verified" in result.stderr
+    log = log_file.read_text(encoding="utf-8")
+    assert "helm upgrade" not in log
+    import yaml
+
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8"))
+    data = marker["data"]
+    assert data["operations"] == ""
+    assert data["status"] == "failed"
+    assert data["component.lws.state"] == "skipped-existing"
+    assert data["component.lws.versionVerified"] == "false"
+    assert data["op.lws.controller.state"] == "failed"
+    assert "component.lws.versionSource" not in data
+    assert component_detection.versioned_component_keys() == ("gateway.crds", "stack.crds", "lws.crds", "lws")
+
+
+def test_lws_controller_admin_script_accepts_external_matching_version_proof(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    scenario = tmp_path / "lws-external-match"
+    scenario.mkdir(parents=True)
+    bindir = scenario / "bin"
+    bindir.mkdir()
+    marker_capture = scenario / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'if [[ "$args" == *"get deployments --all-namespaces"* ]]; then\n'
+        "  printf 'other-ns\\x1flws-controller-manager\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"metadata.labels."* ]]; then\n'
+        "  printf '%s' \"$LWS_VERSION\"\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"readyReplicas"* ]]; then\n'
+        "  printf '1'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"spec.replicas"* ]]; then\n'
+        "  printf '1'\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    script = scenario / "admin.sh"
+    script.write_text(
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=_operations(plan),
+            admin_operation_ids=(),
+            advisory_operation_ids=("lws.controller",),
+            completed_operation_ids=("lws.namespace", "lws.crds"),
+        ).script,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "LWS_VERSION": required,
+        "MARKER_CAPTURE": str(marker_capture),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "Component lws exists but its version could not be verified" not in result.stderr
+    assert "Component lws already exists and is healthy; skipping install." in result.stderr
+    import yaml
+
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8"))
+    data = marker["data"]
+    assert data["component.lws.state"] == "skipped-existing"
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lws-deployment-label"
+
+
+def _run_lws_legacy_admin_script(
+    scenario_dir: Path,
+    plan,
+    *,
+    admin_ids=(),
+    advisory_ids=(),
+    completed_ids=("lws.namespace", "lws.crds"),
+    cluster_items: str,
+    label_version: str,
+    ready: str = "1",
+    helm_status_ok: bool = True,
+    helm_status_fail_first: bool = False,
+    services: str = "",
+    endpoints: str = "",
+    api_groups: str = "",
+):
+    import yaml
+
+    scenario_dir.mkdir(parents=True)
+    bindir = scenario_dir / "bin"
+    bindir.mkdir()
+    kubectl_log = scenario_dir / "kubectl.log"
+    helm_log = scenario_dir / "helm.log"
+    marker_capture = scenario_dir / "marker.yaml"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'kubectl %s\\n\' "$args" >> "$KUBECTL_LOG"\n'
+        'if [[ "$1" == "get" && "$2" == "crd" ]]; then\n'
+        '  if [[ "$3" == "-o" ]]; then exit 0; fi\n'
+        '  echo "Error from server (NotFound): customresourcedefinitions.apiextensions.k8s.io/$3 not found" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "namespace" ]]; then exit 0; fi\n'
+        'if [[ "$args" == *"get deployments --all-namespaces"* ]]; then\n'
+        "  printf '%s' \"$LWS_CLUSTER_ITEMS\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployments -n "* ]]; then\n'
+        "  printf '%s' \"${LWS_NAMESPACED_ITEMS:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"metadata.labels."* ]]; then\n'
+        "  printf '%s' \"$LWS_LABEL_VERSION\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"containers[0].image"* ]]; then\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"readyReplicas"* ]]; then\n'
+        "  printf '%s' \"${LWS_READY:-1}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get deployment lws-controller-manager"*"spec.replicas"* ]]; then\n'
+        "  printf '1'; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get services --all-namespaces"* ]]; then\n'
+        "  printf '%s' \"${LWS_SERVICES:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get endpoints --all-namespaces"* ]]; then\n'
+        "  printf '%s' \"${LWS_ENDPOINTS:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$args" == *"get --raw /apis"* ]]; then\n'
+        "  printf '%s' \"${LWS_APIS:-}\"; exit 0\n"
+        "fi\n"
+        'if [[ "$1" == "get" && "$2" == "configmap" ]]; then exit 0; fi\n'
+        'if [[ "$1" == "apply" && "$args" == *"-f -"* ]]; then cat > "$MARKER_CAPTURE"; exit 0; fi\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    kubectl.chmod(0o755)
+    status_count_file = scenario_dir / "helm-status-count"
+    helm = bindir / "helm"
+    helm.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        'args="$*"\n'
+        'printf \'helm %s\\n\' "$args" >> "$HELM_LOG"\n'
+        'if [[ "$1" == "list" ]]; then printf \'%s\' "${HELM_LIST:-[]}"; exit 0; fi\n'
+        'if [[ "$1" == "status" ]]; then\n'
+        "  count=0\n"
+        '  if [[ -f "$HELM_STATUS_COUNT" ]]; then count="$(cat "$HELM_STATUS_COUNT")"; fi\n'
+        "  count=$((count + 1))\n"
+        '  printf \'%s\' "$count" > "$HELM_STATUS_COUNT"\n'
+        '  if [[ "${HELM_STATUS_FAIL_FIRST:-0}" == "1" && "$count" == "1" ]]; then exit 1; fi\n'
+        '  if [[ "${HELM_STATUS_OK:-1}" == "1" ]]; then exit 0; else exit 1; fi\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    helm.chmod(0o755)
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=admin_ids,
+        advisory_operation_ids=advisory_ids,
+        completed_operation_ids=completed_ids,
+        resolver=_fake_resolver,
+    )
+    script = scenario_dir / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "KUBECTL_LOG": str(kubectl_log),
+        "HELM_LOG": str(helm_log),
+        "MARKER_CAPTURE": str(marker_capture),
+        "LWS_CLUSTER_ITEMS": cluster_items,
+        "LWS_LABEL_VERSION": label_version,
+        "LWS_READY": ready,
+        "HELM_STATUS_OK": "1" if helm_status_ok else "0",
+        "HELM_STATUS_FAIL_FIRST": "1" if helm_status_fail_first else "0",
+        "HELM_STATUS_COUNT": str(status_count_file),
+        "LWS_SERVICES": services,
+        "LWS_ENDPOINTS": endpoints,
+        "LWS_APIS": api_groups,
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    marker = yaml.safe_load(marker_capture.read_text(encoding="utf-8")) if marker_capture.exists() else None
+    return (
+        result,
+        kubectl_log.read_text(encoding="utf-8") if kubectl_log.exists() else "",
+        helm_log.read_text(encoding="utf-8") if helm_log.exists() else "",
+        marker,
+        generated,
+    )
+
+
+def test_lws_controller_admin_script_upgrades_legacy_lws_system_in_place(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, kubectl_log, helm_log, marker, generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-legacy",
+        plan,
+        admin_ids=("lws.crds", "lws.controller"),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+    )
+    assert result.returncode == 0, result.stderr
+    assert generated.script.index("# operation: lws.crds") < generated.script.index("# operation: lws.controller")
+    assert "lws.crds" in kubectl_log
+    helm_lines = [line for line in helm_log.splitlines() if line.strip()]
+    guard_call = "helm status lws --namespace lws-system"
+    assert guard_call in helm_lines
+    upgrade_lines = [line for line in helm_lines if line.startswith("helm upgrade")]
+    assert len(upgrade_lines) == 1
+    upgrade = upgrade_lines[0]
+    assert upgrade.startswith("helm upgrade --install lws ")
+    assert "--namespace lws-system" in upgrade
+    assert "--skip-crds" in upgrade
+    assert "--wait" in upgrade
+    assert plan.lens_namespace not in helm_log
+    import re
+
+    script = generated.script
+    assert re.search(
+        rf'LENS_TARGET_NS_[0-9A-F]{{12}}="\$\{{LENS_COMPONENT_LWS_NS:-{re.escape(plan.lens_namespace)}\}}"',
+        script,
+    )
+    assert re.search(r'case "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}" in', script)
+    assert f"  {plan.lens_namespace}) ;;" in script.splitlines()
+    assert "  lws-system) ;;" in script.splitlines()
+    assert '*) die "Refusing to target namespace' in script
+    assert "not a Lens-owned namespace" in script
+    assert re.search(
+        r'if ! helm status lws --namespace "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}" >/dev/null 2>&1; then',
+        script,
+    )
+    assert "without a Helm release named lws; Lens refuses to create a duplicate" in script
+    assert re.search(r'recover_pending_helm_release lws "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}"', script)
+    assert re.search(r'--namespace "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}"', script)
+
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert "lws.crds" in data["operations"]
+    assert "lws.controller" in data["operations"]
+    assert data["component.lws.state"] == "installed"
+    assert data["component.lws.namespace"] == "lws-system"
+    assert data["component.lws.version"] == required
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lens-apply"
+
+
+def test_lws_controller_advisory_only_script_reuses_completed_ids_and_upgrades_lws_system(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-advisory-legacy",
+        plan,
+        advisory_ids=("lws.controller",),
+        completed_ids=("lws.namespace", "lws.crds"),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "helm upgrade --install lws " in helm_log
+    assert "--namespace lws-system" in helm_log
+    assert plan.lens_namespace not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert data["component.lws.state"] == "installed"
+    assert data["component.lws.namespace"] == "lws-system"
+    assert data["component.lws.version"] == required
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lens-apply"
+
+
+def test_lws_controller_script_refuses_existing_controller_without_helm_release(tmp_path):
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-missing-release",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+        helm_status_ok=False,
+    )
+    assert result.returncode != 0
+    assert "without a Helm release named lws; Lens refuses to create a duplicate" in result.stderr
+    assert "helm status lws --namespace lws-system" in helm_log
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["operations"] == ""
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_script_rejects_external_older_lws_and_never_helm_upgrades(tmp_path):
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-external-older",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="other-ns\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+    )
+    assert result.returncode != 0
+    assert "Component lws exists but cannot be used" in result.stderr
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_script_absent_installs_in_plan_namespace_without_release_guard(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-absent",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="",
+        label_version="",
+        helm_status_fail_first=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Lens refuses to create a duplicate" not in result.stderr
+    upgrade_lines = [line for line in helm_log.splitlines() if line.startswith("helm upgrade")]
+    assert len(upgrade_lines) == 1
+    assert f"--namespace {plan.lens_namespace}" in upgrade_lines[0]
+    assert "lws-system" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert data["component.lws.state"] == "installed"
+    assert data["component.lws.namespace"] == plan.lens_namespace
+    assert data["component.lws.version"] == required
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lens-apply"
+
+
+def test_lws_controller_script_skips_matching_verified_lws_without_helm(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-matching-legacy",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version=required,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Component lws already exists and is healthy; skipping install." in result.stderr
+    assert helm_log == ""
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert data["component.lws.state"] == "skipped-existing"
+    assert data["component.lws.namespace"] == "lws-system"
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lws-deployment-label"
+
+
+def test_lws_controller_script_refuses_unhealthy_unready_webhook_service_before_upgrade(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-unready-webhook",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version=required,
+        services="lws-system\x1fwebhook-service\n",
+        endpoints="",
+        api_groups='{"groups":[{"name":"leaderworkerset.x-k8s.io"}]}',
+    )
+    assert result.returncode != 0
+    assert "Component lws exists but cannot be used" in result.stderr
+    assert "its Service has no ready endpoints" in result.stderr
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["component.lws.state"] == "unhealthy"
+    assert data["component.lws.versionVerified"] == "false"
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_script_refuses_missing_api_group_before_upgrade(tmp_path):
+    from llm_d_lens.cluster import component_detection
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    required = next(spec.required_version for spec in component_detection.component_specs(plan) if spec.key == "lws")
+    assert required
+    result, _kubectl_log, helm_log, marker, _generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-missing-api-group",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version=required,
+        api_groups='{"groups":[{"name":"other.example"}]}',
+    )
+    assert result.returncode != 0
+    assert "Component lws exists but cannot be used" in result.stderr
+    assert "API group is not served" in result.stderr
+    assert "helm upgrade" not in helm_log
+    assert marker is not None
+    data = marker["data"]
+    assert data["component.lws.state"] == "unhealthy"
+    assert data["component.lws.versionVerified"] == "false"
+
+
+def test_lws_controller_script_plan_namespace_lws_system_still_guards_helm_release(tmp_path):
+    plan = _plan(
+        lensNamespace="lws-system",
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    result, _kubectl_log, helm_log, marker, generated = _run_lws_legacy_admin_script(
+        tmp_path / "lws-plan-is-lws-system",
+        plan,
+        advisory_ids=("lws.controller",),
+        cluster_items="lws-system\x1flws-controller-manager\n",
+        label_version="v1.0.0",
+        helm_status_ok=False,
+    )
+    assert result.returncode != 0
+    assert "without a Helm release named lws; Lens refuses to create a duplicate" in result.stderr
+    assert "helm status lws --namespace lws-system" in helm_log
+    assert "helm upgrade" not in helm_log
+    script = generated.script
+    assert "  lws-system) ;;" in script.splitlines()
+    assert "Refusing to target namespace" in script
+    assert "not a Lens-owned namespace" in script
+    assert 'helm status lws --namespace "${LENS_TARGET_NS_' in script
+    assert marker is not None
+    data = marker["data"]
+    assert data["status"] == "failed"
+    assert data["op.lws.controller.state"] == "failed"
+
+
+def test_lws_controller_helm_apply_without_namespace_flag_appends_dynamic_namespace():
+    from dataclasses import replace
+
+    from llm_d_lens.cluster import remediation
+
+    plan = _plan(
+        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+    )
+    assert remediation._helm_namespace_argv(["helm", "upgrade", "--install", "lws", "chart"], "__PLACEHOLDER__") == [
+        "helm",
+        "upgrade",
+        "--install",
+        "lws",
+        "chart",
+        "--namespace",
+        "__PLACEHOLDER__",
+    ]
+
+    operations = _operations(plan)
+    controller = next(operation for operation in operations if operation.id == "lws.controller")
+    argv = list(controller.apply.argv)
+    namespace_index = argv.index("--namespace")
+    assert argv[namespace_index + 1] == plan.lens_namespace
+    del argv[namespace_index : namespace_index + 2]
+    assert remediation.extract_helm_upgrade_target(argv) == ("lws", "default")
+    without_namespace = replace(controller, apply=replace(controller.apply, argv=tuple(argv)))
+    updated = [without_namespace if operation.id == "lws.controller" else operation for operation in operations]
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=updated,
+        admin_operation_ids=(),
+        advisory_operation_ids=("lws.controller",),
+        completed_operation_ids=("lws.namespace", "lws.crds"),
+        resolver=_fake_resolver,
+    )
+    script = generated.script
+    assert "Refusing to target namespace" in script
+    assert 'if ! helm status lws --namespace "${LENS_TARGET_NS_' in script
+    lws_upgrade = next(line for line in script.splitlines() if line.startswith("helm upgrade --install lws "))
+    assert '--namespace "${LENS_TARGET_NS_' in lws_upgrade
+    assert "--namespace default" not in lws_upgrade
+    assert 'recover_pending_helm_release lws "${LENS_TARGET_NS_' in script
+
+    mismatched_argv = list(argv) + ["--namespace", "other-ns"]
+    mismatched = replace(controller, apply=replace(controller.apply, argv=tuple(mismatched_argv)))
+    with pytest.raises(AdminScriptValidationError, match="does not match apply namespace"):
+        render_admin_operations_script(
+            cluster_id=CLUSTER_ID,
+            plan=plan,
+            operations=[mismatched if operation.id == "lws.controller" else operation for operation in operations],
+            admin_operation_ids=(),
+            advisory_operation_ids=("lws.controller",),
+            completed_operation_ids=("lws.namespace", "lws.crds"),
+            resolver=_fake_resolver,
+        )
+
+
+# --- stateful fake cluster harness for full administrator-script chains ---
+
+_ADMIN_CHAIN_KUBECTL = r"""#!__PY__
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+STATE_FILE = Path(os.environ["STATE_FILE"])
+state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+LOG = os.environ.get("KUBECTL_LOG")
+if LOG:
+    with open(LOG, "a", encoding="utf-8") as handle:
+        handle.write("kubectl " + " ".join(args) + "\n")
+MUTATION_LOG = os.environ.get("MUTATION_LOG")
+
+
+def mutation(line: str) -> None:
+    if MUTATION_LOG:
+        with open(MUTATION_LOG, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+
+def save() -> None:
+    STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def parse_args(items):
+    value_flags = {
+        "-o",
+        "--output",
+        "-n",
+        "--namespace",
+        "-l",
+        "--selector",
+        "-f",
+        "--filename",
+        "--raw",
+        "--type",
+        "-p",
+        "--patch",
+        "--field-manager",
+        "--timeout",
+        "--for",
+        "--kubeconfig",
+        "--context",
+        "-c",
+        "--container",
+    }
+    pos = []
+    opts = {}
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item in value_flags:
+            if i + 1 < len(items):
+                opts[item] = items[i + 1]
+                i += 2
+                continue
+            opts[item] = ""
+            i += 1
+            continue
+        if item.startswith("-") and "=" in item:
+            key, value = item.split("=", 1)
+            opts[key] = value
+            i += 1
+            continue
+        if item.startswith("-"):
+            opts[item] = True
+            i += 1
+            continue
+        pos.append(item)
+        i += 1
+    return pos, opts
+
+
+def opt(opts, *names, default=None):
+    for name in names:
+        if name in opts:
+            return opts[name]
+    return default
+
+
+def flag_true(opts, *names) -> bool:
+    return any(opts.get(name) in (True, "true", "") for name in names)
+
+
+def labels_of(obj):
+    return ((obj or {}).get("metadata") or {}).get("labels") or {}
+
+
+def matches_selector(obj, selector) -> bool:
+    if not selector:
+        return True
+    labels = labels_of(obj)
+    for clause in str(selector).split(","):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if "!=" in clause:
+            key, value = clause.split("!=", 1)
+            if str(labels.get(key, "")) == value:
+                return False
+        elif "=" in clause:
+            key, value = clause.split("=", 1)
+            if str(labels.get(key, "")) != value:
+                return False
+        elif clause.startswith("!"):
+            if clause[1:] in labels:
+                return False
+        elif clause not in labels:
+            return False
+    return True
+
+
+def jsonpath_expr(output):
+    if isinstance(output, str) and output.startswith("jsonpath="):
+        return output[len("jsonpath=") :]
+    return None
+
+
+def pv_field(obj, path: str) -> str:
+    spec = obj.get("spec") or {}
+    meta = obj.get("metadata") or {}
+    labels = meta.get("labels") or {}
+    if "storage-volume-id" in path:
+        return str(labels.get("prism.ai/storage-volume-id") or "")
+    if "metadata.name" in path:
+        return str(meta.get("name") or "")
+    if "metadata.uid" in path:
+        return str(meta.get("uid") or "")
+    if "spec.capacity.storage" in path:
+        return str(((spec.get("capacity") or {}).get("storage")) or "")
+    if "spec.accessModes" in path:
+        modes = spec.get("accessModes") or []
+        return str(modes[0]) if modes else ""
+    if "spec.storageClassName" in path:
+        return str(spec.get("storageClassName") or "")
+    if "spec.persistentVolumeReclaimPolicy" in path:
+        return str(spec.get("persistentVolumeReclaimPolicy") or "")
+    if "spec.hostPath.path" in path:
+        return str(((spec.get("hostPath") or {}).get("path")) or "")
+    if "spec.nfs.server" in path:
+        return str(((spec.get("nfs") or {}).get("server")) or "")
+    if "spec.nfs.path" in path:
+        return str(((spec.get("nfs") or {}).get("path")) or "")
+    if "status.phase" in path:
+        return str(((obj.get("status") or {}).get("phase")) or "")
+    if "spec.claimRef.uid" in path:
+        return str(((spec.get("claimRef") or {}).get("uid")) or "")
+    if "spec.claimRef.name" in path:
+        return str(((spec.get("claimRef") or {}).get("name")) or "")
+    return ""
+
+
+def pvc_field(obj, path: str) -> str:
+    spec = obj.get("spec") or {}
+    meta = obj.get("metadata") or {}
+    labels = meta.get("labels") or {}
+    if "storage-volume-id" in path and "status.phase" in path:
+        return str(labels.get("prism.ai/storage-volume-id") or "") + "|" + str(
+            ((obj.get("status") or {}).get("phase")) or ""
+        )
+    if "storage-volume-id" in path:
+        return str(labels.get("prism.ai/storage-volume-id") or "")
+    if "storage-mount-namespace" in path:
+        return str(labels.get("prism.ai/storage-mount-namespace") or "")
+    if "metadata.uid" in path:
+        return str(meta.get("uid") or "")
+    if "metadata.name" in path:
+        return str(meta.get("name") or "")
+    if "spec.volumeName" in path:
+        return str(spec.get("volumeName") or "")
+    if "status.phase" in path:
+        return str(((obj.get("status") or {}).get("phase")) or "")
+    return ""
+
+
+def items_in(collection, namespace, selector, *, all_namespaces=False):
+    result = []
+    for key, obj in collection.items():
+        meta = obj.get("metadata") or {}
+        obj_ns = str(meta.get("namespace") or (key.split("/", 1)[0] if "/" in key else ""))
+        if not all_namespaces and namespace and obj_ns != namespace:
+            continue
+        if not matches_selector(obj, selector):
+            continue
+        result.append(obj)
+    return result
+
+
+def crd_established(crd) -> bool:
+    for condition in ((crd.get("status") or {}).get("conditions") or []):
+        if condition.get("type") == "Established" and str(condition.get("status")) == "True":
+            return True
+    return False
+
+
+def ensure_crd(name, *, annotation, version, served):
+    crds = state.setdefault("crds", {})
+    crd = crds.get(name)
+    if crd is None:
+        crd = {
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": name, "annotations": {}},
+            "spec": {"versions": []},
+            "status": {"conditions": [{"type": "Established", "status": "True"}]},
+        }
+    meta = crd.setdefault("metadata", {})
+    meta.setdefault("name", name)
+    meta.setdefault("annotations", {})[annotation] = version
+    spec = crd.setdefault("spec", {})
+    versions = spec.setdefault("versions", [])
+    found = False
+    for entry in versions:
+        if entry.get("name") == served:
+            entry["served"] = True
+            found = True
+    if not found:
+        versions.append({"name": served, "served": True, "storage": True})
+    status = crd.setdefault("status", {})
+    conditions = status.setdefault("conditions", [])
+    if not any(item.get("type") == "Established" for item in conditions):
+        conditions.append({"type": "Established", "status": "True"})
+    else:
+        for item in conditions:
+            if item.get("type") == "Established":
+                item["status"] = "True"
+    crds[name] = crd
+    mutation(f"apply CustomResourceDefinition {name}")
+
+
+def apply_document(doc, opts) -> None:
+    if not isinstance(doc, dict):
+        return
+    kind = str(doc.get("kind") or "")
+    if kind == "List":
+        for item in doc.get("items") or []:
+            apply_document(item, opts)
+        return
+    meta = doc.get("metadata") or {}
+    name = str(meta.get("name") or "")
+    namespace = str(meta.get("namespace") or opt(opts, "-n", "--namespace") or "default")
+    if kind == "ConfigMap":
+        state.setdefault("configmaps", {})[f"{namespace}/{name}"] = doc
+        mutation(f"apply ConfigMap {namespace}/{name}")
+    elif kind == "Namespace":
+        state.setdefault("namespaces", {})[name] = doc
+        mutation(f"apply Namespace {name}")
+    elif kind == "PersistentVolume":
+        existing = (state.setdefault("pvs", {})).get(name) or {}
+        merged = dict(existing)
+        new_meta = dict(existing.get("metadata") or {})
+        layer = dict(meta)
+        labels = dict((existing.get("metadata") or {}).get("labels") or {})
+        labels.update(meta.get("labels") or {})
+        annotations = dict((existing.get("metadata") or {}).get("annotations") or {})
+        annotations.update(meta.get("annotations") or {})
+        new_meta.update(layer)
+        new_meta["labels"] = labels
+        new_meta["annotations"] = annotations
+        merged["apiVersion"] = doc.get("apiVersion") or "v1"
+        merged["kind"] = "PersistentVolume"
+        merged["metadata"] = new_meta
+        merged["spec"] = doc.get("spec") or existing.get("spec") or {}
+        merged["status"] = existing.get("status") or {"phase": "Available"}
+        state["pvs"][name] = merged
+        mutation(f"apply PersistentVolume {name}")
+    elif kind == "PersistentVolumeClaim":
+        key = f"{namespace}/{name}"
+        existing = (state.setdefault("pvcs", {})).get(key) or {}
+        merged = dict(existing)
+        new_meta = dict(existing.get("metadata") or {})
+        layer = dict(meta)
+        labels = dict((existing.get("metadata") or {}).get("labels") or {})
+        labels.update(meta.get("labels") or {})
+        annotations = dict((existing.get("metadata") or {}).get("annotations") or {})
+        annotations.update(meta.get("annotations") or {})
+        new_meta.update(layer)
+        new_meta["labels"] = labels
+        new_meta["annotations"] = annotations
+        if not new_meta.get("uid"):
+            new_meta["uid"] = f"uid-{namespace}-{name}"
+        merged["apiVersion"] = doc.get("apiVersion") or "v1"
+        merged["kind"] = "PersistentVolumeClaim"
+        merged["metadata"] = new_meta
+        merged["spec"] = doc.get("spec") or existing.get("spec") or {}
+        merged["status"] = existing.get("status") or {"phase": "Pending"}
+        pv_name = str((merged.get("spec") or {}).get("volumeName") or "")
+        if pv_name and pv_name in state.setdefault("pvs", {}):
+            merged["status"] = {"phase": "Bound"}
+            pv = state["pvs"][pv_name]
+            pv_spec = dict(pv.get("spec") or {})
+            pv_spec["claimRef"] = {"namespace": namespace, "name": name, "uid": new_meta["uid"]}
+            pv["spec"] = pv_spec
+            pv["status"] = {"phase": "Bound"}
+            state["pvs"][pv_name] = pv
+        state["pvcs"][key] = merged
+        mutation(f"apply PersistentVolumeClaim {namespace}/{name}")
+    elif kind == "CustomResourceDefinition":
+        existing = (state.setdefault("crds", {})).get(name)
+        crd = dict(doc)
+        if existing:
+            labels = dict((existing.get("metadata") or {}).get("labels") or {})
+            labels.update(meta.get("labels") or {})
+            annotations = dict((existing.get("metadata") or {}).get("annotations") or {})
+            annotations.update(meta.get("annotations") or {})
+            new_meta = dict(meta)
+            new_meta["labels"] = labels
+            new_meta["annotations"] = annotations
+            crd["metadata"] = new_meta
+        status = crd.setdefault("status", {})
+        conditions = status.setdefault("conditions", [])
+        if not any(item.get("type") == "Established" for item in conditions):
+            conditions.append({"type": "Established", "status": "True"})
+        else:
+            for item in conditions:
+                if item.get("type") == "Established":
+                    item["status"] = "True"
+        state["crds"][name] = crd
+        mutation(f"apply CustomResourceDefinition {name}")
+    else:
+        state.setdefault("objects", {})[f"{kind}/{namespace}/{name}"] = doc
+        mutation(f"apply {kind} {namespace}/{name}")
+
+
+def parse_documents(text: str):
+    stripped = text.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return [json.loads(text)]
+    import yaml
+
+    return [doc for doc in yaml.safe_load_all(text) if isinstance(doc, dict)]
+
+
+def jsonpath_or_json(obj, output, *, field_fn=None):
+    if output in ("json", "=json"):
+        print(json.dumps(obj))
+        return
+    path = jsonpath_expr(output)
+    if path is not None:
+        print(field_fn(obj, path) if field_fn else "")
+        return
+    if output in ("name", "=name"):
+        kind = str(obj.get("kind") or "")
+        name = str((obj.get("metadata") or {}).get("name") or "")
+        print(f"{kind.lower()}/{name}")
+        return
+    print(str((obj.get("metadata") or {}).get("name") or ""))
+
+
+pos, opts = parse_args(args)
+if not pos:
+    sys.exit(0)
+verb = pos[0]
+
+RESOURCE_ALIASES = {
+    "crd": "crds",
+    "crds": "crds",
+    "customresourcedefinition": "crds",
+    "customresourcedefinitions": "crds",
+    "namespace": "namespaces",
+    "namespaces": "namespaces",
+    "deployment": "deployments",
+    "deployments": "deployments",
+    "deployments.apps": "deployments",
+    "service": "services",
+    "svc": "services",
+    "services": "services",
+    "endpoint": "endpoints",
+    "endpoints": "endpoints",
+    "pvc": "persistentvolumeclaims",
+    "persistentvolumeclaim": "persistentvolumeclaims",
+    "persistentvolumeclaims": "persistentvolumeclaims",
+    "pv": "persistentvolumes",
+    "persistentvolume": "persistentvolumes",
+    "persistentvolumes": "persistentvolumes",
+    "configmap": "configmaps",
+    "cm": "configmaps",
+    "configmaps": "configmaps",
+    "pod": "pods",
+    "pods": "pods",
+    "node": "nodes",
+    "nodes": "nodes",
+    "statefulset": "statefulsets",
+    "statefulsets": "statefulsets",
+    "daemonset": "daemonsets",
+    "daemonsets": "daemonsets",
+    "job": "jobs",
+    "jobs": "jobs",
+}
+
+
+def resource_name(raw: str) -> str:
+    return RESOURCE_ALIASES.get(raw, raw.split(".", 1)[0])
+
+
+if verb == "get":
+    raw_path = opt(opts, "--raw")
+    if raw_path is not None:
+        if raw_path == "/apis":
+            print(
+                json.dumps(
+                    {
+                        "groups": [
+                            {"name": "leaderworkerset.x-k8s.io"},
+                            {"name": "gateway.networking.k8s.io"},
+                            {"name": "inference.networking.k8s.io"},
+                            {"name": "llm-d.ai"},
+                        ]
+                    }
+                )
+            )
+        elif str(raw_path).startswith("/api/v1/nodes/"):
+            print("")
+        else:
+            print("{}")
+        sys.exit(0)
+    if len(pos) < 2:
+        fail("error: You must specify the type of resource to get.")
+    resource = resource_name(pos[1])
+    name = pos[2] if len(pos) > 2 else None
+    output = opt(opts, "-o", "--output")
+    namespace = str(opt(opts, "-n", "--namespace") or "")
+    selector = opt(opts, "-l", "--selector")
+    all_namespaces = flag_true(opts, "--all-namespaces", "-A")
+    ignore_missing = flag_true(opts, "--ignore-not-found")
+
+    if resource == "namespaces":
+        namespaces = state.setdefault("namespaces", {})
+        if name:
+            obj = namespaces.get(name)
+            if obj is None:
+                if ignore_missing:
+                    sys.exit(0)
+                fail(f'Error from server (NotFound): namespaces "{name}" not found')
+            path = jsonpath_expr(output)
+            if path is not None:
+                if "status.phase" in path:
+                    print(((obj.get("status") or {}).get("phase")) or "Active")
+                elif "metadata.name" in path:
+                    print(name)
+                else:
+                    print("")
+            else:
+                jsonpath_or_json(obj, output)
+        else:
+            items = list(namespaces.values())
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            elif output in ("name", "=name"):
+                for obj in items:
+                    print("namespace/" + str((obj.get("metadata") or {}).get("name") or ""))
+            else:
+                for obj in items:
+                    print(str((obj.get("metadata") or {}).get("name") or ""))
+        sys.exit(0)
+
+    if resource == "crds":
+        crds = state.setdefault("crds", {})
+        if name:
+            crd = crds.get(name)
+            if crd is None:
+                fail(f"Error from server (NotFound): customresourcedefinitions.apiextensions.k8s.io/{name} not found")
+            path = jsonpath_expr(output)
+            if path is not None:
+                if "Established" in path:
+                    print("True" if crd_established(crd) else "False")
+                elif "annotations." in path:
+                    key = path.split("annotations.", 1)[1].split("}", 1)[0]
+                    key = re.sub(r"\\(.)", r"\1", key)
+                    print(str(((crd.get("metadata") or {}).get("annotations") or {}).get(key) or ""))
+                elif ".served" in path:
+                    match = re.search(r'name=="([^"]+)"', path)
+                    wanted = match.group(1) if match else ""
+                    served = ""
+                    for entry in ((crd.get("spec") or {}).get("versions") or []):
+                        if not wanted or entry.get("name") == wanted:
+                            served = str(bool(entry.get("served"))).lower()
+                            break
+                    print(served)
+                else:
+                    print("")
+            else:
+                jsonpath_or_json(crd, output)
+        else:
+            items = list(crds.values())
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            elif output in ("name", "=name"):
+                for crd_name in sorted(crds):
+                    print(f"customresourcedefinition.apiextensions.k8s.io/{crd_name}")
+            else:
+                for crd_name in sorted(crds):
+                    print(crd_name)
+        sys.exit(0)
+
+    if resource == "persistentvolumeclaims":
+        pvcs = state.setdefault("pvcs", {})
+        namespace = namespace or "default"
+        if name:
+            obj = pvcs.get(f"{namespace}/{name}")
+            if obj is None:
+                if ignore_missing:
+                    sys.exit(0)
+                fail(f'Error from server (NotFound): persistentvolumeclaims "{name}" not found')
+            path = jsonpath_expr(output)
+            if path is not None:
+                print(pvc_field(obj, path))
+            else:
+                jsonpath_or_json(obj, output)
+        else:
+            items = items_in(pvcs, namespace, selector, all_namespaces=all_namespaces)
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            elif output in ("name", "=name"):
+                for obj in items:
+                    print("persistentvolumeclaim/" + str((obj.get("metadata") or {}).get("name") or ""))
+            else:
+                for obj in items:
+                    print(str((obj.get("metadata") or {}).get("name") or ""))
+        sys.exit(0)
+
+    if resource == "persistentvolumes":
+        pvs = state.setdefault("pvs", {})
+        if name:
+            obj = pvs.get(name)
+            if obj is None:
+                if ignore_missing:
+                    sys.exit(0)
+                fail(f'Error from server (NotFound): persistentvolumes "{name}" not found')
+            path = jsonpath_expr(output)
+            if path is not None:
+                print(pv_field(obj, path))
+            else:
+                jsonpath_or_json(obj, output)
+        else:
+            items = list(pvs.values())
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            else:
+                for obj in items:
+                    print("persistentvolume/" + str((obj.get("metadata") or {}).get("name") or ""))
+        sys.exit(0)
+
+    if resource == "configmaps":
+        configmaps = state.setdefault("configmaps", {})
+        namespace = namespace or "default"
+        if name:
+            obj = configmaps.get(f"{namespace}/{name}")
+            if obj is None:
+                if ignore_missing:
+                    sys.exit(0)
+                fail(f'Error from server (NotFound): configmaps "{name}" not found')
+            path = jsonpath_expr(output)
+            if path is not None:
+                if ".data." in path:
+                    key = path.split(".data.", 1)[1].split("}", 1)[0].strip("'\"")
+                    print(str((obj.get("data") or {}).get(key) or ""))
+                else:
+                    print("")
+            else:
+                jsonpath_or_json(obj, output)
+        else:
+            items = items_in(configmaps, namespace, selector, all_namespaces=all_namespaces)
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            else:
+                for obj in items:
+                    print(str((obj.get("metadata") or {}).get("name") or ""))
+        sys.exit(0)
+
+    if resource == "deployments":
+        deployments = state.setdefault("deployments", {})
+        namespace = namespace or "default"
+        if name:
+            obj = deployments.get(f"{namespace}/{name}")
+            if obj is None:
+                if ignore_missing:
+                    sys.exit(0)
+                fail(f'Error from server (NotFound): deployments.apps "{name}" not found')
+            path = jsonpath_expr(output)
+            if path is not None:
+                spec = obj.get("spec") or {}
+                status = obj.get("status") or {}
+                labels = labels_of(obj)
+                containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or [{}]
+                if "readyReplicas" in path:
+                    print(str(status.get("readyReplicas", 0)))
+                elif "spec.replicas" in path:
+                    print(str(spec.get("replicas", 1)))
+                elif "containers[0].image" in path:
+                    print(str(containers[0].get("image") or ""))
+                elif "metadata.labels" in path and "version" in path:
+                    print(str(labels.get("app.kubernetes.io/version") or ""))
+                else:
+                    print("")
+            else:
+                jsonpath_or_json(obj, output)
+        else:
+            items = items_in(deployments, namespace, selector, all_namespaces=all_namespaces)
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "apps/v1", "kind": "List", "items": items}))
+            elif output in ("name", "=name"):
+                for obj in items:
+                    print("deployment.apps/" + str((obj.get("metadata") or {}).get("name") or ""))
+            else:
+                path = jsonpath_expr(output)
+                if path is not None and "range .items" in path:
+                    for obj in items:
+                        meta = obj.get("metadata") or {}
+                        if "metadata.namespace" in path and "metadata.name" in path:
+                            print(str(meta.get("namespace") or "") + chr(31) + str(meta.get("name") or ""))
+                        elif "metadata.name" in path:
+                            print(str(meta.get("name") or ""))
+                elif path is not None:
+                    print("")
+                else:
+                    for obj in items:
+                        print(str((obj.get("metadata") or {}).get("name") or ""))
+        sys.exit(0)
+
+    if resource == "services":
+        services = state.setdefault("services", {})
+        namespace = namespace or "default"
+        if name:
+            obj = services.get(f"{namespace}/{name}")
+            if obj is None:
+                if ignore_missing:
+                    sys.exit(0)
+                fail(f'Error from server (NotFound): services "{name}" not found')
+            path = jsonpath_expr(output)
+            if path is not None:
+                spec = obj.get("spec") or {}
+                if "spec.ports" in path:
+                    for port in spec.get("ports") or []:
+                        print(f"{port.get('port')}:{port.get('nodePort')}")
+                elif "externalTrafficPolicy" in path:
+                    print(str(spec.get("externalTrafficPolicy") or ""))
+                else:
+                    print(str((obj.get("metadata") or {}).get("name") or ""))
+            else:
+                jsonpath_or_json(obj, output)
+        else:
+            items = items_in(services, namespace, selector, all_namespaces=all_namespaces)
+            path = jsonpath_expr(output)
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            elif path is not None:
+                if "range .items" in path:
+                    for obj in items:
+                        meta = obj.get("metadata") or {}
+                        if "metadata.namespace" in path and "metadata.name" in path:
+                            print(str(meta.get("namespace") or "") + chr(31) + str(meta.get("name") or ""))
+                        elif "metadata.name" in path:
+                            print(str(meta.get("name") or ""))
+                elif items:
+                    meta = items[0].get("metadata") or {}
+                    if '"/"' in path or ".metadata.namespace" in path:
+                        print(str(meta.get("namespace") or "") + "/" + str(meta.get("name") or ""))
+                    else:
+                        print(str(meta.get("name") or ""))
+            else:
+                for obj in items:
+                    print(str((obj.get("metadata") or {}).get("name") or ""))
+        sys.exit(0)
+
+    if resource == "endpoints":
+        endpoints = state.setdefault("endpoints", {})
+        namespace = namespace or "default"
+        if name:
+            obj = endpoints.get(f"{namespace}/{name}")
+            if obj is None:
+                if ignore_missing:
+                    sys.exit(0)
+                fail(f'Error from server (NotFound): endpoints "{name}" not found')
+            path = jsonpath_expr(output)
+            if path is not None and "nodeName" in path:
+                for subset in obj.get("subsets") or []:
+                    for address in subset.get("addresses") or []:
+                        if address.get("nodeName"):
+                            print(str(address["nodeName"]))
+            else:
+                jsonpath_or_json(obj, output)
+        else:
+            items = items_in(endpoints, namespace, selector, all_namespaces=all_namespaces)
+            path = jsonpath_expr(output)
+            if output in ("json", "=json"):
+                print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+            elif path is not None and "range .items" in path:
+                for obj in items:
+                    meta = obj.get("metadata") or {}
+                    has_address = any((subset.get("addresses") or []) for subset in (obj.get("subsets") or []))
+                    print(
+                        str(meta.get("namespace") or "")
+                        + chr(31)
+                        + str(meta.get("name") or "")
+                        + chr(31)
+                        + ("1" if has_address else "")
+                    )
+            else:
+                for obj in items:
+                    print(str((obj.get("metadata") or {}).get("name") or ""))
+        sys.exit(0)
+
+    if resource == "pods":
+        if output in ("json", "=json"):
+            print(json.dumps({"apiVersion": "v1", "kind": "List", "items": []}))
+        else:
+            print("")
+        sys.exit(0)
+
+    if resource == "nodes":
+        if output in ("json", "=json"):
+            print(json.dumps({"apiVersion": "v1", "kind": "List", "items": []}))
+        else:
+            print("")
+        sys.exit(0)
+
+    if output in ("json", "=json"):
+        print(json.dumps({"apiVersion": "v1", "kind": "List", "items": []}))
+    else:
+        print("")
+    sys.exit(0)
+
+if verb == "wait":
+    for token in pos[1:]:
+        if str(token).startswith("crd/"):
+            name = str(token)[4:]
+            crd = (state.get("crds") or {}).get(name)
+            if crd is None or not crd_established(crd):
+                fail(f"error: timed out waiting for the condition on {token}")
+    sys.exit(0)
+
+if verb == "apply":
+    files = []
+    i = 0
+    while i < len(args):
+        item = args[i]
+        if item in ("-f", "--filename"):
+            if i + 1 < len(args):
+                files.append(args[i + 1])
+            i += 2
+            continue
+        if item.startswith("--filename="):
+            files.append(item.split("=", 1)[1])
+            i += 1
+            continue
+        if item.startswith("-f="):
+            files.append(item.split("=", 1)[1])
+            i += 1
+            continue
+        i += 1
+    if not files:
+        files = ["-"]
+    url_map = json.loads(os.environ.get("URL_CRDS") or "{}")
+    for file_name in files:
+        if str(file_name) in url_map:
+            for spec in url_map[str(file_name)]:
+                ensure_crd(
+                    spec["name"],
+                    annotation=spec["annotation"],
+                    version=spec["version"],
+                    served=spec["served"],
+                )
+            continue
+        if file_name == "-":
+            text = sys.stdin.read()
+        else:
+            text = Path(file_name).read_text(encoding="utf-8")
+        if not text.strip():
+            continue
+        for document in parse_documents(text):
+            apply_document(document, opts)
+    save()
+    print("applied")
+    sys.exit(0)
+
+if verb == "patch":
+    resource = resource_name(pos[1]) if len(pos) > 1 else ""
+    name = pos[2] if len(pos) > 2 else ""
+    namespace = str(opt(opts, "-n", "--namespace") or "default")
+    raw_patch = opt(opts, "-p", "--patch") or "{}"
+    try:
+        body = json.loads(raw_patch)
+    except ValueError:
+        import yaml
+
+        body = yaml.safe_load(raw_patch) or {}
+    if not isinstance(body, dict):
+        body = {}
+    if resource == "configmaps":
+        key = f"{namespace}/{name}"
+        obj = (state.setdefault("configmaps", {})).get(key)
+        if obj is None:
+            obj = {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": name, "namespace": namespace},
+                "data": {},
+            }
+        if isinstance(body.get("data"), dict):
+            data = obj.setdefault("data", {})
+            for key_name, value in body["data"].items():
+                data[str(key_name)] = "" if value is None else (value if isinstance(value, str) else str(value))
+        if isinstance(body.get("metadata"), dict):
+            metadata = obj.setdefault("metadata", {})
+            for key_name, value in body["metadata"].items():
+                if key_name in {"labels", "annotations"} and isinstance(value, dict):
+                    metadata.setdefault(key_name, {}).update(value)
+                else:
+                    metadata[key_name] = value
+        state["configmaps"][key] = obj
+        mutation(f"patch ConfigMap {namespace}/{name}")
+    elif resource == "persistentvolumes":
+        obj = (state.setdefault("pvs", {})).get(name)
+        if obj is None:
+            fail(f'Error from server (NotFound): persistentvolumes "{name}" not found')
+        spec_patch = body.get("spec")
+        if isinstance(spec_patch, dict):
+            spec = obj.setdefault("spec", {})
+            for key_name, value in spec_patch.items():
+                if value is None:
+                    spec.pop(key_name, None)
+                else:
+                    spec[key_name] = value
+        mutation(f"patch PersistentVolume {name}")
+    elif resource == "persistentvolumeclaims":
+        key = f"{namespace}/{name}"
+        obj = (state.setdefault("pvcs", {})).get(key)
+        if obj is None:
+            fail(f'Error from server (NotFound): persistentvolumeclaims "{name}" not found')
+        spec_patch = body.get("spec")
+        if isinstance(spec_patch, dict):
+            obj.setdefault("spec", {}).update(spec_patch)
+        mutation(f"patch PersistentVolumeClaim {namespace}/{name}")
+    else:
+        mutation(f"patch {resource} {name}")
+    save()
+    sys.exit(0)
+
+if verb == "annotate":
+    resource = resource_name(pos[1]) if len(pos) > 1 else ""
+    name = pos[2] if len(pos) > 2 else ""
+    namespace = str(opt(opts, "-n", "--namespace") or "default")
+    if resource == "persistentvolumeclaims":
+        key = f"{namespace}/{name}"
+        obj = (state.setdefault("pvcs", {})).get(key)
+        if obj is None:
+            fail(f'Error from server (NotFound): persistentvolumeclaims "{name}" not found')
+        annotations = obj.setdefault("metadata", {}).setdefault("annotations", {})
+        for token in pos[3:]:
+            if "=" in token:
+                key_name, value = token.split("=", 1)
+                annotations[key_name] = value
+        mutation(f"annotate PersistentVolumeClaim {namespace}/{name}")
+        save()
+    sys.exit(0)
+
+if verb == "delete":
+    raw_resource = pos[1] if len(pos) > 1 else ""
+    if "/" in raw_resource:
+        kind, first_name = raw_resource.split("/", 1)
+        names = [first_name]
+    else:
+        kind = raw_resource
+        names = pos[2:]
+    resource = resource_name(kind)
+    namespace = str(opt(opts, "-n", "--namespace") or "default")
+    all_namespaces = flag_true(opts, "--all-namespaces", "-A")
+    if resource == "persistentvolumeclaims":
+        pvcs = state.setdefault("pvcs", {})
+        for key_name in list(pvcs):
+            obj_ns, obj_name = key_name.split("/", 1)
+            if not all_namespaces and obj_ns != namespace:
+                continue
+            if names and obj_name not in names:
+                continue
+            pvcs.pop(key_name, None)
+            mutation(f"delete PersistentVolumeClaim {key_name}")
+    elif resource == "persistentvolumes":
+        pvs = state.setdefault("pvs", {})
+        for pv_name in list(pvs):
+            if names and pv_name not in names:
+                continue
+            pvs.pop(pv_name, None)
+            mutation(f"delete PersistentVolume {pv_name}")
+    else:
+        mutation(f"delete {resource} {' '.join(str(item) for item in names)}")
+    save()
+    sys.exit(0)
+
+if verb == "create":
+    resource = resource_name(pos[1]) if len(pos) > 1 else ""
+    if resource == "namespaces" and len(pos) > 2:
+        name = pos[2]
+        state.setdefault("namespaces", {})[name] = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": name},
+            "status": {"phase": "Active"},
+        }
+        mutation(f"create Namespace {name}")
+        save()
+        print(f"namespace/{name} created")
+        sys.exit(0)
+    if "-f" in args or any(item.startswith("--filename") for item in args):
+        files = []
+        i = 0
+        while i < len(args):
+            item = args[i]
+            if item in ("-f", "--filename") and i + 1 < len(args):
+                files.append(args[i + 1])
+                i += 2
+                continue
+            i += 1
+        for file_name in files or ["-"]:
+            text = sys.stdin.read() if file_name == "-" else Path(file_name).read_text(encoding="utf-8")
+            for document in parse_documents(text):
+                apply_document(document, opts)
+        save()
+        sys.exit(0)
+    sys.exit(0)
+
+sys.exit(0)
+"""
+
+_ADMIN_CHAIN_HELM = r"""#!__PY__
+import json
+import os
+import sys
+from pathlib import Path
+
+STATE_FILE = Path(os.environ["STATE_FILE"])
+state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+LOG = os.environ.get("HELM_LOG")
+if LOG:
+    with open(LOG, "a", encoding="utf-8") as handle:
+        handle.write("helm " + " ".join(args) + "\n")
+
+
+def save() -> None:
+    STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+
+
+def parse_args(items):
+    value_flags = {
+        "--namespace",
+        "-n",
+        "--version",
+        "--values",
+        "-f",
+        "--timeout",
+        "--labels",
+        "--set",
+        "--set-string",
+        "--set-file",
+        "--set-literal",
+        "--max",
+        "-o",
+        "--output",
+        "--repo",
+        "--kubeconfig",
+        "--kube-context",
+        "--description",
+        "--post-renderer",
+    }
+    pos = []
+    opts = {}
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item in value_flags:
+            if i + 1 < len(items):
+                opts[item] = items[i + 1]
+                i += 2
+                continue
+            opts[item] = ""
+            i += 1
+            continue
+        if item.startswith("-") and "=" in item:
+            key, value = item.split("=", 1)
+            opts[key] = value
+            i += 1
+            continue
+        if item.startswith("-"):
+            opts[item] = True
+            i += 1
+            continue
+        pos.append(item)
+        i += 1
+    return pos, opts
+
+
+def opt(opts, *names, default=None):
+    for name in names:
+        if name in opts:
+            return opts[name]
+    return default
+
+
+if not args:
+    sys.exit(0)
+command = args[0]
+pos, opts = parse_args(args[1:])
+releases = state.setdefault("helm", {})
+
+if command == "list":
+    values = []
+    for release in releases.values():
+        values.append(
+            {
+                "name": release.get("name"),
+                "namespace": release.get("namespace"),
+                "chart": release.get("chart"),
+                "app_version": release.get("app_version"),
+                "status": release.get("status", "deployed"),
+            }
+        )
+    print(json.dumps(values))
+    sys.exit(0)
+
+if command in ("status", "history", "get"):
+    name = pos[0] if pos else ""
+    namespace = str(opt(opts, "--namespace", "-n") or "default")
+    release = releases.get(f"{namespace}/{name}")
+    if command == "status":
+        if release is None:
+            print("Error: release: not found", file=sys.stderr)
+            sys.exit(1)
+        status = str(release.get("status") or "deployed")
+        print(f"NAME: {name}")
+        print(f"STATUS: {status}")
+        print(f"VERSION: {release.get('app_version') or ''}")
+        sys.exit(0)
+    if command == "history":
+        print("REVISION\tSTATUS\n1\tdeployed")
+        sys.exit(0)
+    print(json.dumps(release or {}))
+    sys.exit(0)
+
+if command in ("upgrade", "install"):
+    name = pos[0] if pos else ""
+    chart = pos[1] if len(pos) > 1 else ""
+    namespace = str(opt(opts, "--namespace", "-n") or "default")
+    version = str(opt(opts, "--version") or "")
+    releases[f"{namespace}/{name}"] = {
+        "name": name,
+        "namespace": namespace,
+        "chart": chart,
+        "app_version": version,
+        "status": "deployed",
+    }
+    if name == "lws":
+        deployments = state.setdefault("deployments", {})
+        key = f"{namespace}/lws-controller-manager"
+        deployment = deployments.get(key)
+        if deployment is None:
+            deployment = {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "lws-controller-manager",
+                    "namespace": namespace,
+                    "labels": {"app.kubernetes.io/name": "lws"},
+                },
+                "spec": {"replicas": 1},
+                "status": {"readyReplicas": 1},
+            }
+        deployment.setdefault("metadata", {}).setdefault("labels", {})["app.kubernetes.io/version"] = version
+        deployment.setdefault("spec", {})["replicas"] = 1
+        deployment.setdefault("status", {})["readyReplicas"] = 1
+        deployments[key] = deployment
+        services = state.setdefault("services", {})
+        services.setdefault(
+            f"{namespace}/webhook-service",
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "webhook-service", "namespace": namespace},
+            },
+        )
+        endpoints = state.setdefault("endpoints", {})
+        endpoints.setdefault(
+            f"{namespace}/webhook-service",
+            {
+                "apiVersion": "v1",
+                "kind": "Endpoints",
+                "metadata": {"name": "webhook-service", "namespace": namespace},
+                "subsets": [{"addresses": [{"ip": "10.0.0.10"}]}],
+            },
+        )
+    save()
+    print(f"Release {name} has been upgraded.")
+    sys.exit(0)
+
+if command in ("uninstall", "rollback"):
+    save()
+    sys.exit(0)
+
+sys.exit(0)
+"""
+
+
+def _admin_chain_plan():
+    return _plan(
+        gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+        accelerators=[],
+        storage={
+            "kind": "local-disk",
+            "hostPath": "/data/models",
+            "namespaceMode": "existing",
+            "namespace": LENS_NAMESPACE,
+            "capacity": "50Gi",
+            "accessMode": "ReadWriteMany",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+            "volumeId": "storage-80b3b205",
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-c37cec8b",
+                "pvName": "prism-storage-storage-c37cec8b",
+                "ownerId": "storage-c37cec8b",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        },
+        hfTokenSecret={
+            "tokenSource": "existing-secret:hf-token",
+            "secretName": "hf-token",
+            "secretNamespace": LENS_NAMESPACE,
+            "secretNamespaceMode": "existing",
+        },
+        modelCache={"enabled": False},
+        stack={"lwsEnabled": True, "lwsVersion": "v1.1.0", "crdsEnabled": True, "imagePrepullEnabled": False},
+        runtime={"inotifyEnabled": False},
+    )
+
+
+def _admin_chain_pool_namespaces():
+    return [f"lens-deploy-{number:02d}" for number in range(1, 21)]
+
+
+def _admin_chain_state(plan, *, pool_namespaces):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.gateway_crds import REQUIRED_CRDS, manifest_urls
+
+    specs = {spec.key: spec for spec in component_detection.component_specs(plan, cluster_id=CLUSTER_ID)}
+    gateway_versions = dict(specs["gateway.crds"].crd_versions)
+    lws_versions = dict(specs["lws.crds"].crd_versions)
+    old_gateway_crds = {
+        "gateways.gateway.networking.k8s.io": "v1.6.0",
+        "httproutes.gateway.networking.k8s.io": "v1.6.0",
+        "inferencepools.inference.networking.k8s.io": "v1.5.0",
+        "inferencemodelrewrites.llm-d.ai": "v1.0.0",
+    }
+    crds = {}
+    for name, version in old_gateway_crds.items():
+        if name.startswith("gateways") or name.startswith("httproutes"):
+            annotation = "gateway.networking.k8s.io/bundle-version"
+            served = "v1"
+        elif name.startswith("inferencepools"):
+            annotation = "inference.networking.k8s.io/bundle-version"
+            served = "v1"
+        else:
+            annotation = "llm-d.ai/bundle-version"
+            served = "v1alpha2"
+        crds[name] = {
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": name, "annotations": {annotation: version}},
+            "spec": {"versions": [{"name": served, "served": True, "storage": True}]},
+            "status": {"conditions": [{"type": "Established", "status": "True"}]},
+        }
+    namespaces = {"default": {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "default"}}}
+    for name in [plan.lens_namespace, "lws-system", *pool_namespaces]:
+        namespaces[name] = {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": name},
+            "status": {"phase": "Active"},
+        }
+    deployments = {
+        "lws-system/lws-controller-manager": {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "lws-controller-manager",
+                "namespace": "lws-system",
+                "labels": {"app.kubernetes.io/name": "lws", "app.kubernetes.io/version": "v1.0.0"},
+            },
+            "spec": {"replicas": 1},
+            "status": {"readyReplicas": 1},
+        }
+    }
+    services = {
+        "lws-system/webhook-service": {
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "webhook-service", "namespace": "lws-system"},
+        }
+    }
+    endpoints = {
+        "lws-system/webhook-service": {
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": {"name": "webhook-service", "namespace": "lws-system"},
+            "subsets": [{"addresses": [{"ip": "10.0.0.10"}]}],
+        }
+    }
+    old_owner = "storage-c37cec8b"
+    pvc_name = "prism-storage-storage-c37cec8b"
+    pvs = {
+        pvc_name: {
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {
+                "name": pvc_name,
+                "uid": "home-pv-uid",
+                "labels": {"prism.ai/storage-volume-id": old_owner},
+            },
+            "spec": {
+                "hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"},
+                "capacity": {"storage": "50Gi"},
+                "accessModes": ["ReadWriteMany"],
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": "",
+                "claimRef": {"namespace": plan.lens_namespace, "name": pvc_name, "uid": "home-pvc-uid"},
+            },
+            "status": {"phase": "Bound"},
+        }
+    }
+    pvcs = {
+        f"{plan.lens_namespace}/{pvc_name}": {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": pvc_name,
+                "namespace": plan.lens_namespace,
+                "uid": "home-pvc-uid",
+                "labels": {"prism.ai/storage-volume-id": old_owner},
+            },
+            "spec": {
+                "accessModes": ["ReadWriteMany"],
+                "resources": {"requests": {"storage": "50Gi"}},
+                "storageClassName": "",
+                "volumeName": pvc_name,
+            },
+            "status": {"phase": "Bound"},
+        }
+    }
+    for pool_namespace in pool_namespaces:
+        pv_name = f"{pvc_name}-mnt-{pool_namespace}"
+        if pool_namespace == "lens-deploy-02":
+            pvs[pv_name] = {
+                "apiVersion": "v1",
+                "kind": "PersistentVolume",
+                "metadata": {
+                    "name": pv_name,
+                    "labels": {
+                        "prism.ai/storage-volume-id": old_owner,
+                        "prism.ai/storage-mount-namespace": pool_namespace,
+                    },
+                },
+                "spec": {
+                    "hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"},
+                    "capacity": {"storage": "50Gi"},
+                    "accessModes": ["ReadWriteMany"],
+                    "persistentVolumeReclaimPolicy": "Retain",
+                    "storageClassName": "",
+                    "claimRef": {
+                        "namespace": pool_namespace,
+                        "name": pvc_name,
+                        "uid": "stale-uid-lens-deploy-02",
+                    },
+                },
+                "status": {"phase": "Released"},
+            }
+            continue
+        uid = f"uid-{pool_namespace}"
+        pvs[pv_name] = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {
+                "name": pv_name,
+                "uid": f"pv-{pool_namespace}",
+                "labels": {
+                    "prism.ai/storage-volume-id": old_owner,
+                    "prism.ai/storage-mount-namespace": pool_namespace,
+                },
+            },
+            "spec": {
+                "hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"},
+                "capacity": {"storage": "50Gi"},
+                "accessModes": ["ReadWriteMany"],
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": "",
+                "claimRef": {"namespace": pool_namespace, "name": pvc_name, "uid": uid},
+            },
+            "status": {"phase": "Bound"},
+        }
+        pvcs[f"{pool_namespace}/{pvc_name}"] = {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": pvc_name,
+                "namespace": pool_namespace,
+                "uid": uid,
+                "labels": {
+                    "prism.ai/storage-volume-id": old_owner,
+                    "prism.ai/storage-mount-namespace": pool_namespace,
+                },
+            },
+            "spec": {
+                "accessModes": ["ReadWriteMany"],
+                "resources": {"requests": {"storage": "50Gi"}},
+                "storageClassName": "",
+                "volumeName": pv_name,
+            },
+            "status": {"phase": "Bound"},
+        }
+    urls = manifest_urls()
+    crd_specs = {
+        "gateways.gateway.networking.k8s.io": ("gateway.networking.k8s.io/bundle-version", "v1"),
+        "httproutes.gateway.networking.k8s.io": ("gateway.networking.k8s.io/bundle-version", "v1"),
+        "inferencepools.inference.networking.k8s.io": ("inference.networking.k8s.io/bundle-version", "v1"),
+        "inferencemodelrewrites.llm-d.ai": ("llm-d.ai/bundle-version", "v1alpha2"),
+    }
+    url_crds = {}
+    for bundle, url in urls.items():
+        entries = []
+        for name in REQUIRED_CRDS[bundle]:
+            annotation, served = crd_specs[name]
+            entries.append(
+                {
+                    "name": name,
+                    "version": gateway_versions[name],
+                    "annotation": annotation,
+                    "served": served,
+                }
+            )
+        url_crds[url] = entries
+    lws_crd_yaml = "\n---\n".join(
+        "apiVersion: apiextensions.k8s.io/v1\n"
+        "kind: CustomResourceDefinition\n"
+        "metadata:\n"
+        f"  name: {name}\n"
+        "  annotations:\n"
+        f'    leaderworkerset.x-k8s.io/bundle-version: "{version}"\n'
+        "spec:\n"
+        "  versions:\n"
+        "  - name: v1\n"
+        "    served: true\n"
+        "    storage: true\n"
+        for name, version in lws_versions.items()
+    )
+    state = {
+        "namespaces": namespaces,
+        "deployments": deployments,
+        "services": services,
+        "endpoints": endpoints,
+        "crds": crds,
+        "pvcs": pvcs,
+        "pvs": pvs,
+        "configmaps": {},
+        "helm": {
+            "lws-system/lws": {
+                "name": "lws",
+                "namespace": "lws-system",
+                "chart": "lws",
+                "app_version": "v1.0.0",
+                "status": "deployed",
+            }
+        },
+    }
+    return state, url_crds, lws_crd_yaml
+
+
+def _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml):
+    import json
+    import sys
+
+    scenario = tmp_path / "stateful-admin-chain"
+    scenario.mkdir(parents=True)
+    bindir = scenario / "bin"
+    bindir.mkdir()
+    state_file = scenario / "state.json"
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    kubectl_log = scenario / "kubectl.log"
+    helm_log = scenario / "helm.log"
+    mutation_log = scenario / "mutations.log"
+    kubectl = bindir / "kubectl"
+    kubectl.write_text(_ADMIN_CHAIN_KUBECTL.replace("__PY__", sys.executable), encoding="utf-8")
+    kubectl.chmod(0o755)
+    helm = bindir / "helm"
+    helm.write_text(_ADMIN_CHAIN_HELM.replace("__PY__", sys.executable), encoding="utf-8")
+    helm.chmod(0o755)
+    generated = render_admin_operations_script(
+        cluster_id=CLUSTER_ID,
+        plan=plan,
+        operations=_operations(plan),
+        admin_operation_ids=(
+            "gateway.crds",
+            "stack.crds",
+            "lws.crds",
+            "lws.controller",
+        ),
+        completed_operation_ids=("lws.namespace",),
+        resolver=lambda _source: ResolvedChartCRDs(
+            yaml=lws_crd_yaml,
+            digest="sha256:" + "a" * 64,
+        ),
+    )
+    script = scenario / "admin.sh"
+    script.write_text(generated.script, encoding="utf-8")
+    script.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "STATE_FILE": str(state_file),
+        "KUBECTL_LOG": str(kubectl_log),
+        "HELM_LOG": str(helm_log),
+        "MUTATION_LOG": str(mutation_log),
+        "URL_CRDS": json.dumps(url_crds),
+    }
+    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=180)
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
+    return {
+        "result": result,
+        "script": generated.script,
+        "state": final_state,
+        "generated": generated,
+        "kubectl_log": kubectl_log.read_text(encoding="utf-8") if kubectl_log.exists() else "",
+        "helm_log": helm_log.read_text(encoding="utf-8") if helm_log.exists() else "",
+        "mutation_log": mutation_log.read_text(encoding="utf-8") if mutation_log.exists() else "",
+    }
+
+
+def test_full_admin_chain_upgrades_lws_without_satellite_operations_in_real_bash(tmp_path, monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    pool_namespaces = _admin_chain_pool_namespaces()
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: list(pool_namespaces),
+    )
+    plan = _admin_chain_plan()
+    state, url_crds, lws_crd_yaml = _admin_chain_state(plan, pool_namespaces=pool_namespaces)
+    chain = _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml)
+    result = chain["result"]
+    script = chain["script"]
+
+    assert result.returncode == 0, result.stderr
+    combined = result.stdout + result.stderr
+    assert "Refusing to delete" not in combined
+    assert "cannot be used" not in combined
+    assert "ACCEPTED_STORAGE_VOLUME_IDS" not in script
+    assert "storage.satellites" not in script
+
+    helm_log = chain["helm_log"]
+    guard_calls = [line for line in helm_log.splitlines() if line == "helm status lws --namespace lws-system"]
+    assert guard_calls
+    upgrade_lines = [line for line in helm_log.splitlines() if line.startswith("helm upgrade")]
+    assert len(upgrade_lines) == 1
+    upgrade = upgrade_lines[0]
+    assert upgrade.startswith("helm upgrade --install lws ")
+    assert "--namespace lws-system" in upgrade
+    assert "--version v1.1.0" in upgrade
+    assert "--skip-crds" in upgrade
+    assert "--wait" in upgrade
+    assert plan.lens_namespace not in helm_log
+
+    final_state = chain["state"]
+    assert (
+        final_state["deployments"]["lws-system/lws-controller-manager"]["metadata"]["labels"][
+            "app.kubernetes.io/version"
+        ]
+        == "v1.1.0"
+    )
+    assert final_state["helm"]["lws-system/lws"]["app_version"] == "v1.1.0"
+    for name in (
+        "leaderworkersets.leaderworkerset.x-k8s.io",
+        "disaggregatedsets.disaggregatedset.x-k8s.io",
+        "disaggregatedsetrolescalers.disaggregatedset.x-k8s.io",
+    ):
+        crd = final_state["crds"][name]
+        conditions = crd["status"]["conditions"]
+        assert any(item.get("type") == "Established" and item.get("status") == "True" for item in conditions)
+    gateway_spec = next(
+        spec for spec in component_detection.component_specs(plan, cluster_id=CLUSTER_ID) if spec.key == "gateway.crds"
+    )
+    for name, version in gateway_spec.crd_versions:
+        crd = final_state["crds"][name]
+        annotations = crd["metadata"].get("annotations") or {}
+        assert version in annotations.values()
+
+    # Legacy satellite PVC/PV resources are left untouched as baseline.
+    pvc_name = "prism-storage-storage-c37cec8b"
+    mutations = chain["mutation_log"]
+    for verb_kind in (
+        "apply PersistentVolume ",
+        "apply PersistentVolumeClaim ",
+        "patch PersistentVolume ",
+        "delete PersistentVolume ",
+        "delete PersistentVolumeClaim ",
+    ):
+        assert verb_kind not in mutations
+    for namespace in pool_namespaces:
+        pvc_key = f"{namespace}/{pvc_name}"
+        if pvc_key in state["pvcs"]:
+            pvc = final_state["pvcs"][pvc_key]
+            assert pvc["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-c37cec8b"
+        else:
+            assert pvc_key not in final_state["pvcs"]
+        pv = final_state["pvs"][f"{pvc_name}-mnt-{namespace}"]
+        assert pv["metadata"]["labels"]["prism.ai/storage-volume-id"] == "storage-c37cec8b"
+
+    marker_name = chain["generated"].marker["name"]
+    marker = final_state["configmaps"][f"default/{marker_name}"]
+    data = marker["data"]
+    assert data["status"] == "complete"
+    assert "storage.satellites" not in data["operations"]
+    assert "op.storage.satellites.state" not in data
+    assert "component.storage-satellites-storage-80b3b205.state" not in data
+    assert data["component.lws.state"] == "installed"
+    assert data["component.lws.namespace"] == "lws-system"
+    assert data["component.lws.version"] == "v1.1.0"
+    assert data["component.lws.versionVerified"] == "true"
+    assert data["component.lws.versionSource"] == "lens-apply"
+    assert data["component.lws.crds.state"] == "installed"
+    assert data["component.lws.crds.versionVerified"] == "true"
+    assert data["component.gateway.crds.state"] == "installed"
+    assert data["component.gateway.crds.versionVerified"] == "true"
+    assert data[f"storage.{pvc_name}.sourceKind"] == "local-disk"
+    assert data[f"storage.{pvc_name}.hostPath"] == "/data/models"
+
+    record = final_state["configmaps"][f"{plan.lens_namespace}/lens-admin-verification"]
+    record_data = record["data"]
+    assert record_data["status"] == "complete"
+    assert "op.storage.satellites.state" not in record_data
+    assert "component.storage-satellites-storage-80b3b205.state" not in record_data
+    assert record_data["component.lws.state"] == "installed"
+    assert record_data["component.lws.namespace"] == "lws-system"
+    assert record_data["component.lws.versionVerified"] == "true"
+    assert record_data["component.lws.versionSource"] == "lens-apply"
+
+
+def test_full_admin_chain_tolerates_foreign_legacy_satellite_without_mutation(tmp_path, monkeypatch):
+    pool_namespaces = _admin_chain_pool_namespaces()
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: list(pool_namespaces),
+    )
+    plan = _admin_chain_plan()
+    state, url_crds, lws_crd_yaml = _admin_chain_state(plan, pool_namespaces=pool_namespaces)
+    pvc_name = "prism-storage-storage-c37cec8b"
+    foreign = "storage-someone-else"
+    state["pvcs"][f"lens-deploy-01/{pvc_name}"]["metadata"]["labels"]["prism.ai/storage-volume-id"] = foreign
+    chain = _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml)
+    result = chain["result"]
+
+    assert result.returncode == 0, result.stderr
+    final_state = chain["state"]
+    assert (
+        final_state["pvcs"][f"lens-deploy-01/{pvc_name}"]["metadata"]["labels"]["prism.ai/storage-volume-id"] == foreign
+    )
+    assert (
+        final_state["pvs"][f"{pvc_name}-mnt-lens-deploy-01"]["metadata"]["labels"]["prism.ai/storage-volume-id"]
+        == "storage-c37cec8b"
+    )
+    assert "lens-deploy-01" not in chain["mutation_log"]
+    for verb_kind in (
+        "apply PersistentVolume ",
+        "apply PersistentVolumeClaim ",
+        "patch PersistentVolume ",
+        "delete PersistentVolume ",
+        "delete PersistentVolumeClaim ",
+    ):
+        assert verb_kind not in chain["mutation_log"]
+    marker = final_state["configmaps"][f"default/{chain['generated'].marker['name']}"]
+    assert marker["data"]["status"] == "complete"
+    assert "op.storage.satellites.state" not in marker["data"]
+
+
+def test_full_admin_chain_refuses_an_external_namespace_old_lws(tmp_path, monkeypatch):
+    pool_namespaces = _admin_chain_pool_namespaces()
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: list(pool_namespaces),
+    )
+    plan = _admin_chain_plan()
+    state, url_crds, lws_crd_yaml = _admin_chain_state(plan, pool_namespaces=pool_namespaces)
+    external = state["deployments"].pop("lws-system/lws-controller-manager")
+    external["metadata"]["namespace"] = "other-ns"
+    state["deployments"]["other-ns/lws-controller-manager"] = external
+    chain = _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml)
+    result = chain["result"]
+
+    assert result.returncode != 0
+    assert "Component lws exists but cannot be used" in result.stderr
+    assert "found 1.0.0 in other-ns, Lens requires 1.1.0" in result.stderr
+    assert "helm upgrade" not in chain["helm_log"]
+    marker = chain["state"]["configmaps"][f"default/{chain['generated'].marker['name']}"]
+    assert marker["data"]["status"] == "failed"
+    assert marker["data"]["op.lws.controller.state"] == "failed"
+
+
+def test_full_admin_chain_refuses_legacy_lws_without_a_helm_release(tmp_path, monkeypatch):
+    pool_namespaces = _admin_chain_pool_namespaces()
+    monkeypatch.setattr(
+        "llm_d_lens.deploy.namespace_pool.standard_pool_namespaces",
+        lambda _cluster_id: list(pool_namespaces),
+    )
+    plan = _admin_chain_plan()
+    state, url_crds, lws_crd_yaml = _admin_chain_state(plan, pool_namespaces=pool_namespaces)
+    state["helm"] = {}
+    chain = _run_stateful_admin_chain(tmp_path, plan, state, url_crds, lws_crd_yaml)
+    result = chain["result"]
+
+    assert result.returncode != 0
+    assert (
+        "Existing LWS controller was found in namespace lws-system without a Helm release named lws; "
+        "Lens refuses to create a duplicate"
+    ) in result.stderr
+    assert "helm status lws --namespace lws-system" in chain["helm_log"]
+    assert "helm upgrade" not in chain["helm_log"]
+    marker = chain["state"]["configmaps"][f"default/{chain['generated'].marker['name']}"]
+    assert marker["data"]["status"] == "failed"
+    assert marker["data"]["op.lws.controller.state"] == "failed"
