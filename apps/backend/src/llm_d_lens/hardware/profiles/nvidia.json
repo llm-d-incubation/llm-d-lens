@@ -110,7 +110,7 @@
     "node_selector": { "feature.node.kubernetes.io/pci-10de.present": "true" },
     "resource_name": "nvidia.com/gpu",
     "supports_pci_allowlist": false,
-    "runtime_image": "docker.io/vllm/vllm-openai:v0.30.0",
+    "runtime_image": "docker.io/vllm/vllm-openai:v0.34.0",
     "managed_image_repositories": ["ghcr.io/llm-d/llm-d-cuda", "docker.io/vllm/vllm-openai"],
     "runtime_class_matchers": ["nvidia"],
     "pci_attribute": null,

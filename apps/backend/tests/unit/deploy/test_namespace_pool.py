@@ -323,44 +323,18 @@ async def test_non_admin_pool_scripts_only_missing_access_and_recognizes_hand_ma
 
 
 @pytest.mark.asyncio
-async def test_pool_admin_script_precreates_satellites_for_existing_volumes(monkeypatch):
-    from llm_d_lens.storage.contracts import (
-        LocalDiskSpec,
-        StorageVolume,
-        StorageVolumeKind,
-        StorageVolumePurpose,
-        StorageVolumeStatus,
-    )
-
-    volume = StorageVolume(
-        id="storage-sat",
-        clusterId=CLUSTER,
-        name="cache",
-        kind=StorageVolumeKind.LOCAL_DISK,
-        status=StorageVolumeStatus.READY,
-        capacity="50Gi",
-        readOnly=False,
-        localDisk=LocalDiskSpec(hostPath="/data/models", namespace="lens-system-a"),
-        pvcName="prism-storage-storage-sat",
-        purposes=[StorageVolumePurpose.MODEL_CACHE],
-    )
-    monkeypatch.setattr(
-        "llm_d_lens.storage.service.model_cache_volumes_for_cluster",
-        lambda _cluster_id: [volume],
-    )
+async def test_pool_admin_script_does_not_create_satellites():
     cluster = FakeCluster(admin=False, accessible=set(), crbs=[])
     cluster.add("lens-deploy-01")
 
     status = await pool.ensure_pool(CLUSTER, runner=cluster)
 
     script = status["adminScript"]["script"]
-    assert "LENS_POOL_SATELLITES_EOF" in script
-    assert "prism-storage-storage-sat-mnt-lens-deploy-01" in script
-    assert '"namespace": "lens-deploy-01"' in script
-    # A Released satellite PV is reset like the deploy bootstrap / storage.satellites.
-    assert 'kubectl patch pv "$PV_NAME" --type=merge -p \'{"spec":{"claimRef":null}}\'' in script
-    assert "ACCEPTED_STORAGE_VOLUME_IDS=" in script
-    assert script.index("kubectl patch pv") < script.index("kubectl apply -f - <<'LENS_POOL_SATELLITES")
+    assert "LENS_POOL_SATELLITES_EOF" not in script
+    assert "prism-storage-storage-sat-mnt-lens-deploy-01" not in script
+    assert "Pre-create the Model Cache satellite" not in script
+    assert "kubectl patch pv" not in script
+    assert "kind: PersistentVolume" not in script
     syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
 
@@ -624,6 +598,129 @@ async def test_released_namespace_with_a_foreign_pvc_is_marked_unavailable():
 
     assert "foreign-pvc" in (warning or "")
     assert _states()[namespace] == "unavailable"
+
+
+def test_deployment_rbac_markers_make_old_objects_release_content():
+    from llm_d_lens.deploy.capabilities import DEPLOY_ROLE_NAME, deployment_rbac_labels, is_deployment_rbac_owned
+
+    namespace = "lens-deploy-04"
+    old = datetime.now(UTC) - timedelta(minutes=5)
+    marked = deployment_rbac_labels(namespace)
+    for kind in ("Role", "RoleBinding"):
+        item = _object(kind, "rel-epp", labels=marked, creationTimestamp="2025-01-01T00:00:00Z")
+        assert is_deployment_rbac_owned(item, namespace=namespace) is True
+        assert pool.is_baseline_object(item, namespace=namespace) is False
+        assert pool.is_baseline_object(item, claimed_at=old, namespace=namespace) is False
+
+    old_grant = _object("RoleBinding", "admin-granted", creationTimestamp="2025-01-01T00:00:00Z")
+    assert pool.is_baseline_object(old_grant, claimed_at=old, namespace=namespace) is True
+    lens_authz = _object(
+        "RoleBinding",
+        "lens-authz",
+        labels={"app.kubernetes.io/managed-by": "lens"},
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert pool.is_baseline_object(lens_authz, claimed_at=old, namespace=namespace) is True
+    assert pool.is_baseline_object(_object("Role", DEPLOY_ROLE_NAME), claimed_at=old, namespace=namespace) is True
+    helm = _object("RoleBinding", "chart-rbac", labels={"app.kubernetes.io/managed-by": "Helm"})
+    assert pool.is_baseline_object(helm, namespace=namespace) is False
+    assert pool.is_baseline_object(_object("ServiceAccount", "rel-epp"), claimed_at=old, namespace=namespace) is False
+
+    wrong_namespace = _object(
+        "RoleBinding",
+        "wrong-ns",
+        labels=deployment_rbac_labels("other-ns"),
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert is_deployment_rbac_owned(wrong_namespace, namespace=namespace) is False
+    assert pool.is_baseline_object(wrong_namespace, claimed_at=old, namespace=namespace) is True
+    partial_managed_by = _object(
+        "RoleBinding",
+        "partial-managed",
+        labels={"app.kubernetes.io/managed-by": "llm-d-prism"},
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert is_deployment_rbac_owned(partial_managed_by, namespace=namespace) is False
+    assert pool.is_baseline_object(partial_managed_by, claimed_at=old, namespace=namespace) is True
+    only_namespace_label = _object(
+        "RoleBinding",
+        "only-ns",
+        labels={"llm-d-prism.io/namespace": namespace},
+        creationTimestamp="2025-01-01T00:00:00Z",
+    )
+    assert is_deployment_rbac_owned(only_namespace_label, namespace=namespace) is False
+    assert pool.is_baseline_object(only_namespace_label, claimed_at=old, namespace=namespace) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True])
+async def test_clean_namespace_resources_deletes_marked_chart_rbac_but_keeps_authorization(held):
+    from llm_d_lens.deploy.capabilities import DEPLOY_ROLE_NAME, deployment_rbac_labels
+
+    cluster = FakeCluster(admin=True)
+    namespace = "lens-deploy-04"
+    labels = deployment_rbac_labels(namespace)
+    old_timestamp = "2025-01-01T00:00:00Z"
+    cluster.add(
+        namespace,
+        _object("Role", "rel-epp", labels=labels, creationTimestamp=old_timestamp),
+        _object("RoleBinding", "rel-epp", labels=labels, creationTimestamp=old_timestamp),
+        _object("ServiceAccount", "rel-epp", labels=labels, creationTimestamp=old_timestamp),
+        _object("RoleBinding", "admin-granted", creationTimestamp=old_timestamp),
+        _object(
+            "RoleBinding",
+            "lens-authz",
+            labels={"app.kubernetes.io/managed-by": "lens"},
+            creationTimestamp=old_timestamp,
+        ),
+        _object("Role", DEPLOY_ROLE_NAME, creationTimestamp=old_timestamp),
+        _object(
+            "RoleBinding",
+            "chart-helm",
+            labels={"app.kubernetes.io/managed-by": "Helm"},
+            creationTimestamp=old_timestamp,
+        ),
+        _object(
+            "RoleBinding",
+            "wrong-namespace",
+            labels=deployment_rbac_labels("other-ns"),
+            creationTimestamp=old_timestamp,
+        ),
+        _object(
+            "RoleBinding",
+            "partial-marker",
+            labels={"app.kubernetes.io/managed-by": "llm-d-prism"},
+            creationTimestamp=old_timestamp,
+        ),
+        _object(
+            "RoleBinding",
+            "namespace-only-marker",
+            labels={"llm-d-prism.io/namespace": namespace},
+            creationTimestamp=old_timestamp,
+        ),
+    )
+    if held:
+        cluster.put_lease(
+            namespace,
+            f"{INSTANCE}/{CLUSTER}/draft",
+            state="occupied",
+            renewed=datetime.now(UTC) - timedelta(minutes=5),
+        )
+
+    result = await pool.clean_namespace_resources(cluster, namespace)
+
+    assert result["cleaned_up"] is True
+    remaining = {(o["kind"], o["metadata"]["name"]) for o in cluster.namespaces[namespace]}
+    assert ("Role", "rel-epp") not in remaining
+    assert ("RoleBinding", "rel-epp") not in remaining
+    assert ("ServiceAccount", "rel-epp") not in remaining
+    assert ("RoleBinding", "chart-helm") not in remaining
+    assert ("RoleBinding", "admin-granted") in remaining
+    assert ("RoleBinding", "lens-authz") in remaining
+    assert ("Role", DEPLOY_ROLE_NAME) in remaining
+    assert ("RoleBinding", "wrong-namespace") in remaining
+    assert ("RoleBinding", "partial-marker") in remaining
+    assert ("RoleBinding", "namespace-only-marker") in remaining
 
 
 @pytest.mark.asyncio
@@ -1109,16 +1206,19 @@ def _ready_satellite_volume():
 
 
 def _satellite_pvc(volume, *, phase: str):
-    from llm_d_lens.storage.service import _satellite_pv_name
+    from llm_d_lens.storage.service import _pvc_name
 
     namespace = "lens-deploy-01"
     pvc = _object(
         "PersistentVolumeClaim",
         volume.pvc_name,
         namespace=namespace,
-        labels={"prism.ai/storage-volume-id": volume.id},
+        labels={
+            "prism.ai/storage-volume-id": volume.id,
+            "prism.ai/storage-mount-namespace": namespace,
+        },
     )
-    pvc["spec"] = {"volumeName": _satellite_pv_name(volume, namespace=namespace)}
+    pvc["spec"] = {"volumeName": f"{_pvc_name(volume)}-mnt-{namespace}"[:253].rstrip("-")}
     pvc["status"] = {"phase": phase}
     return pvc
 
@@ -1143,7 +1243,7 @@ async def test_bound_satellite_pvc_of_a_live_volume_is_baseline_storage():
 
 
 @pytest.mark.asyncio
-async def test_satellite_pvc_of_a_deleted_volume_is_a_removable_leftover():
+async def test_satellite_pvc_of_a_deleted_volume_stays_pool_baseline():
     from llm_d_lens.storage.store import default_store
 
     volume = _ready_satellite_volume()
@@ -1156,33 +1256,44 @@ async def test_satellite_pvc_of_a_deleted_volume_is_a_removable_leftover():
     await pool.refresh_pool(CLUSTER, runner=cluster)
 
     assert _states()["lens-deploy-01"] == "available"
-    assert [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"] == []
+    remaining = [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"]
+    assert len(remaining) == 1
+    assert not any(call[:3] == ["kubectl", "delete", "persistentvolumeclaim"] for call in cluster.calls)
 
 
 @pytest.mark.asyncio
-async def test_pending_satellite_pvc_of_a_live_volume_is_a_removable_leftover():
+async def test_pending_satellite_pvc_of_a_live_volume_is_baseline_storage():
     volume = _ready_satellite_volume()
     cluster = FakeCluster(admin=True)
     cluster.add("lens-deploy-01", _satellite_pvc(volume, phase="Pending"))
     await pool.ensure_pool(CLUSTER, runner=cluster)
-    assert _states()["lens-deploy-01"] == "unavailable"
+    assert _states()["lens-deploy-01"] == "available"
 
     await pool.refresh_pool(CLUSTER, runner=cluster)
 
     assert _states()["lens-deploy-01"] == "available"
-    assert [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"] == []
+    remaining = [item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim"]
+    assert len(remaining) == 1
+    assert not any(call[:3] == ["kubectl", "delete", "persistentvolumeclaim"] for call in cluster.calls)
 
 
 @pytest.mark.asyncio
 async def test_one_refresh_heals_a_namespace_cached_available_with_a_lens_leftover():
     volume = _ready_satellite_volume()
     cluster = FakeCluster(admin=True)
-    cluster.add("lens-deploy-01", _satellite_pvc(volume, phase="Bound"))
     await pool.ensure_pool(CLUSTER, runner=cluster)
     assert _states()["lens-deploy-01"] == "available"
-    # Simulate a leftover PVC appearing after the cache was written.
-    pvc = next(item for item in cluster.namespaces["lens-deploy-01"] if item["kind"] == "PersistentVolumeClaim")
-    pvc["status"]["phase"] = "Pending"
+    # Simulate a Lens-labelled non-satellite leftover appearing after the cache
+    # was written: it is not satellite baseline storage, so one refresh heals it.
+    cluster.add(
+        "lens-deploy-01",
+        _object(
+            "PersistentVolumeClaim",
+            "lens-orphan-leftover",
+            namespace="lens-deploy-01",
+            labels={"prism.ai/storage-volume-id": volume.id},
+        ),
+    )
 
     await pool.refresh_pool(CLUSTER, runner=cluster)
 

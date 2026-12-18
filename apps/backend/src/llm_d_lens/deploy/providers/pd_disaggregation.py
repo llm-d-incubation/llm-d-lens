@@ -306,21 +306,34 @@ class PdDisaggregationAdapter:
             if compatible != values:
                 pd_values = Path(artifact.manifest_ref).parent / "router-compatible-pd.yaml"
                 pd_values.write_text(yaml_dumps(compatible, sort_keys=False), encoding="utf-8")
-            helm_command = [
-                str(self._helm_path),
-                "upgrade",
-                "--install",
+            version = router_chart_version()
+            helm_args = [
                 "pd-disaggregation",
                 "oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
                 "--namespace",
                 namespace,
                 "--version",
-                router_chart_version(),
+                version,
                 "--values",
                 str(base_values),
                 "--values",
                 str(pd_values),
                 *router_data_plane_args(context),
+            ]
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *helm_args])
+            if status:
+                raise RuntimeError((stderr or rendered or "Router render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=namespace,
+                release_name="pd-disaggregation",
+                command_runner=self._bundle_command_runner,
+            )
+            helm_command = [
+                str(self._helm_path),
+                "upgrade",
+                "--install",
+                *helm_args,
             ]
             if strip_rbac:
                 with deployment_bundle.helm_metrics_auth_post_renderer(

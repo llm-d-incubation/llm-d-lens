@@ -3854,6 +3854,32 @@ async def test_cluster_is_ready_returns_false_on_401_timeout_or_missing_kubeconf
     assert await service.cluster_is_ready(cluster) is False
 
 
+@pytest.mark.asyncio
+async def test_cluster_is_ready_returns_false_for_unloadable_kubeconfig(monkeypatch, tmp_path):
+    from kubernetes.aio.config.config_exception import ConfigException
+
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n")
+    monkeypatch.setattr(registry, "kubeconfig_path", lambda _id: kubeconfig)
+    monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _id: None)
+    cluster = registry.Cluster(id="c1", name="c1", description="", created_at="")
+
+    async def config_error_kubectl(_args, **_kwargs):
+        raise ConfigException("Kubernetes configuration or authentication failed")
+
+    monkeypatch.setattr(service, "run_kubectl", config_error_kubectl)
+    assert await service.cluster_is_ready(cluster) is False
+
+    # An unloadable auth configuration on the scoped probe after a 403 also returns False.
+    async def scoped_config_error_kubectl(args, **_kwargs):
+        if "--raw=/readyz" in args:
+            return CommandResult(tuple(args), 1, "", "Error from server (Forbidden)")
+        raise ConfigException("Kubernetes configuration or authentication failed")
+
+    monkeypatch.setattr(service, "run_kubectl", scoped_config_error_kubectl)
+    assert await service.cluster_is_ready(cluster) is False
+
+
 def test_monitoring_only_plan_preserves_legacy_cleanup_inventory(monkeypatch):
     cluster = registry.Cluster(
         id="c-legacy",

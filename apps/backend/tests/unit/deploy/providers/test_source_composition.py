@@ -20,13 +20,13 @@ from tests.unit.configuration.test_manifest_facts import _deployment, _manifest
 def content():
     manifest = _manifest(
         _deployment(
-            volumes=[{"name": "cache", "persistentVolumeClaim": {"claimName": "cache-pvc"}}],
+            volumes=[{"name": "cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}],
             mounts=[{"name": "cache", "mountPath": "/model-cache", "readOnly": True}],
         )
     )
     return {
         "model": {"name": "example/model"},
-        "runtime": {"modelSource": "cached-readonly", "storageVolumeId": "volume", "modelPvcClaimName": "cache-pvc"},
+        "runtime": {"modelSource": "cached-readonly"},
         "officialGuide": {
             "renderedManifest": manifest,
             "manifestChecksum": text_checksum(manifest),
@@ -174,8 +174,6 @@ async def test_router_rbac_is_namespace_owned_and_never_overwrites_foreign_resou
 
     runner = AsyncMock(side_effect=command)
     monkeypatch.setattr(module, "accelerator_supported", lambda _: True)
-    monkeypatch.setattr(module, "get_ready_volume", AsyncMock(return_value="volume"))
-    monkeypatch.setattr(module, "ensure_mount_in_namespace", AsyncMock())
     monkeypatch.setattr(module, "configured_target_node", lambda: None)
     monkeypatch.setattr(module, "instrument_manifest", lambda artifact, _: artifact)
     adapter = SourceCompositionAdapter(runner, "llmd-", 30, output_root=tmp_path)
@@ -403,14 +401,91 @@ async def test_source_recovery_before_rendering_does_not_require_a_delegate(tmp_
 
 
 @pytest.mark.asyncio
+async def test_source_deploy_marks_namespaced_rbac_and_preserves_chart_metadata(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    import llm_d_lens.deploy.providers.configuration_manifest as module
+    from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+
+    runner = AsyncMock(return_value=(0, "ok", ""))
+    monkeypatch.setattr(module, "accelerator_supported", lambda _: True)
+    monkeypatch.setattr(module, "configured_target_node", lambda: None)
+    monkeypatch.setattr(module, "instrument_manifest", lambda artifact, _: artifact)
+    monkeypatch.setattr(module, "register_artifacts", lambda *args, **kwargs: None)
+    value = content()
+    chart_labels = {"app.kubernetes.io/component": "router"}
+    chart_annotations = {"chart.example/keep": "true"}
+    namespaced = [
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": "rel-epp",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {
+                "name": "rel-epp",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {
+                "name": "rel-epp",
+                "labels": chart_labels,
+                "annotations": chart_annotations,
+            },
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "rel-epp"},
+            "subjects": [{"kind": "ServiceAccount", "name": "rel-epp"}],
+        },
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "rel-config", "labels": chart_labels},
+            "data": {"key": "value"},
+        },
+    ]
+    manifest = value["officialGuide"]["renderedManifest"] + "\n---\n" + yaml.safe_dump_all(namespaced)
+    value["officialGuide"]["renderedManifest"] = manifest
+    value["officialGuide"]["manifestChecksum"] = text_checksum(manifest)
+    adapter = SourceCompositionAdapter(runner, "llmd-", 30, output_root=tmp_path)
+    artifact = await adapter.render(adapter.discover(), {**value, "_deployment_namespace": "llmd-owned"})
+    context = {"namespace": "llmd-owned", "runtime": value["runtime"], "provenance": {"cluster_server_id": "cluster"}}
+
+    await adapter.deploy(artifact, context)
+
+    apply_calls = [call.args[0] for call in runner.await_args_list if call.args[0][:2] == ["kubectl", "apply"]]
+    assert len(apply_calls) == 1
+    applied_path = Path(apply_calls[0][-1])
+    assert applied_path.name == "source-owned-namespaced.yaml"
+    applied = {(doc["kind"], doc["metadata"]["name"]): doc for doc in yaml.safe_load_all(applied_path.read_text())}
+    marker = deployment_rbac_labels("llmd-owned")
+    for kind in ("ServiceAccount", "Role", "RoleBinding"):
+        metadata = applied[(kind, "rel-epp")]["metadata"]
+        assert metadata["labels"] == {**chart_labels, **marker}
+        assert metadata["annotations"] == chart_annotations
+    assert applied[("ConfigMap", "rel-config")]["metadata"] == {
+        "name": "rel-config",
+        "labels": chart_labels,
+    }
+
+
+@pytest.mark.asyncio
 async def test_lifecycle_mounts_cache_applies_exact_resources_and_cleans_only_managed_namespace(monkeypatch, tmp_path):
+    from pathlib import Path
+
     import llm_d_lens.deploy.providers.configuration_manifest as module
 
     runner = AsyncMock(return_value=(0, "ok", ""))
-    mount = AsyncMock()
     monkeypatch.setattr(module, "accelerator_supported", lambda _: True)
-    monkeypatch.setattr(module, "get_ready_volume", AsyncMock(return_value="volume"))
-    monkeypatch.setattr(module, "ensure_mount_in_namespace", mount)
     monkeypatch.setattr(module, "configured_target_node", lambda: None)
     monkeypatch.setattr(module, "instrument_manifest", lambda artifact, _: artifact)
     monkeypatch.setattr(module, "register_artifacts", lambda *args, **kwargs: None)
@@ -423,13 +498,13 @@ async def test_lifecycle_mounts_cache_applies_exact_resources_and_cleans_only_ma
     execution["_artifact"] = artifact
     assert (await adapter.readiness(execution)).accepted
     assert execution["endpoint_url"] == "http://modelserver.llmd-owned.svc.cluster.local:8000"
-    mount.assert_awaited_once_with("volume", namespace="llmd-owned", cluster_id="cluster")
+    rendered = list(yaml.safe_load_all(Path(artifact.manifest_ref).read_text(encoding="utf-8")))
+    model_pod = next(doc for doc in rendered if doc["kind"] == "Deployment")["spec"]["template"]["spec"]
+    assert {"name": "cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}} in model_pod["volumes"]
     assert (await adapter.stop(execution, artifact))["stopped"]
     await adapter.cleanup(execution, artifact)
     commands = [call.args[0] for call in runner.await_args_list]
     assert ["kubectl", "apply", "--namespace", "llmd-owned", "--filename", artifact.manifest_ref] in commands
-    from pathlib import Path
-
     namespace_file = Path(commands[0][-1])
     assert yaml.safe_load(namespace_file.read_text())["metadata"] == {
         "name": "llmd-owned",
@@ -605,7 +680,7 @@ async def test_source_composition_render_applies_runtime_class_on_restricted_clu
     monkeypatch.setattr(module, "discover_runtime_classes", AsyncMock(return_value=capabilities))
 
     model_doc = _deployment(
-        volumes=[{"name": "cache", "persistentVolumeClaim": {"claimName": "cache-pvc"}}],
+        volumes=[{"name": "cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}],
         mounts=[{"name": "cache", "mountPath": "/model-cache", "readOnly": True}],
     )
     model_doc["spec"]["template"]["spec"]["containers"][0]["resources"] = resources

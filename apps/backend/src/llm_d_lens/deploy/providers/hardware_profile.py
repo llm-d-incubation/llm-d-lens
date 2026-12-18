@@ -464,6 +464,44 @@ def guide_overlays(
     return {str(p.relative_to(base)): p for p in sorted(paths) if p.resolve().is_relative_to(root.resolve())}
 
 
+_PRECISE_LEGACY_RENDER_DIRS = {"gpu": "standalone", "xpu": "xpu-sglang"}
+
+
+def _precise_upstream_variant(accelerator: str | None = None) -> str:
+    """Upstream layout variant (``xpu``/``gpu``) with a key-based fallback."""
+    return overlay_variant("", accelerator=accelerator) or ("xpu" if "xpu" in (accelerator or "").lower() else "gpu")
+
+
+def precise_render_source(root: Path, accelerator: str | None = None) -> Path | None:
+    """Tokenizer/render Kustomize source for precise-prefix-cache-routing.
+
+    llm-d v1.1 publishes the tokenizer pool under
+    ``modelserver/<variant>/vllm/tokenizer``. Earlier releases shipped it as a
+    ``render`` overlay (``render/standalone`` or ``render/xpu-sglang``); both
+    layouts stay resolvable so a deployment still pinned to v1.0.0 works.
+    """
+    sources = guide_overlays(root, "precise-prefix-cache-routing", accelerator=accelerator)
+    if "tokenizer" in sources:
+        return sources["tokenizer"]
+    render = root / "guides/precise-prefix-cache-routing/render"
+    if any((render / name).is_file() for name in ("kustomization.yaml", "kustomization.yml", "Kustomization")):
+        return render
+    legacy = render / _PRECISE_LEGACY_RENDER_DIRS.get(_precise_upstream_variant(accelerator), "standalone")
+    return legacy if legacy.is_dir() else None
+
+
+def precise_render_relatives(accelerator: str | None = None) -> tuple[str, ...]:
+    """Candidate tokenizer/render roots for a remote Guide source, newest first."""
+    guide = "guides/precise-prefix-cache-routing"
+    variant = _precise_upstream_variant(accelerator)
+    legacy = _PRECISE_LEGACY_RENDER_DIRS.get(variant, "standalone")
+    return (
+        f"{guide}/modelserver/{variant}/vllm/tokenizer",
+        f"{guide}/render",
+        f"{guide}/render/{legacy}",
+    )
+
+
 def split_dra_request_count(total: int, request_count: int, *, label: str = "count") -> int:
     """Split a total DRA device count evenly across aligned requests in one claim template."""
     if request_count <= 1:

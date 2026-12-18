@@ -1,5 +1,8 @@
 import asyncio
+import json
 from copy import deepcopy
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -9,6 +12,11 @@ from llm_d_lens.deploy import guide_bundle
 from llm_d_lens.deploy import guide_planning as guide
 from llm_d_lens.deploy import guide_runtime as runtime
 from llm_d_lens.deploy import guide_sources as sources
+from llm_d_lens.infrastructure.process import CommandResult
+
+
+def _command_result(argv, *, stdout="", stderr="", returncode=0):
+    return CommandResult(argv=tuple(argv), returncode=returncode, stdout=stdout, stderr=stderr)
 
 
 class _FakeJsonRequest:
@@ -331,8 +339,52 @@ def test_full_plan_preserves_explicit_topology_and_validates_budget(monkeypatch)
     assert any("Insufficient resources:" in error for error in result["validation"]["errors"])
 
 
-def test_full_plan_mounts_cached_pvc_and_keeps_hub_offline(monkeypatch):
+def test_full_plan_mounts_inline_cache_and_keeps_hub_offline(monkeypatch):
     monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 2}}
+    mount = {
+        "storageVolumeId": "volume-1",
+        "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+        "readOnly": True,
+    }
+    document = deployment()
+    document["spec"]["template"]["spec"]["volumes"] = [
+        {
+            "name": "model-cache",
+            "persistentVolumeClaim": {"claimName": "stale-pvc"},
+        }
+    ]
+    result = guide.plan_documents(
+        [document],
+        "example/model",
+        machine,
+        None,
+        {
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "modelSource": "auto-cache",
+            "_modelMount": mount,
+        },
+    )
+    pod = result["documents"][0]["spec"]["template"]["spec"]
+    assert pod["volumes"] == [{"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}]
+    mount_entry = pod["containers"][0]["volumeMounts"][0]
+    assert mount_entry == {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
+    environment = {entry["name"]: entry.get("value") for entry in pod["containers"][0]["env"]}
+    assert environment["HF_HUB_OFFLINE"] == "1"
+    assert environment["HF_HOME"] == "/model-cache"
+    assert result["summary"]["modelSource"] == {
+        "mode": "auto-cache",
+        "storageVolumeId": "volume-1",
+        "nfs": {"server": "nfs.example.com", "path": "/exports"},
+        "id": "example/model",
+    }
+    assert result["validation"]["errors"] == []
+
+
+def test_full_plan_rejects_legacy_model_pvc_claim_without_resolution():
     machine = {"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 2}}
     result = guide.plan_documents(
         [deployment()],
@@ -348,12 +400,478 @@ def test_full_plan_mounts_cached_pvc_and_keeps_hub_offline(monkeypatch):
             "modelPvcClaimName": "cache-pvc",
         },
     )
+    assert any("modelPvcClaimName" in error for error in result["validation"]["errors"])
     pod = result["documents"][0]["spec"]["template"]["spec"]
-    assert pod["volumes"] == [{"name": "model-cache", "persistentVolumeClaim": {"claimName": "cache-pvc"}}]
-    environment = {entry["name"]: entry.get("value") for entry in pod["containers"][0]["env"]}
-    assert environment["HF_HUB_OFFLINE"] == "1"
-    assert environment["HF_HOME"] == "/model-cache"
+    assert all(volume.get("name") != "model-cache" for volume in pod.get("volumes", []))
+
+
+@pytest.mark.asyncio
+async def test_resolve_model_mount_accepts_volume_id_and_legacy_pvc_claim(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+            "pvcName": "lens-volume-1",
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def fake_resolve(record, *, cluster_id=None, model_source=None):
+        assert record.id == volume.id and cluster_id == "cluster-1" and model_source == "auto-cache"
+        return SimpleNamespace(
+            volume_source={"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+            read_only=True,
+        )
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    expected = {
+        "storageVolumeId": "volume-1",
+        "volumeSource": {"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+        "readOnly": True,
+    }
+    assert (
+        await guide._resolve_model_mount({"modelSource": "auto-cache", "storageVolumeId": "volume-1"}, "cluster-1")
+        == expected
+    )
+    assert (
+        await guide._resolve_model_mount(
+            {"modelSource": "auto-cache", "modelPvcClaimName": "lens-volume-1"}, "cluster-1"
+        )
+        == expected
+    )
+    with pytest.raises(guide.GuideError) as error:
+        await guide._resolve_model_mount({"modelSource": "auto-cache", "modelPvcClaimName": "missing"}, "cluster-1")
+    assert error.value.status == 409
+    with pytest.raises(guide.GuideError) as error:
+        await guide._resolve_model_mount({"modelSource": "auto-cache", "storageVolumeId": "missing"}, "cluster-1")
+    assert error.value.status == 409
+
+
+def test_plan_route_injects_inline_storage_volume_source(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+
+    from llm_d_lens.api.main import app
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    manifest_path = tmp_path / "model.yaml"
+    manifest_path.write_text(yaml.safe_dump(deployment()))
+    router_root = tmp_path / "guides/optimized-baseline/router"
+    router_root.mkdir(parents=True)
+    (router_root / "optimized-baseline.values.yaml").write_text("router: {epp: {replicas: 1}}")
+    base_root = tmp_path / "guides/recipes/router"
+    base_root.mkdir(parents=True)
+    (base_root / "base.values.yaml").write_text("router: {}")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+    monkeypatch.setattr(sources, "command_output", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        sources,
+        "discover_local_cluster",
+        AsyncMock(
+            return_value=sources.cluster_profile(
+                {"serverVersion": {"gitVersion": "v1.35.0"}},
+                {"items": [{"metadata": {"name": "worker"}, "status": {"allocatable": {"nvidia.com/gpu": "4"}}}]},
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        sources,
+        "machine_profile",
+        AsyncMock(return_value={"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 4}}),
+    )
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def fake_resolve(_record, *, cluster_id=None, model_source=None):
+        return SimpleNamespace(
+            volume_source={"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+            read_only=True,
+        )
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    response = TestClient(app).post(
+        "/api/guide-planning/plan",
+        json={
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "model": "example/model",
+            "environment": {"kubernetesMode": "disabled"},
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "clusterId": "cluster-1",
+            "modelSource": "auto-cache",
+            "storageVolumeId": "volume-1",
+            "source": {"mode": "local", "path": str(manifest_path)},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
     assert result["validation"]["errors"] == []
+    assert result["summary"]["modelSource"] == {
+        "mode": "auto-cache",
+        "storageVolumeId": "volume-1",
+        "nfs": {"server": "nfs.example.com", "path": "/exports"},
+        "id": "example/model",
+    }
+    documents = list(yaml.safe_load_all(result["plannedDeployment"]["content"]))
+    deployment_doc = next(doc for doc in documents if doc["kind"] == "Deployment")
+    pod = deployment_doc["spec"]["template"]["spec"]
+    assert {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}} in pod["volumes"]
+    assert not any("persistentVolumeClaim" in volume for volume in pod["volumes"])
+
+
+def _configure_local_plan_source(monkeypatch, tmp_path, documents):
+    manifest_path = tmp_path / "model.yaml"
+    manifest_path.write_text(yaml.safe_dump_all(documents))
+    router_root = tmp_path / "guides/optimized-baseline/router"
+    router_root.mkdir(parents=True)
+    (router_root / "optimized-baseline.values.yaml").write_text("router: {epp: {replicas: 1}}")
+    base_root = tmp_path / "guides/recipes/router"
+    base_root.mkdir(parents=True)
+    (base_root / "base.values.yaml").write_text("router: {}")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+    monkeypatch.setattr(sources, "command_output", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        sources,
+        "discover_local_cluster",
+        AsyncMock(
+            return_value=sources.cluster_profile(
+                {"serverVersion": {"gitVersion": "v1.35.0"}},
+                {"items": [{"metadata": {"name": "worker"}, "status": {"allocatable": {"nvidia.com/gpu": "4"}}}]},
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        sources,
+        "machine_profile",
+        AsyncMock(return_value={"cpu": {"logicalCores": 64}, "memoryGiB": 512, "accelerator": {"count": 4}}),
+    )
+    return manifest_path
+
+
+@pytest.mark.parametrize(
+    ("level", "volume", "allowed"),
+    [
+        ("baseline", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, True),
+        (
+            "baseline",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+        ("restricted", {"nfs": {"server": "nfs.example.com", "path": "/exports"}}, False),
+        (
+            "restricted",
+            {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+            False,
+        ),
+    ],
+)
+def test_plan_route_enforces_pod_security_for_inline_storage(monkeypatch, tmp_path, level, volume, allowed):
+    from fastapi.testclient import TestClient
+
+    from llm_d_lens.api.main import app
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    documents = [
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": "lens-deploy-1",
+                "labels": {"pod-security.kubernetes.io/enforce": level},
+            },
+        },
+        deployment(),
+    ]
+    pod = documents[1]["spec"]["template"]["spec"]
+    pod["volumes"] = [{"name": "model-cache", **volume}]
+    pod["containers"][0]["volumeMounts"] = [{"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}]
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, documents)
+    response = TestClient(app).post(
+        "/api/guide-planning/plan",
+        json={
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "model": "example/model",
+            "environment": {"kubernetesMode": "disabled"},
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "source": {"mode": "local", "path": str(manifest_path)},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    if allowed:
+        assert result["validation"]["errors"] == []
+        assert any("could not be read" in warning for warning in result["validation"]["warnings"])
+    else:
+        assert any("Pod Security" in error for error in result["validation"]["errors"])
+        assert result["plannedDeployment"] is None
+
+
+def test_plan_route_reports_storage_auth_failure_as_401(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from llm_d_lens.api.main import app
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, [deployment()])
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def unauthorized(*_args, **_kwargs):
+        raise ClusterInventoryAuthError("Cluster kubeconfig is unauthorized (401).")
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", unauthorized)
+    response = TestClient(app).post(
+        "/api/guide-planning/plan",
+        json={
+            "guide": "optimized-baseline",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "model": "example/model",
+            "environment": {"kubernetesMode": "disabled"},
+            "replicas": 1,
+            "tensorParallelSize": 1,
+            "clusterId": "cluster-1",
+            "modelSource": "auto-cache",
+            "storageVolumeId": "volume-1",
+            "source": {"mode": "local", "path": str(manifest_path)},
+        },
+    )
+    assert response.status_code == 401
+    assert "unauthorized" in response.json()["error"].lower()
+
+
+@pytest.mark.parametrize("case", ["foreign-cluster", "missing-storage-permission"])
+def test_plan_resources_rejects_unauthorized_storage_without_reading_volume(monkeypatch, tmp_path, case):
+    from types import SimpleNamespace
+
+    from llm_d_lens.auth.contracts import Principal, RoleBinding, ScopeType
+    from llm_d_lens.core.exceptions import ForbiddenError
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, [deployment()])
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+    store_calls, resolve_calls = [], []
+
+    class Store:
+        def get(self, volume_id):
+            store_calls.append(volume_id)
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            store_calls.append("list")
+            return [volume]
+
+    async def fake_resolve(*_args, **_kwargs):
+        resolve_calls.append(True)
+        raise AssertionError("unauthorized storage must not be resolved")
+
+    async def forbidden_kubectl(*_args, **_kwargs):
+        raise AssertionError("unauthorized request must not read cluster objects")
+
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    monkeypatch.setattr(guide, "run_kubectl", forbidden_kubectl)
+    principal = Principal(
+        user_id="user-1",
+        username="user-1",
+        bindings=(RoleBinding("viewer", ScopeType.CLUSTER, scope_cluster_id="cluster-1"),),
+        role_permissions={"viewer": frozenset({"guide:plan:execute"})},
+    )
+    request = SimpleNamespace(state=SimpleNamespace(principal=principal))
+    body = {
+        "guide": "optimized-baseline",
+        "accelerator": "gpu",
+        "modelServer": "vllm",
+        "model": "example/model",
+        "environment": {"kubernetesMode": "disabled"},
+        "replicas": 1,
+        "tensorParallelSize": 1,
+        "clusterId": "cluster-2" if case == "foreign-cluster" else "cluster-1",
+        "modelSource": "auto-cache",
+        "storageVolumeId": "volume-1",
+        "source": {"mode": "local", "path": str(manifest_path)},
+    }
+    with pytest.raises(ForbiddenError):
+        asyncio.run(guide.plan_resources(request, body))
+    assert store_calls == []
+    assert resolve_calls == []
+
+
+def test_plan_resources_authorized_session_resolves_storage_with_validated_cluster_labels(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from llm_d_lens.auth.contracts import Principal, RoleBinding, ScopeType
+    from llm_d_lens.storage import service as storage_service
+    from llm_d_lens.storage import store as storage_store
+    from llm_d_lens.storage.contracts import StorageVolume
+
+    monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
+    documents = [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "lens-deploy-1"}},
+        deployment(),
+    ]
+    manifest_path = _configure_local_plan_source(monkeypatch, tmp_path, documents)
+    volume = StorageVolume.model_validate(
+        {
+            "id": "volume-1",
+            "clusterId": "cluster-1",
+            "name": "cache",
+            "kind": "nfs",
+            "status": "ready",
+            "capacity": "10Gi",
+            "readOnly": True,
+            "purposes": ["model-cache"],
+            "nfs": {"server": "nfs.example.com", "path": "/exports", "namespace": "lens-edit"},
+        }
+    )
+
+    class Store:
+        def get(self, volume_id):
+            return volume if volume_id == volume.id else None
+
+        def list(self):
+            return [volume]
+
+    async def session(_request, session_id):
+        assert session_id == "session-abc"
+        return SimpleNamespace(id="session-abc", server_id="cluster-1")
+
+    resolve_calls = []
+
+    async def fake_resolve(record, *, cluster_id=None, model_source=None):
+        resolve_calls.append((record.id, cluster_id, model_source))
+        return SimpleNamespace(
+            volume_source={"nfs": {"server": "nfs.example.com", "path": "/exports"}},
+            read_only=True,
+        )
+
+    label_calls = []
+
+    async def fake_labels(namespace, cluster_id):
+        label_calls.append((namespace, cluster_id))
+        return {"pod-security.kubernetes.io/enforce": "baseline"}, False
+
+    monkeypatch.setattr(sources, "validate_planning_session", session)
+    monkeypatch.setattr(storage_store, "default_store", lambda: Store())
+    monkeypatch.setattr(storage_service, "resolve_mount_source", fake_resolve)
+    monkeypatch.setattr(guide, "_namespace_security_labels", fake_labels)
+    principal = Principal(
+        user_id="user-1",
+        username="user-1",
+        bindings=(RoleBinding("viewer", ScopeType.CLUSTER, scope_cluster_id="cluster-1"),),
+        role_permissions={"viewer": frozenset({"guide:plan:execute", "storage:volume:read"})},
+    )
+    request = SimpleNamespace(state=SimpleNamespace(principal=principal))
+    response = asyncio.run(
+        guide.plan_resources(
+            request,
+            {
+                "guide": "optimized-baseline",
+                "accelerator": "gpu",
+                "modelServer": "vllm",
+                "model": "example/model",
+                "environment": {"kubernetesMode": "disabled"},
+                "replicas": 1,
+                "tensorParallelSize": 1,
+                "clusterSessionId": "session-abc",
+                "modelSource": "auto-cache",
+                "storageVolumeId": "volume-1",
+                "source": {"mode": "local", "path": str(manifest_path)},
+            },
+        )
+    )
+    assert response.status_code == 200, response.body
+    payload = json.loads(response.body)
+    assert payload["validation"]["errors"] == []
+    assert resolve_calls == [("volume-1", "cluster-1", "auto-cache")]
+    assert label_calls == [("lens-deploy-1", "cluster-1")]
 
 
 def test_catalog_uses_hardware_overlay_templates():
@@ -531,6 +1049,99 @@ async def test_remote_bundle_falls_back_to_flat_router_path(monkeypatch):
     assert any("/router/optimized-baseline.values.yaml" in url for url in fetched)
 
 
+def _local_precise_tree(tmp_path) -> Path:
+    base = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/base"
+    base.mkdir(parents=True)
+    (base / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+    return base
+
+
+@pytest.mark.asyncio
+async def test_local_precise_snapshot_includes_tokenizer_source(monkeypatch, tmp_path):
+    base = _local_precise_tree(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir()
+    (tokenizer / "kustomization.yaml").write_text("resources:\n  - deployment.yaml\n", encoding="utf-8")
+    (tokenizer / "deployment.yaml").write_text("kind: Deployment\n", encoding="utf-8")
+    calibration = tmp_path / "guides/recipes/router/calibration"
+    calibration.mkdir(parents=True)
+    (calibration / "calibrate.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (calibration / "calibration-peak-throughput.yaml").write_text("kind: Job\n", encoding="utf-8")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+
+    async def fake_command_output(argv, timeout=4):
+        return str(tmp_path) if argv[:1] == ["git"] else "kind: Deployment\n"
+
+    monkeypatch.setattr(sources, "command_output", fake_command_output)
+
+    manifest = await sources.load_selected_manifests(
+        None,
+        {
+            "guide": "precise-prefix-cache-routing",
+            "accelerator": "gpu",
+            "modelServer": "vllm",
+            "source": {"mode": "local", "path": str(base)},
+        },
+    )
+
+    root = Path(manifest["localRoot"])
+    assert (root / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer/kustomization.yaml").is_file()
+    assert (root / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer/deployment.yaml").is_file()
+    assert (root / "guides/recipes/router/calibration/calibrate.sh").is_file()
+    assert (root / "guides/recipes/router/calibration/calibration-peak-throughput.yaml").is_file()
+
+
+@pytest.mark.asyncio
+async def test_local_precise_source_requires_tokenizer_source(monkeypatch, tmp_path):
+    base = _local_precise_tree(tmp_path)
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+
+    async def fake_command_output(argv, timeout=4):
+        return str(tmp_path) if argv[:1] == ["git"] else "kind: Deployment\n"
+
+    monkeypatch.setattr(sources, "command_output", fake_command_output)
+
+    with pytest.raises(sources.GuideError, match="tokenizer or render source is unavailable in the local source"):
+        await sources.load_selected_manifests(
+            None,
+            {
+                "guide": "precise-prefix-cache-routing",
+                "accelerator": "gpu",
+                "modelServer": "vllm",
+                "source": {"mode": "local", "path": str(base)},
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_precise_source_requires_calibration_assets(monkeypatch, tmp_path):
+    base = _local_precise_tree(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir()
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+    monkeypatch.setenv("PRISM_GUIDE_LOCAL_ROOTS", str(tmp_path))
+
+    async def fake_command_output(argv, timeout=4):
+        return str(tmp_path) if argv[:1] == ["git"] else "kind: Deployment\n"
+
+    monkeypatch.setattr(sources, "command_output", fake_command_output)
+
+    with pytest.raises(sources.GuideError) as error:
+        await sources.load_selected_manifests(
+            None,
+            {
+                "guide": "precise-prefix-cache-routing",
+                "accelerator": "gpu",
+                "modelServer": "vllm",
+                "source": {"mode": "local", "path": str(base)},
+            },
+        )
+
+    assert error.value.status == 409
+    assert "calibrate.sh" in str(error.value)
+    assert "calibration-peak-throughput.yaml" in str(error.value)
+
+
 @pytest.mark.parametrize(
     ("operation", "loader", "status", "message"),
     [
@@ -676,6 +1287,552 @@ def test_precise_render_url_still_needs_a_render_pool():
         }
     }
     assert guide_bundle._needs_render_service(values) is True
+
+
+def _precise_bundle_sources() -> dict[str, str]:
+    plugins = {
+        "plugins": [
+            {"type": "token-producer", "parameters": {"vllm": {"url": "http://tokenizer:8000"}}},
+            {"type": "precise-prefix-cache-producer", "parameters": {"tokenProcessorConfig": {"blockSizeTokens": 64}}},
+        ]
+    }
+    router_values = {
+        "router": {
+            "epp": {
+                "replicas": 1,
+                "pluginsConfigFile": "plugins.yaml",
+                "pluginsCustomConfig": {"plugins.yaml": yaml.safe_dump(plugins, sort_keys=False)},
+            }
+        }
+    }
+    return {
+        "guides/recipes/router/base.values.yaml": "router: {}\n",
+        "guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml": yaml.safe_dump(
+            router_values, sort_keys=False
+        ),
+        "guides/recipes/router/calibration/calibrate.sh": "#!/bin/bash\n",
+        "guides/recipes/router/calibration/calibration-peak-throughput.yaml": (
+            "kind: Job\nmetadata:\n  name: calibrate\n"
+        ),
+    }
+
+
+def _write_precise_bundle_sources(root) -> None:
+    for relative, content in _precise_bundle_sources().items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def _precise_modelserver_pod(*, shared: bool = False, cache: bool = True, proxy: bool = False) -> dict:
+    model = "Qwen/Qwen3-30B-A3B"
+    environment = []
+    if cache:
+        environment.extend(
+            [
+                {"name": "HF_HUB_OFFLINE", "value": "1"},
+                {"name": "TRANSFORMERS_OFFLINE", "value": "1"},
+            ]
+        )
+        if not shared:
+            environment.append({"name": "HF_HOME", "value": "/model-cache"})
+    environment.append(
+        {
+            "name": "HF_TOKEN",
+            "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN", "optional": True}},
+        }
+    )
+    if proxy:
+        environment.extend(
+            [
+                {"name": "HTTP_PROXY", "value": "http://proxy:3128"},
+                {"name": "HTTPS_PROXY", "value": "http://proxy:3128"},
+                {"name": "NO_PROXY", "value": "localhost,.svc"},
+            ]
+        )
+    pod = {
+        "containers": [
+            {
+                "name": "modelserver",
+                "args": ["/model-cache" if shared else model, "--port=8000"],
+                "env": environment,
+            }
+        ]
+    }
+    if cache:
+        pod["containers"][0]["volumeMounts"] = [
+            {"name": "model-cache", "mountPath": "/model-cache", "readOnly": shared}
+        ]
+        pod["volumes"] = [{"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}}]
+    return pod
+
+
+def _tokenizer_manifest(model: str, *, service: bool = True, args: list[str] | None = None) -> str:
+    documents = [
+        {
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "precise-tokenizer"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "tokenizer",
+                                "image": "tokenizer:test",
+                                "command": ["vllm", "launch", "render"],
+                                "args": args if args is not None else [model, "--port=8000"],
+                                "env": [
+                                    {"name": "HF_HOME", "value": "/tmp/hf"},
+                                    {
+                                        "name": "HF_TOKEN",
+                                        "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+                                    },
+                                ],
+                                "volumeMounts": [{"name": "hf-cache", "mountPath": "/tmp/hf"}],
+                            }
+                        ],
+                        "volumes": [{"name": "hf-cache", "emptyDir": {}}],
+                    }
+                }
+            },
+        }
+    ]
+    if service:
+        documents.append(
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": {"name": "precise-tokenizer"},
+                "spec": {
+                    "selector": {"app": "precise-tokenizer"},
+                    "ports": [{"name": "http", "port": 8000, "targetPort": 8000}],
+                },
+            }
+        )
+    return yaml.safe_dump_all(documents, sort_keys=False)
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_uses_v11_tokenizer_pool_for_precise_routing(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+    rendered_paths = []
+
+    async def fake_command_result(argv, timeout=4):
+        rendered_paths.append(argv[-1])
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert rendered_paths == [str(tokenizer)]
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
+    assert deployment["metadata"]["name"] == "precise-tokenizer"
+    pod = deployment["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert container["args"][0] == "Qwen/Qwen3-30B-A3B"
+    assert container["image"] == "tokenizer:test"
+    assert {"name": "model-cache", "nfs": {"server": "nfs.example.com", "path": "/exports"}} in pod["volumes"]
+    assert {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False} in container["volumeMounts"]
+    environment = {item["name"]: item.get("value") for item in container["env"]}
+    assert environment["HF_HOME"] == "/model-cache"
+    assert environment["HF_HUB_OFFLINE"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_mirrors_huggingface_proxy_and_optional_token(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(cache=False, proxy=True),
+    )
+
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
+    pod = deployment["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert container["args"][0] == "Qwen/Qwen3-30B-A3B"
+    assert container["image"] == "tokenizer:test"
+    assert pod["volumes"] == [{"name": "hf-cache", "emptyDir": {}}]
+    assert container["volumeMounts"] == [{"name": "hf-cache", "mountPath": "/tmp/hf"}]
+    environment = {item["name"]: item for item in container["env"]}
+    assert environment["HF_HOME"]["value"] == "/tmp/hf"
+    assert environment["HTTP_PROXY"]["value"] == "http://proxy:3128"
+    assert environment["HTTPS_PROXY"]["value"] == "http://proxy:3128"
+    assert environment["NO_PROXY"]["value"] == "localhost,.svc"
+    assert environment["HF_TOKEN"]["valueFrom"]["secretKeyRef"]["optional"] is True
+
+
+@pytest.mark.asyncio
+async def test_remote_precise_bundle_falls_back_to_render_overlay_and_patches_model(monkeypatch):
+    sources = _precise_bundle_sources()
+
+    async def fake_fetch_source(url, _accept):
+        path = url.split("?", 1)[0]
+        for suffix, content in sources.items():
+            if path.endswith(suffix):
+                return content
+        raise ValueError(url)
+
+    rendered_paths = []
+
+    async def fake_command_result(argv, timeout=4):
+        rendered_paths.append(argv[-1])
+        if "/render?" in argv[-1]:
+            return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
+        return _command_result(argv, returncode=1, stderr="not found")
+
+    monkeypatch.setattr(guide_bundle, "fetch_source", fake_fetch_source)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert rendered_paths == [
+        (
+            "https://github.com/llm-d/llm-d//guides/precise-prefix-cache-routing/"
+            "modelserver/gpu/vllm/tokenizer?ref=" + "a" * 40
+        ),
+        "https://github.com/llm-d/llm-d//guides/precise-prefix-cache-routing/render?ref=" + "a" * 40,
+    ]
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
+    assert deployment["spec"]["template"]["spec"]["containers"][0]["args"][0] == "Qwen/Qwen3-30B-A3B"
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_rejects_render_source_without_vllm_render(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(
+            argv,
+            stdout="kind: Deployment\nmetadata:\n  name: render\nspec:\n  template:\n    spec:\n      containers:\n      - command: [python]\n",
+        )
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError, match="no vllm launch render container"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_reports_missing_calibration_assets(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    (tmp_path / "guides/recipes/router/calibration/calibrate.sh").unlink()
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError, match="calibration assets.*calibrate.sh"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_reports_tokenizer_render_failure(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, returncode=1, stderr="kustomize: missing render.yaml")
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError) as error:
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+    message = str(error.value)
+    assert "tokenizer overlay could not be rendered" in message
+    assert str(tokenizer) in message
+    assert "kustomize: missing render.yaml" in message
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_rejects_empty_tokenizer_render(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=" \n")
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError, match="tokenizer overlay produced no output"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_remote_precise_bundle_uses_second_candidate_after_failure(monkeypatch):
+    files = _precise_bundle_sources()
+
+    async def fake_fetch_source(url, _accept):
+        path = url.split("?", 1)[0]
+        for suffix, content in files.items():
+            if path.endswith(suffix):
+                return content
+        raise ValueError(url)
+
+    calls = []
+
+    async def fake_command_result(argv, timeout=4):
+        calls.append(argv[-1])
+        if "/modelserver/gpu/vllm/tokenizer?" in argv[-1]:
+            return _command_result(argv, returncode=1, stderr="overlay missing")
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B"))
+
+    monkeypatch.setattr(guide_bundle, "fetch_source", fake_fetch_source)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert len(calls) == 2
+    assert "/modelserver/gpu/vllm/tokenizer?" in calls[0]
+    assert "/precise-prefix-cache-routing/render?" in calls[1]
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
+    assert deployment["spec"]["template"]["spec"]["containers"][0]["args"][0] == "Qwen/Qwen3-30B-A3B"
+
+
+@pytest.mark.asyncio
+async def test_remote_precise_bundle_reports_every_failed_candidate(monkeypatch):
+    files = _precise_bundle_sources()
+
+    async def fake_fetch_source(url, _accept):
+        path = url.split("?", 1)[0]
+        for suffix, content in files.items():
+            if path.endswith(suffix):
+                return content
+        raise ValueError(url)
+
+    async def fake_command_result(argv, timeout=4):
+        path = argv[-1].split("?", 1)[0]
+        if path.endswith("/modelserver/gpu/vllm/tokenizer"):
+            return _command_result(argv, returncode=1, stderr="tokenizer overlay unavailable")
+        if path.endswith("/precise-prefix-cache-routing/render"):
+            return _command_result(argv, returncode=2)
+        return _command_result(argv, stdout="")
+
+    monkeypatch.setattr(guide_bundle, "fetch_source", fake_fetch_source)
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError) as error:
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+    message = str(error.value)
+    assert "tokenizer or render source is unavailable at the pinned Guide source" in message
+    assert "modelserver/gpu/vllm/tokenizer (tokenizer overlay unavailable)" in message
+    assert "precise-prefix-cache-routing/render (exit status 2)" in message
+    assert "precise-prefix-cache-routing/render/standalone (empty output)" in message
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_v1_endpoint_discovery_omits_render_resource(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    plugins = {
+        "plugins": [
+            {
+                "type": "token-producer",
+                "parameters": {"vllm": {"endpointDiscovery": {"attemptTimeout": "2s"}}},
+            },
+            {"type": "precise-prefix-cache-producer", "parameters": {"tokenProcessorConfig": {"blockSizeTokens": 64}}},
+        ]
+    }
+    values = {
+        "router": {
+            "epp": {
+                "replicas": 1,
+                "pluginsConfigFile": "plugins.yaml",
+                "pluginsCustomConfig": {"plugins.yaml": yaml.safe_dump(plugins, sort_keys=False)},
+            }
+        }
+    }
+    (tmp_path / "guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml").write_text(
+        yaml.safe_dump(values, sort_keys=False), encoding="utf-8"
+    )
+
+    async def fail_command_result(argv, timeout=4):
+        raise AssertionError("v1.0 Guide must not render a tokenizer overlay")
+
+    monkeypatch.setattr(guide_bundle, "command_result", fail_command_result)
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=_precise_modelserver_pod(),
+    )
+
+    assert [item["name"] for item in bundle["resources"]] == ["baseline.yaml"]
+
+
+@pytest.mark.asyncio
+async def test_precise_bundle_rejects_render_source_without_tokenizer_service(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(argv, stdout=_tokenizer_manifest("Qwen/Qwen3-32B", service=False))
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+
+    with pytest.raises(ValueError, match="precise routing render source has no tokenizer Service"):
+        await guide_bundle.build_guide_deployment_bundle(
+            "precise-prefix-cache-routing",
+            {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+            "Qwen/Qwen3-30B-A3B",
+            "gpu",
+            block_size=64,
+            modelserver_pod=_precise_modelserver_pod(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_bundle_tokenizer_copies_model_server_rendering_arguments(monkeypatch, tmp_path):
+    _write_precise_bundle_sources(tmp_path)
+    tokenizer = tmp_path / "guides/precise-prefix-cache-routing/modelserver/gpu/vllm/tokenizer"
+    tokenizer.mkdir(parents=True)
+    (tokenizer / "kustomization.yaml").write_text("resources: []\n", encoding="utf-8")
+
+    async def fake_command_result(argv, timeout=4):
+        return _command_result(
+            argv,
+            stdout=_tokenizer_manifest(
+                "Qwen/Qwen3-32B",
+                args=[
+                    "Qwen/Qwen3-32B",
+                    "--port=8000",
+                    "--tool-call-parser=guide_default",
+                    "--max-model-len=4096",
+                    "--revision=guide-revision",
+                    "--tokenizer-mode=guide-mode",
+                ],
+            ),
+        )
+
+    monkeypatch.setattr(guide_bundle, "command_result", fake_command_result)
+    pod = _precise_modelserver_pod()
+    pod["containers"][0]["args"] = [
+        "Qwen/Qwen3-30B-A3B",
+        "--port=8000",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser=qwen3_coder",
+        "--max-model-len",
+        "32768",
+        "--revision=model-revision",
+        "--tensor-parallel-size=4",
+        "--gpu-memory-utilization=0.9",
+    ]
+
+    bundle = await guide_bundle.build_guide_deployment_bundle(
+        "precise-prefix-cache-routing",
+        {"localRoot": str(tmp_path), "source": {"repository": "llm-d/llm-d", "commit": "a" * 40}},
+        "Qwen/Qwen3-30B-A3B",
+        "gpu",
+        block_size=64,
+        modelserver_pod=pod,
+    )
+
+    render = next(item for item in bundle["resources"] if item["name"] == "render.yaml")
+    deployment = next(item for item in yaml.safe_load_all(render["content"]) if item.get("kind") == "Deployment")
+    args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert args[0] == "Qwen/Qwen3-30B-A3B"
+    assert "--port=8000" in args
+    assert "--enable-auto-tool-choice" in args
+    assert "--tool-call-parser=qwen3_coder" in args
+    assert args[args.index("--max-model-len") + 1] == "32768"
+    assert "--revision=model-revision" in args
+    assert not any("guide_default" in arg or "guide-revision" in arg or "guide-mode" in arg for arg in args)
+    assert "--tensor-parallel-size=4" not in args
+    assert "--gpu-memory-utilization=0.9" not in args
 
 
 def _recommendation_node(name, labels, devices=2):

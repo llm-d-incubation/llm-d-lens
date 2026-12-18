@@ -85,6 +85,19 @@ async def test_list_volumes_filters_by_cluster_and_kind(service):
 
 
 @pytest.mark.asyncio
+async def test_list_volumes_omits_retired_satellite_readiness_payload(service):
+    volume = _volume(purposes=["model-cache"], pvcName="prism-storage-abc", pvName="prism-storage-abc")
+    service._store.create(volume)
+
+    result = await storage_router.list_volumes()
+
+    assert len(result["items"]) == 1
+    assert "satelliteReadiness" not in result["items"][0]
+    assert "namespace" in result["items"][0]
+    assert not hasattr(storage_router, "satellite_readiness")
+
+
+@pytest.mark.asyncio
 async def test_list_volumes_filters_by_purpose(service):
     v1 = _volume(purposes=["model-cache"])
     v2 = _volume(name="other-2")
@@ -991,8 +1004,8 @@ async def test_preflight_create_checks_conflicts_and_renders_handoff_script(serv
     result = await storage_router.preflight_storage_volume_create(req)
     assert result["allowed"] is False
     assert result["volumeId"] == "storage-handoff1"
-    assert result["pvcName"] == "prism-storage-storage-handoff1"
-    assert result["pvName"] == "prism-storage-storage-handoff1"
+    assert result["pvcName"] == "lens-storage-handoff1"
+    assert result["pvName"] == "lens-storage-handoff1"
     assert result["namespace"] == "lens-system-cluster-1"
     assert result["scriptFilename"] == "lens-storage-setup-storage-handoff1.sh"
     assert "storage-handoff1" in result["script"]

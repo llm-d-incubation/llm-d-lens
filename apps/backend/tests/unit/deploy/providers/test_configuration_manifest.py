@@ -10,9 +10,13 @@ import pytest
 import yaml
 
 import llm_d_lens.deploy.providers.configuration_manifest as configuration_manifest
-from llm_d_lens.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
+from llm_d_lens.deploy.providers.configuration_manifest import (
+    ConfigurationManifestAdapter,
+    SourceCompositionAdapter,
+)
 from llm_d_lens.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact
 from llm_d_lens.deploy.providers.target_node import apply_placement
+from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
 
 
 class _Runner:
@@ -519,7 +523,8 @@ async def test_deploy_delegates_kustomize_directory_artifact(tmp_path: Path):
     adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
     context = {"namespace": "llm-d-bench-run"}
 
-    assert await adapter.deploy(artifact, context) == {"namespace": "llm-d-bench-run"}
+    result = await adapter.deploy(artifact, context)
+    assert result == {"namespace": "llm-d-bench-run", "_artifact": artifact}
     delegate.deploy.assert_awaited_once_with(artifact, context)
     assert runner.commands == []
 
@@ -678,7 +683,8 @@ async def test_pd_manifest_uses_delegate_for_router_lifecycle(tmp_path: Path):
     adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
     context = {"namespace": "llm-d-bench-run", "_artifact": artifact}
 
-    assert await adapter.deploy(artifact, context) == {"namespace": "llm-d-bench-run"}
+    result = await adapter.deploy(artifact, context)
+    assert result == {"namespace": "llm-d-bench-run", "_artifact": artifact}
     await adapter.readiness(context)
     await adapter.diagnostics(context)
     await adapter.stop(context, artifact)
@@ -751,43 +757,66 @@ async def test_readiness_retries_until_newly_applied_deployment_is_visible(monke
     assert sleep.await_count == 2
 
 
+def _storage_manifest(volume_source: dict) -> str:
+    return yaml.safe_dump_all(
+        [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": "decode"},
+                "spec": {
+                    "template": {
+                        "spec": {
+                            "containers": [
+                                {
+                                    "name": "modelserver",
+                                    "image": "model:v1",
+                                    "volumeMounts": [
+                                        {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
+                                    ],
+                                }
+                            ],
+                            "volumes": [{"name": "model-cache", **volume_source}],
+                        }
+                    }
+                },
+            }
+        ]
+    )
+
+
 @pytest.mark.asyncio
-async def test_exact_manifest_ensures_storage_volume_pvc_in_deployment_namespace(monkeypatch, tmp_path: Path):
-    """Exact manifests come from Configuration with a baked PVC claimName, so
-    the manifest adapter must prepare that claim inside the per-run deployment
-    namespace before applying the manifest.
-    """
+async def test_legacy_manifest_rewrites_inline_storage_before_apply(monkeypatch, tmp_path: Path):
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-storage-6bb85a3e"}})
     manifest = tmp_path / "manifest.yaml"
-    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    manifest.write_text(original, encoding="utf-8")
     artifact = GuideDeploymentArtifact(
         guide_id="optimized-baseline",
         artifact_hash="hash",
         manifest_ref=str(manifest),
+        manifest_checksum=text_checksum(original),
         deployment_contract={
-            "readinessDeployments": ["optimized-baseline-xpu-vllm-decode"],
-            "endpoint": {"protocol": "http", "serviceName": "optimized-baseline-modelserver", "port": 8000},
+            "readinessDeployments": ["decode"],
+            "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
         },
     )
     runner = _Runner()
     delegate = _RoutedDelegate()
     adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
-    volume = object()
+    monkeypatch.setattr(
+        configuration_manifest,
+        "_resolve_inline_storage_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/models"}},
+                "mount_path": "/model-cache",
+                "read_only": False,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
 
-    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
-        assert volume_id == "storage-6bb85a3e"
-        assert cluster_id == "d459a19d"
-        return volume
-
-    ensure_calls = []
-
-    async def fake_ensure_mount_in_namespace(resolved_volume, *, namespace, cluster_id):
-        ensure_calls.append((resolved_volume, namespace, cluster_id))
-        return "prism-storage-storage-6bb85a3e"
-
-    monkeypatch.setattr(configuration_manifest, "get_ready_volume", fake_get_ready_volume)
-    monkeypatch.setattr(configuration_manifest, "ensure_mount_in_namespace", fake_ensure_mount_in_namespace)
-
-    await adapter.deploy(
+    result = await adapter.deploy(
         artifact,
         {
             "namespace": "llm-d-bench-run",
@@ -796,26 +825,28 @@ async def test_exact_manifest_ensures_storage_volume_pvc_in_deployment_namespace
         },
     )
 
-    assert ensure_calls == [(volume, "llm-d-bench-run", "d459a19d")]
-    assert runner.commands[-1] == ["kubectl", "apply", "--namespace", "llm-d-bench-run", "--filename", str(manifest)]
+    applied = runner.commands[-1]
+    assert applied[:4] == ["kubectl", "apply", "--namespace", "llm-d-bench-run"]
+    rewritten_path = Path(applied[-1])
+    assert rewritten_path != manifest
+    rewritten = yaml.safe_load(rewritten_path.read_text(encoding="utf-8"))
+    pod = rewritten["spec"]["template"]["spec"]
+    assert pod["volumes"][0]["nfs"] == {"server": "nfs.example.com", "path": "/export/models"}
+    assert "persistentVolumeClaim" not in pod["volumes"][0]
+    assert manifest.read_text(encoding="utf-8") == original
+    assert result["artifact_hash"] != "hash"
 
 
 @pytest.mark.asyncio
-async def test_pd_manifest_ensures_storage_volume_pvc_before_delegate_lifecycle(monkeypatch, tmp_path: Path):
-    """Regression test: pd-disaggregation (and any other
-    ``published_manifest_lifecycle`` guide) must still get its Configuration-
-    baked PVC claim prepared in the deployment namespace even though its own
-    ``deploy()`` is fully delegated for Router/EPP installation. Before this
-    fix, the storage-mount step ran after the delegate-lifecycle early
-    return, so Pods referencing the storage volume's PVC failed to schedule
-    with "persistentvolumeclaim ... not found".
-    """
+async def test_pd_legacy_manifest_rewrites_inline_storage_before_delegate_lifecycle(monkeypatch, tmp_path: Path):
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-storage-fcb73102"}})
     manifest = tmp_path / "manifest.yaml"
-    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    manifest.write_text(original, encoding="utf-8")
     artifact = GuideDeploymentArtifact(
         guide_id="pd-disaggregation",
         artifact_hash="hash",
         manifest_ref=str(manifest),
+        manifest_checksum=text_checksum(original),
         deployment_contract={
             "readinessDeployments": ["decode", "prefill"],
             "endpoint": {"protocol": "http", "serviceName": "model", "port": 8200},
@@ -825,20 +856,18 @@ async def test_pd_manifest_ensures_storage_volume_pvc_before_delegate_lifecycle(
     delegate = AsyncMock()
     delegate.deploy.return_value = {"namespace": "llm-d-bench-run"}
     adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
-    volume = object()
-
-    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
-        assert volume_id == "storage-fcb73102"
-        return volume
-
-    ensure_calls = []
-
-    async def fake_ensure_mount_in_namespace(resolved_volume, *, namespace, cluster_id):
-        ensure_calls.append((resolved_volume, namespace, cluster_id))
-        return "prism-storage-storage-fcb73102"
-
-    monkeypatch.setattr(configuration_manifest, "get_ready_volume", fake_get_ready_volume)
-    monkeypatch.setattr(configuration_manifest, "ensure_mount_in_namespace", fake_ensure_mount_in_namespace)
+    monkeypatch.setattr(
+        configuration_manifest,
+        "_resolve_inline_storage_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"hostPath": {"path": "/data/models", "type": "DirectoryOrCreate"}},
+                "mount_path": "/model-cache",
+                "read_only": True,
+                "model_source": "shared-path",
+            }
+        ),
+    )
 
     context = {
         "namespace": "llm-d-bench-run",
@@ -847,9 +876,429 @@ async def test_pd_manifest_ensures_storage_volume_pvc_before_delegate_lifecycle(
     }
     result = await adapter.deploy(artifact, context)
 
-    assert ensure_calls == [(volume, "llm-d-bench-run", "d459a19d")]
-    delegate.deploy.assert_awaited_once_with(artifact, context)
-    assert result == {"namespace": "llm-d-bench-run"}
+    delegate.deploy.assert_awaited_once()
+    delegated_artifact, delegated_context = delegate.deploy.await_args.args
+    assert delegated_context is context
+    assert delegated_artifact.manifest_checksum != artifact.manifest_checksum
+    assert delegated_artifact.artifact_hash != artifact.artifact_hash
+    assert delegated_artifact.deployment_contract["inlineMount"] is True
+    rewritten = yaml.safe_load(Path(delegated_artifact.manifest_ref).read_text(encoding="utf-8"))
+    volume = rewritten["spec"]["template"]["spec"]["volumes"][0]
+    assert volume["hostPath"]["path"] == "/data/models"
+    assert "persistentVolumeClaim" not in volume
+    assert manifest.read_text(encoding="utf-8") == original
+    assert result["namespace"] == "llm-d-bench-run"
+    assert result["_artifact"] is delegated_artifact
+
+
+@pytest.mark.asyncio
+async def test_legacy_directory_artifact_with_pvc_is_rejected(monkeypatch, tmp_path: Path):
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / "manifest.yaml").write_text(
+        _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-storage-fcb73102"}}),
+        encoding="utf-8",
+    )
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(overlay),
+        deployment_contract={"routerProfile": "optimized-baseline"},
+    )
+    delegate = AsyncMock()
+    adapter = ConfigurationManifestAdapter(delegate, _Runner(), "llm-d-bench-", 30, tmp_path)
+    with pytest.raises(ValueError, match="Kustomize"):
+        await adapter.deploy(
+            artifact,
+            {
+                "namespace": "llm-d-bench-run",
+                "runtime": {"storageVolumeId": "storage-fcb73102"},
+                "provenance": {"cluster_server_id": "d459a19d"},
+            },
+        )
+    delegate.deploy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_legacy_directory_with_mismatched_inline_storage_is_rejected(monkeypatch, tmp_path: Path):
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / "manifest.yaml").write_text(
+        _storage_manifest({"hostPath": {"path": "/data/old", "type": "DirectoryOrCreate"}}),
+        encoding="utf-8",
+    )
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(overlay),
+        deployment_contract={"inlineMount": True},
+    )
+    delegate = AsyncMock()
+    adapter = ConfigurationManifestAdapter(delegate, _Runner(), "llm-d-bench-", 30, tmp_path)
+    monkeypatch.setattr(
+        configuration_manifest,
+        "_resolve_inline_storage_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/models"}},
+                "mount_path": "/model-cache",
+                "read_only": False,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="Kustomize"):
+        await adapter.deploy(
+            artifact,
+            {
+                "namespace": "llm-d-bench-run",
+                "runtime": {"storageVolumeId": "storage-fcb73102"},
+                "provenance": {"cluster_server_id": "d459a19d"},
+            },
+        )
+    delegate.deploy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_legacy_manifest_without_resolvable_storage_volume_is_rejected(monkeypatch, tmp_path: Path):
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-storage-fcb73102"}})
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(original, encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        deployment_contract={
+            "readinessDeployments": ["decode"],
+            "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+        },
+    )
+    adapter = ConfigurationManifestAdapter(_RoutedDelegate(), _Runner(), "llm-d-bench-", 30, tmp_path)
+    with pytest.raises(ValueError, match="resolvable storage volume"):
+        await adapter.deploy(artifact, {"namespace": "llm-d-bench-run"})
+
+
+@pytest.mark.asyncio
+async def test_legacy_manifest_storage_source_unavailable_requires_regeneration(monkeypatch, tmp_path: Path):
+    from llm_d_lens.deploy.providers import storage_mount
+
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-storage-fcb73102"}})
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(original, encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        deployment_contract={
+            "readinessDeployments": ["decode"],
+            "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+        },
+    )
+    monkeypatch.setattr(
+        storage_mount,
+        "resolve_mount",
+        AsyncMock(side_effect=ValueError("PersistentVolume source is unknown")),
+    )
+    adapter = ConfigurationManifestAdapter(_RoutedDelegate(), _Runner(), "llm-d-bench-", 30, tmp_path)
+    with pytest.raises(ValueError, match="regenerate this Configuration"):
+        await adapter.deploy(
+            artifact,
+            {
+                "namespace": "llm-d-bench-run",
+                "runtime": {"storageVolumeId": "storage-fcb73102"},
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_exact_render_rewrites_inline_storage_and_marks_contract(monkeypatch, tmp_path: Path):
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-abc123"}})
+    deployment = {
+        "readinessDeployments": ["decode"],
+        "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+    }
+    source = {"guide": "optimized-baseline", "commit": "a" * 40}
+
+    def fake_validate(content, guide):
+        manifest = content["officialGuide"]["renderedManifest"]
+        return manifest, "sha256:source", deployment, source
+
+    monkeypatch.setattr(configuration_manifest, "validate_configuration_manifest_content", fake_validate)
+    monkeypatch.setattr(configuration_manifest, "instrument_manifest", lambda artifact, _: artifact)
+    monkeypatch.setattr(configuration_manifest, "configured_target_node", lambda: None)
+    monkeypatch.setattr(
+        configuration_manifest,
+        "_resolve_inline_storage_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/models"}},
+                "mount_path": "/model-cache",
+                "read_only": False,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
+    adapter = ConfigurationManifestAdapter(AsyncMock(), _Runner(), "llm-d-bench-", 30, tmp_path)
+    overrides = {
+        "_deployment_namespace": "llm-d-bench-run",
+        "runtime": {
+            "modelSource": "auto-cache",
+            "storageVolumeId": "storage-abc123",
+            "modelPvcClaimName": "stale-claim",
+        },
+        "officialGuide": {
+            "renderedManifest": original,
+            "manifestChecksum": text_checksum(original),
+        },
+    }
+    artifact = await adapter.render(
+        GuideDefinition("optimized-baseline", "source", "hash", "supported"),
+        overrides,
+    )
+    rewritten = yaml.safe_load(Path(artifact.manifest_ref).read_text(encoding="utf-8"))
+    volume = rewritten["spec"]["template"]["spec"]["volumes"][0]
+    assert volume["nfs"] == {"server": "nfs.example.com", "path": "/export/models"}
+    assert "persistentVolumeClaim" not in volume
+    assert artifact.manifest_checksum == text_checksum(Path(artifact.manifest_ref).read_text(encoding="utf-8"))
+    assert artifact.deployment_contract["inlineMount"] is True
+    assert overrides["officialGuide"]["renderedManifest"] == original
+
+
+@pytest.mark.asyncio
+async def test_exact_render_rewrites_mismatched_inline_storage(monkeypatch, tmp_path: Path):
+    original = _storage_manifest({"hostPath": {"path": "/data/volume-a", "type": "DirectoryOrCreate"}})
+    deployment = {
+        "readinessDeployments": ["decode"],
+        "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+    }
+    source = {"guide": "optimized-baseline", "commit": "a" * 40}
+    monkeypatch.setattr(
+        configuration_manifest,
+        "validate_configuration_manifest_content",
+        lambda content, _guide: (
+            content["officialGuide"]["renderedManifest"],
+            "sha256:source",
+            deployment,
+            source,
+        ),
+    )
+    monkeypatch.setattr(configuration_manifest, "instrument_manifest", lambda artifact, _: artifact)
+    monkeypatch.setattr(configuration_manifest, "configured_target_node", lambda: None)
+    monkeypatch.setattr(
+        configuration_manifest,
+        "_resolve_inline_storage_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/volume-b"}},
+                "mount_path": "/model-cache",
+                "read_only": False,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
+    adapter = ConfigurationManifestAdapter(AsyncMock(), _Runner(), "llm-d-bench-", 30, tmp_path)
+    overrides = {
+        "_deployment_namespace": "llm-d-bench-run",
+        "runtime": {"modelSource": "auto-cache", "storageVolumeId": "storage-volume-b"},
+        "officialGuide": {
+            "renderedManifest": original,
+            "manifestChecksum": text_checksum(original),
+        },
+    }
+    artifact = await adapter.render(GuideDefinition("optimized-baseline", "source", "hash", "supported"), overrides)
+    rewritten = yaml.safe_load(Path(artifact.manifest_ref).read_text(encoding="utf-8"))
+    volume = rewritten["spec"]["template"]["spec"]["volumes"][0]
+    assert volume["nfs"] == {"server": "nfs.example.com", "path": "/export/volume-b"}
+    assert "hostPath" not in volume
+    assert artifact.deployment_contract["inlineMount"] is True
+
+
+@pytest.mark.asyncio
+async def test_exact_render_propagates_storage_auth_error(monkeypatch, tmp_path: Path):
+    from llm_d_lens.deploy.providers import storage_mount
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-abc123"}})
+    deployment = {
+        "readinessDeployments": ["decode"],
+        "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+    }
+    source = {"guide": "optimized-baseline", "commit": "a" * 40}
+    monkeypatch.setattr(
+        configuration_manifest,
+        "validate_configuration_manifest_content",
+        lambda *_: (original, "sha256:source", deployment, source),
+    )
+    monkeypatch.setattr(
+        storage_mount,
+        "resolve_mount",
+        AsyncMock(side_effect=ClusterInventoryAuthError("unauthorized (401)")),
+    )
+    adapter = ConfigurationManifestAdapter(AsyncMock(), _Runner(), "llm-d-bench-", 30, tmp_path)
+    with pytest.raises(ClusterInventoryAuthError):
+        await adapter.render(
+            GuideDefinition("optimized-baseline", "source", "hash", "supported"),
+            {
+                "_deployment_namespace": "llm-d-bench-run",
+                "runtime": {"modelSource": "auto-cache", "storageVolumeId": "storage-abc123"},
+                "officialGuide": {
+                    "renderedManifest": original,
+                    "manifestChecksum": text_checksum(original),
+                },
+            },
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [False, True])
+async def test_deploy_rewrites_mismatched_inline_storage_before_apply(monkeypatch, tmp_path: Path, marked):
+    original = _storage_manifest({"hostPath": {"path": "/data/volume-a", "type": "DirectoryOrCreate"}})
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(original, encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        manifest_checksum=text_checksum(original),
+        deployment_contract={
+            "readinessDeployments": ["decode"],
+            "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+            **({"inlineMount": True} if marked else {}),
+        },
+    )
+    runner = _Runner()
+    adapter = ConfigurationManifestAdapter(_RoutedDelegate(), runner, "llm-d-bench-", 30, tmp_path)
+    monkeypatch.setattr(
+        configuration_manifest,
+        "_resolve_inline_storage_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/volume-b"}},
+                "mount_path": "/model-cache",
+                "read_only": False,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
+    result = await adapter.deploy(
+        artifact,
+        {
+            "namespace": "llm-d-bench-run",
+            "provenance": {"cluster_server_id": "d459a19d"},
+            "runtime": {"storageVolumeId": "storage-volume-b"},
+        },
+    )
+    applied = runner.commands[-1]
+    rewritten = yaml.safe_load(Path(applied[-1]).read_text(encoding="utf-8"))
+    volume = rewritten["spec"]["template"]["spec"]["volumes"][0]
+    assert volume["nfs"] == {"server": "nfs.example.com", "path": "/export/volume-b"}
+    assert "hostPath" not in volume
+    assert manifest.read_text(encoding="utf-8") == original
+    assert result["_artifact"].deployment_contract["inlineMount"] is True
+
+
+@pytest.mark.asyncio
+async def test_deploy_rejects_prepared_reviewed_storage_source_change(monkeypatch, tmp_path: Path):
+    from llm_d_lens.deploy.providers import storage_mount
+
+    original = _storage_manifest({"nfs": {"server": "nfs.example.com", "path": "/export/reviewed"}})
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(original, encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        manifest_checksum=text_checksum(original),
+        deployment_contract={
+            "readinessDeployments": ["decode"],
+            "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+            "inlineMount": True,
+        },
+    )
+    monkeypatch.setattr(
+        storage_mount,
+        "resolve_mount",
+        AsyncMock(
+            return_value={
+                "volume_source": {"nfs": {"server": "nfs.example.com", "path": "/export/changed"}},
+                "mount_path": "/model-cache",
+                "read_only": True,
+                "model_source": "auto-cache",
+            }
+        ),
+    )
+    delegate = AsyncMock()
+    adapter = ConfigurationManifestAdapter(delegate, _Runner(), "llm-d-bench-", 30, tmp_path)
+    with pytest.raises(ValueError, match="Storage source changed after plan review"):
+        await adapter.deploy(
+            artifact,
+            {
+                "namespace": "llm-d-bench-run",
+                "provenance": {"cluster_server_id": "d459a19d", "_prepared_plan_id": "plan-1"},
+                "runtime": {"modelSource": "auto-cache", "storageVolumeId": "storage-volume-b"},
+            },
+        )
+    assert manifest.read_text(encoding="utf-8") == original
+    delegate.deploy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deploy_propagates_storage_auth_error(monkeypatch, tmp_path: Path):
+    from llm_d_lens.deploy.providers import storage_mount
+    from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-abc123"}})
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text(original, encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        manifest_checksum=text_checksum(original),
+        deployment_contract={
+            "readinessDeployments": ["decode"],
+            "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+        },
+    )
+    monkeypatch.setattr(
+        storage_mount,
+        "resolve_mount",
+        AsyncMock(side_effect=ClusterInventoryAuthError("unauthorized (401)")),
+    )
+    adapter = ConfigurationManifestAdapter(_RoutedDelegate(), _Runner(), "llm-d-bench-", 30, tmp_path)
+    with pytest.raises(ClusterInventoryAuthError):
+        await adapter.deploy(
+            artifact,
+            {"namespace": "llm-d-bench-run", "runtime": {"storageVolumeId": "storage-abc123"}},
+        )
+
+
+@pytest.mark.asyncio
+async def test_exact_render_rejects_legacy_pvc_without_storage_volume(monkeypatch, tmp_path: Path):
+    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-abc123"}})
+    deployment = {
+        "readinessDeployments": ["decode"],
+        "endpoint": {"protocol": "http", "serviceName": "modelserver", "port": 8000},
+    }
+    source = {"guide": "optimized-baseline", "commit": "a" * 40}
+    monkeypatch.setattr(
+        configuration_manifest,
+        "validate_configuration_manifest_content",
+        lambda *_: (original, "sha256:source", deployment, source),
+    )
+    adapter = ConfigurationManifestAdapter(AsyncMock(), _Runner(), "llm-d-bench-", 30, tmp_path)
+    with pytest.raises(ValueError, match="resolvable storage volume"):
+        await adapter.render(
+            GuideDefinition("optimized-baseline", "source", "hash", "supported"),
+            {
+                "_deployment_namespace": "llm-d-bench-run",
+                "runtime": {"modelSource": "auto-cache"},
+                "officialGuide": {
+                    "renderedManifest": original,
+                    "manifestChecksum": text_checksum(original),
+                },
+            },
+        )
 
 
 def _vllm_deployment(name: str, *, args=None, shell_style: bool = False, grace=None, prestop=None):
@@ -1747,3 +2196,130 @@ async def test_configuration_manifest_adapter_applies_runtime_class_under_restri
     )
     rendered = yaml.safe_load(Path(artifact.manifest_ref).read_text(encoding="utf-8"))
     assert rendered["spec"].get("runtimeClassName") == expected
+
+
+@pytest.mark.asyncio
+async def test_validate_prepared_router_reconciles_rbac_before_validating_frozen_bundle(monkeypatch):
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    calls = []
+
+    async def reconcile(*args, **kwargs):
+        calls.append(("reconcile", args, kwargs))
+
+    async def validate(*args, **kwargs):
+        calls.append(("validate", args, kwargs))
+
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=False))
+    monkeypatch.setattr(deployment_bundle, "reconcile_deployment_bundle_namespaced_rbac", reconcile)
+    monkeypatch.setattr(deployment_bundle, "validate_frozen_bundle", validate)
+    runner = AsyncMock()
+    delegate = SimpleNamespace(_bundle_command_runner=runner)
+    adapter = ConfigurationManifestAdapter.__new__(ConfigurationManifestAdapter)
+    adapter._delegate = delegate
+    bundle = {"schemaVersion": "guide-deployment-bundle.v1"}
+    artifact = GuideDeploymentArtifact(
+        "optimized-baseline",
+        "hash",
+        source_ref="a" * 40,
+        deployment_contract={"deploymentBundle": bundle},
+    )
+
+    await adapter.validate_prepared_router(artifact, "llmd-owned", cluster_id="cluster-a")
+
+    assert [call[0] for call in calls] == ["reconcile", "validate"]
+    reconcile_call, validate_call = calls
+    assert reconcile_call[1] == (bundle,)
+    assert reconcile_call[2] == {
+        "guide": "optimized-baseline",
+        "source_commit": "a" * 40,
+        "namespace": "llmd-owned",
+        "command_runner": runner,
+    }
+    assert validate_call[1] == (bundle,)
+    assert validate_call[2] == {
+        "guide": "optimized-baseline",
+        "source_commit": "a" * 40,
+        "namespace": "llmd-owned",
+        "command_runner": runner,
+        "strip_metrics_auth_rbac": False,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_marked", [False, True])
+async def test_source_deploy_stamps_namespaced_rbac_only_when_missing(tmp_path, already_marked):
+    from llm_d_lens.deploy.capabilities import deployment_rbac_labels
+    from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
+
+    namespace = "llmd-owned"
+    labels = deployment_rbac_labels(namespace)
+    documents = [
+        {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "model"}},
+        {
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": "router",
+                **({"labels": dict(labels)} if already_marked else {}),
+            },
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {
+                "name": "reader",
+                "labels": {"keep": "yes", **(labels if already_marked else {})},
+            },
+            "rules": [{"apiGroups": [""], "resources": ["services"], "verbs": ["get"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "metadata": {
+                "name": "binding",
+                **({"labels": dict(labels)} if already_marked else {}),
+            },
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"},
+            "subjects": [{"kind": "ServiceAccount", "name": "router"}],
+        },
+    ]
+    content = yaml.safe_dump_all(documents, sort_keys=False)
+    source = tmp_path / "source.yaml"
+    source.write_text(content, encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        "source-composition",
+        "hash",
+        manifest_ref=str(source),
+        source_ref="a" * 40,
+        manifest_checksum=text_checksum(content),
+        deployment_contract={
+            "readinessDeployments": ["model"],
+            "endpoint": {"protocol": "http", "serviceName": "model", "port": 8000},
+        },
+    )
+    runner = AsyncMock(return_value=(0, "ok", ""))
+    output_root = tmp_path / "output"
+    adapter = SourceCompositionAdapter(runner, "llmd-", 30, output_root=output_root)
+
+    await adapter.deploy(artifact, {"namespace": namespace})
+
+    commands = [call.args[0] for call in runner.await_args_list]
+    applied = Path(commands[-1][-1])
+    if already_marked:
+        assert applied == source
+        assert not output_root.exists()
+        assert source.read_text(encoding="utf-8") == content
+    else:
+        assert applied.name == "source-owned-namespaced.yaml"
+        assert applied.is_relative_to(output_root)
+        rewritten = list(yaml.safe_load_all(applied.read_text(encoding="utf-8")))
+        by_kind = {doc["kind"]: doc for doc in rewritten}
+        assert by_kind["Deployment"]["metadata"].get("labels") is None
+        assert by_kind["ServiceAccount"]["metadata"]["labels"] == labels
+        assert by_kind["Role"]["metadata"]["labels"] == {"keep": "yes", **labels}
+        assert by_kind["RoleBinding"]["metadata"]["labels"] == labels
+        assert source.read_text(encoding="utf-8") == content
+        manifest = json.loads((applied.parent / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["owner_id"] == text_checksum(applied.read_text(encoding="utf-8")).removeprefix("sha256:")
+        assert commands[-1] == ["kubectl", "apply", "--namespace", namespace, "--filename", str(applied)]

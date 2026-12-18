@@ -93,7 +93,8 @@ def test_native_sidecars_and_init_peak_are_counted():
 
 
 @pytest.mark.parametrize("mode", ["prefer", "filter"])
-def test_slice_routing_registers_prefill_affinity_without_changing_original(mode):
+@pytest.mark.parametrize("version", ["v1.0.0", "v1.1.0"])
+def test_slice_routing_registers_prefill_affinity_without_changing_original(mode, version):
     import yaml
 
     from llm_d_lens.configuration.router_compatibility import configure_slice_routing
@@ -107,7 +108,7 @@ def test_slice_routing_registers_prefill_affinity_without_changing_original(mode
     }
     assert normalize_disaggregated_set({"sliceRouting": mode}) == {"sliceRouting": mode}
     assert configure_slice_routing(values, "inherit", "v0.11.0") == values
-    result = configure_slice_routing(values, mode, "v1.0.0")
+    result = configure_slice_routing(values, mode, version)
     actual = yaml.safe_load(result["router"]["epp"]["pluginsCustomConfig"]["pd.yaml"])
     assert actual["plugins"][-2]["parameters"]["hostname"] == "disaggregatedset.x-k8s.io/slice"
     expected_parameters = {"topologyProducerName": "lens-slice-topology"}
@@ -125,6 +126,6 @@ def test_slice_routing_registers_prefill_affinity_without_changing_original(mode
     assert result["router"]["epp"]["flags"] == {"allow-experimental-plugins": True}
     assert "flags" not in values["router"]["epp"]
     assert yaml.safe_load(values["router"]["epp"]["pluginsCustomConfig"]["pd.yaml"]) == config
-    assert configure_slice_routing(result, mode, "v1.0.0") == result
+    assert configure_slice_routing(result, mode, version) == result
     with pytest.raises(ValueError, match="validated Router"):
         configure_slice_routing(values, mode, "v0.11.0")

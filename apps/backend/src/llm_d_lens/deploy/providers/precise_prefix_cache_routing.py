@@ -25,7 +25,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,7 @@ from llm_d_lens.deploy.providers.guide_adapter import (
     GuideDeploymentArtifact,
     ValidationResult,
     serving_arguments,
+    set_rendering_model,
     set_vllm_argument,
 )
 from llm_d_lens.deploy.providers.hardware_profile import (
@@ -53,10 +54,16 @@ from llm_d_lens.deploy.providers.hardware_profile import (
     default_guide_variant,
     guide_overlays,
     overlay_variant,
+    precise_render_relatives,
+    precise_render_source,
     requires_dra_claim,
     set_accelerator_request,
 )
-from llm_d_lens.deploy.providers.model_cache_environment import model_cache_environment
+from llm_d_lens.deploy.providers.model_cache_environment import (
+    model_cache_environment,
+    patch_precise_tokenizer,
+    tokenizer_binding_from_pod,
+)
 from llm_d_lens.deploy.providers.storage_mount import resolve_mount
 from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.versions import router_chart_version
@@ -89,6 +96,37 @@ def _modelserver_invocations(manifest_text: str):
                 continue
             tokens = _invocation_tokens(container, deployment_name)
             yield deployment_name, tokens
+
+
+def _modelserver_pod(manifest_text: str) -> dict[str, Any] | None:
+    """Pod template of the Deployment that runs the ``modelserver`` container."""
+    for document in yaml.safe_load_all(manifest_text):
+        if not isinstance(document, dict) or document.get("kind") != "Deployment":
+            continue
+        pod = ((document.get("spec") or {}).get("template") or {}).get("spec") or {}
+        if any(isinstance(item, dict) and item.get("name") == "modelserver" for item in pod.get("containers") or []):
+            return pod
+    return None
+
+
+def _tokenizer_deployments(documents: Iterable[Any]) -> list[str]:
+    """Deployment names whose pod template runs a ``vllm launch render`` container."""
+    names: list[str] = []
+    for document in documents:
+        if not isinstance(document, dict) or document.get("kind") != "Deployment":
+            continue
+        pod = ((document.get("spec") or {}).get("template") or {}).get("spec") or {}
+        containers = pod.get("containers") or []
+        if not any(
+            isinstance(container, dict)
+            and [str(item) for item in container.get("command") or []][:3] == ["vllm", "launch", "render"]
+            for container in containers
+        ):
+            continue
+        name = (document.get("metadata") or {}).get("name")
+        if name and str(name) not in names:
+            names.append(str(name))
+    return names
 
 
 def _parse_peak_prefill_throughput(output: str) -> int | None:
@@ -133,14 +171,17 @@ class PrecisePrefixCacheRoutingAdapter:
         except ValueError as error:
             self._modelserver_source_error = str(error)
             self._modelserver_source = guide_root / "unavailable-overlay"
-        render_root = guide_root / "guides/precise-prefix-cache-routing/render"
-        if (render_root / "kustomization.yaml").is_file():
-            self._render_source = render_root
-        elif (render_root / "standalone").is_dir() or (render_root / "xpu-sglang").is_dir():
-            variant = "xpu-sglang" if "xpu" in (accelerator or "").lower() else "standalone"
-            self._render_source = render_root / variant
-        else:
-            self._render_source = render_root
+        self._render_source = precise_render_source(guide_root, accelerator)
+        self._render_source_error = (
+            None
+            if self._render_source is not None
+            else "registered precise-prefix-cache-routing tokenizer or render source is unavailable; expected one of: "
+            + ", ".join(precise_render_relatives(accelerator))
+        )
+        if self._render_source is None:
+            # Keep a stable diagnostic path, mirroring _modelserver_source's
+            # placeholder for an unresolved overlay.
+            self._render_source = guide_root / "guides/precise-prefix-cache-routing/render"
         self._baseline_source = (
             Path(__file__).resolve().parent / "guide_overlays" / "precise-prefix-cache-routing" / "baseline"
         )
@@ -203,6 +244,8 @@ class PrecisePrefixCacheRoutingAdapter:
         try:
             if self._modelserver_source_error:
                 raise ValueError(self._modelserver_source_error)
+            if self._render_source_error:
+                raise ValueError(self._render_source_error)
             self._parameters(overrides)
             for path in (self._modelserver_source, self._render_source, self._baseline_source):
                 if not path.is_dir():
@@ -279,6 +322,7 @@ class PrecisePrefixCacheRoutingAdapter:
         )
         bundle = artifact.deployment_contract.get("deploymentBundle")
         reproducibility = {}
+        tokenizer_deployments: list[str] = []
         if bundle is not None:
             reproducibility = await install_deployment_bundle(
                 bundle,
@@ -297,25 +341,35 @@ class PrecisePrefixCacheRoutingAdapter:
             calibration_path = reproducibility.get("calibration_script_path")
             if calibration_path:
                 self._bundle_calibration_scripts[namespace] = Path(calibration_path)
+            for resource in bundle.get("resources") or []:
+                if isinstance(resource, Mapping) and resource.get("name") == "render.yaml":
+                    tokenizer_deployments = _tokenizer_deployments(
+                        yaml.safe_load_all(str(resource.get("content") or ""))
+                    )
         else:
-            for source in (self._render_source, self._baseline_source):
-                status, stdout, stderr = await self._runner(
-                    [
-                        "kubectl",
-                        "apply",
-                        "--namespace",
-                        namespace,
-                        "-k",
-                        str(source),
-                    ]
-                )
+            manifest_text = Path(artifact.manifest_ref or "").read_text(encoding="utf-8")
+            model = self._extract_model_name(manifest_text)
+            if not model:
+                raise RuntimeError("model name could not be derived from the deployed modelserver manifest")
+            pod = _modelserver_pod(manifest_text)
+            binding = tokenizer_binding_from_pod(pod, model=model) if pod is not None else None
+            documents = await self._kustomize_build(self._render_source)
+            if set_rendering_model(documents, model) == 0:
+                raise ValueError("precise routing render source has no vllm launch render container")
+            if binding is not None:
+                patch_precise_tokenizer(documents, binding)
+            render_manifest = Path(artifact.manifest_ref or "").parent / "render.yaml"
+            render_manifest.write_text(yaml_dumps_all(documents, sort_keys=False), encoding="utf-8")
+            tokenizer_deployments = _tokenizer_deployments(documents)
+            for command in (
+                ["kubectl", "apply", "--namespace", namespace, "--filename", str(render_manifest)],
+                ["kubectl", "apply", "--namespace", namespace, "-k", str(self._baseline_source)],
+            ):
+                status, stdout, stderr = await self._runner(command)
                 if status != 0:
                     raise RuntimeError((stderr or stdout).strip())
             router_values_path = self._resolve_router_values(artifact)
-            helm_command = [
-                str(self._helm_path),
-                "upgrade",
-                "--install",
+            helm_args = [
                 _RELEASE_NAME,
                 _ROUTER_CHART,
                 "--namespace",
@@ -327,6 +381,21 @@ class PrecisePrefixCacheRoutingAdapter:
                 "--values",
                 str(router_values_path),
                 *router_data_plane_args(execution_context),
+            ]
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *helm_args])
+            if status:
+                raise RuntimeError((stderr or rendered or "Router render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=namespace,
+                release_name=_RELEASE_NAME,
+                command_runner=self._bundle_command_runner,
+            )
+            helm_command = [
+                str(self._helm_path),
+                "upgrade",
+                "--install",
+                *helm_args,
             ]
             if strip_rbac:
                 with deployment_bundle.helm_metrics_auth_post_renderer(
@@ -369,6 +438,7 @@ class PrecisePrefixCacheRoutingAdapter:
             "apply_output": stdout,
             "model": self._extract_model_name(manifest_text),
             "calibration_chunk_size": self._extract_calibration_chunk_size(manifest_text),
+            "tokenizer_deployments": tokenizer_deployments,
             "router_values_path": str(router_values_path),
             # Carried so the post-calibration router re-render applies the same
             # data-plane values (plaintext EPP ext_proc, proxy disable).
@@ -420,6 +490,20 @@ class PrecisePrefixCacheRoutingAdapter:
         )
         if status != 0:
             return ValidationResult(False, [(stderr or stdout or "deployment_not_ready").strip()])
+        for name in execution.get("tokenizer_deployments") or []:
+            status, stdout, stderr = await self._runner(
+                [
+                    "kubectl",
+                    "rollout",
+                    "status",
+                    f"deployment/{name}",
+                    "--namespace",
+                    namespace,
+                    f"--timeout={self._timeout}s",
+                ]
+            )
+            if status != 0:
+                return ValidationResult(False, [(stderr or stdout or f"deployment/{name} not ready").strip()])
         measured = execution.get("calibrated_peak_prefill_throughput")
         if not isinstance(measured, int) or measured <= 0:
             try:
@@ -489,6 +573,7 @@ class PrecisePrefixCacheRoutingAdapter:
             ),
             "calibrated_peak_prefill_throughput": execution.get("calibrated_peak_prefill_throughput"),
             "calibration_output": execution.get("calibration_output"),
+            "tokenizer_deployments": execution.get("tokenizer_deployments") or [],
             **{
                 key: value
                 for key, value in execution.items()
@@ -607,9 +692,15 @@ class PrecisePrefixCacheRoutingAdapter:
                 str(calibrated_path),
                 *router_data_plane_args(execution),
             ]
-            status, stdout, stderr = await self._bundle_command_runner(["helm", "template", *common])
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *common])
             if status != 0:
-                raise RuntimeError((stderr or stdout or "calibrated Router Helm render failed").strip())
+                raise RuntimeError((stderr or rendered or "calibrated Router Helm render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=execution["namespace"],
+                release_name=release_name,
+                command_runner=self._bundle_command_runner,
+            )
             if strip_rbac:
                 helm_bin = getattr(self._bundle_command_runner, "_helm_path", getattr(self, "_helm_path", "helm"))
                 with deployment_bundle.helm_metrics_auth_post_renderer(
@@ -646,10 +737,7 @@ class PrecisePrefixCacheRoutingAdapter:
                 }
             )
         else:
-            helm_command = [
-                str(self._helm_path),
-                "upgrade",
-                "--install",
+            helm_args = [
                 _RELEASE_NAME,
                 _ROUTER_CHART,
                 "--namespace",
@@ -661,6 +749,21 @@ class PrecisePrefixCacheRoutingAdapter:
                 "--values",
                 str(calibrated_path),
                 *router_data_plane_args(execution),
+            ]
+            status, rendered, stderr = await self._bundle_command_runner(["helm", "template", *helm_args])
+            if status != 0:
+                raise RuntimeError((stderr or rendered or "calibrated Router Helm render failed").strip())
+            await deployment_bundle.reconcile_namespaced_helm_rbac(
+                rendered,
+                namespace=execution["namespace"],
+                release_name=_RELEASE_NAME,
+                command_runner=self._bundle_command_runner,
+            )
+            helm_command = [
+                str(self._helm_path),
+                "upgrade",
+                "--install",
+                *helm_args,
             ]
             if strip_rbac:
                 with deployment_bundle.helm_metrics_auth_post_renderer(
@@ -735,7 +838,7 @@ class PrecisePrefixCacheRoutingAdapter:
 
     async def _kustomize_build(self, source: Path) -> list[dict[str, Any]]:
         process = await asyncio.create_subprocess_exec(
-            "kubectl",
+            str(getattr(self._runner, "_kubectl_path", "kubectl")),
             "kustomize",
             str(source),
             env=self._environment,
@@ -879,6 +982,8 @@ class PrecisePrefixCacheRoutingAdapter:
         cache_mounted = bool(resolved_mount or parameters["mount_path"])
         args = list(container.get("args") or [])
         args[0] = "/model-cache" if cache_mounted and model_source == "shared-path" else parameters["model"]
+        if cache_mounted and model_source == "shared-path":
+            args = _set_argument(args, "served-model-name", parameters["model"])
         for index, argument in enumerate(args):
             config_index = index + 1 if argument == "--kv-events-config" else index
             raw_config = (

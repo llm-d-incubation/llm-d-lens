@@ -152,7 +152,7 @@ async def test_direct_deploy_adapts_legacy_pd_plugins_without_changing_guide(tmp
         returncode = 0
 
         async def communicate(self):
-            return b"ok", b""
+            return b"kind: Deployment\n", b""
 
     async def spawn(*args, **kwargs):
         captured.extend(args)
@@ -508,9 +508,16 @@ async def test_pd_disaggregation_deploy_wires_post_renderer_for_bundle_and_direc
     monkeypatch.setattr(pd.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=True))
 
+    direct_commands: list[list[str]] = []
+
+    async def direct_bundle_runner(command):
+        direct_commands.append(command)
+        return 0, "kind: Deployment\n", ""
+
     # Direct deploy with __new__-constructed adapter (no _environment attribute set)
     adapter = PdDisaggregationAdapter.__new__(PdDisaggregationAdapter)
     adapter._runner = _ReadinessRunner()
+    adapter._bundle_command_runner = direct_bundle_runner
     adapter._namespace_prefix = "llm-d-bench-"
     adapter._guide_root = tmp_path
     adapter._helm_path = Path("helm")
@@ -519,6 +526,8 @@ async def test_pd_disaggregation_deploy_wires_post_renderer_for_bundle_and_direc
         artifact,
         {"namespace": "llm-d-bench-run", "provenance": {"cluster_server_id": "cluster-pd"}},
     )
+    assert direct_commands[0][:2] == ["helm", "template"]
+    assert "--post-renderer" not in direct_commands[0]
     assert "--post-renderer" in helm_commands[0]
     deployment_bundle.resolve_helm_rbac_mode.assert_awaited_with(
         "llm-d-bench-run",
@@ -575,3 +584,77 @@ async def test_pd_disaggregation_deploy_wires_post_renderer_for_bundle_and_direc
     assert helm_commands[0][-2:] == ("--post-renderer", "strip-metrics-auth-rbac")
     assert helm_envs[0] is not None
     assert "HELM_PLUGINS" in helm_envs[0]
+
+
+@pytest.mark.asyncio
+async def test_direct_deploy_reconciles_namespaced_rbac_before_upgrade(tmp_path: Path, monkeypatch):
+    import llm_d_lens.deploy.providers.pd_disaggregation as pd
+    from llm_d_lens.deploy import capabilities
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=False))
+    base = tmp_path / "guides/recipes/router/base.values.yaml"
+    guide = tmp_path / "guides/pd-disaggregation/router/pd-disaggregation.values.yaml"
+    base.parent.mkdir(parents=True)
+    guide.parent.mkdir(parents=True)
+    base.write_text("router: {}\n", encoding="utf-8")
+    guide.write_text("router: {}\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    namespace = "llm-d-bench-run"
+    rendered_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {"name": "router-epp", "namespace": namespace},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+    }
+    live_role = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": "router-epp",
+            "namespace": namespace,
+            "labels": capabilities.deployment_rbac_labels(namespace),
+        },
+        "rules": rendered_role["rules"],
+    }
+    commands: list[list[str]] = []
+
+    async def bundle_runner(command):
+        commands.append(command)
+        if command[:2] == ["helm", "template"]:
+            return 0, yaml.safe_dump(rendered_role, sort_keys=False), ""
+        if command[:3] == ["kubectl", "get", "role/router-epp"]:
+            return 0, json.dumps(live_role), ""
+        if command[:2] == ["kubectl", "delete"]:
+            return 0, "deleted", ""
+        return 0, "ok", ""
+
+    async def fake_exec(*command, **kwargs):
+        commands.append(list(command))
+        proc = Mock(returncode=0)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    monkeypatch.setattr(pd.asyncio, "create_subprocess_exec", fake_exec)
+    adapter = PdDisaggregationAdapter.__new__(PdDisaggregationAdapter)
+    adapter._runner = _ReadinessRunner()
+    adapter._bundle_command_runner = bundle_runner
+    adapter._namespace_prefix = "llm-d-bench-"
+    adapter._guide_root = tmp_path
+    adapter._helm_path = Path("helm")
+    artifact = GuideDeploymentArtifact("pd-disaggregation", "hash", manifest_ref=str(manifest))
+
+    await adapter.deploy(artifact, {"namespace": namespace})
+
+    template_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "template"])
+    get_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "get", "role/router-epp"]
+    )
+    delete_index = next(
+        index for index, command in enumerate(commands) if command[:3] == ["kubectl", "delete", "role/router-epp"]
+    )
+    upgrade_index = next(index for index, command in enumerate(commands) if command[:2] == ["helm", "upgrade"])
+    assert template_index < get_index < delete_index < upgrade_index
+    assert "--post-renderer" not in commands[template_index]
+    assert commands[template_index][2:] == commands[upgrade_index][3:]

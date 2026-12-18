@@ -90,7 +90,7 @@ class StorageVolumeRow(Base, DeclarativeDtoMixin):
     __mapper_args__ = {"version_id_col": version_id}
     # Storage names are a display label, not an identity: the volume's id is
     # the primary key and every Kubernetes object it owns is named after that
-    # id (``prism-storage-<volume id>``, see storage/service.py), never after
+    # id (``lens-<volume id>``, see storage/contracts.py), never after
     # this column. Uniqueness is therefore scoped to the cluster the volume
     # belongs to -- two clusters may each have an "a100-model-cache" -- and is
     # case-insensitive so it matches the conflict check the API reports (see

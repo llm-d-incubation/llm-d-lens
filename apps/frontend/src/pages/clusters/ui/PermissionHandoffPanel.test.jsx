@@ -1303,6 +1303,190 @@ test('OptimizationClusterOverview wires ModulePage loading, silent polling, and 
     assert.ok(maintenanceModalUse > modulePageClose);
 });
 
+test('advisory-only reports render a neutral optional section with download and re-check controls without a token', () => {
+    const advisoryReport = {
+        status: 'ready',
+        sufficient: true,
+        planHash: 'plan-hash',
+        adminOperations: [],
+        blockedOperations: [],
+        userOperations: [{ id: 'storage.pvc', title: 'Create the storage claim' }],
+        advisoryOperations: [
+            {
+                id: 'gateway.crds',
+                title: 'Upgrade Gateway API CRDs',
+                executor: 'admin',
+                advisoryReason: 'version-unverified',
+                adminActionable: true,
+                missing: [],
+            },
+            {
+                id: 'llm-d.router.crds',
+                title: 'Upgrade llm-d Router CRDs',
+                executor: 'admin',
+                advisoryReason: 'version-unverified',
+                adminActionable: true,
+                missing: [],
+            },
+        ],
+    };
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={advisoryReport}
+            script="#!/usr/bin/env bash\nkubectl apply -f -"
+            onLoadScript={() => {}}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(html, /Optional prerequisite upgrades/);
+    assert.match(html, /Some installed prerequisites could not be version-verified/);
+    assert.match(html, /Verifying or upgrading them is optional; you can continue/);
+    assert.match(html, /Upgrade Gateway API CRDs/);
+    assert.match(html, /Upgrade llm-d Router CRDs/);
+    assert.match(html, /Optional prerequisite upgrade script/);
+    assert.match(html, /Download/);
+    assert.match(html, /Copy/);
+    assert.equal((html.match(RECHECK_BUTTON_RE) || []).length, 1);
+    assert.doesNotMatch(html, /Awaiting Orchestration administrator/);
+    assert.doesNotMatch(html, /execution token/);
+    assert.doesNotMatch(html, /text-amber-|bg-amber-|border-amber/);
+    assert.doesNotMatch(html, /Needs admin/);
+
+    const generateHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={advisoryReport}
+            onLoadScript={() => {}}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(generateHtml, /Generate script/);
+    assert.doesNotMatch(generateHtml, /Download/);
+    assert.doesNotMatch(generateHtml, /Awaiting Orchestration administrator/);
+});
+
+test('mixed blocking and advisory reports keep advisory entries neutral and do not change the admin gate', () => {
+    const mixedReport = {
+        ...REPORT,
+        status: 'admin_required',
+        sufficient: false,
+        adminOperations: [{ id: 'gateway.namespace', title: 'Create the gateway namespace' }],
+        advisoryOperations: [{
+            id: 'gateway.crds',
+            title: 'Upgrade Gateway API CRDs',
+            executor: 'admin',
+            advisoryReason: 'version-unverified',
+            adminActionable: true,
+            missing: [],
+        }],
+    };
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={mixedReport}
+            script="#!/usr/bin/env bash\nkubectl apply -f -"
+            onLoadScript={() => {}}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(html, /Orchestration administrator operations/);
+    assert.match(html, /Awaiting Orchestration administrator/);
+    assert.match(html, /Optional prerequisite upgrades/);
+    assert.match(html, /Upgrade Gateway API CRDs/);
+    assert.match(html, /same Orchestration administrator script below also covers them/);
+    assert.match(html, /Create the gateway namespace/);
+    assert.doesNotMatch(html, /Optional prerequisite upgrade script/);
+    // The blocking admin script card is first, so there is one Download control.
+    assert.equal((html.match(/Download<\/button>/g) || []).length, 1);
+
+    // Advisory IDs in remainingOperations never keep the administrator gate closed.
+    const gateHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{
+                ...mixedReport,
+                marker: { ...REPORT.marker, status: 'complete', verified: true },
+            }}
+            handoff={{
+                status: 'complete',
+                adminOperations: ['gateway.namespace', 'gateway.crds'],
+                remainingOperations: ['gateway.crds'],
+                marker: { ...REPORT.marker, status: 'complete', verified: true },
+            }}
+            hasToken
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(gateHtml, /Orchestration administrator marker verified \(1\/1 done\) and execution token ready\./);
+    assert.doesNotMatch(gateHtml, /Awaiting Orchestration administrator/);
+    assert.match(gateHtml, /Optional prerequisite upgrades/);
+    assert.match(gateHtml, /Upgrade Gateway API CRDs/);
+});
+
+test('non-actionable advisory entries render as informational without a script download expectation', () => {
+    const html = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{
+                status: 'ready',
+                sufficient: true,
+                adminOperations: [],
+                blockedOperations: [],
+                advisory_operations: [{
+                    id: 'gateway.crds',
+                    title: 'Gateway API CRDs',
+                    executor: 'admin',
+                    advisory_reason: 'version-unverified-no-admin-action',
+                    admin_actionable: false,
+                    missing: [],
+                }],
+            }}
+            onLoadScript={() => {}}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(html, /Optional prerequisite upgrades/);
+    assert.match(html, /Gateway API CRDs/);
+    assert.match(html, /Informational/);
+    assert.match(html, /No administrator action is required for these checks/);
+    assert.match(html, /you can continue/);
+    assert.equal((html.match(RECHECK_BUTTON_RE) || []).length, 1);
+    assert.doesNotMatch(html, /Generate script/);
+    assert.doesNotMatch(html, /Download/);
+    assert.doesNotMatch(html, /Awaiting Orchestration administrator/);
+    assert.doesNotMatch(html, /text-amber-|bg-amber-|border-amber/);
+
+    const mixedActionabilityHtml = renderToStaticMarkup(
+        <PermissionHandoffPanel
+            report={{
+                status: 'ready',
+                sufficient: true,
+                adminOperations: [],
+                blockedOperations: [],
+                advisoryOperations: [
+                    {
+                        id: 'gateway.crds',
+                        title: 'Gateway API CRDs',
+                        executor: 'admin',
+                        advisoryReason: 'version-unverified',
+                        adminActionable: true,
+                    },
+                    {
+                        id: 'lws',
+                        title: 'LeaderWorkerSet controller',
+                        executor: 'admin',
+                        advisoryReason: 'version-unverified-no-admin-action',
+                        adminActionable: false,
+                    },
+                ],
+            }}
+            onLoadScript={() => {}}
+            onRecheck={() => {}}
+        />,
+    );
+    assert.match(mixedActionabilityHtml, /Gateway API CRDs/);
+    assert.match(mixedActionabilityHtml, /LeaderWorkerSet controller/);
+    assert.match(mixedActionabilityHtml, /Informational/);
+    assert.match(mixedActionabilityHtml, /Generate script/);
+    assert.doesNotMatch(mixedActionabilityHtml, /text-amber-|bg-amber-|border-amber/);
+});
+
 test('a failed administrator step is reported per operation', () => {
     const html = renderToStaticMarkup(
         <PermissionHandoffPanel

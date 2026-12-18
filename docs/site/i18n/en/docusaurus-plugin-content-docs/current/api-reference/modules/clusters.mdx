@@ -129,14 +129,14 @@ Return the llm-d component versions this Lens release supports (llm-d, llm-d-rou
 
     ```json
     {
-      "llm_d": "v1.0.0",
+      "llm_d": "v1.1.0",
       "min_k8s_version": "v1.32.0",
-      "llm_d_router": "v1.0.0",
+      "llm_d_router": "v1.1.0",
       "llm_d_lensmark": "v1.0.0",
       "llm_d_inference_payload_processor": "v1.0.0",
-      "k8s_gateway_api": "v1.6.2",
+      "k8s_gateway_api": "v1.7.0",
       "k8s_gateway_api_inference_extension": "v1.6.2",
-      "k8s_lws": "v1.0.0",
+      "k8s_lws": "1.1.0",
       "gateway_providers": {
         "istio": "1.29.10",
         "envoy_gateway": "v1.8.1",
@@ -691,6 +691,46 @@ returned, only names and namespaces.
     `null` unverifiable so the client keeps its choice). Evidence precedence is live detection, then
     `lens-admin-verification`, then the newest completed legacy handoff marker; a
     legacy marker is a read-only fallback and never proves namespace creation.
+
+    Versioned prerequisite components (`gateway.crds`, `stack.crds`,
+    `lws.crds`, and the LWS controller `lws`) return `metadata`. CRD components
+    include `versionVerified` (`boolean`), `versionSource` (`crd-annotation` |
+    `api-discovery` | `admin-record` | `legacy-marker` | `lens-apply`),
+    `crdVersions` (CRD name → installed version), `requiredCrdVersions` (CRD name
+    → pinned version), and `bundles` keyed by `gateway_api`,
+    `gateway_api_inference_extension`, and `llm_d_router`, each
+    `{version, requiredVersion, status}` with `status` one of `match`, `older`,
+    `newer`, `mismatch`, `unverified`, or `missing`. The LWS controller returns
+    `version`, `requiredVersion`, `versionVerified`, and `versionSource`
+    (`lws-deployment-label` | `lws-helm-release` | `lws-image-tag` |
+    `admin-record` | `legacy-marker` | `lens-apply`). Lens-owned controller
+    namespaces are the plan's unified Lens namespace (`plan.lens_namespace`) and
+    the legacy fixed `lws-system` namespace: an existing controller in either is
+    reused when healthy at the pinned version and upgraded in place in that same
+    namespace when older (no migration and no duplicate release or controller),
+    while a controller in any other truly external namespace stays fail-closed
+    `version-mismatch`; controllers present in both owned namespaces fail closed
+    as `unhealthy` naming both. Its version signal precedence is Deployment label
+    `app.kubernetes.io/version` → Helm release `appVersion` in the detected
+    controller namespace → container image tag; fresh installs target the plan
+    Lens namespace. A matching installed version is reusable
+    (`state: "skipped-existing"`, `versionVerified: true`, bundle status
+    `match`). An installed bundle or controller older than the pinned version
+    yields `state: "outdated"`, `action: "upgrade"`, and **Will upgrade** in the
+    cluster prerequisites row and the existing component detection panel; Lens
+    applies the pinned manifests during Execute (non-downgrade). An installed
+    version newer or unparseable is a blocking `state: "version-mismatch"`
+    error; Lens never downgrades. Unverifiable presence — the kubeconfig cannot list CRDs and API
+    discovery only proves presence, a readable CRD lacks its bundle-version
+    annotation, a healthy LWS controller has no readable version signal, or an
+    old/versionless administrator or authoritative record predates current pin
+    verification — remains `state: "skipped-existing"` with `action: "skip"`,
+    `versionVerified: false`, and bundle status `unverified`. It is shown as a
+    normal neutral **Version unverified** state (not a warning color), does not
+    block, never shows **Reused**, and is reported by the permission check as a
+    non-blocking advisory operation. Only a current-pin proof satisfies reuse;
+    old/versionless records, markers, ledger entries, and cached states never
+    do.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     The route composes `component_detection.detect_components_with_admin_record_and_record`
@@ -733,10 +773,45 @@ component key and versions match the current plan with the same version
 normalization as live detection; namespace equality is enforced only for
 components Lens owns in its plan/Lens namespace, while the record's actual
 namespace is authoritative for cluster-wide or externally installed components.
-A versionless CRD/NodeFeatureRule record is accepted on state alone; other
-versionless components need the record's `requiredVersion` to match. Components
-shown from it carry `metadata.source: "admin-record"` and the UI labels them
-**Reused admin verification**. Lens writes the record when a fully visible
+Admin verification ConfigMap entries include `component.<key>.crdVersions`,
+`component.<key>.requiredCrdVersions`, `component.<key>.versionVerified`, and
+`component.<key>.versionSource` for CRD prerequisites, and
+`component.<key>.version`, `component.<key>.requiredVersion`,
+`component.<key>.versionVerified`, and `component.<key>.versionSource` for the
+LWS controller. A CRD entry without `requiredCrdVersions`, or a versioned entry
+without a current-pin `versionVerified: true` proof, does not prove the current
+pin and yields unverified presence (`versionVerified: false`, bundle status
+`unverified`) until re-verified. Old or versionless records, markers, execution
+ledger entries, and cached detection states cannot satisfy an unverified
+versioned prerequisite. The administrator script (using administrator
+credentials) reads the available version signals: LWS controller Deployment
+label `app.kubernetes.io/version` → Helm release `appVersion` in the detected
+controller namespace → container image tag; Gateway API
+`gateway.networking.k8s.io/bundle-version`, Gateway API Inference Extension
+`inference.networking.k8s.io/bundle-version`, and llm-d Router
+`llm-d.ai/bundle-version`. An older version, or a present CRD prerequisite whose
+annotation is missing/unproven (including LWS CRDs, which have no bundle-version
+annotation), is handled by the idempotent server-side apply of the pinned bundle
+(`kubectl apply --server-side --force-conflicts`); a newer/mismatch version or
+unreadable CRD/LWS workload fails closed; a verified match is skipped. For the
+LWS controller, the script resolves the target namespace from the detected
+component namespace and allows only the plan Lens namespace and owned namespaces
+(`lws-system`), refusing others; when an existing controller is detected in
+`lws-system`, it applies the pinned `lws.crds` server-side and runs `helm
+upgrade --install lws ... --namespace lws-system --skip-crds ...`, upgrading in
+place. An existing component must have a Helm release named `lws` verified with
+`helm status` in that namespace; otherwise the script refuses to create a
+duplicate. A successful pinned apply writes `versionVerified=true` and
+`versionSource=lens-apply` (with the pinned versions and the detected namespace,
+for example `lws-system`); re-check reuses that proof and any advisory entry
+disappears. Direct execution resolves the same target namespace, applies the
+same `helm status` release guard for an existing controller, and records the
+same proof metadata in that namespace. A versionless
+NodeFeatureRule record is still accepted on state alone; other versionless
+components need the record's `requiredVersion` to match. Components shown from a
+verified record carry `metadata.source: "admin-record"` and the UI labels them
+**Reused admin verification**; unverified versioned presence is shown as neutral
+**Version unverified**, never **Reused**. Lens writes the record when a fully visible
 identity verifies every component, and the administrator script merges its
 results into the existing record rather than replacing it. Entries that embed a
 cluster id (`gateway.authz`) carry `clusterId` and are accepted only for the same
@@ -756,11 +831,11 @@ de-duplicated before SSAR, so a cluster-admin wildcard does not produce a false
 `lens-namespace.rbac` operation. When the shared Gateway lives in the
 Lens namespace, the operator Role also grants the edit identity HTTPRoute and
 ConfigMap writes there; reusing a namespace without them adds the
-`lens-namespace.rbac` administrator operation. A planned/adopted model-cache
-`local-disk`/`nfs` volume adds the `storage.satellites` operation, which is
-`lens_fallback`: Lens runs it when every required check is permitted and the
-evaluator resolves it to `lens`, otherwise it is promoted to the administrator
-script. In that script the embedded pool block runs before the satellite block.
+`lens-namespace.rbac` administrator operation. A planned or adopted model-cache
+`local-disk`/`nfs` volume mounts inline in serving Pods and adds no
+`storage.satellites` operation; component detection has no `storage-satellites:*`
+spec. Legacy stored satellite operations and components are ignored, so an
+existing draft recomputes without blocking.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -783,9 +858,38 @@ script. In that script the embedded pool block runs before the satellite block.
     }
     ```
 
-    A version mismatch or unhealthy component appears in `errors`; a component
-    Lens cannot inspect appears in `adminRequired` and is detected again by the
-    administrator script.
+    Versioned prerequisite component responses include `metadata`. CRD
+    prerequisites (`gateway.crds`, `stack.crds`, `lws.crds`) carry
+    `versionVerified` (`boolean`), `versionSource` (`crd-annotation` |
+    `api-discovery` | `admin-record` | `legacy-marker` | `lens-apply`),
+    `crdVersions` (CRD name → installed version), `requiredCrdVersions` (CRD name
+    → pinned version), and `bundles` keyed by `gateway_api`,
+    `gateway_api_inference_extension`, and `llm_d_router`, each
+    `{version, requiredVersion, status}` with `status` one of `match`, `older`,
+    `newer`, `mismatch`, `unverified`, or `missing`. The LWS controller (`lws`)
+    carries `version`, `requiredVersion`, `versionVerified`, and `versionSource`
+    (`lws-deployment-label` | `lws-helm-release` | `lws-image-tag` |
+    `admin-record` | `legacy-marker` | `lens-apply`); its version signal
+    precedence is Deployment label `app.kubernetes.io/version` → Helm release
+    `appVersion` in the detected controller namespace → container image tag.
+    Lens-owned controller namespaces are the plan's unified Lens namespace and
+    the legacy fixed `lws-system`: a healthy match there is reused, an older
+    controller is upgraded in place in that same namespace, a controller in any
+    other truly external namespace stays fail-closed `version-mismatch`, and
+    controllers in both owned namespaces fail closed as `unhealthy` naming both.
+    Fresh installs target the plan Lens namespace. An installed bundle or
+    controller older than the pinned version is `state: "outdated"` with
+    `action: "upgrade"` (shown as **Will upgrade**; Lens applies the pinned
+    manifests during Execute), and `detection_summary` includes
+    `action: "upgrade"` under the install list (existing schema). Unverifiable
+    presence remains `state: "skipped-existing"` with `action: "skip"`,
+    `versionVerified: false`, bundle status `unverified`, and a neutral
+    **Version unverified** UI state (not a warning), never **Reused**; it does
+    not block and is reported as an advisory operation by the permission check.
+    A newer or mismatch version is a blocking `version-mismatch` error; Lens
+    never downgrades. A version mismatch or unhealthy component appears in
+    `errors`; a component Lens cannot inspect appears in `adminRequired` and is
+    detected again by the administrator script.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     ```python
@@ -808,13 +912,26 @@ script. In that script the embedded pool block runs before the satellite block.
     **`POST /api/cluster/clusters/{cluster_id}/permission-check`**
 
     Returns `OperationReport`:
-    `{planHash, planVersion, plan, status, sufficient, userOperations, adminOperations, lensOperations, blockedOperations, missing, marker, remediation}`.
+    `{planHash, planVersion, plan, status, sufficient, userOperations, adminOperations, lensOperations, blockedOperations, advisoryOperations, missing, marker, remediation}`.
     `status` is `ready`, `admin_required`, or `blocked`. The check never mutates
     the target Kubernetes cluster. It first detects components across namespaces:
     a healthy component at the required version is removed from the split,
     a version mismatch or unhealthy component becomes blocked, and an
     undeterminable component becomes an administrator operation that detects
-    first. A pending deployment namespace pool adds the synthetic
+    first. Unverifiable versioned prerequisites (`gateway.crds`, `stack.crds`,
+    `lws.crds`, and the `lws` controller whose current pin is not proven) are
+    moved out of blocking admin/user/blocked/missing work into
+    `advisoryOperations`. Each advisory entry mirrors an administrator operation
+    entry (`id`, `step`, `title`, `executor: "admin"`, `missing`) and adds
+    `advisoryReason` (`version-unverified` or
+    `version-unverified-no-admin-action`) and `adminActionable` (`boolean`).
+    Advisory operations never change `status` or `sufficient`, are never required
+    for verification, execute, or complete, and never show **Reused**. A
+    candidate in the dependency closure of a blocking administrator operation
+    stays blocking; older/outdated components apply pinned bundles normally and
+    newer/mismatch/unhealthy components remain errors. Old/versionless
+    administrator records, markers, ledger entries, or cached detection states
+    cannot satisfy an unverified versioned prerequisite. A pending deployment namespace pool adds the synthetic
     `namespace-pool.admin` administrator operation. Denied Lens monitoring
     operations in a reused monitoring/Grafana namespace add the synthetic
     `monitoring.rbac` operation, whose
@@ -879,10 +996,34 @@ script. In that script the embedded pool block runs before the satellite block.
     The script may contain only RBAC and the completion marker when
     `adminOperations` is the synthetic `lens-namespace.rbac`; it uses
     `lens-namespace-operator` when the marker is in the Lens namespace and a
-    per-cluster `lens-marker-reader-<cluster8>` Role otherwise. Returns
-    `409 admin_operations_not_required` for a ready plan and
-    `503 admin_script_source_unavailable` when a pinned chart source cannot be
-    resolved.
+    per-cluster `lens-marker-reader-<cluster8>` Role otherwise. When only
+    actionable advisory operations exist (for example an unverified versioned
+    prerequisite), the route returns the optional prerequisite upgrade script
+    with status `200` instead of `409 admin_operations_not_required`; the script
+    header separates `# adminOperations:` and `# advisoryOperations:`, and the
+    response `adminOperations` list includes the advisory ids. Non-actionable
+    advisory entries alone still return `409 admin_operations_not_required`.
+    The admin script with administrator credentials checks the versioned
+    prerequisites (LWS controller Deployment label → Helm `appVersion` in the
+    detected controller namespace → image tag; Gateway/stack CRD bundle-version
+    annotations): an older version or a present CRD prerequisite with a
+    missing/unproven annotation (including LWS CRDs, which have no bundle-version
+    annotation) is applied idempotently with the pinned server-side bundle
+    (`kubectl apply --server-side --force-conflicts`); a newer/mismatch version
+    or unreadable CRD/LWS workload fails closed; a verified match is skipped. For
+    the LWS controller, the script resolves the target namespace from the
+    detected component namespace, allows only the plan Lens namespace and owned
+    namespaces (`lws-system`), and refuses any other namespace. An existing
+    controller in `lws-system` is upgraded in place: the script applies the
+    pinned `lws.crds` server-side and runs `helm upgrade --install lws ...
+    --namespace lws-system --skip-crds ...`. Before upgrading an existing
+    component it verifies a Helm release named `lws` with `helm status` in that
+    namespace and refuses to create a duplicate when absent. A successful apply
+    records current-pin proof in `lens-admin-verification` and the marker
+    (`versionVerified=true`, `versionSource=lens-apply`, with pinned versions and
+    the detected namespace, for example `lws-system`), so Re-check reuses it and
+    the advisory entry disappears. Returns `503 admin_script_source_unavailable`
+    when a pinned chart source cannot be resolved.
   </TabItem>
   <TabItem value="python-api" label="Python API">
     `POST /permission-remediation` is REST only: it resolves pinned chart CRDs
@@ -905,6 +1046,9 @@ script. In that script the embedded pool block runs before the satellite block.
 
     Read-only. Returns `{planHash, status, adminOperations, remainingOperations,
     marker, warnings, monitoring}` and writes no ledger or audit entry.
+    `adminOperations` and `remainingOperations` include only blocking
+    administrator work; advisory operations are never required, and an
+    advisory-only plan reports `status: "ready"` with an empty admin list.
     `marker.operationStates` reports the administrator script's per-step
     progress (`op.<id>.state`/`.at`/`.detail`, with `in-progress`, `complete`, or
     `failed` overall), so Re-check can show which step is running or failed.
@@ -934,7 +1078,12 @@ script. In that script the embedded pool block runs before the satellite block.
     Reuse the returned execution token for user operations. A verified marker
     whose operations include `lens-namespace.rbac` is accepted even when the
     permission report no longer lists admin operations, and the synthetic entry
-    is recorded `admin_done`. Incomplete markers return
+    is recorded `admin_done`. Advisory operations are not required for
+    verification or marker completeness; versioned prerequisite marker entries
+    are accepted only with a current-pin `versionVerified: true` proof, and old
+    or versionless entries are dropped. A verified LWS proof keeps its detected
+    owned namespace (for example `lws-system`) rather than forcing migration to
+    the plan Lens namespace. Incomplete markers return
     `409 admin_handoff_incomplete`, stale markers return `admin_handoff_stale`, and
     unreadable markers return `admin_handoff_unconfirmed`.
   </TabItem>
@@ -1160,7 +1309,7 @@ Report whether the pinned Gateway API, Gateway API Inference Extension and llm-d
 
 ### Get LeaderWorkerSet status
 
-Report whether the pinned LeaderWorkerSet CRD and controller are present on the cluster. `namespace` is the detected controller namespace (normally the unified Lens namespace; a reused pre-existing installation may report another namespace). A restricted identity that cannot read the CRD falls back to API discovery; a denied controller read uses a healthy `lws` administrator-record entry and otherwise reports `unknown`, never `missing`.
+Report whether the pinned LeaderWorkerSet CRD and controller are present on the cluster. `namespace` is the detected controller namespace (fresh installs target the unified Lens namespace; a healthy existing installation in an owned namespace is reused and upgraded in place in its own namespace, including the legacy fixed `lws-system`). A LeaderWorkerSet controller in any other truly external namespace stays fail-closed `version-mismatch`, and controllers in both owned namespaces fail closed as `unhealthy` naming both. A restricted identity that cannot read the CRD falls back to API discovery; a denied controller read uses a healthy `lws` administrator-record entry and otherwise reports `unknown`, never `missing`.
 
 <Tabs>
   <TabItem value="rest-api" label="REST API">
@@ -1171,7 +1320,7 @@ Report whether the pinned LeaderWorkerSet CRD and controller are present on the 
       "ready": true,
       "crd": "ready",
       "controller": "ready",
-      "version": "v1.0.0",
+      "version": "1.1.0",
       "namespace": "lens-system-1234abcd",
       "message": ""
     }

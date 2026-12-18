@@ -26,7 +26,7 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
     - `purpose` (`string`, query, optional): currently `model-cache`.
     - `query` (`string`, query, optional): case-insensitive substring matched against `name`.
 
-    Response: returns an `items` array of storage-volume payloads augmented with `inUseCount`, `nodesAdded`, `modelCacheCount`, `modelCacheOwnedPaths` (the Lens-downloaded model folders a file-deleting volume delete would remove), and, for model-cache `local-disk`/`nfs` volumes, `satelliteReadiness: {ready, total}` for the deployment pool namespaces. `adoptedForeign: true` means the home PVC/PV is administrator-owned: Lens never rewrites it and a delete keeps the PVC/PV and files, removing only Lens satellites. Status resolves live objects by volume id or accepted owner alias, or by recorded PVC/PV name when an adopted object has no Lens label; reads are scoped to the volume namespaces and a forbidden namespace degrades only that namespace. `usedBytes` is reserved for future usage tracking and is currently always `null`.
+    Response: returns an `items` array of storage-volume payloads augmented with `inUseCount`, `nodesAdded`, `modelCacheCount`, and `modelCacheOwnedPaths` (the Lens-downloaded model folders a file-deleting volume delete would remove). Model Cache serving Pods mount static `local-disk`/`nfs` sources inline at `/model-cache`; no per-namespace satellite PV/PVC is created. `adoptedForeign: true` means the home PVC/PV is administrator-owned: Lens never rewrites it and a delete keeps the PVC/PV and files, removing only legacy Lens-labelled satellite objects from older releases. Status resolves live objects by volume id or accepted owner alias, or by recorded PVC/PV name when an adopted object has no Lens label; reads are scoped to the volume namespaces and a forbidden namespace degrades only that namespace. `usedBytes` is reserved for future usage tracking and is currently always `null`.
 
     ```json
     {
@@ -46,8 +46,8 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
           "localDisk": {
             "hostPath": "/srv/model-cache"
           },
-          "pvcName": "prism-storage-storage-3e9a0f52",
-          "pvName": "prism-storage-storage-3e9a0f52",
+          "pvcName": "lens-storage-3e9a0f52",
+          "pvName": "lens-storage-3e9a0f52",
           "adoptedForeign": false,
           "knownNodes": [
             "worker-1",
@@ -58,8 +58,7 @@ List Lens storage volumes and optionally filter by cluster, kind, readiness, pur
           "inUseCount": 1,
           "nodesAdded": [],
           "modelCacheCount": 2,
-          "modelCacheOwnedPaths": ["hub/models--Qwen--Qwen2.5-7B-Instruct"],
-          "satelliteReadiness": {"ready": 18, "total": 20}
+          "modelCacheOwnedPaths": ["hub/models--Qwen--Qwen2.5-7B-Instruct"]
         }
       ]
     }
@@ -113,8 +112,8 @@ Get one Lens storage volume by id, including its current node-drift and usage me
       "localDisk": {
         "hostPath": "/srv/model-cache"
       },
-      "pvcName": "prism-storage-storage-3e9a0f52",
-      "pvName": "prism-storage-storage-3e9a0f52",
+      "pvcName": "lens-storage-3e9a0f52",
+      "pvName": "lens-storage-3e9a0f52",
       "knownNodes": [
         "worker-1",
         "worker-2"
@@ -164,7 +163,7 @@ Get live PVC and PV status for selected storage volumes. Unknown ids are ignored
         "storage-3e9a0f52": {
           "persistentVolumeClaims": [
             {
-              "name": "prism-storage-storage-3e9a0f52",
+              "name": "lens-storage-3e9a0f52",
               "namespace": "lens-system-283db094",
               "phase": "Bound",
               "capacity": "500Gi",
@@ -175,9 +174,9 @@ Get live PVC and PV status for selected storage volumes. Unknown ids are ignored
               "volumeMode": "Filesystem",
               "createdAt": "2026-09-23T08:31:12Z",
               "uid": "6ac7d2ef-1b9f-48df-9006-e4dff0b6cc02",
-              "volumeName": "prism-storage-storage-3e9a0f52",
+              "volumeName": "lens-storage-3e9a0f52",
               "persistentVolume": {
-                "name": "prism-storage-storage-3e9a0f52",
+                "name": "lens-storage-3e9a0f52",
                 "namespace": null,
                 "phase": "Bound",
                 "capacity": "500Gi",
@@ -229,11 +228,11 @@ Create and provision a new Lens storage volume. The route registers the pending 
     Request body (`StorageVolumeCreateRequest`):
 
     - `clusterId` (`string`): owning cluster id.
-    - `name` (`string`): volume name; blank allows the route to auto-generate one. Names must be unique **within a cluster** and are compared case-insensitively, so two clusters may each hold an `a100-model-cache` while `Cache` and `cache` collide on one cluster. A collision returns a `409` `storage_volume_name_conflict` problem for an explicit name, or disambiguates an auto-generated name with a numeric suffix. The name is a display label only: the volume's `id` is its identity, and its PVC/PV are named `prism-storage-{id}`.
+    - `name` (`string`): volume name; blank allows the route to auto-generate one. Names must be unique **within a cluster** and are compared case-insensitively, so two clusters may each hold an `a100-model-cache` while `Cache` and `cache` collide on one cluster. A collision returns a `409` `storage_volume_name_conflict` problem for an explicit name, or disambiguates an auto-generated name with a numeric suffix. The name is a display label only: the volume's `id` is its identity, and its PVC/PV are named `lens-{id}` (a reused or adopted volume keeps its existing recorded PVC/PV names).
     - `kind` (`"local-disk" | "nfs" | "dynamic-pvc"`)
     - `capacity` (`string`): Kubernetes quantity like `500Gi`.
     - `readOnly` (`boolean`, default `true`)
-    - `purposes` (`StorageVolumePurpose[]`): for example `model-cache`. A `model-cache` purpose cannot be combined with `kind: "dynamic-pvc"` (validation error); use `local-disk` or `nfs` instead.
+    - `purposes` (`StorageVolumePurpose[]`): for example `model-cache`. A `model-cache` purpose cannot be combined with `kind: "dynamic-pvc"` (validation error); use `local-disk` or `nfs` instead. Serving Pods mount a model-cache volume inline at `/model-cache` from this static source; the home PV/PVC remains the identity, reuse, cleanup, and Model Cache Job anchor.
     - `localDisk` (`LocalDiskSpec`, optional for `local-disk`): supports `hostPath` and optional `namespace` (DNS-1123 label). When omitted, the request and existing rows resolve to the cluster's unified Lens namespace (`lens-system-<short-id>`, such as `lens-system-283db094`). `POST /api/v1/storage/volumes/preflight` includes per-namespace `Role` and `RoleBinding` (`lens-storage-operator`) RBAC bootstrap for Non-Admin users when needed.
     - `nfs` (`NfsSpec`, optional for `nfs`): supports `server`, `path`, and optional `namespace` (same DNS-1123 label, cluster Lens namespace default, and preflight `lens-storage-operator` RBAC bootstrap behavior as `localDisk.namespace`).
     - `dynamicPvc` (`DynamicPvcSpec`, optional for `dynamic-pvc`)
@@ -490,7 +489,7 @@ Delete a Lens storage volume registration and, where relevant, its Kubernetes re
     - `keep_model_files` (`boolean`, query, default `false`): keep model files on disk while deleting only their Lens records.
     - `keep_kubernetes_objects` (`boolean`, query, default `false`; aliases `keepKubernetesObjects` and `keepPvAndPvc`): keep the PersistentVolume and PersistentVolumeClaim so a later registration can adopt them. Keeping the objects also keeps the model files.
 
-    Unknown query parameters return `422`. Deletion is blocked outright (`409` `storage_volume_in_use`) while the volume is referenced by one or more deployment executions; Model Cache entries on the volume no longer block deletion -- they are cascade-deleted (optionally keeping their files) as part of the background cleanup instead. With `keep_model_files=false`, only entries whose `origin` is `downloaded` are file-deletable; imported, adopted, legacy, and unknown-origin entries keep their files. Files are also kept when another live volume exposes the same physical source (same physical cluster and normalized hostPath, or same NFS server/path; unknown cluster identity counts as shared) or still has an entry with the same cache path. Local-disk cleanup Jobs are pinned per node; NFS uses one unpinned Job. For `adoptedForeign` volumes the file/PV options are forced to keep: the administrator-owned PVC/PV and files stay, and only Lens satellites are removed. If the identity cannot verify or delete the PV, DELETE returns `409 storage_cleanup_required` with the administrator preflight and script; it never leaves the volume record `failed`. Immediately after the administrator script, DELETE may still return `409` until the next Prometheus scrape (~30–60 s) confirms the PVC/PV are gone. A volume kept with `keep_kubernetes_objects=true` can be adopted by a re-registration: Lens scans Lens-labelled PV/PVC pairs, matches the source path/server, capacity, access mode, and namespace, re-labels the pair with the new volume id, and then runs the normal model scan.
+    Unknown query parameters return `422`. Deletion is blocked outright (`409` `storage_volume_in_use`) while the volume is referenced by one or more deployment executions; Model Cache entries on the volume no longer block deletion -- they are cascade-deleted (optionally keeping their files) as part of the background cleanup instead. With `keep_model_files=false`, only entries whose `origin` is `downloaded` are file-deletable; imported, adopted, legacy, and unknown-origin entries keep their files. Files are also kept when another live volume exposes the same physical source (same physical cluster and normalized hostPath, or same NFS server/path; unknown cluster identity counts as shared) or still has an entry with the same cache path. Local-disk cleanup Jobs are pinned per node; NFS uses one unpinned Job. For `adoptedForeign` volumes the file/PV options are forced to keep: the administrator-owned PVC/PV and files stay, and only legacy Lens-labelled satellite objects from older releases are removed. Deleting a volume removes its home PVC/PV and any legacy Lens-labelled per-namespace satellite PVCs/PVs via the accepted owner selector (volume id plus recorded owner aliases, excluding ids still owned by another live volume). If the identity cannot verify or delete the PV, DELETE returns `409 storage_cleanup_required` with the administrator preflight and script; it never leaves the volume record `failed`. Immediately after the administrator script, DELETE may still return `409` until the next Prometheus scrape (~30–60 s) confirms the PVC/PV are gone. A volume kept with `keep_kubernetes_objects=true` can be adopted by a re-registration: Lens scans Lens-labelled PV/PVC pairs, matches the source path/server, capacity, access mode, and namespace, re-labels the pair with the new volume id, and then runs the normal model scan.
 
     Response: the volume record as it enters `deleting` state.
 
@@ -509,8 +508,8 @@ Delete a Lens storage volume registration and, where relevant, its Kubernetes re
       "localDisk": {
         "hostPath": "/srv/model-cache"
       },
-      "pvcName": "prism-storage-storage-3e9a0f52",
-      "pvName": "prism-storage-storage-3e9a0f52",
+      "pvcName": "lens-storage-3e9a0f52",
+      "pvName": "lens-storage-3e9a0f52",
       "knownNodes": [
         "worker-1",
         "worker-2"

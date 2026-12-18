@@ -1,4 +1,5 @@
 import hashlib
+import json
 import shlex
 from dataclasses import replace
 from pathlib import Path
@@ -794,7 +795,9 @@ async def test_optimized_baseline_and_prepared_router_wire_post_renderer_when_no
         GuideDeploymentArtifact("optimized-baseline", "hash", manifest_ref=str(overlay), source_ref="a" * 40),
         {"namespace": "test-run"},
     )
-    assert "--post-renderer" in commands[0]
+    assert [command[1] for command in commands if command[0] == "helm"] == ["template", "upgrade"]
+    assert "--post-renderer" not in commands[0]
+    assert "--post-renderer" in commands[1]
 
     commands.clear()
     from llm_d_lens.core.hashing import stable_hash
@@ -817,9 +820,11 @@ async def test_optimized_baseline_and_prepared_router_wire_post_renderer_when_no
         ),
         {"namespace": "test-run"},
     )
-    helm_cmd = next(cmd for cmd in commands if cmd[0] == "helm")
+    helm_commands = [cmd for cmd in commands if cmd[0] == "helm"]
     apply_cmd = next(cmd for cmd in commands if cmd[:2] == ["kubectl", "apply"])
-    assert "--post-renderer" in helm_cmd
+    assert [cmd[1] for cmd in helm_commands] == ["template", "upgrade"]
+    assert "--post-renderer" not in helm_commands[0]
+    assert "--post-renderer" in helm_commands[1]
     assert "--post-renderer" not in apply_cmd
 
     # __new__-constructed adapter and ConfigurationManifestAdapter.validate_prepared_router(..., cluster_id=...)
@@ -862,9 +867,106 @@ async def test_optimized_baseline_and_prepared_router_wire_post_renderer_when_no
         {"namespace": "test-run"},
     )
     assert seen_bins == [Path("/opt/helm4")]
-    assert commands[0][-2:] == ["--post-renderer", "strip-metrics-auth-rbac"]
-    assert seen_plugins_dirs == [seen_plugins_dirs[0]] and seen_plugins_dirs[0] is not None
+    template_cmd = next(cmd for cmd in commands if cmd[1] == "template")
+    upgrade_cmd = next(cmd for cmd in commands if cmd[1] == "upgrade")
+    assert "--post-renderer" not in template_cmd
+    assert upgrade_cmd[-2:] == ["--post-renderer", "strip-metrics-auth-rbac"]
+    assert seen_plugins_dirs[commands.index(template_cmd)] is None
+    assert seen_plugins_dirs[commands.index(upgrade_cmd)] is not None
     assert deployment_bundle.active_helm_post_renderer_plugins_dir() is None
+
+
+@pytest.mark.asyncio
+async def test_direct_install_and_deploy_reconcile_before_upgrade(tmp_path, monkeypatch):
+    from llm_d_lens.deploy.providers import deployment_bundle
+
+    monkeypatch.setattr(deployment_bundle, "prism_temp_root", lambda *args: tmp_path / "post-renderers")
+    monkeypatch.setattr(deployment_bundle, "resolve_helm_rbac_mode", AsyncMock(return_value=True))
+    adapter, overlay = _adapter(tmp_path)
+    commands: list[list[str]] = []
+    rendered = yaml.safe_dump(
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "router-epp", "namespace": "test-run"},
+            "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+        },
+        sort_keys=False,
+    )
+    live = {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": "router-epp",
+            "namespace": "test-run",
+            "labels": {
+                "app.kubernetes.io/managed-by": "llm-d-prism",
+                "llm-d-prism.io/namespace": "test-run",
+            },
+        },
+    }
+
+    async def runner(command):
+        commands.append(list(command))
+        if command[0] == "helm" and command[1] == "template":
+            return 0, rendered, ""
+        if command[:3] == ["kubectl", "get", "role/router-epp"]:
+            return 0, json.dumps(live), ""
+        if command[:3] == ["kubectl", "delete", "role/router-epp"]:
+            return 0, "deleted", ""
+        if command[0] == "helm" and command[1] == "upgrade":
+            return 0, "ok", ""
+        return 0, "ok", ""
+
+    adapter._command_runner = runner
+
+    def assert_reconcile_before_upgrade():
+        template_index = next(
+            index for index, command in enumerate(commands) if command[0] == "helm" and command[1] == "template"
+        )
+        get_index = next(
+            index for index, command in enumerate(commands) if command[:3] == ["kubectl", "get", "role/router-epp"]
+        )
+        delete_index = next(
+            index for index, command in enumerate(commands) if command[:3] == ["kubectl", "delete", "role/router-epp"]
+        )
+        upgrade_index = next(
+            index for index, command in enumerate(commands) if command[0] == "helm" and command[1] == "upgrade"
+        )
+        assert template_index < get_index < delete_index < upgrade_index
+        helm_commands = [command for command in commands if command[0] == "helm"]
+        assert [command[1] for command in helm_commands] == ["template", "upgrade"]
+        assert "--post-renderer" not in helm_commands[0]
+        assert "--post-renderer" in helm_commands[1]
+
+    await adapter.install_published_router(
+        GuideDeploymentArtifact("optimized-baseline", "hash", manifest_ref=str(overlay), source_ref="a" * 40),
+        {"namespace": "test-run"},
+    )
+    assert_reconcile_before_upgrade()
+
+    commands.clear()
+    from llm_d_lens.core.hashing import stable_hash
+    from llm_d_lens.deploy.providers.optimized_baseline import _tree_checksum
+
+    manifest_checksum = stable_hash(
+        {
+            "overlay": _tree_checksum(adapter._policy.overlay_path),
+            "router_values": adapter._policy.router_values_path.read_text(encoding="utf-8"),
+        }
+    )
+    await adapter.deploy(
+        GuideDeploymentArtifact(
+            "optimized-baseline",
+            "hash",
+            manifest_ref=str(overlay),
+            source_ref="source",
+            guide_content_hash="hash",
+            manifest_checksum=manifest_checksum,
+        ),
+        {"namespace": "test-run"},
+    )
+    assert_reconcile_before_upgrade()
 
 
 @pytest.mark.asyncio

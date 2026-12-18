@@ -33,6 +33,8 @@ from llm_d_lens.storage.store import default_store
 
 cluster_router = importlib.import_module("llm_d_lens.cluster.router")
 
+_real_cluster_is_ready = service.cluster_is_ready
+
 CLUSTER_ID = "01234567"
 
 
@@ -2801,6 +2803,39 @@ def test_list_clusters_exposes_kubeconfig_namespace():
     assert by_id[c_no_ns.id]["kubeconfigNamespace"] is None
 
 
+def test_list_clusters_reports_unloadable_kubeconfig_cluster_as_not_ready(monkeypatch):
+    from kubernetes.aio.config.config_exception import ConfigException
+
+    monkeypatch.setattr(service, "cluster_is_ready", _real_cluster_is_ready)
+    malformed = registry.create_cluster(
+        "list-malformed",
+        "",
+        "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n",
+        draft=False,
+    )
+    healthy = registry.create_cluster(
+        "list-healthy",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=False,
+    )
+
+    async def fake_kubectl(args, *, cluster_id=None, **_kwargs):
+        if cluster_id == malformed.id:
+            raise ConfigException("Kubernetes configuration or authentication failed")
+        return CommandResult(tuple(args), 0, "ok\n", "")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+
+    with TestClient(app) as client:
+        response = client.get("/api/cluster/clusters")
+
+    assert response.status_code == 200, response.text
+    by_id = {item["id"]: item for item in response.json()["items"]}
+    assert by_id[malformed.id]["ready"] is False
+    assert by_id[healthy.id]["ready"] is True
+
+
 def test_put_plan_defaults_storage_to_lens_storage_cluster_id_without_auto_aligning(monkeypatch):
     cluster = registry.create_cluster(
         "put-storage-no-auto-align",
@@ -3888,7 +3923,7 @@ def test_permission_check_reports_pool_admin_and_remediation_renders_the_pool_sc
         assert "namespace-pool.admin" not in script
 
 
-def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_script(monkeypatch):
+def test_permission_check_model_cache_storage_needs_no_satellite_operation(monkeypatch):
     from llm_d_lens.cluster import component_detection
     from llm_d_lens.deploy import namespace_pool
 
@@ -3902,7 +3937,7 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
             answered = []
             for item in body["items"]:
                 attrs = item["spec"]["resourceAttributes"]
-                # The edit identity may not create/patch/delete cluster-scoped PVs.
+                # The edit identity may not manage cluster-scoped PVs.
                 allowed = not (
                     attrs["resource"] == "persistentvolumes" and attrs["verb"] in {"create", "patch", "delete"}
                 )
@@ -3924,13 +3959,7 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
 
     async def fake_states(_cluster, state, **_kwargs):
         return {
-            spec.key: {
-                "state": (
-                    component_detection.COMPONENT_STATE_ABSENT
-                    if spec.key.startswith("storage-satellites:")
-                    else component_detection.COMPONENT_STATE_SKIPPED
-                )
-            }
+            spec.key: {"state": component_detection.COMPONENT_STATE_SKIPPED}
             for spec in component_detection.component_specs(state.plan, cluster_id=_cluster.id)
         }
 
@@ -3959,7 +3988,7 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
     monkeypatch.setattr(namespace_pool, "refresh_pool", fake_refresh)
     monkeypatch.setattr(namespace_pool, "pool_status", fake_status)
 
-    cluster = _cluster("storage-satellites-admin")
+    cluster = _cluster("storage-satellites-removed")
     with TestClient(app) as client:
         _store_plan(
             client,
@@ -3979,15 +4008,13 @@ def test_permission_check_reports_storage_satellites_as_admin_before_the_pool_sc
         check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
         assert check.status_code == 200, check.text
         admin_ids = [entry["id"] for entry in check.json()["adminOperations"]]
-        assert "storage.satellites" in admin_ids
+        assert "storage.satellites" not in admin_ids
 
         remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
         assert remediation.status_code == 200, remediation.text
         script = remediation.json()["script"]
         assert "echo POOL_INIT" in script
-        assert "Pre-creating Model Cache satellites" in script
-        # Pool namespaces must exist before the satellite claims are applied.
-        assert script.index("echo POOL_INIT") < script.index("Pre-creating Model Cache satellites")
+        assert "Pre-creating Model Cache satellites" not in script
         import subprocess
 
         syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, check=False)
@@ -4831,6 +4858,114 @@ def test_component_detection_uses_authoritative_marker_results_for_unknown_live_
     assert lws["version"] == "v1.0.0"
 
 
+def test_component_detection_reports_outdated_upgrade_and_unverified_skip(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    cluster = _cluster("detection-outdated")
+    pinned = {
+        "gateways.gateway.networking.k8s.io": "v1.7.0",
+        "httproutes.gateway.networking.k8s.io": "v1.7.0",
+        "inferencepools.inference.networking.k8s.io": "v1.6.2",
+        "inferencemodelrewrites.llm-d.ai": "v1.1.0",
+    }
+    bundles = {
+        "gateway_api": {"version": "v1.6.2", "requiredVersion": "v1.7.0", "status": "older"},
+        "gateway_api_inference_extension": {
+            "version": "v1.6.2",
+            "requiredVersion": "v1.6.2",
+            "status": "match",
+        },
+        "llm_d_router": {"version": "v1.1.0", "requiredVersion": "v1.1.0", "status": "match"},
+    }
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return {
+            "gateway.crds": component_detection.ComponentDetection(
+                key="gateway.crds",
+                title="Pinned Gateway API CRDs",
+                state=component_detection.COMPONENT_STATE_OUTDATED,
+                namespace="lens-gateway",
+                version="v1.6.2",
+                metadata={
+                    "versionVerified": False,
+                    "versionSource": "crd-annotation",
+                    "crdVersions": {"gateways.gateway.networking.k8s.io": "v1.6.2"},
+                    "requiredCrdVersions": pinned,
+                    "bundles": bundles,
+                },
+            ),
+            "stack.crds": component_detection.ComponentDetection(
+                key="stack.crds",
+                title="Pinned llm-d stack CRDs",
+                state=component_detection.COMPONENT_STATE_SKIPPED,
+                namespace="lens-gateway",
+                metadata={
+                    "versionVerified": False,
+                    "versionSource": "api-discovery",
+                    "requiredCrdVersions": pinned,
+                    "bundles": {name: {**info, "status": "unverified"} for name, info in bundles.items()},
+                },
+            ),
+        }
+
+    async def no_pool(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record", fake_detect)
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+    monkeypatch.setattr(namespace_pool, "pool_status", no_pool)
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+            stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
+        )
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    components = {component["key"]: component for component in body["components"]}
+    outdated = components["gateway.crds"]
+    assert outdated["state"] == "outdated"
+    assert outdated["action"] == "upgrade"
+    assert outdated["metadata"]["versionVerified"] is False
+    assert outdated["metadata"]["requiredCrdVersions"] == pinned
+    assert outdated["metadata"]["bundles"]["gateway_api"]["status"] == "older"
+    assert "gateway.crds" in body["install"]
+    unverified = components["stack.crds"]
+    assert unverified["state"] == "skipped-existing"
+    assert unverified["action"] == "skip"
+    assert unverified["metadata"]["versionVerified"] is False
+    assert unverified["metadata"]["versionSource"] == "api-discovery"
+    assert "stack.crds" in body["skipped"]
+    assert body["errors"] == []
+    assert body["adminRequired"] == []
+
+
+def test_cluster_crds_endpoint_is_unchanged(monkeypatch):
+    from llm_d_lens.cluster import gateway_crds
+
+    expected = {
+        "gateway_api": "ready",
+        "gateway_api_inference_extension": "unknown",
+        "llm_d_router": "missing",
+    }
+
+    async def fake_status(_cluster_id):
+        return dict(expected)
+
+    monkeypatch.setattr(gateway_crds, "gateway_crds_status", fake_status)
+    cluster = _cluster("crds-endpoint")
+    with TestClient(app) as client:
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/crds")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+
+
 def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     from llm_d_lens.cluster import component_detection
     from llm_d_lens.infrastructure.process import CommandResult
@@ -4973,7 +5108,20 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
                     title="Pinned Gateway API CRDs",
                     state=component_detection.COMPONENT_STATE_SKIPPED,
                     namespace=namespace,
-                    metadata={"source": "legacy-marker", "verifiedAt": "2026-02-01T00:00:00Z"},
+                    metadata={
+                        "source": "legacy-marker",
+                        "verifiedAt": "2026-02-01T00:00:00Z",
+                        "versionVerified": False,
+                        "versionSource": "api-discovery",
+                        "requiredCrdVersions": {"gateways.gateway.networking.k8s.io": "v1.7.0"},
+                        "bundles": {
+                            "gateway_api": {
+                                "version": None,
+                                "requiredVersion": "v1.7.0",
+                                "status": "unverified",
+                            }
+                        },
+                    },
                 ),
                 "monitoring": component_detection.ComponentDetection(
                     key="monitoring",
@@ -5020,6 +5168,13 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert "authzHost" not in body["suggestions"]["gateway"]
     assert body["suggestions"]["imagePrepullEnabled"] is False
     assert body["components"][0]["source"] == "legacy-marker"
+    gateway_crds_component = next(component for component in body["components"] if component["key"] == "gateway.crds")
+    assert gateway_crds_component["action"] == "skip"
+    assert gateway_crds_component["source"] == "legacy-marker"
+    assert gateway_crds_component["metadata"]["source"] == "legacy-marker"
+    assert gateway_crds_component["metadata"]["versionVerified"] is False
+    assert gateway_crds_component["metadata"]["versionSource"] == "api-discovery"
+    assert gateway_crds_component["metadata"]["bundles"]["gateway_api"]["status"] == "unverified"
 
 
 def test_inspect_without_monitoring_evidence_suggests_no_existing_stack(monkeypatch):
@@ -5567,6 +5722,96 @@ def test_record_satisfaction_allows_exporter_install_but_not_the_monitor():
     assert not cluster_router._record_may_satisfy(_op("monitoring.accelerator.intel_gpu.monitor", "monitor:intel_gpu"))
 
 
+def test_outdated_component_is_not_satisfied_by_an_old_admin_record():
+    import importlib
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.operations import Operation, OperationApply, OperationRequirement
+    from llm_d_lens.cluster.plan import normalize_plan
+
+    cluster_router = importlib.import_module("llm_d_lens.cluster.router")
+    plan = normalize_plan(
+        _plan_data(gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"}),
+        cluster_id=CLUSTER_ID,
+    )
+    requirement = component_detection.versioned_component_requirements(plan)["gateway.crds"]
+    pinned = {name: str(version) for name, version in requirement.required_crd_versions.items()}
+    operation = Operation(
+        id="gateway.crds",
+        step="gateway",
+        title="gateway.crds",
+        scope="cluster",
+        namespace=None,
+        apply=OperationApply(kind="command", argv=("kubectl", "apply")),
+        requirement=OperationRequirement(checks=()),
+        component_key="gateway.crds",
+    )
+    record_states = {"gateway.crds": "done"}
+    outdated = {"gateway.crds": {"state": "outdated", "action": "upgrade"}}
+    skipped_unproven = {"gateway.crds": {"state": "skipped-existing"}}
+    skipped_proven = {
+        "gateway.crds": {
+            "state": "skipped-existing",
+            "metadata": {
+                "crdVersions": pinned,
+                "requiredCrdVersions": pinned,
+                "versionVerified": True,
+                "versionSource": "lens-apply",
+            },
+        }
+    }
+
+    assert [
+        item.id
+        for item in cluster_router._filter_record_satisfied_operations([operation], record_states, outdated, plan=plan)
+    ] == ["gateway.crds"]
+    assert [
+        item.id
+        for item in cluster_router._filter_record_satisfied_operations(
+            [operation], record_states, skipped_unproven, plan=plan
+        )
+    ] == ["gateway.crds"]
+    assert (
+        cluster_router._filter_record_satisfied_operations([operation], record_states, skipped_proven, plan=plan) == []
+    )
+    assert (
+        cluster_router._operation_satisfaction(
+            [operation],
+            states=outdated,
+            ledger={},
+            marker=None,
+            report=None,
+            record_states=record_states,
+            plan=plan,
+        )["gateway.crds"]
+        != "satisfied-record"
+    )
+    assert (
+        cluster_router._operation_satisfaction(
+            [operation],
+            states=skipped_unproven,
+            ledger={},
+            marker=None,
+            report=None,
+            record_states=record_states,
+            plan=plan,
+        )["gateway.crds"]
+        == "advisory"
+    )
+    assert (
+        cluster_router._operation_satisfaction(
+            [operation],
+            states=skipped_proven,
+            ledger={},
+            marker=None,
+            report=None,
+            record_states=record_states,
+            plan=plan,
+        )["gateway.crds"]
+        == "satisfied-record"
+    )
+
+
 def test_reused_namespace_monitor_is_the_only_admin_operation_when_unverifiable(monkeypatch):
     """The exporter install is record-provable; the Lens-owned ServiceMonitor
     stays live-detected, so an unreadable/absent monitor is genuine admin work."""
@@ -5730,6 +5975,51 @@ def test_permission_check_allows_admin_downstream_of_a_version_mismatched_compon
     assert "gateway.manifests" in {entry["id"] for entry in body["adminOperations"]}
 
 
+def test_permission_check_allows_outdated_crds_upgrade_instead_of_blocking(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        if spec.key == "gateway.crds":
+            return {
+                "state": component_detection.COMPONENT_STATE_OUTDATED,
+                "detail": "CRD bundle is older; Lens will apply the pinned bundle",
+                "action": "upgrade",
+                "metadata": {
+                    "versionVerified": False,
+                    "requiredCrdVersions": {"gateways.gateway.networking.k8s.io": "v1.7.0"},
+                },
+            }
+        return {"state": component_detection.COMPONENT_STATE_ABSENT}
+
+    _mock_denied_permission_evaluation(monkeypatch, states)
+    cluster = _cluster("outdated-upstream-crds")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": "lens-gateway",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token",
+                "secretName": "hf-token",
+                "secretNamespace": "lens-gateway",
+                "secretNamespaceMode": "existing",
+            },
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    blocked_ids = {entry["id"] for entry in body["blockedOperations"]}
+    assert "gateway.crds" not in blocked_ids
+    assert "gateway.crds" in {entry["id"] for entry in body["adminOperations"]}
+    assert body["status"] != "blocked", body["blockedOperations"]
+
+
 def test_permission_check_allows_admin_downstream_of_unhealthy_monitoring(monkeypatch):
     from llm_d_lens.cluster import component_detection
 
@@ -5759,3 +6049,840 @@ def test_permission_check_allows_admin_downstream_of_unhealthy_monitoring(monkey
     assert "monitoring.stack" in blocked
     assert blocked["monitoring.stack"]["missing"][0]["reason"] == "Prometheus has no query Service"
     assert "monitoring.grafana" in {entry["id"] for entry in body["adminOperations"]}
+
+
+def _versioned_plan(provider: str = "istio", *, lws_enabled: bool = False, crds_enabled: bool = False):
+    from llm_d_lens.cluster.plan import normalize_plan
+
+    return normalize_plan(
+        _plan_data(
+            gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"},
+            stack={"lwsEnabled": lws_enabled, "crdsEnabled": crds_enabled, "imagePrepullEnabled": False},
+        ),
+        cluster_id=CLUSTER_ID,
+    )
+
+
+def _versioned_states(plan, overrides: dict[str, dict] | None = None) -> dict[str, dict]:
+    from llm_d_lens.cluster import component_detection
+
+    states = {
+        spec.key: {"state": component_detection.COMPONENT_STATE_SKIPPED}
+        for spec in component_detection.component_specs(plan)
+    }
+    states.update(overrides or {})
+    return states
+
+
+def test_classify_advisory_operations_moves_only_unproven_versioned_operations():
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.evaluator import OperationReport
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _versioned_plan()
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    unverified = {
+        "gateway.crds": {
+            "state": component_detection.COMPONENT_STATE_SKIPPED,
+            "metadata": {"versionVerified": False},
+        }
+    }
+    states = _versioned_states(plan, unverified)
+
+    def report_with_admin(operation_id: str) -> OperationReport:
+        return OperationReport(
+            plan_hash="plan-hash",
+            plan_version="7",
+            status="admin_required",
+            sufficient=False,
+            checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+            user_operations=[],
+            admin_operations=[{"id": operation_id, "executor": "admin", "title": "CRDs", "step": "gateway"}],
+            lens_operations=[],
+            missing=[],
+            marker={"namespace": "default", "name": "marker", "status": "missing", "verified": False},
+        )
+
+    advisory = cluster_router._classify_advisory_operations(
+        operations,
+        report_with_admin("gateway.crds"),
+        states,
+        plan,
+    )
+    assert advisory.status == "ready"
+    assert advisory.sufficient is True
+    assert advisory.admin_operations == []
+    assert advisory.advisory_operations == [
+        {
+            "id": "gateway.crds",
+            "executor": "admin",
+            "title": "CRDs",
+            "step": "gateway",
+            "missing": [],
+            "advisoryReason": "version-unverified",
+            "adminActionable": True,
+        }
+    ]
+
+    outdated = _versioned_states(
+        plan,
+        {
+            "gateway.crds": {
+                "state": component_detection.COMPONENT_STATE_OUTDATED,
+                "action": "upgrade",
+                "metadata": {"versionVerified": False},
+            }
+        },
+    )
+    blocking = cluster_router._classify_advisory_operations(
+        operations,
+        report_with_admin("gateway.crds"),
+        outdated,
+        plan,
+    )
+    assert blocking.status == "admin_required"
+    assert blocking.sufficient is False
+    assert [entry["id"] for entry in blocking.admin_operations] == ["gateway.crds"]
+    assert blocking.advisory_operations == []
+
+
+def test_classify_advisory_operations_marks_healthy_unversioned_lws_non_actionable():
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.evaluator import OperationReport
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _versioned_plan("gke", lws_enabled=True)
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    states = _versioned_states(
+        plan,
+        {
+            "lws": {"state": component_detection.COMPONENT_STATE_INSTALLED},
+            "lws.crds": {"state": component_detection.COMPONENT_STATE_ABSENT},
+        },
+    )
+    report = OperationReport(
+        plan_hash="plan-hash",
+        plan_version="7",
+        status="admin_required",
+        sufficient=False,
+        checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+        admin_operations=[{"id": "lws.controller", "executor": "admin"}],
+    )
+    advisory = cluster_router._classify_advisory_operations(operations, report, states, plan)
+    assert advisory.status == "ready"
+    assert advisory.sufficient is True
+    assert advisory.admin_operations == []
+    [entry] = advisory.advisory_operations
+    assert entry["id"] == "lws.controller"
+    assert entry["advisoryReason"] == "version-unverified-no-admin-action"
+    assert entry["adminActionable"] is False
+
+
+def test_advisory_candidate_in_a_blocking_admin_dependency_closure_stays_blocking():
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.evaluator import OperationReport
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _versioned_plan()
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    states = _versioned_states(
+        plan,
+        {"gateway.crds": {"state": component_detection.COMPONENT_STATE_SKIPPED}},
+    )
+    report = OperationReport(
+        plan_hash="plan-hash",
+        plan_version="7",
+        status="admin_required",
+        sufficient=False,
+        checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+        admin_operations=[
+            {"id": "gateway.crds", "executor": "admin"},
+            {"id": "gateway.manifests", "executor": "admin"},
+        ],
+    )
+    result = cluster_router._classify_advisory_operations(operations, report, states, plan)
+    assert result.status == "admin_required"
+    assert result.sufficient is False
+    assert [entry["id"] for entry in result.admin_operations] == ["gateway.crds", "gateway.manifests"]
+    assert result.advisory_operations == []
+
+
+def test_sanitize_versioned_marker_drops_unproven_operations_and_recomputes_marker_status():
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _versioned_plan()
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    marker = {
+        "namespace": "default",
+        "name": "marker",
+        "status": "complete",
+        "verified": True,
+        "operations": ["gateway.crds", "gateway.manifests"],
+        "operationStates": {"gateway.crds": "skipped-existing", "gateway.manifests": "done"},
+        "components": {"gateway.crds": {"state": "skipped-existing", "metadata": {"versionVerified": False}}},
+    }
+    sanitized = cluster_router._sanitize_versioned_marker(
+        marker,
+        plan,
+        operations=operations,
+        admin_ids=["gateway.crds", "gateway.manifests"],
+    )
+    assert sanitized["operations"] == ["gateway.manifests"]
+    assert sanitized["operationStates"] == {"gateway.manifests": "done"}
+    assert sanitized["status"] == "partial"
+    assert sanitized["verified"] is False
+
+    requirement = component_detection.versioned_component_requirements(plan)["gateway.crds"]
+    pinned = {name: str(version) for name, version in requirement.required_crd_versions.items()}
+    proven_marker = {
+        **marker,
+        "components": {
+            "gateway.crds": {
+                "state": "skipped-existing",
+                "metadata": {
+                    "crdVersions": pinned,
+                    "requiredCrdVersions": pinned,
+                    "versionVerified": True,
+                    "versionSource": "lens-apply",
+                },
+            }
+        },
+    }
+    kept = cluster_router._sanitize_versioned_marker(
+        proven_marker,
+        plan,
+        operations=operations,
+        admin_ids=["gateway.crds", "gateway.manifests"],
+    )
+    assert kept["operations"] == ["gateway.crds", "gateway.manifests"]
+    assert kept["status"] == "complete"
+    assert kept["verified"] is True
+
+
+def test_plan_advisory_remediation_promotes_dependencies_and_drops_blocked_ones():
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _versioned_plan("gke", lws_enabled=True)
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    advisory = [{"id": "lws.controller", "advisoryReason": "version-unverified", "adminActionable": True}]
+    admin_ids, advisory_ids = cluster_router._plan_advisory_remediation(
+        operations,
+        [],
+        advisory,
+        {"lws.namespace": "pending-user", "lws.crds": "pending-user", "lws.controller": "advisory"},
+        (),
+        (),
+    )
+    assert admin_ids == ["lws.namespace", "lws.crds"]
+    assert advisory_ids == ["lws.controller"]
+
+    # A blocking admin operation keeps its promoted dependency before it.
+    admin_ids, advisory_ids = cluster_router._plan_advisory_remediation(
+        operations,
+        ["lws.crds"],
+        advisory,
+        {"lws.namespace": "pending-user", "lws.crds": "pending-admin", "lws.controller": "advisory"},
+        (),
+        (),
+    )
+    assert admin_ids == ["lws.namespace", "lws.crds"]
+    assert advisory_ids == ["lws.controller"]
+
+    admin_ids, advisory_ids = cluster_router._plan_advisory_remediation(
+        operations,
+        [],
+        advisory,
+        {
+            "lws.namespace": "satisfied-detection",
+            "lws.crds": "satisfied-detection",
+            "lws.controller": "advisory",
+        },
+        ("lws.namespace", "lws.crds"),
+        (),
+    )
+    assert admin_ids == []
+    assert advisory_ids == ["lws.controller"]
+
+    admin_ids, advisory_ids = cluster_router._plan_advisory_remediation(
+        operations,
+        [],
+        advisory,
+        {"lws.namespace": "pending-user", "lws.crds": "blocked", "lws.controller": "advisory"},
+        (),
+        ("lws.crds",),
+    )
+    assert admin_ids == []
+    assert advisory_ids == []
+
+    admin_ids, advisory_ids = cluster_router._plan_advisory_remediation(
+        operations,
+        [],
+        [
+            {
+                "id": "lws.controller",
+                "advisoryReason": "version-unverified-no-admin-action",
+                "adminActionable": False,
+            }
+        ],
+        {"lws.controller": "advisory"},
+        (),
+        (),
+    )
+    assert admin_ids == []
+    assert advisory_ids == []
+
+
+def test_permission_check_reports_unverified_versioned_component_as_advisory(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        return {"state": component_detection.COMPONENT_STATE_SKIPPED}
+
+    async def allowed(*_args, **_kwargs):
+        return True
+
+    class _AdvisoryRunner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            command = tuple(argv[:3])
+            if command == ("kubectl", "get", "--raw"):
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if command == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 1, "", "Error from server (NotFound)")
+            if command in {("kubectl", "create", "-f"), ("kubectl", "create", "-o")}:
+                body = json.loads(input)
+                items = []
+                for item in body["items"]:
+                    attrs = item["spec"]["resourceAttributes"]
+                    denied = attrs.get("group") == "apiextensions.k8s.io" and attrs.get("resource") == (
+                        "customresourcedefinitions"
+                    )
+                    items.append(
+                        {
+                            "apiVersion": "authorization.k8s.io/v1",
+                            "kind": "SelfSubjectAccessReview",
+                            "spec": item["spec"],
+                            "status": {"allowed": not denied},
+                        }
+                    )
+                return CommandResult(
+                    tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": items}), ""
+                )
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden)")
+
+    from llm_d_lens.cluster import evaluator
+
+    _mock_denied_permission_evaluation(monkeypatch, states)
+    monkeypatch.setattr(evaluator, "_default_runner", lambda _cluster_id: _AdvisoryRunner())
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
+    cluster = _cluster("advisory-unverified-crds")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespace": "lens-gateway",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token",
+                "secretName": "hf-token",
+                "secretNamespace": "lens-gateway",
+                "secretNamespaceMode": "existing",
+            },
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "ready", body
+    assert body["sufficient"] is True
+    assert body["adminOperations"] == []
+    advisory = {entry["id"]: entry for entry in body["advisoryOperations"]}
+    assert "gateway.crds" in advisory
+    entry = advisory["gateway.crds"]
+    assert entry["executor"] == "admin"
+    assert entry["step"]
+    assert entry["title"]
+    assert entry["advisoryReason"] == "version-unverified"
+    assert entry["adminActionable"] is True
+    assert isinstance(entry["missing"], list)
+
+    with TestClient(app) as client:
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["adminOperations"] == ["gateway.crds"]
+    assert "# advisoryOperations: gateway.crds" in body["script"]
+    assert "# adminOperations: " in body["script"]
+    assert f"MARKER_NAME=lens-admin-handoff-{stored['planHash'][:16]}" in body["script"]
+    assert "append_done gateway.crds" in body["script"]
+
+
+def test_operation_satisfaction_requires_current_pin_proof_for_versioned_operations():
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.cluster.operations import build_operations
+
+    plan = _versioned_plan()
+    operations = build_operations(plan, cluster_id=CLUSTER_ID)
+    operation = next(item for item in operations if item.id == "gateway.crds")
+    requirement = component_detection.versioned_component_requirements(plan)["gateway.crds"]
+    pinned = {name: str(version) for name, version in requirement.required_crd_versions.items()}
+    unproven = {"gateway.crds": {"state": component_detection.COMPONENT_STATE_SKIPPED}}
+    proven = {
+        "gateway.crds": {
+            "state": component_detection.COMPONENT_STATE_SKIPPED,
+            "metadata": {
+                "crdVersions": pinned,
+                "requiredCrdVersions": pinned,
+                "versionVerified": True,
+                "versionSource": "lens-apply",
+            },
+        }
+    }
+    unproven_marker = {
+        "verified": True,
+        "operations": ["gateway.crds"],
+        "components": {"gateway.crds": {"state": "skipped-existing", "metadata": {"versionVerified": False}}},
+    }
+    proven_marker = {
+        "verified": True,
+        "operations": ["gateway.crds"],
+        "components": {
+            "gateway.crds": {
+                "state": "skipped-existing",
+                "metadata": {
+                    "crdVersions": pinned,
+                    "requiredCrdVersions": pinned,
+                    "versionVerified": True,
+                    "versionSource": "lens-apply",
+                },
+            }
+        },
+    }
+
+    def status(*, states, ledger=None, marker=None, record_states=None):
+        return cluster_router._operation_satisfaction(
+            [operation],
+            states=states,
+            ledger=ledger or {},
+            marker=marker,
+            report=None,
+            record_states=record_states or {},
+            plan=plan,
+        )["gateway.crds"]
+
+    assert status(states=unproven, ledger={"gateway.crds": "user_done"}) == "advisory"
+    assert status(states=unproven, ledger={"gateway.crds": "advisory"}) == "advisory"
+    assert status(states=unproven, marker=unproven_marker) == "advisory"
+    assert status(states=unproven, record_states={"gateway.crds": "done"}) == "advisory"
+    assert status(states=proven) == "satisfied-detection"
+    assert status(states=proven, ledger={"gateway.crds": "admin_done"}) == "done-ledger"
+    assert status(states=unproven, marker=proven_marker) == "done-marker"
+    assert status(states=proven, record_states={"gateway.crds": "done"}) == "satisfied-record"
+
+
+@pytest.mark.asyncio
+async def test_load_admin_record_operation_states_prefers_live_and_clears_stale_cache(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = _cluster("record-live-first")
+    with TestClient(app) as client:
+        _store_plan(client, cluster)
+    state = guard.load_plan(cluster.id)
+    assert state is not None
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda _current: {
+            "recordOperationStates": {"gateway.manifests": "done", "gateway.crds": "done"},
+            "recordClusterId": cluster.id,
+        },
+    )
+
+    monkeypatch.setattr(
+        "llm_d_lens.infrastructure.kubernetes.scoped_runner",
+        lambda _cluster_id: object(),
+    )
+
+    async def live_evidence(*_args, **_kwargs):
+        return (
+            {
+                "status": "complete",
+                "clusterId": cluster.id,
+                "op.gateway.manifests.state": "done",
+                "op.cache.hf-secret.state": "running",
+            },
+            "lens-admin-verification",
+        )
+
+    monkeypatch.setattr(component_detection, "read_admin_evidence", live_evidence)
+    live = await cluster_router._load_admin_record_operation_states(cluster, state)
+    assert live == {"gateway.manifests": "done", "cache.hf-secret": "running"}
+
+    async def missing_evidence(*_args, **_kwargs):
+        return {}, None
+
+    monkeypatch.setattr(component_detection, "read_admin_evidence", missing_evidence)
+    assert await cluster_router._load_admin_record_operation_states(cluster, state) == {}
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert "recordOperationStates" not in stored
+    assert "recordClusterId" not in stored
+
+
+def test_cached_record_states_filter_versioned_entries_and_foreign_cluster_cache():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = _cluster("record-cache-filter")
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda _current: {
+            "recordOperationStates": {
+                "gateway.crds": "done",
+                "gateway.manifests": "done",
+                "cache.hf-secret": "running",
+            },
+            "recordClusterId": cluster.id,
+        },
+    )
+    cached = cluster_router._stored_admin_record_operation_states(cluster.id)
+    assert cached == {"gateway.manifests": "done", "cache.hf-secret": "running"}
+
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda current: {**current, "recordClusterId": "another-cluster"},
+    )
+    assert cluster_router._stored_admin_record_operation_states(cluster.id) == {}
+
+
+def test_invalidate_fresh_component_cache_removes_only_cache():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = _cluster("detection-cache-invalidate")
+    ClusterDao().mutate_component_detections(
+        cluster.id,
+        lambda _current: {
+            "cache": {"planHash": "old", "components": {}},
+            "authoritative": {"gateway.crds": {"state": "installed"}},
+        },
+    )
+    cluster_router._invalidate_fresh_component_cache(cluster.id)
+    stored = ClusterDao().get_component_detections(cluster.id) or {}
+    assert "cache" not in stored
+    assert stored["authoritative"]["gateway.crds"] == {"state": "installed"}
+
+
+def test_component_detection_reuses_restricted_lws_marker_proof_in_lws_system(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    async def unknown(_runner, plan, **_kwargs):
+        return {
+            spec.key: component_detection.ComponentDetection(
+                key=spec.key,
+                title=spec.title,
+                state=component_detection.COMPONENT_STATE_UNKNOWN,
+            )
+            for spec in component_detection.component_specs(plan)
+        }
+
+    async def no_pool(*_args, **_kwargs):
+        return None
+
+    marker_data = {"data": {}}
+
+    async def evidence(_runner, _plan, **_kwargs):
+        return marker_data["data"], component_detection.LEGACY_MARKER_SOURCE
+
+    monkeypatch.setattr(component_detection, "detect_components", unknown)
+    monkeypatch.setattr(component_detection, "read_admin_evidence", evidence)
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+    monkeypatch.setattr(namespace_pool, "pool_status", no_pool)
+
+    cluster = _cluster("lws-marker-proof-current")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+        )
+        state = guard.load_plan(cluster.id)
+        assert state is not None
+        required = next(
+            spec.required_version
+            for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+            if spec.key == "lws"
+        )
+        marker_data["data"] = {
+            "status": "complete",
+            "completedAt": "2026-02-01T00:00:00Z",
+            "component.lws.key": "lws",
+            "component.lws.state": "skipped-existing",
+            "component.lws.namespace": "lws-system",
+            "component.lws.version": required,
+            "component.lws.requiredVersion": required,
+            "component.lws.versionVerified": "true",
+            "component.lws.versionSource": "lws-deployment-label",
+        }
+        current = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+    assert current.status_code == 200, current.text
+    current_lws = next(component for component in current.json()["components"] if component["key"] == "lws")
+    assert current_lws["state"] == component_detection.COMPONENT_STATE_SKIPPED
+    assert current_lws["namespace"] == "lws-system"
+    assert current_lws["version"] == required
+    assert current_lws["requiredVersion"] == required
+    assert current_lws["metadata"]["versionVerified"] is True
+    assert current_lws["metadata"]["versionSource"] == "lws-deployment-label"
+    assert "Reused from the earlier admin handoff" in (current_lws["detail"] or "")
+
+    stale_cluster = _cluster("lws-marker-proof-stale")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            stale_cluster,
+            stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+        )
+        marker_data["data"] = {
+            "status": "complete",
+            "completedAt": "2026-02-01T00:00:00Z",
+            "component.lws.key": "lws",
+            "component.lws.state": "skipped-existing",
+            "component.lws.namespace": "lws-system",
+            "component.lws.version": "0.1.0",
+            "component.lws.requiredVersion": required,
+            "component.lws.versionVerified": "true",
+            "component.lws.versionSource": "lws-deployment-label",
+        }
+        stale = client.get(f"/api/cluster/clusters/{stale_cluster.id}/component-detection")
+    assert stale.status_code == 200, stale.text
+    stale_lws = next(component for component in stale.json()["components"] if component["key"] == "lws")
+    assert stale_lws["state"] == component_detection.COMPONENT_STATE_SKIPPED
+    assert stale_lws["metadata"]["versionVerified"] is False
+    assert "does not verify the currently pinned version" in (stale_lws["detail"] or "")
+
+
+def _lws_permission_states(plan, *, lws_state: dict):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        if spec.key == "lws":
+            return lws_state
+        if spec.key == "lws.crds":
+            pinned = {name: str(version) for name, version in spec.crd_versions if version is not None}
+            return {
+                "state": component_detection.COMPONENT_STATE_SKIPPED,
+                "namespace": spec.namespace,
+                "version": next(iter(pinned.values()), None),
+                "requiredVersion": spec.required_version,
+                "metadata": {
+                    "versionVerified": True,
+                    "versionSource": "lens-apply",
+                    "crdVersions": pinned,
+                    "requiredCrdVersions": pinned,
+                },
+            }
+        return {"state": component_detection.COMPONENT_STATE_SKIPPED}
+
+    return states
+
+
+def _mock_allowed_permission_evaluation(monkeypatch, states_factory) -> None:
+    from llm_d_lens.cluster import component_detection, evaluator
+
+    class _AllowedRunner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            command = tuple(argv[:3])
+            if command == ("kubectl", "get", "--raw"):
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if command == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 1, "", "Error from server (NotFound)")
+            if command in {("kubectl", "create", "-f"), ("kubectl", "create", "-o")}:
+                body = json.loads(input)
+                items = [
+                    {
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectAccessReview",
+                        "spec": item["spec"],
+                        "status": {"allowed": True},
+                    }
+                    for item in body["items"]
+                ]
+                return CommandResult(
+                    tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": items}), ""
+                )
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden)")
+
+    async def fake_states(_cluster, state, **_kwargs):
+        return {
+            spec.key: states_factory(spec)
+            for spec in component_detection.component_specs(state.plan, cluster_id=_cluster.id)
+        }
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    async def keep_marker(_cluster, _plan, marker, _ids):
+        return dict(marker)
+
+    async def no_pool_admin(_cluster_id):
+        return False
+
+    monkeypatch.setattr(evaluator, "_default_runner", lambda _cluster_id: _AllowedRunner())
+    monkeypatch.setattr(evaluator, "validate_stored_cluster_egress", lambda _cluster_id: None)
+    monkeypatch.setattr(cluster_router, "_plan_component_states", fake_states)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+    monkeypatch.setattr(cluster_router, "_reconcile_marker_live_prometheus", keep_marker)
+    monkeypatch.setattr(cluster_router, "_pool_admin_pending", no_pool_admin)
+
+
+def test_permission_check_marks_proven_lws_in_lws_system_reused_and_stale_advisory(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("lws-proven-reused")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+        )
+        state = guard.load_plan(cluster.id)
+        assert state is not None
+        required = next(
+            spec.required_version
+            for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+            if spec.key == "lws"
+        )
+        current = {
+            "state": component_detection.COMPONENT_STATE_SKIPPED,
+            "namespace": "lws-system",
+            "version": required,
+            "requiredVersion": required,
+            "metadata": {"versionVerified": True, "versionSource": "lws-deployment-label"},
+        }
+        _mock_denied_permission_evaluation(monkeypatch, _lws_permission_states(state.plan, lws_state=current))
+        current_response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+    assert current_response.status_code == 200, current_response.text
+    current_body = current_response.json()
+    excluded = {
+        entry["id"]
+        for field in ("adminOperations", "advisoryOperations", "blockedOperations")
+        for entry in current_body.get(field, [])
+    }
+    assert "lws.controller" not in excluded
+    assert "lws.crds" not in excluded
+
+    stale_cluster = _cluster("lws-stale-advisory")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            stale_cluster,
+            stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+        )
+        stale_state = guard.load_plan(stale_cluster.id)
+        assert stale_state is not None
+        stale = {
+            "state": component_detection.COMPONENT_STATE_SKIPPED,
+            "namespace": "lws-system",
+            "version": "0.1.0",
+            "requiredVersion": required,
+            "metadata": {"versionVerified": True, "versionSource": "lws-deployment-label"},
+        }
+        _mock_denied_permission_evaluation(monkeypatch, _lws_permission_states(stale_state.plan, lws_state=stale))
+        stale_response = client.post(f"/api/cluster/clusters/{stale_cluster.id}/permission-check")
+    assert stale_response.status_code == 200, stale_response.text
+    stale_body = stale_response.json()
+    advisory_ids = [entry["id"] for entry in stale_body.get("advisoryOperations", [])]
+    admin_ids = [entry["id"] for entry in stale_body.get("adminOperations", [])]
+    assert "lws.controller" in advisory_ids
+    assert "lws.controller" not in admin_ids
+
+
+def test_old_lws_in_lws_system_is_user_work_when_fully_privileged(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("lws-fully-privileged")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+        )
+        state = guard.load_plan(cluster.id)
+        assert state is not None
+        required = next(
+            spec.required_version
+            for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+            if spec.key == "lws"
+        )
+        outdated = {
+            "state": component_detection.COMPONENT_STATE_OUTDATED,
+            "action": "upgrade",
+            "namespace": "lws-system",
+            "version": "0.1.0",
+            "requiredVersion": required,
+            "metadata": {"versionVerified": False, "versionSource": "lws-deployment-label"},
+        }
+        _mock_allowed_permission_evaluation(monkeypatch, _lws_permission_states(state.plan, lws_state=outdated))
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    user_ids = [entry["id"] for entry in body.get("userOperations", [])]
+    assert "lws.controller" in user_ids
+    assert "lws.controller" not in {entry["id"] for entry in body.get("adminOperations", [])}
+    assert "lws.controller" not in {entry["id"] for entry in body.get("advisoryOperations", [])}
+    assert "lws.controller" not in {entry["id"] for entry in body.get("blockedOperations", [])}
+
+
+def test_old_lws_in_lws_system_admin_remediation_uses_dynamic_lws_target(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = _cluster("lws-admin-remediation")
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            stack={"lwsEnabled": True, "crdsEnabled": False, "imagePrepullEnabled": False},
+        )
+        state = guard.load_plan(cluster.id)
+        assert state is not None
+        required = next(
+            spec.required_version
+            for spec in component_detection.component_specs(state.plan, cluster_id=cluster.id)
+            if spec.key == "lws"
+        )
+        outdated = {
+            "state": component_detection.COMPONENT_STATE_OUTDATED,
+            "action": "upgrade",
+            "namespace": "lws-system",
+            "version": "0.1.0",
+            "requiredVersion": required,
+            "metadata": {"versionVerified": False, "versionSource": "lws-deployment-label"},
+        }
+        _mock_denied_permission_evaluation(monkeypatch, _lws_permission_states(state.plan, lws_state=outdated))
+        check = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
+        remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+    assert check.status_code == 200, check.text
+    body = check.json()
+    admin_ids = [entry["id"] for entry in body.get("adminOperations", [])]
+    advisory_ids = [entry["id"] for entry in body.get("advisoryOperations", [])]
+    assert "lws.controller" in admin_ids
+    assert "lws.controller" not in advisory_ids
+    assert remediation.status_code == 200, remediation.text
+    remediation_body = remediation.json()
+    assert "lws.controller" in remediation_body["adminOperations"]
+    script = remediation_body["script"]
+    import re
+
+    assert re.search(r"LENS_TARGET_NS_[0-9A-F]{12}=", script)
+    assert re.search(r'case "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}" in', script)
+    assert "  lws-system) ;;" in script.splitlines()
+    assert "Refusing to target namespace" in script
+    assert "not a Lens-owned namespace" in script
+    assert "Existing LWS controller was found in namespace" in script
+    assert "Lens refuses to create a duplicate" in script
+    lws_upgrade = next(line for line in script.splitlines() if line.startswith("helm upgrade --install lws "))
+    assert re.search(r'--namespace "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}"', lws_upgrade)
+    assert f"--namespace {stored['plan']['lensNamespace']}" not in lws_upgrade

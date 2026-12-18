@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import httpx
 import yaml
@@ -14,12 +16,15 @@ from llm_d_lens.configuration.router_compatibility import (
     compose_prefix_routing,
     configure_slice_routing,
 )
-from llm_d_lens.infrastructure import yaml_dumps
+from llm_d_lens.infrastructure import yaml_dumps, yaml_dumps_all
 from llm_d_lens.versions import router_chart, router_chart_version
 
 from .guide_planning import profile_for_key
-from .guide_sources import command_output, fetch_source, github_content_url
+from .guide_sources import command_result, fetch_source, github_content_url
 from .providers.deployment_bundle import text_checksum, validate_deployment_bundle
+from .providers.guide_adapter import set_rendering_model
+from .providers.hardware_profile import precise_render_relatives, precise_render_source
+from .providers.model_cache_environment import patch_precise_tokenizer, tokenizer_binding_from_pod
 
 ROUTER_PATHS = {
     "optimized-baseline": "optimized-baseline.values.yaml",
@@ -38,9 +43,10 @@ def asset(name: str, content: str) -> dict:
 def _needs_render_service(values: dict) -> bool:
     """Whether the Router config renders tokens in a separate Service.
 
-    llm-d v1.0 moved vLLM tokenization onto the model-server pods through
-    ``vllm.endpointDiscovery``; SGLang still points ``vllm.url`` at the
-    dedicated render pool.
+    llm-d v1.0 vLLM discovered tokenization on the model-server pods through
+    ``vllm.endpointDiscovery``; v1.1 moved tokenization to a dedicated
+    tokenizer pool that the config points at with ``vllm.url``. SGLang has
+    always used a dedicated render pool.
     """
     epp = (values.get("router") or {}).get("epp") or {}
     key = epp.get("pluginsConfigFile")
@@ -69,6 +75,8 @@ async def build_guide_deployment_bundle(
     slice_routing="inherit",
     precise_routing: bool = False,
     latency_mode: str = "routing-only",
+    *,
+    modelserver_pod: Mapping[str, Any] | None = None,
 ) -> dict:
     if guide not in ROUTER_PATHS:
         raise ValueError("This Guide does not have a supported deployment bundle.")
@@ -176,32 +184,73 @@ async def build_guide_deployment_bundle(
     if guide == "predicted-latency-routing":
         bundle["predictedLatencyMode"] = latency_mode
     if guide == "precise-prefix-cache-routing":
-        relative = "guides/precise-prefix-cache-routing/render"
-        variant = "xpu-sglang" if "xpu" in accelerator.lower() else "standalone"
 
-        async def render_overlay(path: str) -> str:
-            return await command_output(["kubectl", "kustomize", path], 60)
+        async def render_overlay(path: str):
+            return await command_result(["kubectl", "kustomize", path], 60)
+
+        def render_failure(result, path: str) -> str:
+            detail = result.stderr.strip() or f"kubectl kustomize exited with status {result.returncode}"
+            return f"Precise routing tokenizer overlay could not be rendered: {path}: {detail}"
+
+        def rendered_for_model(rendered: str, binding: Mapping[str, Any] | None) -> str:
+            documents = [item for item in yaml.safe_load_all(rendered) if isinstance(item, dict)]
+            if set_rendering_model(documents, model) == 0:
+                raise ValueError("precise routing render source has no vllm launch render container")
+            if not any(item.get("kind") == "Service" for item in documents):
+                raise ValueError("precise routing render source has no tokenizer Service")
+            if binding is not None:
+                patch_precise_tokenizer(documents, binding)
+            return yaml_dumps_all(documents, sort_keys=False)
 
         async def render_asset() -> str:
             if not _needs_render_service(values):
                 return ""
+            if modelserver_pod is None:
+                raise ValueError("Precise routing requires the planned modelserver Pod spec")
+            binding = tokenizer_binding_from_pod(modelserver_pod, model=model)
             if local_root:
-                directory = Path(local_root) / relative
-                selected = relative if (directory / "kustomization.yaml").is_file() else f"{relative}/{variant}"
-                return await render_overlay(str(Path(local_root) / selected))
-            rendered = await render_overlay(
-                f"https://github.com/{source['repository']}//{relative}?ref={source['commit']}"
+                local_source = precise_render_source(Path(local_root), accelerator)
+                if local_source is None:
+                    raise ValueError(
+                        "Precise routing tokenizer or render source is unavailable in the selected Guide source; "
+                        "expected one of: " + ", ".join(precise_render_relatives(accelerator))
+                    )
+                result = await render_overlay(str(local_source))
+                if not result.ok:
+                    raise ValueError(render_failure(result, str(local_source)))
+                rendered = result.stdout.strip()
+                if not rendered:
+                    raise ValueError(f"Precise routing tokenizer overlay produced no output: {local_source}")
+                return rendered_for_model(rendered, binding)
+            tried = []
+            for relative in precise_render_relatives(accelerator):
+                url = f"https://github.com/{source['repository']}//{relative}?ref={source['commit']}"
+                result = await render_overlay(url)
+                rendered = result.stdout.strip() if result.ok else ""
+                if rendered:
+                    return rendered_for_model(rendered, binding)
+                reason = result.stderr.strip() if not result.ok else "empty output"
+                if not result.ok and not reason:
+                    reason = f"exit status {result.returncode}"
+                tried.append(f"{relative} ({reason})")
+            raise ValueError(
+                "Precise routing tokenizer or render source is unavailable at the pinned Guide source: "
+                + ", ".join(tried)
             )
-            if rendered.strip():
-                return rendered
-            return await render_overlay(
-                f"https://github.com/{source['repository']}//{relative}/{variant}?ref={source['commit']}"
-            )
+
+        async def read_calibration(name: str) -> str:
+            path = f"guides/recipes/router/calibration/{name}"
+            try:
+                return await read_source(path)
+            except (OSError, httpx.HTTPStatusError) as error:
+                raise ValueError(
+                    "Precise routing calibration assets are unavailable in the selected Guide source: " + path
+                ) from error
 
         rendered, script, job = await asyncio.gather(
             render_asset(),
-            read_source("guides/recipes/router/calibration/calibrate.sh"),
-            read_source("guides/recipes/router/calibration/calibration-peak-throughput.yaml"),
+            read_calibration("calibrate.sh"),
+            read_calibration("calibration-peak-throughput.yaml"),
         )
         root = Path(__file__).parent / "providers/guide_overlays/precise-prefix-cache-routing/baseline"
         baseline, overlay = (

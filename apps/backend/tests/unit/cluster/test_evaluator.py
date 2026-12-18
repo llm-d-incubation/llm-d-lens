@@ -2699,3 +2699,73 @@ async def test_read_marker_records_the_handoff_plan_hash(monkeypatch):
         kubeconfig_path=None,
     )
     assert dao.stored["handoffPlanHashes"] == [plan_hash_value]
+
+
+@pytest.mark.asyncio
+async def test_marker_completeness_ignores_non_blocking_admin_operation():
+    from llm_d_lens.cluster.capabilities import CheckRule
+    from llm_d_lens.cluster.evaluator import evaluate_operations
+
+    blocking = _op(
+        "admin.op",
+        namespace=None,
+        checks=(CheckRule(verb="create", api_group="", resource="namespaces", scope="cluster"),),
+    )
+    optional = _op(
+        "versioned.op",
+        namespace=None,
+        checks=(CheckRule(verb="create", api_group="", resource="namespaces", scope="cluster"),),
+    )
+    runner = MarkerRunner(
+        {"planHash": "plan-hash", "status": "complete", "operations": "admin.op"},
+        deny=lambda _spec: True,
+    )
+    report = await evaluate_operations(
+        CLUSTER_ID,
+        [blocking, optional],
+        plan_hash="plan-hash",
+        handoff_namespace="lens-edit",
+        runner=runner,
+        non_blocking_operation_ids=("versioned.op",),
+        use_cache=False,
+    )
+
+    assert report.status == "admin_required"
+    assert report.marker["status"] == "complete"
+    assert report.marker["verified"] is True
+    assert {entry["id"] for entry in report.admin_operations} == {"admin.op", "versioned.op"}
+
+
+@pytest.mark.asyncio
+async def test_marker_completeness_keeps_non_blocking_operation_required_by_blocking_dependency():
+    from llm_d_lens.cluster.capabilities import CheckRule
+    from llm_d_lens.cluster.evaluator import evaluate_operations
+
+    dependency = _op(
+        "versioned.op",
+        namespace=None,
+        checks=(CheckRule(verb="create", api_group="", resource="namespaces", scope="cluster"),),
+    )
+    blocking = _op(
+        "admin.op",
+        namespace=None,
+        checks=(CheckRule(verb="create", api_group="", resource="namespaces", scope="cluster"),),
+        depends_on=("versioned.op",),
+    )
+    runner = MarkerRunner(
+        {"planHash": "plan-hash", "status": "complete", "operations": "admin.op"},
+        deny=lambda _spec: True,
+    )
+    report = await evaluate_operations(
+        CLUSTER_ID,
+        [dependency, blocking],
+        plan_hash="plan-hash",
+        handoff_namespace="lens-edit",
+        runner=runner,
+        non_blocking_operation_ids=("versioned.op",),
+        use_cache=False,
+    )
+
+    assert report.status == "admin_required"
+    assert report.marker["status"] == "partial"
+    assert report.marker["verified"] is False

@@ -232,10 +232,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             execution_context.update(result)
             return
         values = self._router_values_for_profile(profile, Path(artifact.manifest_ref or "").resolve())
-        command = [
-            "helm",
-            "upgrade",
-            "--install",
+        helm_common = [
             self._policy.router_release_name,
             self._policy.router_chart,
             "--namespace",
@@ -248,6 +245,16 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             str(values),
             *self._gateway_mode_args(execution_context),
         ]
+        status, rendered, stderr = await self._command_runner(["helm", "template", *helm_common])
+        if status != 0:
+            raise RuntimeError((stderr or rendered or "Router render failed").strip())
+        await deployment_bundle.reconcile_namespaced_helm_rbac(
+            rendered,
+            namespace=namespace,
+            release_name=self._policy.router_release_name,
+            command_runner=self._command_runner,
+        )
+        command = ["helm", "upgrade", "--install", *helm_common]
         if strip_rbac:
             helm_bin = getattr(self._command_runner, "_helm_path", "helm")
             with deployment_bundle.helm_metrics_auth_post_renderer(namespace, helm_bin=helm_bin) as post_renderer:
@@ -299,10 +306,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             environment=environment,
             kubectl_path=kubectl_path,
         )
-        helm_command = [
-            "helm",
-            "upgrade",
-            "--install",
+        helm_common = [
             self._policy.router_release_name,
             self._policy.router_chart,
             "--namespace",
@@ -320,6 +324,16 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             ),
             *self._gateway_mode_args(execution_context),
         ]
+        status, rendered, stderr = await self._command_runner(["helm", "template", *helm_common])
+        if status != 0:
+            raise RuntimeError((stderr or rendered or "registered guide render failed").strip())
+        await deployment_bundle.reconcile_namespaced_helm_rbac(
+            rendered,
+            namespace=namespace,
+            release_name=self._policy.router_release_name,
+            command_runner=self._command_runner,
+        )
+        helm_command = ["helm", "upgrade", "--install", *helm_common]
         if strip_rbac:
             helm_bin = getattr(self._command_runner, "_helm_path", "helm")
             with deployment_bundle.helm_metrics_auth_post_renderer(namespace, helm_bin=helm_bin) as post_renderer:

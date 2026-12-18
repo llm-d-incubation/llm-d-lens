@@ -165,6 +165,127 @@ def authz_path_cluster_id(path: str | None) -> str | None:
     return identifier.split("/", 1)[0] or None
 
 
+def _port_number(value: Any) -> int | None:
+    """Coerce a Kubernetes port value (int or numeric string) to an int."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    return None
+
+
+def authz_service_matches(service: Mapping[str, Any] | None, *, desired_port: int) -> bool:
+    """Whether the ``lens-authz`` Service routes its stable port to ``desired_port``."""
+    if not isinstance(service, Mapping):
+        return False
+    spec = service.get("spec")
+    if not isinstance(spec, Mapping):
+        return False
+    ports = spec.get("ports")
+    if not isinstance(ports, list):
+        return False
+    for entry in ports:
+        if not isinstance(entry, Mapping):
+            continue
+        port = _port_number(entry.get("port"))
+        if port != AUTHZ_SERVICE_PORT:
+            continue
+        target = entry.get("targetPort")
+        effective = port if target is None else _port_number(target)
+        if effective is not None and desired_port == effective:
+            return True
+    return False
+
+
+def authz_endpoints_match(
+    endpoints: Mapping[str, Any] | None,
+    *,
+    desired_host: str,
+    desired_port: int,
+) -> bool:
+    """Whether the ``lens-authz`` Endpoints subset targets the given host and port."""
+    if not desired_host or not isinstance(endpoints, Mapping):
+        return False
+    subsets = endpoints.get("subsets")
+    if not isinstance(subsets, list):
+        return False
+    for subset in subsets:
+        if not isinstance(subset, Mapping):
+            continue
+        addresses = subset.get("addresses")
+        if not isinstance(addresses, list):
+            continue
+        host_matches = False
+        for address in addresses:
+            if not isinstance(address, Mapping):
+                continue
+            if address.get("ip") == desired_host or address.get("hostname") == desired_host:
+                host_matches = True
+                break
+        if not host_matches:
+            continue
+        ports = subset.get("ports")
+        if not isinstance(ports, list):
+            continue
+        for port_entry in ports:
+            if not isinstance(port_entry, Mapping):
+                continue
+            if _port_number(port_entry.get("port")) == desired_port:
+                return True
+    return False
+
+
+def authz_destination_rule_matches(
+    rule: Mapping[str, Any] | None,
+    *,
+    namespace: str,
+    tls_insecure: bool,
+) -> bool:
+    """Whether the Istio authz DestinationRule matches the desired TLS origin mode."""
+    expected_host = f"{AUTHZ_SERVICE_NAME}.{namespace}.svc.cluster.local"
+    if tls_insecure:
+        if not isinstance(rule, Mapping):
+            return False
+        spec = rule.get("spec")
+        if not isinstance(spec, Mapping) or spec.get("host") != expected_host:
+            return False
+        traffic_policy = spec.get("trafficPolicy")
+        if not isinstance(traffic_policy, Mapping):
+            return False
+        tls = traffic_policy.get("tls")
+        if not isinstance(tls, Mapping):
+            return False
+        return tls.get("mode") == "SIMPLE" and tls.get("insecureSkipVerify") is True
+
+    if rule is None:
+        return True
+    if not isinstance(rule, Mapping):
+        return False
+    spec = rule.get("spec")
+    if not isinstance(spec, Mapping) or spec.get("host") != expected_host:
+        return False
+    traffic_policy = spec.get("trafficPolicy")
+    if traffic_policy is None:
+        return True
+    if not isinstance(traffic_policy, Mapping):
+        return False
+    tls = traffic_policy.get("tls")
+    if tls is None:
+        return True
+    if not isinstance(tls, Mapping):
+        return False
+    mode = tls.get("mode")
+    if mode is None:
+        return True
+    if not isinstance(mode, str):
+        return False
+    return mode.strip().upper() in {"", "DISABLE"}
+
+
 def authz_policy_matches_cluster(
     policy: Mapping[str, Any],
     provider: str,

@@ -69,6 +69,7 @@ import {
     clearExecutionToken,
     clearResumeState,
     clusterDetailSyncForReport,
+    componentReportRendering,
     defaultLensNamespace,
     executeDisabledReason,
     hfTokenSatisfiedForRun,
@@ -108,13 +109,17 @@ import {
     shouldLoadHandoff,
     shouldShowSetupProgress,
     adminVerificationReady,
+    blockingAdminEntries,
+    blockingAdminOperations,
     canRunPreflight,
     completeFailureAction,
     createResumeGate,
     executionCompletedForPlan,
     executionFailureAction,
     handoffFallbackFromVerifyError,
+    permissionAdvisoryOnly,
     permissionPanelVisible,
+    reportAdvisoryOperations,
     verificationFailureAction,
     verificationBlocksRun,
     verifyRefreshesOperationLedger,
@@ -1540,7 +1545,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     if (!preserveError) setHandoffError('');
                     setHandoffWarning('');
                     setExecutionBlocked(false);
-                    const verifiedAdminIds = (verifiedBody?.adminOperations || [])
+                    const verifiedAdminIds = blockingAdminEntries(verifiedBody?.adminOperations)
                         .map((entry) => (typeof entry === 'string' ? entry : entry?.id))
                         .filter(Boolean);
                     const needsLedgerRefresh = verifyRefreshesOperationLedger(currentToken, verified.token)
@@ -2645,7 +2650,10 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         hasHfToken: hasHfTokenForRun,
         adminVerified,
         hasToken: Boolean(executionToken),
-        hasAdminOperations: Boolean((permissionReport?.adminOperations || []).length || (handoffInfo?.adminOperations || []).length),
+        hasAdminOperations: Boolean(
+            blockingAdminOperations(permissionReport).length
+            || blockingAdminEntries(handoffInfo?.adminOperations).length,
+        ),
     });
     const showSetupProgress = shouldShowSetupProgress({
         finishing,
@@ -3239,6 +3247,26 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 prepull: reuseLabel(reuseInspection?.suggestions?.imagePrepullEnabled, 'images.prepull'),
                             }
                             : null;
+                        const bundleForRow = (row) => {
+                            if (!row.crd) return null;
+                            const components = reuseInspection?.components || [];
+                            const preferred = row.reuseKey
+                                ? components.find((component) => component?.key === row.reuseKey)
+                                : null;
+                            const ordered = [preferred, ...components.filter((component) => component !== preferred)];
+                            for (const component of ordered) {
+                                const bundle = component?.metadata?.bundles?.[row.crd];
+                                if (bundle) return bundle;
+                            }
+                            return null;
+                        };
+                        const normalizeVersion = (value) => String(value || '').trim().replace(/^[vV]/, '');
+                        const installedSuffix = (row) => {
+                            const installed = bundleForRow(row)?.version;
+                            if (!installed) return '';
+                            if (normalizeVersion(installed) === normalizeVersion(row.value)) return '';
+                            return ` · installed ${installed}`;
+                        };
                         const groups = [
                             {
                                 title: 'llm-d ecosystem',
@@ -3260,7 +3288,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                         value: stackVersions?.k8s_lws,
                                         lws: true,
                                         reuseKey: 'lws',
-                                        help: 'Lens installs the Kubernetes SIGs LeaderWorkerSet controller during Execute. It provides the DisaggregatedSet API used by llm-d P/D deployments and runs in the lws-system namespace.',
+                                        help: 'Lens installs the Kubernetes SIGs LeaderWorkerSet controller in the Lens namespace during Execute. It provides the DisaggregatedSet API used by llm-d P/D deployments; a legacy installation in lws-system is upgraded in place.',
                                     },
                                     ...(reuseExtras
                                         ? [{
@@ -3303,10 +3331,13 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                     versionsDownloadStatus,
                                                     crdStatus,
                                                     lwsStatus,
+                                                    inspection: reuseInspection,
                                                 });
                                                 const reusedLabel = row.reuseKey
-                                                    ? reuseComponentLabel(reuseInspection, row.reuseKey)
+                                                    ? reuseComponentLabel(reuseInspection, row.reuseKey, { bundle: row.crd })
                                                     : null;
+                                                const rowStatusWins = rowStatus
+                                                    && ['failed', 'unverified', 'to_be_upgraded'].includes(rowStatus.state);
                                                 return (
                                                     <div key={row.label} className="flex gap-3">
                                                         <dt className="flex w-72 shrink-0 items-center gap-1.5 text-theme-muted">
@@ -3323,7 +3354,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                             )}
                                                         </dt>
                                                         <dd className="flex min-w-0 flex-1 items-center gap-2 text-theme-text">
-                                                            <span className="min-w-0 flex-1 break-words">{row.value || '—'}</span>
+                                                            <span className="min-w-0 flex-1 break-words">{row.value || '—'}{row.crd ? installedSuffix(row) : ''}</span>
                                                             {rowStatus?.errorMessage && (
                                                                 <span
                                                                     className="max-w-[40ch] truncate text-[10px] text-red-700 dark:text-red-300"
@@ -3332,7 +3363,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                                     {rowStatus.errorMessage}
                                                                 </span>
                                                             )}
-                                                            {reusedLabel ? (
+                                                            {reusedLabel && !rowStatusWins ? (
                                                                 <Badge tone="success" size="xs" className="shrink-0">
                                                                     {reusedLabel}
                                                                 </Badge>
@@ -3771,7 +3802,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                 {storageAdoptSourceUnknown ? (
                                     <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
                                         <p className="text-xs text-theme-muted">
-                                            Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.
+                                            Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so Model Cache serving Pods can mount it directly.
                                         </p>
                                         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                                             <div>
@@ -3824,8 +3855,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 ? ((storageKind === 'local-disk'
                                                     ? hostPath.trim()
                                                     : nfsServer.trim() && nfsPath.trim())
-                                                    ? 'Source supplied: Lens will use these coordinates for namespace-local mounts.'
-                                                    : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so deployments in other namespaces can mount it.')
+                                                    ? 'Source supplied: Model Cache serving Pods mount it directly.'
+                                                    : 'Its PersistentVolume source is unreadable with your kubeconfig. Enter the existing hostPath (or NFS server/path) so Model Cache serving Pods can mount it directly.')
                                                 : storageAdoptSourceVerified
                                                     ? 'The retained PersistentVolume source is verified; Lens only reads this claim.'
                                                     : 'Source prefilled from an editable PVC annotation. The administrator script verifies it against the PersistentVolume and stops without changes on mismatch.'}
@@ -3861,7 +3892,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                                 placeholder={cluster?.id ? defaultLensNamespace(cluster.id) : 'lens-system-<cluster id>'}
                                             />
                                             <p className="mt-1 text-[11px] text-theme-muted">
-                                                Namespace where the PVC and Model Cache Jobs run (the Lens namespace).
+                                                Namespace where the home PVC for Model Cache Jobs lives (the Lens namespace).
                                             </p>
                                         </div>
                                     </div>
@@ -4144,22 +4175,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                             <div className="space-y-3">
                                 <ul className="divide-y divide-theme-border">
                                     {(componentReport.components || []).map((component) => {
-                                        const tone = component.action === 'error'
-                                            ? 'danger'
-                                            : component.action === 'install'
-                                                ? 'info'
-                                                : component.action === 'skip'
-                                                    ? 'success'
-                                                    : 'warning';
-                                        const actionLabel = component.action === 'error'
-                                            ? 'Error'
-                                            : component.action === 'install'
-                                                ? 'Will install'
-                                                : component.action === 'skip'
-                                                    ? component.metadata?.source === 'admin-record'
-                                                        ? 'Reused admin verification'
-                                                        : 'Skip (existing)'
-                                                    : 'Needs admin';
+                                        const { tone, label: actionLabel } = componentReportRendering(component);
                                         return (
                                             <li key={component.key} className="flex flex-wrap items-start justify-between gap-2 py-2 first:pt-0 last:pb-0">
                                                 <div className="min-w-0">
@@ -4306,6 +4322,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                         && (
                             <PermissionHandoffPanel
                                 report={permissionReport}
+                                advisoryOperations={reportAdvisoryOperations(permissionReport)}
+                                advisoryOnly={permissionAdvisoryOnly(permissionReport) && !componentReport?.pool?.adminRequired}
                                 script={remediationScript}
                                 filename={remediationInfo?.filename}
                                 instructions={remediationInfo?.instructions}

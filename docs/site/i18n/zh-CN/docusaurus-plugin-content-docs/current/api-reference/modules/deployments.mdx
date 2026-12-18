@@ -48,9 +48,10 @@ DisaggregatedSet 用例给出 `caseIndex`、`workload`、`slices`、`maxFeasible
 的估算，未知时为 `null`）、`placementPolicy`、`sliceRouting`（冻结的 Router values 包含亲和评分器时为
 `prefer`）、`roles`、`sliceRequests`、`acceleratorResources` 和 `placement`（每 Slice 的模拟 Pod 放置，含节点和域）。
 
-`storageResources` 包含已审核的附属 PV/PVC 清单；存储定义变化或已有 PV 同名冲突会被拒绝。
-`secretReference` 标识凭据来源，不含凭据字节，也不冻结凭据轮换。准备阶段拒绝将 dynamic-pvc
-镜像到新的部署命名空间。
+`storageResources` 保持为空，因为 Model Cache 卷在 serving Pod 中内联挂载，不会生成附属
+PV/PVC 清单。仍携带命名空间级存储清单或缺少内联挂载契约的旧 prepared plan 需要重新准备。
+`secretReference` 标识凭据来源，不含凭据字节，也不冻结凭据轮换。准备阶段会拒绝
+`dynamic-pvc` Model Cache 卷以及无法内联挂载的源。
 
 用例还包含可选的 `comparisonBudget`。既有用例重试接口
 对审核部署返回同样的审核响应，拒绝内联模型令牌，需轮换已配置的 Secret 来源。将返回的
@@ -110,7 +111,7 @@ async def probe_execution(execution_id, authenticated_request):
 的 P/D 路由与 KV 传输；没有关联证据时，这些维度保持未知。冻结执行跳过 Helm CRD 安装和
 hooks，兼容控制器与 CRD 需单独安装。审核仅接受已分类的命名空间级资源，拒绝嵌入的 Secret
 对象（包括嵌套 List）及其他命名空间。命名空间所有权标记防止清理已有或被替换的命名空间。
-计划唯一单独生成的集群级资源是经过审核的存储附属 PV；不接受任意集群级 YAML。
+Model Cache 存储在审核工作负载清单中内联挂载；计划不生成单独的集群级资源，也不接受任意集群级 YAML。
 
 对于已注入探针的 vLLM 0.26.0 NIXL pull worker，通过判定要求：响应与 decode 请求唯一对应、
 远端 prefill 请求身份明确、全部 TP rank 的非空接收完成及发送端确认、Pod/引擎身份稳定、
@@ -175,13 +176,9 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 
 除了 Standard 服务参数和有效会话字段，还支持：
 
-- `planning_mode`：`manual` 或默认的 `agentic`。结构化请求默认执行联合搜索；
-  同时关闭 CPU KV offload 和前缀路由时使用非联合搜索。Manual 不调用 AI。
-  Agentic 需要可用的 AI 提供方，并通过请求级 MCP 工具触发对应搜索。
-  明确偏好可以调整可行候选的排名。不带结构化需求的请求保留原行为。
-- 返回运行的 `recommendation_source` 可为 `joint_search`、`non_joint_search`、
-  `historical` 或 `default_draft`。`default_draft` 是供审核的 Manual 默认草案，
-  不代表推荐，也没有推荐分数。
+- `planning_mode`：`manual` 或默认的 `agentic`。Manual 是基于规则的规划器，不初始化外部 AI 规划器。
+  Agentic 需要可用的 AI 提供方（`ai_provider_id` 或服务端环境配置的提供方），否则返回 `422`；
+  AI 候选生成或排序失败时请求直接失败，不回退到规则。
 - `requirements`：模型、集群、目标、`hard_constraints.maxAccelerators`、
   负载、性能目标、必须 / 禁止机制 ID 和未知字段。
   保留原机制 ID `pd_disaggregation`、`prefix_routing`、`external_kv_cache`、
@@ -196,9 +193,10 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
   与平均值 `inputTokens` 独立；省略时保持未知。
 - `requirements.performance_targets.e2eMs`：可选正整数，表示端到端 P95 延迟目标，
   单位毫秒，与 `ttftMs` 和 `tpotMs` 并列。测试排名要求每次完整重复均满足所设目标。
-- `planner_prompt`：可选的自然语言偏好。在结构化 Agentic 请求中，它是显式约束和可行性之外
-  优先级最高的排序因素，但不会修改提交的仿真参数。AI 分数用于相对推荐，附带证据与取舍原因，
-  不代表性能实测。
+- `planner_prompt`：可选 AI 目标。显式选择 `ai_provider_id` 后，可以从任意语言的明确陈述中
+  补充未知的 `prefixReuse` 和 `prefillHeavy`，结构化值优先。
+  补充后设置 `workload.interpretationSource=ai_goal`；解析失败返回 `422`。
+  数值限制不会自动推测。Manual 不调用外部 AI 提供方。
 - `planning_facts.max_candidates`：Agentic 保留候选数量上限，1–10。
   Manual 即使收到较小上限，也保留各个不同的已支持能力族。
   实际空闲资源优先于客户端提交的硬件数据。
@@ -249,8 +247,8 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 
 `configuration_plan.optimization_choices` 列出五个可勾选优化
 （`prefix_routing`、`prefix_cache`、`chunked_prefill`、`external_kv_cache`、
-`pd_disaggregation`），包含 `checked`（仅在当前决策启用该优化时为 true）、`auto`、
-`intended` 和 `reason`。优化可以有启用意向但未实际应用。至少有两个可用加速器时 P/D 默认开启。
+`pd_disaggregation`），包含 `checked`（出现在 `forbidden_features` 中时为 false）、`auto`、
+`intended` 和 `reason`。已勾选但最终决策未启用的优化即为降级。至少有两个可用加速器时 P/D 默认开启。
 Manual 收到平均 `inputTokens` 和 `outputTokens` 时，比较 AIC 对 P/D 与合并服务的最佳预测（先看是否满足
 `ttftMs`/`tpotMs`，再看吞吐），并将结果写入 `requirements.workload.aicPrefillDecode` 和
 `aicPrefillDecodeReason`；没有 AIC 结果时 P/D 保持开启。Manual 还会根据同一拓扑的 AIC 预测设置每个候选的
@@ -258,13 +256,12 @@ Manual 收到平均 `inputTokens` 和 `outputTokens` 时，比较 AIC 对 P/D �
 并在源码渲染阶段将 `precise-prefix-cache-routing` 组合到兼容服务拓扑上，而不保留独立的精确路由种子候选。提供负载目标时，两种模式在 AIC 支持当前模型与硬件时都用 AIC 确定拓扑规模。
 
 **`POST /api/agentic-deployments/optimizations/preview`** 根据 `requirements` 请求体和可选的
-调用方上报的 `available_accelerators` 返回优化选项，此时 `checked` 表示未被禁止。该接口为纯计算，
+调用方上报 `available_accelerators` 返回相同的 `optimization_choices`。该接口为纯计算，
 不访问集群，需要 `deployment:agentic:read` 权限。
 
-两种模式携带结构化需求时，只要主机内存预算允许，就可为聚合和 P/D 候选生成原生 CPU KV 缓存变体。
-P/D 缓存候选在固定源码渲染验证传输与缓存适配器之前保持待验证状态。P/D 适配器接受内置
-`NixlConnector` 的 `kv_both` 配置，或 Prefill 使用 `kv_producer` 且 Decode 使用 `kv_consumer` 的角色匹配配置；
-其他连接器或自定义连接器模块会被拒绝，并显示源码兼容性原因。不会仅因拓扑为 P/D 就拒绝同时要求这两项能力。
+两种模式携带结构化需求时，都会展开原生 CPU KV 缓存与聚合基线、精确路由的适配组合。
+P/D 自动禁用 CPU offload，不再生成 P/D 缓存变体，计划中的缓存控件锁定为关闭。
+显式同时要求这两项能力时会报告约束冲突。
 独立分层缓存通过 `guideSettings.cacheCpuGiB` 设置容量，组合通过
 `guideComposition.nativeCpuCacheGiB` 设置容量。每个服务副本最多 8 GiB，
 缓存总量不超过已观察空闲主机内存的 25%；内存未知时不自动分配缓存。
@@ -276,36 +273,12 @@ P/D 缓存候选在固定源码渲染验证传输与缓存适配器之前保持�
 `null` 保留旧提供方行为。生成配置携带 `prefixRouting`，共享 Guide 渲染器也消费此选项。
 部署包保留 `router-prefix-source.yaml`，校验最终参数与源码一致，并保留 P/D 处理器和 decode 调度配置。
 
-常规 Manual 候选规划即使设置了并发目标也会枚举全部已注册提供方拓扑；该路径的 AIC 负载目标推荐仅用于 Agentic。
-Manual 的独立 Dynamo 联合搜索使用 AISimulate，见下文。Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、副本能否承载并发目标和偏好：吞吐优先 P/D，其次前缀路由；
+Manual 即使设置了并发目标也始终枚举全部已注册提供方拓扑；AIC 负载目标推荐仅用于 Agentic。
+Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、副本能否承载并发目标和偏好：吞吐优先 P/D，其次前缀路由；
 低延迟优先前缀路由；成本优先较少加速器；可靠性优先多个服务副本。
 默认 `balanced` 及最终平局均优先较少加速器。保留候选优先覆盖不同方案 / 缓存组合。
 保留候选也覆盖独立路由选择。选择说明公开此规则，而不宣称实测最优。
 缓存与路由组合不继承未组合拓扑的性能证据。
-
-两种模式的结构化需求都会优先执行 Dynamo 联合搜索。Manual 还会在前提
-`prefix_cache` 未被禁止，且 `external_kv_cache` 与 `prefix_routing` 至少一项可用时默认执行联合搜索。
-联合搜索评估 CPU KV offload 与前缀路由可用的开关组合；禁止其中一项仍会搜索另一项，
-两项都禁止（或禁止前提 `prefix_cache`）时改用常规 Manual 候选规划。
-`requirements.required_features` 同时要求 `external_kv_cache` 和 `prefix_routing` 也会触发联合搜索。
-`requirements.workload.sharedPrefixPercent` 是可选的 1–99 整数，用于设置工作负载共享前缀比例。
-token 数和负载目标均可省略，搜索会使用并标明合成默认值，且不假定存在共享前缀；
-`concurrency` 和 `requestRate` 最多填写一项。
-`requirements.objective` 中的 `balanced`、`latency`、`throughput` 分别映射到
-`throughput_per_gpu`、`e2e_latency`、`throughput`。这三个目标的延迟约束可选；
-填写后会用于筛选候选。旧的 `cost` 和 `reliability` 仍使用 `min_gpus`，
-必须提供固定负载和至少一个延迟目标。`aic:dynamo-joint-search` 记录优化目标、
-合成负载、启用的搜索维度和可行候选；`joint_ranking` 在应用候选数量上限前，
-按 AISimulate 顺序追踪通过校验的候选，初始推荐和备选方案使用相同顺序。
-源码配置比较后，先比较仿真分数，再优先 GPU 较少的候选，然后优先最终清单中已验证功能更多的候选；
-三项都相同时保留仿真顺序。QPS 搜索发送比目标高 5% 的负载，并要求模拟完成请求的速率不低于目标 QPS；
-填写延迟目标时改用模拟有效吞吐。
-
-联合仿真不可用时会记录原因并继续校验兼容组合；已执行的联合搜索没有匹配结果时不会回退到普通拓扑。
-Manual 会报告失败；结构化 Agentic 请求可根据现有证据推荐兼容备选，并在 `performance_gaps` 中标明未达或未经验证的目标。
-部署审批仍需通过源码和资源校验，提交当前配置校验和，并单独提交 `acknowledge_performance_gap: true`。
-如果没有组合通过规划约束，Agentic 会提供修改建议，但不会创建可部署计划。
-联合候选的源码校验要求保留规划拓扑及候选所选的 offload/路由功能，不会将仿真指标作为部署 SLA 的证据。
 
 #### 全量 Guide 源码组合
 
@@ -472,7 +445,7 @@ http_request=..., source_endpoint=...)`。`deploy.providers.configuration_manife
 
 `OpenAICompatiblePlanner.interpret_workload(goal)` 仅返回布尔或 null 类型的
 `prefixReuse` 与 `prefillHeavy`；响应无效或提供方失败时抛出 `OpenAIPlannerError`。
-结构化 `create` 不调用这个辅助方法：它保留已提交的负载，只将文字偏好用于指导 AI 评分。
+共享 `create` 只补充原来未知的特征，不覆盖明确需求，也不推测资源数量。
 
 ```python
 from llm_d_lens.agentic.planner import OpenAICompatiblePlanner
@@ -938,7 +911,7 @@ P/D 部署可将通用设置放在 `engine_settings` 顶层，通过 `prefill` �
 各角色的设置。vLLM MoE 模型可显式指定 `moe_tp_size` 和 `moe_ep_size`，或将角色的
 `expert_parallel` 设为 `true` 以选择纯 EP。vLLM 和 SGLang 在原生模型及布局支持时可用
 `cp_size`（prefill 上下文并行）和 `dcp_size`（decode 上下文并行）；DCP 须整除 TP，
-不会增加 GPU 数。使用 vLLM 原生 G2 主机内存（CPU）offload 时，在同一角色的有效设置中声明
+不会增加 GPU 数。使用 vLLM 原生 G2 offload 时，在同一角色的有效设置中声明
 `host_offload: {"num_host_blocks": 1024}` 及对应的 `kv_cache_bytes_per_token`。
 通用 `configuration.offload` 的字节预算不会自动转换成原生块数。
 
@@ -1007,7 +980,6 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     | `GET /api/v1/estimate-tools` | 发现受管运行时的可用性及执行能力。 |
     | `POST /api/v1/estimate-tools/support` | 针对显式输入分别检查所选工具。 |
     | `POST /api/v1/estimate-tools/estimate` | 执行 `EstimateRequest`，返回相互独立的 `evaluations`。 |
-    | `POST /api/v1/estimate-tools/recommend` | 并行运行两个工具，返回标注来源的候选并集。 |
     | `POST /api/v1/estimate-tools/configurations/{artifact_id}/estimate` | 评估有权读取的已保存配置，强制采用保存的工具选择并校验清单身份。 |
     | `POST /api/agentic-deployments/estimate` | 将已保存配置的精确估算包装为 Agentic 证据，不生成候选或部署。 |
 
@@ -1018,6 +990,34 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     缺少 `estimateSelection` 的旧配置默认使用 AISimulate。
     保存的 `estimateConfiguration` 必须与清单中的模型、拓扑及运行参数一致；
     硬件和引擎版本仍属于声明假设，而非集群测量。
+
+    如果 `configuration.engine_settings` 包含显式 batch 设置，AISimulate 会返回
+    `batch_size_not_supported`，未知引擎设置也仍不受支持。直接 AIC 估算接口同样拒绝
+    请求顶层的显式 batch 字段。
+
+    运行时可用、请求受支持、执行成功及约束满足是不同状态。
+    批次状态可能是 `succeeded`、`partial` 或 `failed`；需分别检查每个工具的
+    状态、结构化错误、警告及约束判断。指标保留单位、统计量、公式、统计总体和时间窗。
+    不应对不同工具的结果求平均或合并排名，也不能将未知当作满足。
+    请求不排队且有资源上限，繁忙时返回 `estimate_busy`。
+    共享墙钟截止时间不超过 120 秒；客户端断开会取消工作并等待执行器清理。
+
+  </TabItem>
+  <TabItem value="python-api" label="Python API">
+
+    使用 `llm_d_lens.estimate_tools.service.default_estimator()` 及其
+    `discover()`、`await support(request)`、`await estimate(request)` 方法。
+    输入类型为 `llm_d_lens.estimate_tools.models` 中的 `EstimateRequest`，
+    返回类型为 `ToolSupport` 和 `BatchResult`。
+    `EstimateService` 也支持由服务端显式传入 `blis_profiles`，用于隔离集成。
+    不得接受请求提供的可执行文件路径或运行时安装指令。
+
+    通过 `EstimateRequest.configuration.engine_settings` 传入 batch 参数；
+    省略的键不会传入原生调用。直接使用 `AICEstimateRequest` 时，可选字段为
+    `batch_size`、`prefill_batch_size` 和 `decode_batch_size`，模式限制相同。
+
+    向 `await recommend(request)` 传入 `RecommendationRequest`，可获得
+    `RecommendationResult`。此方法不通过 REST 或 MCP 暴露。
 
     `RecommendationRequest` 使用两个工具。AISimulate 接受 `constant` 或
     `native_random` token 长度；BLIS 对 `native_random` 返回 `unsupported`。提供 BLIS 的 `objective`，
@@ -1044,6 +1044,8 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     `aisimulate_strict_sla`、`aisimulate_min_goodput_rps`、`aisimulate_sweep_algorithm`
     （`random` 或 `bayesian`）、`aisimulate_candidates_per_round`、`aisimulate_max_rounds`
     和 `aisimulate_sweep_seed` 配置优化目标与搜索器。搜索有预算上限，不保证穷举。
+    Pareto 需要至少两个不同的目标，且不能包含 `min_gpus`。`min_gpus`
+    和 `aisimulate_min_goodput_rps` 需要固定负载，不能用于 `find_capacity`。
 
     `configuration.engine_version`、vLLM 的 `model.precision` 或
     `model.quantization`，以及 `gemm_dtype`、`kv_cache_dtype` 等分项设置都是固定输入，
@@ -1059,11 +1061,12 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     `host_offload` 是固定设置，需要为同一角色指定 `kv_cache_bytes_per_token`。
     `cp_size` 和 `dcp_size` 仍仅支持固定估算。BLIS 推荐仍要求
     原有的聚合 TP/副本网格，且不接受 PP、DP 或 EP；其他搜索会单独返回 BLIS
-    `unsupported` 状态。
+    `unsupported` 状态。`speculation` 需要 vLLM。
 
     AISimulate 支持共享 `prefix_tokens`、`input_includes_prefix`、`native_random`
     的 `random_range_ratio`，以及显式的 `run.num_requests`、`run.seed` 和
-    `run.horizon_s`。种子同时控制 token 长度和到达时间的随机性。时长限制的是仿真时间，
+    `run.horizon_s`。即使 `run.num_requests` 更低，并发回放的请求数也至少是
+    所请求最高并发数的两倍。种子同时控制 token 长度和到达时间的随机性。时长限制的是仿真时间，
     而不是搜索的墙钟预算。未完成全部请求的回放不能证明满足 SLA。
     通用指标约束和 `run.request_deadline_s` 仍仅适用于 BLIS。
 
@@ -1071,34 +1074,6 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     才去重；TP 和副本相同但引擎版本或设置不同的候选仍分开。通过 `searches` 查看
     各工具状态和是否完成。一方失败不会丢弃另一方的候选。无结果不代表无可行解。
     接口不做跨工具排名、指标平均或自动交叉评估。
-
-    如果 `configuration.engine_settings` 包含显式 batch 设置，AISimulate 会返回
-    `batch_size_not_supported`，未知引擎设置也仍不受支持。直接 AIC 估算接口同样拒绝
-    请求顶层的显式 batch 字段。
-
-    运行时可用、请求受支持、执行成功及约束满足是不同状态。
-    批次状态可能是 `succeeded`、`partial` 或 `failed`；需分别检查每个工具的
-    状态、结构化错误、警告及约束判断。指标保留单位、统计量、公式、统计总体和时间窗。
-    不应对不同工具的结果求平均或合并排名，也不能将未知当作满足。
-    请求不排队且有资源上限，繁忙时返回 `estimate_busy`。
-    共享墙钟截止时间不超过 120 秒；客户端断开会取消工作并等待执行器清理。
-
-  </TabItem>
-  <TabItem value="python-api" label="Python API">
-
-    使用 `llm_d_lens.estimate_tools.service.default_estimator()` 及其
-    `discover()`、`await support(request)`、`await estimate(request)` 方法。
-    输入类型为 `llm_d_lens.estimate_tools.models` 中的 `EstimateRequest`，
-    返回类型为 `ToolSupport` 和 `BatchResult`。
-    `EstimateService` 也支持由服务端显式传入 `blis_profiles`，用于隔离集成。
-    不得接受请求提供的可执行文件路径或运行时安装指令。
-
-    向 `await recommend(request)` 传入 `RecommendationRequest`，可获得与双工具
-    REST 接口相同的 `RecommendationResult`。
-
-    通过 `EstimateRequest.configuration.engine_settings` 传入 batch 参数；
-    省略的键不会传入原生调用。直接使用 `AICEstimateRequest` 时，可选字段为
-    `batch_size`、`prefill_batch_size` 和 `decode_batch_size`，模式限制相同。
 
   </TabItem>
 </Tabs>
@@ -3619,8 +3594,8 @@ AIC 结果解析会在序列化前规范化缺失的可选数据值，并拒绝�
 | `POST /api/v1/deployments/namespace-claims` | 请求体：`cluster_id`。为部署草稿锁定第一个空闲池命名空间，返回 `claimId`、`namespace`、`state`、`leaseDurationSeconds`、`expiresAt`、`warnings` 和 `available`。池耗尽错误会携带 `adminScript`。 |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/renew` | 声明心跳。延长 Lease；过期时重新锁定；或改分配另一个命名空间，并返回 `reallocated: true`、`previousNamespace` 和 `message`。 |
 | `POST /api/v1/deployments/namespace-claims/{claim_id}/release` | 立即释放配置声明，并返回命名空间是否回到池中。已占用的声明必须通过删除其部署来释放。 |
-| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`，以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`missing`、`adminOperations`、`userOperations` 和 `warnings`。挂载存储卷时，检查会短暂等待刚创建的 satellite PVC 绑定；一旦为 Bound，即使无法读取集群级 PV，也不会再产生就绪警告。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
-| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于为已声明的池命名空间授权：命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`、可选静态 `PersistentVolume` 与绑定的 `PersistentVolumeClaim`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。它不会创建池命名空间本身。 |
+| `POST /api/v1/deployments/permission-check` | 接收 `cluster_id`（`clusterId`）、`namespace`、可选 `namespace_claim_id`（`namespaceClaimId`）、`deployment_name`、`provider_ref`、`storage_volume_id`、`uses_storage`、`uses_pvc_resources`（`usesPvcResources`），以及可选的 `manifest`、`namespace_labels`（`namespaceLabels`）、`agentic_deployment_run_id`（`agenticDeploymentRunId`）、`prepared_plan_id`（`preparedPlanId`）、`uses_lws`、`uses_router`、`epp_service_accounts` 和 `subject_override`（`subjectOverride`）。执行按命名空间的 SSAR 检查（包括 Lease 动词和池空盘检查），返回 `sufficient`、`status`（`sufficient` 或 `admin_required`）、`identity`（`overrideRequired`）、`storageVolumeId`、`usesStorage`、`usesPvcResources`、`missing`、`adminOperations`、`userOperations` 和 `warnings`。`uses_pvc_resources` 从 manifest 或部署包中实际的 PersistentVolumeClaim 文档或 PVC 卷派生，因此内联 Model Cache 挂载无需 PVC 权限或绑定等待。真实的 `401` kubeconfig 失败会返回 `401 kubeconfig_unauthorized`。 |
+| `POST /api/v1/deployments/permission-remediation` | 接收相同的目标字段，以及在 `identity.overrideRequired` 为 `true` 时可选的 `subject_override`（`subjectOverride`，包含 `kind`、`name`、`namespace`）。返回自包含、幂等的 bash 脚本（`set -euo pipefail`、`umask 077`、无明文密钥），用于为已声明的池命名空间授权：命名空间级 `Role`/`RoleBinding`、EPP `system:auth-delegator` `ClusterRoleBinding`，以及 `lens-deployment-bootstrap` 标记 `ConfigMap`。它不会创建池命名空间本身，且对内联 Model Cache 挂载省略存储 PV/PVC 资源。 |
 | `POST /api/v1/deployments/admin-handoff/verify` | 接收目标字段以及可选的 `expected_digest`（`expectedDigest`）。验证已声明命名空间中的 `lens-deployment-bootstrap` 标记 `ConfigMap` 及所需的命名空间级 SSAR 权限，返回 `verified`、`sufficient`、`status`（`verified`、`pending` 或 `stale`）、`remainingOperations`、`missing`、`marker`、`warnings` 和 `message`。 |
 | `POST /api/v1/deployments/executions/{execution_id}/cleanup-verify` | 接收 `cleanupDigest`（`cleanup_digest`）、`deleteRecordOnVerify`（`delete_record_on_verify`）和 `forceDeleteRecord`（`force_delete_record`）。在运行清理脚本后验证该部署的资源已移除（或在 `canVerifyMarker` 为 `false` 且 `forceDeleteRecord` 为 `true` 时删除记录），返回 `verified`、`deleted`、`status`（`deleted`、`verified` 或 `pending_admin_cleanup`）、`remainingOperations`、`marker`、`canVerifyMarker`、`warnings` 和 `message`。池命名空间、其 RBAC 和标记保留。 |
 

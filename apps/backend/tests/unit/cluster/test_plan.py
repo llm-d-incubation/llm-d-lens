@@ -800,6 +800,14 @@ def test_storage_volume_id_is_preserved_and_hashed_stably():
     assert plan_hash(changed) != plan_hash(plan)
 
 
+def test_custom_storage_volume_id_is_preserved_in_the_normalized_plan():
+    plan = _normalized(
+        storage={"kind": "local-disk", "volumeId": "vol-1", "hostPath": "/data/models", "capacity": "50Gi"}
+    )
+
+    assert plan.storage.volume_id == "vol-1"
+
+
 def test_storage_volume_id_may_stay_empty_without_a_cluster_id():
     data = {
         **_plan_data(),
@@ -1660,6 +1668,56 @@ def test_adopted_storage_keeps_recorded_names_and_allows_an_unreadable_source():
     assert plan.storage.adopt_existing.pvc_name == "prism-storage-storage-07754e68"
     assert plan.storage.adopt_existing.pv_name == "prism-storage-storage-07754e68"
     assert plan.storage.adopt_existing.owner_id == "storage-07754e68"
+
+
+@pytest.mark.parametrize(
+    "owner_id",
+    [
+        "storage-x storage-live",
+        " storage-x",
+        "storage-x ",
+        "storage-\nbad",
+        "Storage-Bad",
+        "storage_bad",
+        "-storage",
+        "storage-",
+        "a" * 41,
+    ],
+)
+def test_adopted_storage_owner_id_must_be_a_dns_label(owner_id):
+    with pytest.raises(PlanValidationError):
+        _normalized(
+            storage={
+                "kind": "local-disk",
+                "hostPath": "/data/models",
+                "capacity": "50Gi",
+                "purposes": ["model-cache"],
+                "adoptExisting": {
+                    "pvcName": "prism-storage-storage-07754e68",
+                    "pvName": "prism-storage-storage-07754e68",
+                    "ownerId": owner_id,
+                },
+            }
+        )
+
+
+def test_adopted_storage_blank_owner_id_is_ignored():
+    plan = _normalized(
+        storage={
+            "kind": "local-disk",
+            "hostPath": "/data/models",
+            "capacity": "50Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "   ",
+            },
+        }
+    )
+
+    assert plan.storage.adopt_existing is not None
+    assert plan.storage.adopt_existing.owner_id is None
 
 
 def test_adopted_storage_populates_the_source_when_the_pv_is_readable():
