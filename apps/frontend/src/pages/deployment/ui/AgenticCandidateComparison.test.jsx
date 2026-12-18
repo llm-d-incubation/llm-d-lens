@@ -60,4 +60,9 @@ test('candidate comparison explains topology, optimizations and planner selectio
     assert.match(html, /Not available for deployment because configuration was rejected\. Enable prefix-cache affinity/);
     assert.doesNotMatch(html, /AI rationale|Other AI proposals|AI suggests/);
     assert.doesNotMatch(html, /0\.970|1\.000/);
+    assert.doesNotMatch(html, /Review plan/);
+    assert.match(html, /type="checkbox"[^>]*disabled=""[^>]*aria-label="Plan 1 selected"[^>]*checked=""/);
+    assert.match(html, /type="checkbox"[^>]*aria-label="Select plan 2"/);
+    assert.match(html, /type="checkbox"[^>]*aria-label="Select plan 3"/);
+    assert.match(html, /text-theme-muted/);
 });

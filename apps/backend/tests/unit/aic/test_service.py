@@ -199,6 +199,8 @@ def test_estimate_offload_defaults_omitted_vllm_block_size_to_64(monkeypatch):
     assert len(captured) == 1
     agg_args = captured[0].backend_deployment.agg_engine_args
     assert agg_args["native_host_offload"]["num_host_blocks"] == 128
+
+
 def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
     from aisimulate import capacity
 
