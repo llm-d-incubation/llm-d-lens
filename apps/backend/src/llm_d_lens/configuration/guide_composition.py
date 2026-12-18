@@ -90,11 +90,15 @@ def compose_native_cpu_cache(base, donor, *, guide, capacity_gib):
                 or existing.get("kv_role") not in {"kv_both", expected_role}
                 or existing.get("kv_connector_module_path")
             ):
+                actual_connector = existing.get("kv_connector", "<missing>")
+                actual_role = existing.get("kv_role", "<missing>")
+                module_detail = (
+                    " and a custom connector module path" if existing.get("kv_connector_module_path") else ""
+                )
                 raise ValueError(
-                    "Adding CPU KV cache to P/D is not yet supported for this transport. "
-                    "The cache adapter requires the built-in NixlConnector with its role-preserving "
-                    "kv_both, kv_producer, or kv_consumer configuration; use a P/D candidate without "
-                    "CPU KV offload to preserve the original transport."
+                    f"Adding CPU KV cache to P/D is not supported for the {workload['role']} transport: "
+                    f"expected the built-in NixlConnector with kv_role 'kv_both' or '{expected_role}', "
+                    f"found '{actual_connector}' with kv_role '{actual_role}'{module_detail}."
                 )
             # Keep transport-specific settings in the child; engine identity belongs
             # to the wrapper and is inherited by both children in MultiConnector.

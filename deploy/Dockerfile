@@ -203,9 +203,9 @@ RUN --mount=type=secret,id=pip_index_url \
     esac; \
     wheel_dir="$(mktemp -d /tmp/nvidia-wheels.XXXXXX)"; \
     trap 'rm -rf "${wheel_dir}"' EXIT; \
-    aisimulate_req="$(/opt/lens-venv/bin/python -c 'import pathlib, re, sys, tomllib; deps = tomllib.loads(pathlib.Path("/app/apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", []); m = [d.strip() for d in deps if isinstance(d, str) and re.match(r"^\s*aisimulate(?=$|[\s\[<>=!~;@])", d, re.IGNORECASE)]; sys.exit(f"Expected <=1 aisimulate dep, got {len(m)}") if len(m) > 1 else None; req = m[0] if m else ""; sys.exit("Invalid aisimulate dep") if req.startswith("-") or any(c in req for c in ("\n", "\r", "\0")) else print(req)')"; \
+    aisim_req="$(/opt/lens-venv/bin/python -c 'import pathlib, re, sys, tomllib; deps = tomllib.loads(pathlib.Path("/app/apps/backend/pyproject.toml").read_text(encoding="utf-8")).get("project", {}).get("dependencies", []); m = [d.strip() for d in deps if isinstance(d, str) and re.match(r"^\s*aisim(?=$|[\s\[<>=!~;@])", d, re.IGNORECASE)]; sys.exit(f"Expected <=1 aisim dep, got {len(m)}") if len(m) > 1 else None; req = m[0] if m else ""; sys.exit("Invalid aisim dep") if req.startswith("-") or any(c in req for c in ("\n", "\r", "\0")) else print(req)')"; \
     pip_find_args=(); \
-    if [[ -n "${aisimulate_req}" ]]; then \
+    if [[ -n "${aisim_req}" ]]; then \
         nvidia_index="${NVIDIA_PIP_INDEX_URL:-https://pypi.nvidia.com}"; \
         ( \
             unset PIP_EXTRA_INDEX_URL; \
@@ -215,11 +215,11 @@ RUN --mount=type=secret,id=pip_index_url \
                 --retries 10 \
                 --timeout 120 \
                 --no-deps \
-                --only-binary=aisimulate \
+                --only-binary=aisim \
                 --dest "${wheel_dir}" \
-                -- "${aisimulate_req}"; \
+                -- "${aisim_req}"; \
         ); \
-        pip_find_args=(--find-links "${wheel_dir}" --only-binary=aisimulate); \
+        pip_find_args=(--find-links "${wheel_dir}" --only-binary=aisim); \
     fi; \
     /opt/lens-venv/bin/python -m pip install \
         --no-cache-dir \
@@ -229,7 +229,13 @@ RUN --mount=type=secret,id=pip_index_url \
         -e "${backend_spec}" \
         -e /app/apps/lens; \
     /opt/lens-venv/bin/python -m pip check; \
+    python -m venv /opt/lens-dynamo; \
+    /opt/lens-dynamo/bin/python -m pip install --no-cache-dir --retries 10 --timeout 120 \
+        "${pip_find_args[@]}" --only-binary=aisim,ai-dynamo ai-dynamo==1.7.1; \
+    /opt/lens-dynamo/bin/python -m pip check; \
     sha256sum /app/apps/backend/pyproject.toml /app/apps/lens/pyproject.toml > /opt/lens-python-deps.sha256
+
+ENV LENS_DYNAMO_PYTHON=/opt/lens-dynamo/bin/python
 
 # ------------------------------------------------------------------------------
 # Stage 5: backend-dev — Live-mounted FastAPI + reload dev runtime (non-root)

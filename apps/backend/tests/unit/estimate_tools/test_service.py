@@ -161,9 +161,23 @@ async def test_aisimulate_recommendation_rejects_unverified_router_or_non_vllm_v
 
 
 @pytest.mark.asyncio
-async def test_aisimulate_recommendation_rejects_none_host_offload(monkeypatch):
+@pytest.mark.parametrize(
+    ("mode", "engine_settings", "message"),
+    [
+        ("agg", {"host_offload": None, "block_size": 64}, "Invalid AISimulate host_offload configuration"),
+        ("disagg", {"decode": {"host_offload": None}}, "Invalid AISimulate host_offload configuration"),
+        (
+            "disagg",
+            {"decode": {"host_offload": {"num_host_blocks": 1024}}, "prefill": {"kv_cache_bytes_per_token": 4096}},
+            "host_offload requires vLLM and kv_cache_bytes_per_token for the same role",
+        ),
+    ],
+)
+async def test_aisimulate_recommendation_rejects_invalid_host_offload(monkeypatch, mode, engine_settings, message):
     data = recommendation_payload()
-    data["configuration"] = {"engine_settings": {"host_offload": None, "block_size": 64}}
+    data["configuration"] = {"mode": mode, "engine_settings": engine_settings}
+    if mode == "disagg":
+        data["configuration"]["roles"] = [{"role": "prefill", "tp": 1}, {"role": "decode", "tp": 1}]
     request = RecommendationRequest.model_validate(data)
     monkeypatch.setattr(adapter, "system_name", lambda _request: "h100_sxm")
     monkeypatch.setattr(adapter.service, "search_sync", lambda *args, **kwargs: pytest.fail("Unexpected native search"))
@@ -172,11 +186,39 @@ async def test_aisimulate_recommendation_rejects_none_host_offload(monkeypatch):
 
     assert result.status == "unsupported"
     assert result.reason.code == "settings_not_representable"
+    assert result.reason.message == message
     assert not result.candidates
 
 
+def test_aisimulate_recommendation_parses_inherited_and_overridden_host_offload_once(monkeypatch):
+    data = recommendation_payload()
+    data["configuration"] = {
+        "mode": "disagg",
+        "roles": [{"role": "prefill", "tp": 1}, {"role": "decode", "tp": 1}],
+        "engine_settings": {
+            "kv_cache_bytes_per_token": 4096,
+            "host_offload": {"num_host_blocks": 1024},
+            "decode": {"host_offload": {"num_host_blocks": 2048}},
+        },
+    }
+    original_parse = adapter.service.parse_host_offload
+    parsed_blocks = []
+
+    def parse(value):
+        config = original_parse(value)
+        parsed_blocks.append(config.num_host_blocks)
+        return config
+
+    monkeypatch.setattr(adapter.service, "parse_host_offload", parse)
+    options, _ = adapter.recommendation_settings(RecommendationRequest.model_validate(data))
+
+    assert sorted(parsed_blocks) == [1024, 2048]
+    assert options["prefill_native_host_offload"]["num_host_blocks"] == 1024
+    assert options["decode_native_host_offload"]["num_host_blocks"] == 2048
+
+
 def test_search_sync_ignores_none_request_count_override(monkeypatch):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     request = adapter.legacy_request(RecommendationRequest.model_validate(recommendation_payload()))
     monkeypatch.setattr(Sweeper, "run", lambda _sweeper, config, **_options: SimpleNamespace(candidates=[]))
@@ -313,7 +355,7 @@ async def test_blis_recommendation_projects_shared_search_space(monkeypatch, tmp
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("num_requests", "expected_count"), [(10, 128), (200, 200)])
 async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypatch, num_requests, expected_count):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     data = recommendation_payload()
     data.update(
@@ -839,7 +881,7 @@ async def test_aisimulate_recommendation_supports_engine_setting_search_axes(mon
 
 @pytest.mark.asyncio
 async def test_aisimulate_recommendation_forwards_goal_and_sweep_options(monkeypatch):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     data = recommendation_payload()
     data.update(

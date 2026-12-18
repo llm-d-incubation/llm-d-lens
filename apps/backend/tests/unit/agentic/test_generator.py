@@ -14,6 +14,7 @@ from llm_d_lens.agentic.generator import (
     CandidateGenerationError,
     CandidateProposal,
     CandidateValidator,
+    _StructuredSearchEvidence,
 )
 from llm_d_lens.agentic.planner import (
     OpenAIPlannerSettings,
@@ -398,6 +399,194 @@ def _aic_tool():
             },
             "required": ["workload", "searchConfig", "sourceIds"],
         },
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "tool_name", "rows", "status", "deferred"),
+    [
+        ("joint", "search_joint_deployment", [{"topology_mode": "disagg", "rank": 1}], "available", False),
+        ("non_joint", "search_non_joint_deployment", [], "unavailable", False),
+        ("joint", "search_joint_deployment", [{"topology_mode": "disagg", "rank": 1}], "available", True),
+        ("non_joint", "search_non_joint_deployment", [], "unavailable", True),
+    ],
+)
+def test_structured_generator_reads_bound_evidence_before_submitting(
+    monkeypatch, mode, tool_name, rows, status, deferred
+):
+    history = [{"topology_mode": "agg", "replicas": 1, "tensor_parallel_size": 1}]
+    bound_search = {
+        "mode": mode,
+        "requirements": {"objective": "min_gpu"},
+        "candidates": rows,
+        "historical_candidates": history,
+        "status": status,
+    }
+    proposal = {**history[0], "rationale": "Use a supported configuration."}
+    if mode == "joint":
+        proposal.update(
+            topology_mode="disagg",
+            prefill_replicas=1,
+            prefill_tensor_parallel_size=1,
+            native_cpu_cache_gib=8,
+            prefix_routing=True,
+        )
+    external_calls = []
+    provider_turns = []
+    search_calls = []
+
+    async def run_bound_search():
+        search_calls.append("run")
+        return {
+            "candidates": rows,
+            "status": status,
+            "requirements": {"ignored": True},
+            "historical_candidates": [],
+            "mode": "ignored",
+        }
+
+    if deferred:
+        search_input = {key: value for key, value in bound_search.items() if key not in {"candidates", "status"}} | {
+            "run": run_bound_search
+        }
+    else:
+        search_input = bound_search
+
+    class Tools:
+        async def available_tools(self):
+            pytest.fail("Structured search does not need the remote MCP catalog")
+
+        async def call(self, name, arguments):
+            external_calls.append((name, arguments))
+            assert name == "get_cluster_overview"
+            return _cluster_result()
+
+    class Provider:
+        async def complete_tool_turn(self, **request):
+            provider_turns.append(request)
+            tools = {item["function"]["name"]: item["function"]["parameters"] for item in request["tools"]}
+            assert tool_name in request["system_prompt"]
+            assert "provider_ref" not in request["system_prompt"]
+            context = json.loads(request["messages"][0]["content"].split("Planning context (JSON):\n", 1)[1])
+            assert context["operator_preference"] == "Prefer fewer GPUs."
+            assert context["deployment_intent"]["requirements"] == bound_search["requirements"]
+            assert context["historical_candidates"] == history
+            assert "run_bound_search" not in json.dumps(request)
+            if len(provider_turns) == 1:
+                assert not search_calls
+                assert set(tools) == {"get_cluster_overview", tool_name}
+                if deferred:
+                    assert f"Run the server-bound {mode} search once" in request["system_prompt"]
+                assert not tools[tool_name]["properties"]
+                assert tools[tool_name]["additionalProperties"] is False
+                return AIToolTurn(
+                    tool_calls=[
+                        AIToolCall(id="search", name=tool_name, arguments={}),
+                        AIToolCall(id="cluster", name="get_cluster_overview", arguments={"clusterId": "wrong"}),
+                    ]
+                )
+            assert set(tools) == {"submit_candidate_proposals"}
+            assert '"provider_ref"' not in json.dumps(tools["submit_candidate_proposals"])
+            results = {item["tool_call_id"]: json.loads(item["content"]) for item in request["messages"][2]["results"]}
+            assert results["search"]["result"] == bound_search
+            assert search_calls == (["run"] if deferred else [])
+            candidates = [] if deferred and len(provider_turns) == 2 else [proposal]
+            return AIToolTurn(
+                tool_calls=[
+                    AIToolCall(id="submit", name="submit_candidate_proposals", arguments={"candidates": candidates})
+                ]
+            )
+
+    monkeypatch.setattr("llm_d_lens.agentic.generator.client_for", lambda **_kwargs: Provider())
+    generator = AICandidateGenerator(OpenAIPlannerSettings(base_url="http://provider", model="planner"), tools=Tools())
+    result = asyncio.run(
+        generator.generate(
+            "cluster-a", "org/model", PlanningFacts(8, 32, 4), "Prefer fewer GPUs.", structured_search=search_input
+        )
+    )
+    assert external_calls == [("get_cluster_overview", {"clusterId": "cluster-a"})]
+    assert result.proposals.tool_trace[0]["result"] == bound_search
+    validated = CandidateValidator().validate(result.resolved.facts, result.proposals.candidates)
+    [candidate] = validated.accepted
+    if mode == "joint":
+        assert candidate.provider_ref == "pd-disaggregation"
+        assert candidate.required_gpus == 2
+        assert candidate.native_cpu_cache_gib == 8
+        assert candidate.prefix_routing is True
+        assert result.model_dump()["proposals"]["candidates"][0]["native_cpu_cache_gib"] == 8
+    else:
+        assert candidate.provider_ref == "optimized-baseline"
+        assert candidate.native_cpu_cache_gib is None
+
+
+@pytest.mark.parametrize(
+    ("call_name", "arguments", "error"),
+    [
+        ("submit_candidate_proposals", {}, "must read search_joint_deployment before submission"),
+        ("search_non_joint_deployment", {}, "not allowed"),
+        ("search_candidates", {}, "not allowed"),
+        ("search_joint_deployment", {"clusterId": "wrong"}, "takes no arguments"),
+    ],
+)
+def test_structured_generator_rejects_bypass_or_search_overrides(monkeypatch, call_name, arguments, error):
+    async def run_bound_search():
+        pytest.fail("A rejected tool call must not run the server-bound search")
+
+    class Tools:
+        async def call(self, *_args):
+            pytest.fail("An invalid structured tool batch must not call remote MCP")
+
+    class Provider:
+        async def complete_tool_turn(self, **_kwargs):
+            calls = [AIToolCall(id="attempt", name=call_name, arguments=arguments)]
+            if call_name != "submit_candidate_proposals":
+                calls.append(AIToolCall(id="cluster", name="get_cluster_overview", arguments={}))
+            return AIToolTurn(tool_calls=calls)
+
+    monkeypatch.setattr("llm_d_lens.agentic.generator.client_for", lambda **_kwargs: Provider())
+    generator = AICandidateGenerator(OpenAIPlannerSettings(base_url="http://provider", model="planner"), tools=Tools())
+    with pytest.raises(CandidateGenerationError, match=error):
+        asyncio.run(
+            generator.generate(
+                "cluster-a",
+                "org/model",
+                PlanningFacts(8, 32, 4),
+                None,
+                structured_search={
+                    "mode": "joint",
+                    "requirements": {},
+                    "historical_candidates": [],
+                    "run": run_bound_search,
+                },
+            )
+        )
+
+
+def test_structured_mcp_reuses_callback_result_on_concurrent_calls():
+    callback_count = 0
+
+    async def run_bound_search():
+        nonlocal callback_count
+        callback_count += 1
+        await asyncio.sleep(0)
+        return {"status": "available"}
+
+    async def call_twice():
+        search = _StructuredSearchEvidence(
+            mode="joint", requirements={}, historical_candidates=[], candidates=[{"rank": 1}], run=run_bound_search
+        )
+        mcp = search.mcp()
+        return await asyncio.gather(mcp.call_tool(search.tool_name, {}), mcp.call_tool(search.tool_name, {}))
+
+    first, second = asyncio.run(call_twice())
+    assert callback_count == 1
+    assert first is second
+    assert first.structuredContent == {
+        "mode": "joint",
+        "requirements": {},
+        "historical_candidates": [],
+        "candidates": [{"rank": 1}],
+        "status": "available",
     }
 
 

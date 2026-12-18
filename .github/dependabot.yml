@@ -27,7 +27,7 @@ updates:
     schedule:
       interval: "weekly"
     allow:
-      - dependency-name: "aisimulate"
+      - dependency-name: "aisim"
     labels:
       - "dependencies"
     commit-message:

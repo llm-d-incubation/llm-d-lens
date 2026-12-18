@@ -17,12 +17,16 @@ export const DEFAULT_REQUIREMENTS = {
 };
 
 export function defaultRequirements() {
-    return { ...DEFAULT_REQUIREMENTS, requiredFeatures: [], forbiddenFeatures: [] };
+    return {
+        ...DEFAULT_REQUIREMENTS,
+        requiredFeatures: [],
+        forbiddenFeatures: [],
+    };
 }
 
 export const autoscalingRequested = values => (values.requiredFeatures || []).includes('autoscaling');
 
-// Autoscaling scales the combined-serving pool, so enabling it replaces P/D at planning time.
+// Autoscaling scales the aggregated-serving pool, so enabling it replaces P/D at planning time.
 export function withAutoscaling(values, enabled) {
     const required = (values.requiredFeatures || []).filter(item => item !== 'autoscaling');
     return { ...values, requiredFeatures: enabled ? [...required, 'autoscaling'] : required };
@@ -63,15 +67,74 @@ export const OPTIMIZATION_CONTROLS = [
     ['prefix_cache', 'Engine prefix cache'],
     ['chunked_prefill', 'Chunked prefill'],
     ['external_kv_cache', 'KV cache offload'],
-    ['pd_disaggregation', 'Prefill / Decode separation'],
+    ['pd_disaggregation', 'Disaggregated (prefill/decode split)'],
 ];
 
 export function candidateLabel(candidate) {
     if (!candidate) return 'Deployment plan';
-    const parts = [candidate.prefill_replicas ? 'Separate prefill and decode' : 'Combined serving'];
-    if (candidate.prefix_routing || candidate.provider_ref === 'precise-prefix-cache-routing') parts.push('prefix-aware routing');
-    if (candidate.native_cpu_cache_gib || candidate.provider_ref === 'tiered-prefix-cache') parts.push('CPU KV cache');
-    return parts.join(' + ');
+    return candidate.prefill_replicas
+        ? 'Disaggregated'
+        : 'Aggregated';
+}
+
+function candidateGpuCount(candidate) {
+    if (Number.isFinite(candidate.required_gpus)) return candidate.required_gpus;
+    return (candidate.replicas || 0) * (candidate.tensor_parallel_size || 1)
+        + (candidate.prefill_replicas || 0) * (candidate.prefill_tensor_parallel_size || 1);
+}
+
+export function candidateTopologySummary(candidate) {
+    const gpuCount = candidateGpuCount(candidate);
+    const replicas = count => `${count} ${count === 1 ? 'replica' : 'replicas'}`;
+    if (candidate.prefill_replicas) {
+        return `Prefill: ${replicas(candidate.prefill_replicas)}, tensor parallelism ${candidate.prefill_tensor_parallel_size || 1}; Decode: ${replicas(candidate.replicas)}, tensor parallelism ${candidate.tensor_parallel_size || 1} (${gpuCount} GPUs total)`;
+    }
+    return `${replicas(candidate.replicas || 1)}, tensor parallelism ${candidate.tensor_parallel_size || 1} (${gpuCount} GPUs total)`;
+}
+
+export function candidateOptimizations(candidate) {
+    const cpuCacheEnabled = candidate.native_cpu_cache_gib != null
+        ? candidate.native_cpu_cache_gib > 0
+        : candidate.provider_ref === 'tiered-prefix-cache';
+    const prefixRoutingEnabled = candidate.prefix_routing != null
+        ? candidate.prefix_routing
+        : candidate.provider_ref === 'precise-prefix-cache-routing';
+    const cacheSize = candidate.native_cpu_cache_gib == null ? null : Number(candidate.native_cpu_cache_gib);
+    return [
+        {
+            label: 'CPU KV cache offload',
+            value: cpuCacheEnabled
+                ? (Number.isFinite(cacheSize) && cacheSize > 0 ? `${Number(cacheSize.toFixed(2))} GiB per replica` : 'Enabled (size not specified)')
+                : 'Not enabled',
+            description: cpuCacheEnabled
+                ? 'Stores key-value cache in host RAM as an additional tier.'
+                : 'Host-memory key-value cache offload is disabled.',
+        },
+        {
+            label: 'Prefix-aware routing',
+            value: prefixRoutingEnabled ? 'Enabled' : 'Not enabled',
+            description: prefixRoutingEnabled
+                ? 'Can route requests to reuse a cached prompt prefix when available.'
+                : 'Prefix-aware routing is disabled.',
+        },
+    ];
+}
+
+export function candidateConfigurationSummary(candidate) {
+    return [
+        candidateLabel(candidate),
+        candidateTopologySummary(candidate),
+        ...candidateOptimizations(candidate).map(item => `${item.label}: ${item.value}`),
+        candidate.max_model_len == null ? null : `Context: ${candidate.max_model_len} tokens`,
+    ].filter(Boolean).join(' · ');
+}
+
+export function displayedPlanCandidates(candidates = [], selectedId) {
+    const selected = candidates.find(candidate => candidate.id === selectedId);
+    const ordered = selected
+        ? [selected, ...candidates.filter(candidate => candidate.id !== selectedId)]
+        : candidates;
+    return ordered.slice(0, 3);
 }
 
 export function requirementsFromRun(run) {
@@ -101,6 +164,7 @@ export function requirementsFromRun(run) {
         plannerPrompt: request.planner_prompt?.replace(/^(?:balanced|throughput|latency|cost|reliability) priority\.(?: Compare at most \d+ candidates\.)?\s*/, '') || '',
         inputTokens: text(workload.inputTokens), outputTokens: text(workload.outputTokens),
         concurrency: text(workload.concurrency), requestRate: text(workload.requestRate),
+        ...(workload.sharedPrefixPercent == null ? {} : { sharedPrefixPercent: text(workload.sharedPrefixPercent) }),
         prefixReuse: workload.prefixReuse == null ? DEFAULT_REQUIREMENTS.prefixReuse : workload.prefixReuse ? 'yes' : 'no',
         useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : request.planning_facts?.use_case || DEFAULT_REQUIREMENTS.useCase,
         requiredFeatures: required,
@@ -137,6 +201,10 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (maxCandidates > 10 || maxDuration > 180) throw new Error('Search is limited to 10 candidates and 180 minutes.');
     const budget = number('maxAccelerators', true);
     const inputTokens = number('inputTokens', true), outputTokens = number('outputTokens', true);
+    const sharedPrefixPercent = number('sharedPrefixPercent', true);
+    if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
+        throw new Error('Shared prefix must be between 1% and 99%.');
+    }
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
     const scaling = autoscalingRequested(values);
     const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
@@ -148,7 +216,7 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     const prefillHeavy = ['long-inputs', 'summarization'].includes(values.useCase);
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
-    const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy };
+    const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy, ...(sharedPrefixPercent == null ? {} : { sharedPrefixPercent }) };
     const required = values.requiredFeatures || [], forbidden = values.forbiddenFeatures || [];
     const pinned = values.providerRef === 'pd-disaggregation';
     const providerRef = scaling && ['pd-disaggregation', 'predicted-latency-routing', 'precise-prefix-cache-routing'].includes(values.providerRef) ? '' : values.providerRef;
@@ -215,13 +283,14 @@ export function streamAgenticRefinement(runId, payload, onEvent, signal) {
 }
 
 /** Checked state and planning intent of the user-selectable optimizations; no cluster access. */
-export function previewOptimizations({ model, objective = 'balanced', maxAccelerators, inputTokens, outputTokens, prefixReuse, forbiddenFeatures = [], availableAccelerators }) {
+export function previewOptimizations({ model, objective = 'balanced', maxAccelerators, inputTokens, outputTokens, prefixReuse, requiredFeatures = [], forbiddenFeatures = [], availableAccelerators }) {
     const positive = value => (Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null);
     return postJson('/api/agentic-deployments/optimizations/preview', {
         requirements: {
             model, objective,
             hard_constraints: { maxAccelerators: positive(maxAccelerators) },
             workload: { inputTokens: positive(inputTokens), outputTokens: positive(outputTokens), prefixReuse: prefixReuse == null || prefixReuse === 'unknown' ? null : prefixReuse === 'yes' },
+            required_features: requiredFeatures,
             forbidden_features: forbiddenFeatures,
         },
         available_accelerators: availableAccelerators ?? null,

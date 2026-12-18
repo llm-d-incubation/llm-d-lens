@@ -1,5 +1,6 @@
 """The shared adapter reuses, rather than replaces, native AIC operations."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -17,6 +18,26 @@ def request(**changes):
             **changes,
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "aisim: error: no configured backend can run the pinned parallel_configs",
+        "aisim: error: /tmp/input.json: no deployment_mode has a viable parallel config "
+        "(skipped ['agg']); check backends / model / hardware / gpu_budget=8",
+    ],
+)
+async def test_dynamo_recommend_classifies_unsupported_topology(monkeypatch, diagnostic):
+    async def create_process(*_args, **kwargs):
+        kwargs["stdout"].write(diagnostic.encode())
+        return SimpleNamespace(returncode=2, wait=AsyncMock(return_value=2))
+
+    monkeypatch.setattr(service.asyncio, "create_subprocess_exec", create_process)
+
+    with pytest.raises(service.AICDynamoUnsupportedTopologyError):
+        await service.dynamo_recommend({})
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
     candidateEvidence,
+    candidateConfigurationSummary,
+    candidateLabel,
+    candidateOptimizations,
+    candidateTopologySummary,
+    displayedPlanCandidates,
     checkDeploymentPermissions,
     defaultRequirements,
     DEFAULT_REQUIREMENTS,
@@ -27,6 +32,36 @@ import {
 } from './agenticDeploymentBackend.js';
 
 const draft = { model: 'test/model', clusterId: 'cluster-a', deploymentName: 'test', storageVolumeId: 'cache-a', contextLength: 40960 };
+
+test('excluded candidate summaries describe the topology and optimization combination', () => {
+    const candidate = {
+        provider_ref: 'pd-disaggregation',
+        prefill_replicas: 1,
+        prefill_tensor_parallel_size: 2,
+        replicas: 1,
+        tensor_parallel_size: 2,
+        required_gpus: 4,
+        prefix_routing: true,
+        native_cpu_cache_gib: 8,
+        max_model_len: 40960,
+    };
+    assert.equal(candidateLabel(candidate), 'Disaggregated');
+    assert.equal(candidateTopologySummary(candidate), 'Prefill: 1 replica, tensor parallelism 2; Decode: 1 replica, tensor parallelism 2 (4 GPUs total)');
+    assert.deepEqual(candidateOptimizations(candidate).map(({ label, value }) => [label, value]), [
+        ['CPU KV cache offload', '8 GiB per replica'],
+        ['Prefix-aware routing', 'Enabled'],
+    ]);
+    assert.equal(candidateConfigurationSummary(candidate),
+        'Disaggregated · Prefill: 1 replica, tensor parallelism 2; Decode: 1 replica, tensor parallelism 2 (4 GPUs total) · CPU KV cache offload: 8 GiB per replica · Prefix-aware routing: Enabled · Context: 40960 tokens');
+});
+
+test('displayed plans keep the selected candidate and never exceed three', () => {
+    const candidates = Array.from({ length: 5 }, (_, index) => ({ id: `plan-${index + 1}` }));
+    assert.deepEqual(
+        displayedPlanCandidates(candidates, 'plan-5').map(candidate => candidate.id),
+        ['plan-5', 'plan-1', 'plan-2'],
+    );
+});
 
 test('disabling autoscaling restores P/D preferences after reloading the plan', () => {
     for (const preferences of [{}, { forbiddenFeatures: ['pd_disaggregation'] },
@@ -57,6 +92,18 @@ test('restoring a saved plan preserves requirements, unknowns and trial limits',
     }
 });
 
+test('Manual scaling keeps the joint search requirements but rules out P/D and streaming admission', () => {
+    const manual = { ...defaultRequirements(), sharedPrefixPercent: '60',
+        allowStreamingAdmission: true, requestTtftMs: '500', requestTpotMs: '50' };
+    const off = deploymentPlanningRequest(draft, manual, 'session-a', 'manual');
+    const on = deploymentPlanningRequest(draft, withAutoscaling(manual, true), 'session-a', 'manual');
+    assert.deepEqual(off.planning_facts.streaming_admission, { ttft_ms: 500, tpot_ms: 50 });
+    assert.equal(on.planning_facts.streaming_admission, undefined);
+    assert.deepEqual(on.requirements.required_features, ['autoscaling']);
+    assert.deepEqual(on.requirements.forbidden_features, ['pd_disaggregation']);
+    assert.equal(on.requirements.workload.sharedPrefixPercent, 60);
+});
+
 test('streaming admission permission survives saving and changing requirements, and is never inferred', () => {
     const allowed = { ...DEFAULT_REQUIREMENTS, ttftMs: '200', allowStreamingAdmission: true, requestTtftMs: '1375', requestTpotMs: '73' };
     const request = deploymentPlanningRequest(draft, allowed, 'session-a', 'agentic', 'provider-a');
@@ -77,7 +124,7 @@ test('streaming admission permission survives saving and changing requirements, 
 
 test('both modes leave workload traits unspecified by default', () => {
     for (const mode of ['manual', 'agentic']) {
-        const request = deploymentPlanningRequest(draft, DEFAULT_REQUIREMENTS, 'session-a', mode, 'provider');
+        const request = deploymentPlanningRequest(draft, defaultRequirements(mode), 'session-a', mode, 'provider');
         assert.equal(request.planning_mode, mode);
         assert.equal(request.max_model_len, 40960);
         assert.equal(request.planning_facts.workload_profile.mean_input_tokens, null);
@@ -91,6 +138,50 @@ test('both modes leave workload traits unspecified by default', () => {
         assert.equal(request.ai_provider_id, mode === 'manual' ? null : 'provider');
         assert.equal(request.execution_policy.mode, 'approval_required');
         assert.equal(request.planning_facts.max_candidates, mode === 'manual' ? 10 : 3);
+    }
+});
+
+test('both modes leave core optimizations automatic rather than required by default', () => {
+    for (const mode of ['manual', 'agentic']) {
+        const values = defaultRequirements();
+        const { requirements } = deploymentPlanningRequest(draft, values, 'session-a', mode, mode === 'agentic' ? 'provider' : '');
+        assert.deepEqual(requirements.required_features, []);
+        assert.deepEqual(requirements.forbidden_features, []);
+        assert.deepEqual(values.requiredFeatures, []);
+    }
+});
+
+test('both planning modes preserve shared-prefix inputs and let the server handle missing search targets', () => {
+    const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
+    const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
+    assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
+    assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
+    assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, 60);
+    assert.equal(deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual').requirements.workload.requestRate, null);
+    const costWithoutRate = deploymentPlanningRequest(draft, {
+        ...values, objective: 'cost', concurrency: '', requestRate: '',
+    }, 'session-a', 'manual');
+    assert.equal(costWithoutRate.requirements.workload.requestRate, null);
+    const costWithoutSla = deploymentPlanningRequest(draft, {
+        ...values, objective: 'cost', requestRate: '', ttftMs: '',
+    }, 'session-a', 'manual');
+    assert.equal(costWithoutSla.requirements.performance_targets.ttftMs, null);
+    const defaultWorkloadValues = defaultRequirements();
+    const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
+    assert.equal(defaultWorkloadRequest.requirements.workload.inputTokens, null);
+    assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
+    assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
+    assert.deepEqual(defaultWorkloadRequest.requirements.required_features, []);
+    for (const forbiddenFeatures of [['external_kv_cache', 'prefix_routing'], ['cache', 'affinity'], ['cache', 'index'], ['prefix_cache'], ['prefix']]) {
+        assert.doesNotThrow(() => deploymentPlanningRequest(
+            draft, { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures }, 'session-a', 'manual',
+        ));
+    }
+    for (const objective of ['balanced', 'latency', 'throughput']) {
+        const requestWithoutSla = deploymentPlanningRequest(draft, { ...values, objective, ttftMs: '' }, 'session-a', 'manual');
+        assert.equal(requestWithoutSla.requirements.workload.sharedPrefixPercent, 60);
+        assert.equal(requestWithoutSla.requirements.objective, objective);
+        assert.equal(requestWithoutSla.requirements.performance_targets.ttftMs, null);
     }
 });
 
@@ -117,13 +208,13 @@ test('Agentic planning requires an AI provider', () => {
 
 test('model context is not mistaken for observed request length', () => {
     for (const context of [256, 512, 1024, 1280, 40960]) {
-        const values = defaultRequirements(context);
+        const values = defaultRequirements();
         assert.equal(values.inputTokens, '');
         assert.equal(values.outputTokens, '');
         const request = deploymentPlanningRequest({ ...draft, contextLength: context }, values, 'session-a', 'manual');
         assert.equal(request.max_model_len, context);
     }
-    assert.deepEqual(defaultRequirements(undefined), DEFAULT_REQUIREMENTS);
+    assert.deepEqual(defaultRequirements(), DEFAULT_REQUIREMENTS);
 });
 
 test('notes do not become intent and natural language requires an AI provider', () => {
@@ -133,6 +224,15 @@ test('notes do not become intent and natural language requires an AI provider', 
     assert.throws(() => deploymentPlanningRequest(target, values, 'session-a', 'agentic'), /Select an AI provider/);
     const request = deploymentPlanningRequest(target, values, 'session-a', 'agentic', 'ai');
     assert.equal(request.planner_prompt, values.plannerPrompt);
+    const manual = deploymentPlanningRequest(target, values, 'session-a', 'manual', 'ai');
+    assert.equal(manual.planning_mode, 'manual');
+    assert.equal(manual.ai_provider_id, null);
+    assert.equal(manual.planner_prompt, null);
+    const noPreference = deploymentPlanningRequest(target, DEFAULT_REQUIREMENTS, 'session-a', 'agentic', 'ai');
+    assert.equal(noPreference.planning_mode, 'agentic');
+    assert.equal(noPreference.ai_provider_id, 'ai');
+    assert.equal(noPreference.planner_prompt, null);
+    assert.deepEqual(manual.requirements, request.requirements);
     assert.equal(requirementsFromRun({ request }).plannerPrompt, values.plannerPrompt);
     assert.equal(requirementsFromRun({ request: { ...request, planner_prompt: 'balanced priority.' } }).plannerPrompt, '');
 });

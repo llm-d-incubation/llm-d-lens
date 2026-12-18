@@ -139,8 +139,11 @@ def test_pd_unknown_transport_requires_an_adapter(connector):
     base[0]["spec"]["template"]["spec"]["containers"][0]["args"][-1] = json.dumps(
         {"kv_connector": connector, "kv_role": "kv_both"}
     )
-    with pytest.raises(ValueError, match="not yet supported"):
+    with pytest.raises(ValueError) as error:
         compose_native_cpu_cache(base, donor(), guide="pd-disaggregation", capacity_gib=4)
+    assert "prefill transport" in str(error.value)
+    assert f"found '{connector}' with kv_role 'kv_both'" in str(error.value)
+    assert "expected the built-in NixlConnector with kv_role 'kv_both' or 'kv_producer'" in str(error.value)
 
 
 def test_pd_preserves_split_transport_roles_without_mutating_source():

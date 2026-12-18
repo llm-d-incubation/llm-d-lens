@@ -1,12 +1,10 @@
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
-import { Badge, Button, Checkbox, Input, Panel, Select, Textarea, ToggleGroup } from '../../../shared/ui';
-import { DEFAULT_REQUIREMENTS, OPTIMIZATION_CONTROLS, autoscalingRequested, withAutoscaling } from '../api/agenticDeploymentBackend';
+import { Badge, Button, Checkbox, Input, Panel, ToggleGroup } from '../../../shared/ui';
+import { defaultRequirements, OPTIMIZATION_CONTROLS, autoscalingRequested, withAutoscaling } from '../api/agenticDeploymentBackend';
 import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
-
-// Offload capacity and connector compatibility are resolved with the generated topology.
-const PRE_PLAN_HIDDEN = new Set(['external_kv_cache']);
+import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from './AgenticPlanningControls';
 
 export function AutoscalingControl({ checked = false, onChange, disabled = false, className }) {
     return (
@@ -14,7 +12,7 @@ export function AutoscalingControl({ checked = false, onChange, disabled = false
             variant="card"
             className={className}
             label="Automatic scaling (in-flight signal)"
-            description="Scales the combined-serving pool with KEDA on in-flight requests; turns off Prefill / Decode separation and predicted latency routing. Requires KEDA and Prometheus in the cluster."
+            description="Scales the aggregated serving pool with KEDA on in-flight requests; turns off disaggregated serving and predicted latency routing. Requires KEDA and Prometheus in the cluster."
             badge={<Badge size="xs" tone={checked ? 'info' : 'neutral'}>{checked ? 'KEDA · On' : 'Off'}</Badge>}
             checked={checked}
             disabled={disabled}
@@ -24,12 +22,15 @@ export function AutoscalingControl({ checked = false, onChange, disabled = false
 }
 
 /** Checked optimizations are attempted; unchecked ones become forbidden features. */
-export function OptimizationChecklist({ choices = [], forbidden = [], onChange, disabled = false, locked = [] }) {
+export function OptimizationChecklist({ choices = [], required = [], forbidden = [], onChange, disabled = false, locked = [] }) {
     const byId = new Map(choices.map(item => [item.capability_id, item]));
-    return <ul className="space-y-3" aria-label="Optimizations">{OPTIMIZATION_CONTROLS.filter(([id]) => !PRE_PLAN_HIDDEN.has(id)).map(([id, label]) => {
+    return <ul className="space-y-3" aria-label="Optimizations">{OPTIMIZATION_CONTROLS.map(([id, label]) => {
         const checked = !forbidden.includes(id) && !locked.includes(id);
         const choice = byId.get(id);
-        const state = optimizationChoiceState(choice?.checked === checked ? choice : null, checked);
+        const currentChoice = choice?.checked === checked ? choice : null;
+        const state = checked && required.includes(id) ? { tone: 'info', label: 'Required' }
+            : checked && id === 'pd_disaggregation' && !currentChoice ? { tone: 'neutral', label: 'Automatic' }
+                : optimizationChoiceState(currentChoice, checked);
         return <li key={id} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
             <div className="min-w-0 flex-1">
                 <Checkbox label={label} checked={checked} disabled={disabled || locked.includes(id)}
@@ -42,36 +43,38 @@ export function OptimizationChecklist({ choices = [], forbidden = [], onChange, 
     })}</ul>;
 }
 
-export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSubmit, disabled = false, runtime, resourceEstimate, aiProviderConfigured = false, submitLabel, children }) {
-    const [value, setValue] = useState({ ...DEFAULT_REQUIREMENTS, ...initialValue });
+export function DeploymentRequirementsForm({ mode = 'manual', initialValue, initialProvider, onSubmit, disabled = false, runtime, resourceEstimate, submitLabel }) {
+    const [value, setValue] = useState({ ...defaultRequirements(), ...initialValue });
+    const [agentic, setAgentic] = useState(mode === 'agentic');
+    const [preferredProvider, setPreferredProvider] = useState(initialProvider || '');
+    const providers = usePlanningProviders(agentic);
+    const provider = selectedPlanningProvider(providers, preferredProvider);
+    const submitBlocked = disabled || (agentic && !provider);
     const [loadTarget, setLoadTarget] = useState(initialValue?.requestRate ? 'requestRate' : 'concurrency');
     const patch = key => event => setValue(current => ({ ...current, [key]: event.target.value }));
     const hasValues = keys => keys.some(key => initialValue?.[key] !== '' && initialValue?.[key] != null);
     const number = (key, label, placeholder, max) => <label className="block text-sm text-theme-text">{label}
-        <Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={value[key]} placeholder={placeholder} onChange={patch(key)} />
+        <Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={value[key] ?? ''} placeholder={placeholder} onChange={patch(key)} />
     </label>;
     const objectives = OPTIMIZATION_OBJECTIVES.filter(([id]) => ['balanced', 'latency', 'throughput', value.objective].includes(id));
+    const optimizationSummary = [
+        value.requiredFeatures?.length ? `${value.requiredFeatures.length} required` : null,
+        value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : null,
+    ].filter(Boolean).join(' · ') || 'all on';
     const autoscaling = autoscalingRequested(value);
-    return <form id="deployment-requirements" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => { event.preventDefault(); onSubmit(value); }}>
-        <Panel title={mode === 'manual' ? 'Manual setup' : 'What should Agentic prioritize?'} actions={<Badge tone="info">No required parameters</Badge>}>
+    return <form id="deployment-requirements" className="space-y-4" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => {
+        event.preventDefault();
+        if (!submitBlocked) onSubmit({ ...value, plannerPrompt: agentic ? value.plannerPrompt : '' }, agentic ? 'agentic' : 'manual', agentic ? provider : '');
+    }}>
+        <Panel title={agentic ? 'Agentic setup' : 'Manual setup'} actions={<Badge tone="info">Workload details optional</Badge>}>
             <fieldset disabled={disabled} className="space-y-5">
-                {mode === 'agentic' ? <div className="space-y-3"><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /><p className="text-sm text-theme-muted">{aiProviderConfigured ? 'AI-assisted recommendation' : 'Select an AI provider; Agentic does not use rule-based fallbacks'}. Performance is not verified by planning.</p></div>
-                    : <div className="space-y-3"><p className="text-sm text-theme-muted">Rule-based plan: checked optimizations, including P/D separation, are enabled when compatible. With a request shape, AIC decides P/D and checks the SLA. Your goal chooses the topology.</p><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /></div>}
+                {agentic ? <div className="space-y-3"><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /><p className="text-sm text-theme-muted">{provider ? 'AI-assisted recommendation' : 'Select an AI provider; Agentic does not use rule-based fallbacks'}. Performance is not verified by planning.</p></div>
+                    : <div className="space-y-3"><p className="text-sm text-theme-muted">Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements; source and resource checks determine whether each is applied. Disaggregated serving is also automatic, so both aggregated and disaggregated topologies are eligible. Turning off one optimization removes only that search dimension; turning off both returns to regular Manual planning.</p><ToggleGroup className="flex-wrap" size="sm" options={objectives.map(([id, label]) => ({ value: id, label, disabled }))} value={value.objective} onChange={objective => setValue(current => ({ ...current, objective }))} /></div>}
                 {(runtime?.max_model_len || resourceEstimate?.available_accelerators != null) && <p className="text-xs text-theme-muted">
                     {runtime?.max_model_len ? `Context ${runtime.max_model_len.toLocaleString()} tokens` : ''}
                     {runtime?.max_model_len && resourceEstimate?.available_accelerators != null ? ' · ' : ''}
                     {resourceEstimate?.available_accelerators != null ? `${resourceEstimate.available_accelerators} accelerators available` : ''}
                 </p>}
-                {mode === 'agentic' && <details open={Boolean(initialValue?.plannerPrompt)}>
-                    <summary className="cursor-pointer text-sm font-medium">Describe a goal <span className="font-normal text-theme-muted">/ optional AI assistance</span></summary>
-                    <div className="mt-3 space-y-4">
-                        {children}
-                        <label className="block text-sm">Goal for the AI planner (optional)
-                            <Textarea className="mt-1.5" value={value.plannerPrompt} maxLength={1800} onChange={patch('plannerPrompt')} placeholder="For example: serve document analysis with short responses." />
-                        </label>
-                        <p className="text-xs text-theme-muted">A written goal requires an AI provider. Enter numeric limits explicitly in the sections below.</p>
-                    </div>
-                </details>}
                 <details open={Boolean(autoscalingRequested(initialValue || {}) || hasValues(['maxAccelerators', 'concurrency', 'requestRate']))}>
                     <summary className="cursor-pointer text-sm font-medium">Workload &amp; limits <span className="font-normal text-theme-muted">/ {autoscaling ? 'auto-scaling on' : 'optional'}</span></summary>
                     <div className="mt-3 space-y-4">
@@ -87,13 +90,15 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         <p className="text-xs text-theme-muted">Concurrency sizes serving replicas from per-replica KV capacity; QPS requires AIC prediction support. The resource limit constrains the topology.</p>
                     </div>
                 </details>
-                <details open={hasValues(['inputTokens', 'outputTokens'])}>
+                <details open={hasValues(['inputTokens', 'outputTokens', 'sharedPrefixPercent'])}>
                     <summary className="cursor-pointer text-sm font-medium">Request shape <span className="font-normal text-theme-muted">/ optional size hints</span></summary>
                     <div className="mt-3 grid gap-4 md:grid-cols-2">
                         {number('inputTokens', 'Mean input tokens', 'Optional estimate')}
                         {number('outputTokens', 'Mean output tokens', 'Optional estimate')}
+                        {number('sharedPrefixPercent', 'Shared input prefix (%)', 'No shared prefix assumed', 99)}
                     </div>
-                    <p className="mt-3 text-xs text-theme-muted">{mode === 'manual' ? 'With mean input and output tokens, AIC compares P/D with combined serving.' : 'The AI infers prefix reuse and prefill-heavy traffic from your goal and these token counts; correct them after planning in Deployment settings.'}</p>
+                    <p className="mt-3 text-xs text-theme-muted">Joint search uses synthetic defaults for omitted workload values and assumes no shared prefix unless specified. Enter 1–99% to simulate reuse across requests. Manual search compares supported aggregated and disaggregated serving topologies.</p>
+                    <p className="mt-2 text-xs text-theme-muted">Both planning modes default to joint search. Turning off one optimization keeps the other in the search; turning off both uses non-joint topology search. If search has no usable result, planning looks for compatible historical configurations. Simulation does not verify the deployment SLA.</p>
                 </details>
                 <details open={hasValues(['ttftMs', 'tpotMs'])}>
                     <summary className="cursor-pointer text-sm font-medium">SLA targets <span className="font-normal text-theme-muted">/ optional P95 latency</span></summary>
@@ -109,23 +114,18 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, onSu
                         {number('requestTpotMs', 'Request TPOT budget (ms)', 'Required', 2147483647)}
                     </div>}
                 </details>
-                {mode === 'manual' && <details open={Boolean(value.forbiddenFeatures?.length)}>
-                    <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : 'all on'}</span></summary>
-                    <div className="mt-3"><OptimizationChecklist forbidden={value.forbiddenFeatures || []} disabled={disabled} locked={autoscaling ? ['pd_disaggregation'] : []} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
-                </details>}
+                <details open={Boolean(value.forbiddenFeatures?.length || value.requiredFeatures?.length)}>
+                    <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {optimizationSummary}</span></summary>
+                    <div className="mt-3"><OptimizationChecklist required={value.requiredFeatures || []} forbidden={value.forbiddenFeatures || []} disabled={disabled} locked={autoscaling ? ['pd_disaggregation'] : []} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
+                </details>
                 {value.providerRef && <p role="status" className="text-sm">This saved plan pins a deployment method. <Button type="button" size="xs" variant="link" onClick={() => setValue(current => ({ ...current, providerRef: '' }))}>Remove method restriction</Button></p>}
+                <AgenticPlanningControls enabled={agentic} onEnabledChange={setAgentic} providers={providers} provider={provider} onProviderChange={setPreferredProvider}
+                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))} />
                 <div id="deployment-generate" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border pt-4">
                     <p className="text-xs text-theme-muted">No live deployment is changed.</p>
-                    <Button type="submit" isLoading={disabled} disabled={disabled}>{submitLabel || (runtime ? 'Rebuild plan' : mode === 'manual' ? 'Generate plan' : 'Generate plan with AI')}<ArrowRight size={15} /></Button>
+                    <Button type="submit" isLoading={disabled} disabled={submitBlocked}>{submitLabel || (runtime ? 'Rebuild plan' : 'Generate plan')}<ArrowRight size={15} /></Button>
                 </div>
             </fieldset>
         </Panel>
     </form>;
-}
-
-export function PlanningProviderSelect({ provider, providers, onChange }) {
-    return <label className="block text-sm">AI provider<Select className="mt-1" value={provider} required onChange={event => onChange(event.target.value)}>
-        <option value="" disabled>{providers.length ? 'Select an AI provider' : 'No AI provider configured'}</option>
-        {providers.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-    </Select><span className="mt-2 block text-xs text-theme-muted">Agentic always uses an AI provider. If the AI request fails, planning stops; use Manual for rule-based plans.</span></label>;
 }

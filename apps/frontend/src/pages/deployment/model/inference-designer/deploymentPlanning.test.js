@@ -74,6 +74,32 @@ test('CPU cache composition cannot override a forbidden prefix cache', () => {
     assert.equal(catalogCapability('tracing'), 'tracing');
 });
 
+test('joint candidates request a precise llm-d route and preserve the sized topology', () => {
+    const request = { ...run.request, requirements: { ...run.request.requirements, forbidden_features: [] } };
+    const joint = { ...candidate, prefix_routing: true, native_cpu_cache_gib: 2, evidence_ids: ['aic:dynamo-joint-search'] };
+    const precise = 'precise-prefix-cache-routing';
+    const path = `guides/${precise}/modelserver/fixture/vllm/base`;
+    const source = {
+        ...catalog,
+        guides: [...catalog.guides, { id: precise, variables: {}, steps: { deploy: { main: [{ run: `kubectl apply -k \${REPO_ROOT}/${path}` }] } } }],
+        assets: [...catalog.assets, { path, guide: precise, kind: 'kustomize' }],
+    };
+    const body = compositionRequest(candidateCompositionDraft({ request }, joint, source, profile, entry, volume), 'session');
+    assert.equal(body.guideSelection.capabilities.index, true);
+    assert.equal(body.guideSelection.capabilities.affinity, true);
+    assert.equal(body.nativeCpuCacheGiB, 2);
+    assert.equal(body.runtimeConfiguration.tp, 2);
+    assert.equal(body.runtimeConfiguration.replicas, 2);
+    for (const [cache, routing] of [[2, false], [null, true], [null, false]]) {
+        const variant = { ...joint, native_cpu_cache_gib: cache, prefix_routing: routing };
+        const draft = candidateCompositionDraft({ request }, variant, source, profile, entry, volume);
+        assert.equal(draft.capabilityOverrides.affinity, routing);
+        assert.equal(draft.capabilityOverrides.index, routing);
+        if (cache == null) assert.equal(draft.capabilityOverrides.cache, false);
+        assert.equal(draft.nativeCpuCacheGiB, cache ?? undefined);
+    }
+});
+
 test('editor requires persisted source output, not an inferred provider preset', () => {
     assert.throws(() => deploymentEditorSnapshot({ configuration_plan: {} }), /Generate/);
     const draft = candidateCompositionDraft(run, candidate, catalog, profile, entry, volume);
@@ -103,7 +129,7 @@ test('unset candidate routing does not become a non-boolean capability selection
     const agentic = { ...run, request: { ...run.request, planning_mode: 'agentic' } };
     for (const prefix_routing of [false, true]) {
         const draft = candidateCompositionDraft(agentic, { ...candidate, prefix_routing }, catalog, profile, entry, volume);
-        assert.equal(draft.capabilityOverrides.affinity, prefix_routing);
+        assert.equal(draft.candidateCapabilities.includes('affinity'), prefix_routing);
     }
 });
 

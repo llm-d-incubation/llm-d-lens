@@ -10,6 +10,7 @@ import { listModelCacheEntries } from '../../../model-cache/ui/ModelCache/modelC
 import { hasPendingSync, sourceRepository } from '../../../model-cache/ui/ModelCache/modelCachePresentation';
 import { listStorageVolumes } from '../../../storage/ui/StorageManagement/storageManagementBackend';
 import { postJson } from '../../../../shared/api/httpClient';
+import { JOINT_SEARCH_EVIDENCE_ID } from '../../lib/agenticPresentation';
 
 export const catalogCapability = id => ({
     prefix_cache: 'prefix', chunked_prefill: 'chunked', pd_disaggregation: 'transfer',
@@ -25,9 +26,9 @@ export const requirementCapability = id => ({
 }[id]);
 
 // Bump the version whenever the backend composition adapter starts accepting new transports.
-const UNSUPPORTED_KEY = 'lens-unsupported-source-combinations:v2';
+const UNSUPPORTED_KEY = 'lens-unsupported-source-combinations:v3';
 // Rejections fixed by the pinned source transport, not by cluster state.
-const SOURCE_FIXED_REJECTIONS = [/Adding CPU KV cache to P\/D is not yet supported/];
+const SOURCE_FIXED_REJECTIONS = [/Adding CPU KV cache to P\/D is not supported for the/];
 
 export function combinationKey(commit, accelerator, candidate) {
     if (!candidate.native_cpu_cache_gib || candidate.provider_ref !== 'pd-disaggregation') return null;
@@ -61,7 +62,16 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
     // CPU cache is a donor component, not a second complete serving Guide.
     const selectedGuides = [guide === 'tiered-prefix-cache' ? 'optimized-baseline' : guide];
     const userChoices = new Set(Object.keys(overrides));
-    if (candidate.prefix_routing != null && overrides.affinity === undefined && (run.request.planning_mode !== 'manual' || candidate.prefix_routing)) overrides.affinity = candidate.prefix_routing;
+    const manual = run.request.planning_mode === 'manual';
+    const joint = manual && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID);
+    if (candidate.prefix_routing != null && overrides.affinity === undefined && (joint || candidate.prefix_routing)) {
+        overrides.affinity = candidate.prefix_routing;
+    }
+    if (joint) {
+        overrides.index ??= candidate.prefix_routing;
+        if (!candidate.native_cpu_cache_gib) overrides.cache ??= false;
+        strictTopology = true;
+    }
     if (candidate.native_cpu_cache_gib) {
         if (overrides.prefix === false || overrides.cache === false) throw new Error('CPU KV cache conflicts with a forbidden cache capability.');
         overrides.prefix = true;
@@ -75,7 +85,7 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
         sourceCommit: catalog.commit, sourceNamespace: volume.namespace || volume.dynamicPvc?.namespace || volume.localDisk?.namespace || volume.nfs?.namespace || 'lens-system',
         sourceVariables: compositionDefaults(catalog), selectedGuides, capabilityOverrides: overrides, guideChoices: {},
         candidateCapabilities: Object.keys(overrides).filter(id => !userChoices.has(id)),
-        planningMode: run.request.planning_mode,
+        planningMode: 'manual',
         nativeCpuCacheGiB: candidate.native_cpu_cache_gib ?? undefined,
         deploymentIntent: { ...DEFAULT_DEPLOYMENT_INTENT, objective: requirements.objective,
             scenario: requirements.workload.prefillHeavy ? 'agent' : 'chat',

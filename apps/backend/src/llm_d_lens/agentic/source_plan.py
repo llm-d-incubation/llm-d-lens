@@ -13,7 +13,8 @@ from llm_d_lens.auth.access import current_principal, require_cluster_access
 from llm_d_lens.capacity import ValidationParams, evaluate_capacity
 from llm_d_lens.cluster import registry
 from llm_d_lens.cluster.sessions import require_active_session
-from llm_d_lens.configuration.decision_engine import CAPABILITY_ALIASES, pd_auto_choice
+from llm_d_lens.configuration.decision_engine import CAPABILITY_ALIASES, applied_optimization_choices, pd_auto_choice
+from llm_d_lens.configuration.guide_composition import has_precise_router_policy
 from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _option, workload_roles
 from llm_d_lens.configuration.models import RenderRequest
 from llm_d_lens.configuration.plan_models import DeploymentRequirements, OptimizationDecision
@@ -37,8 +38,9 @@ from llm_d_lens.hardware.registry import all_profiles
 from llm_d_lens.infrastructure.artifacts.manifests import text_checksum
 
 from .benchmark_evidence import source_recipe_identity
-from .facts import resolve_planning_facts
+from .facts import JOINT_SEARCH_ID, JOINT_TOPOLOGY_FIELDS, resolve_planning_facts
 from .models import AgenticDeploymentStatus
+from .planner import PlannedCandidate
 
 logger = logging.getLogger(__name__)
 # Bounds parallel Helm/Kustomize renders and cluster checks per request.
@@ -83,12 +85,14 @@ def endpoints_for(parsed):
     ]
 
 
-def validate_requirements(run, bundle):
+def validate_requirements(run, bundle, *, parsed=None):
     states = {item["id"]: item["state"] for item in bundle["optimizations"]["features"]}
     requirements = run.request.requirements
     if not requirements:
         return
-    has_scaler = any(doc.get("kind") == "ScaledObject" for doc in bundle_documents(bundle))
+    if parsed is None:
+        parsed = bundle_documents(bundle)
+    has_scaler = any(doc.get("kind") == "ScaledObject" for doc in parsed)
     for identifier in requirements.required_features:
         if identifier == "autoscaling":
             if not has_scaler:
@@ -247,10 +251,13 @@ def source_configuration(run, bundle, endpoint):
     return render_configuration(request).deployable_configuration
 
 
-def candidate_from_bundle(candidate, bundle):
+def candidate_from_bundle(candidate: PlannedCandidate, bundle, *, parsed=None) -> PlannedCandidate:
     roles = {}
     cache_capacities = set()
-    for workload in workload_roles(bundle_documents(bundle)):
+    offloaded_roles = set()
+    if parsed is None:
+        parsed = bundle_documents(bundle)
+    for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
             if container.get("name") != "modelserver":
                 continue
@@ -264,6 +271,7 @@ def candidate_from_bundle(candidate, bundle):
             for child in children:
                 if child.get("kv_connector") == "OffloadingConnector":
                     cache_capacities.add(child["kv_connector_extra_config"]["cpu_bytes_to_use"] / 1024**3)
+                    offloaded_roles.add(role)
     if len(cache_capacities) > 1:
         raise ValueError("A shared deployment plan cannot represent different CPU cache capacities across roles.")
     if "decode" not in roles:
@@ -305,7 +313,58 @@ def candidate_from_bundle(candidate, bundle):
         per_request_kv_cache_gib=None,
         max_concurrent_requests=None,
     )
+    if JOINT_SEARCH_ID in candidate.evidence_ids:
+        topology_fields = ("replicas", "tensor_parallel_size", "prefill_replicas", "prefill_tensor_parallel_size")
+        if any(values[key] != getattr(candidate, key) for key in topology_fields):
+            raise ValueError("The manifest changed a topology selected by joint recommendation.")
+        expected_offloaded_roles = set(roles) if candidate.native_cpu_cache_gib is not None else set()
+        if (
+            offloaded_roles != expected_offloaded_roles
+            or values["native_cpu_cache_gib"] != candidate.native_cpu_cache_gib
+        ):
+            raise ValueError("The manifest changed the planned native CPU KV cache on one or more serving roles.")
+        if (
+            values["prefix_routing"] != candidate.prefix_routing
+            or has_precise_router_policy(parsed) != candidate.prefix_routing
+        ):
+            raise ValueError("The manifest changed the planned precise prefix-aware routing.")
+        values["evidence_ids"] = [JOINT_SEARCH_ID]
     return type(candidate).model_validate(values)
+
+
+def _configured_coverage(record):
+    return sum(feature["state"] == "configured" for feature in record["bundle"]["optimizations"]["features"])
+
+
+def _rank_reviewed_joint_candidates(run, candidates, accepted):
+    if len(accepted) == 1:
+        return list(accepted)
+    evidence = next((item for item in run.planning_evidence if item.id == JOINT_SEARCH_ID), None)
+    if evidence is None:
+        raise ValueError("Joint simulation evidence is missing. Rebuild the plan before comparing candidates.")
+    metrics = {}
+    for index, row in enumerate(evidence.details["candidates"]):
+        variant = (*(row[field] for field in JOINT_TOPOLOGY_FIELDS), row["cache_gib"], row["prefix_routing"])
+        metrics.setdefault(variant, (-row["optimization_score"], row["used_gpus"], index))
+
+    def rank(candidate_id):
+        candidate = candidates[candidate_id]
+        variant = (
+            *(getattr(candidate, field) for field in JOINT_TOPOLOGY_FIELDS),
+            candidate.native_cpu_cache_gib,
+            candidate.prefix_routing,
+        )
+        if variant not in metrics:
+            raise ValueError(f"No joint simulation result matches {candidate_id}. Rebuild the plan before comparing.")
+        score, gpus, index = metrics[variant]
+        coverage = -_configured_coverage(accepted[candidate_id])
+        return (
+            (score, coverage, gpus, index)
+            if run.recommendation_source == "joint_search"
+            else (score, gpus, coverage, index)
+        )
+
+    return sorted(accepted, key=rank)
 
 
 async def render_source_plan(service, run_id, payload, request):
@@ -354,7 +413,7 @@ async def render_source_plan(service, run_id, payload, request):
     shared: dict = {}
     limit = asyncio.Semaphore(COMPOSE_CONCURRENCY)
 
-    async def evaluate(proposal):
+    async def evaluate(proposal: SourceProposal) -> tuple[dict, PlannedCandidate] | str:
         async with limit:
             candidate_started = time.perf_counter()
             try:
@@ -421,10 +480,11 @@ async def render_source_plan(service, run_id, payload, request):
                     }
                 bundle = await compose(request, body, shared=shared)
                 parsed = bundle_documents(bundle)
-                validate_requirements(original, bundle)
+                validate_requirements(original, bundle, parsed=parsed)
                 memory = validate_memory(original, parsed, refreshed.facts)
-                candidate_from_bundle(candidate, bundle)
-                if not endpoints_for(parsed):
+                rendered_candidate = candidate_from_bundle(candidate, bundle, parsed=parsed)
+                endpoints = endpoints_for(parsed)
+                if not endpoints:
                     raise ValueError("The composition has no inference Service.")
                 if not any(doc["kind"] == "Deployment" for doc in parsed):
                     raise ValueError("Managed deployment requires a supported Deployment workload.")
@@ -466,14 +526,17 @@ async def render_source_plan(service, run_id, payload, request):
                 if profile is None:
                     raise ValueError("Choose a registered hardware profile.")
                 draft["accelerator"] = profile.upstream_variant
-                outcome = {
-                    "bundle": bundle,
-                    "draft": draft,
-                    "request": body,
-                    "memory": memory,
-                    "capacity_snapshot": capacity_snapshot,
-                    "endpoints": endpoints_for(parsed),
-                }
+                outcome = (
+                    {
+                        "bundle": bundle,
+                        "draft": draft,
+                        "request": body,
+                        "memory": memory,
+                        "capacity_snapshot": capacity_snapshot,
+                        "endpoints": endpoints,
+                    },
+                    rendered_candidate,
+                )
             except (GuideError, ValueError) as error:
                 if isinstance(error, ClusterInventoryAuthError) or (
                     isinstance(error, GuideError) and error.status == 401
@@ -503,12 +566,19 @@ async def render_source_plan(service, run_id, payload, request):
             raise auth_errors[0] from None
         raise
     accepted, rejected = {}, []
+    updated: dict[str, PlannedCandidate] = {}
     for proposal, task in zip(payload.candidates, tasks, strict=True):
         outcome = task.result()
         if isinstance(outcome, str):
-            rejected.append({"candidate_id": proposal.candidate_id, "reason": outcome})
+            rejected.append(
+                {
+                    "candidate_id": proposal.candidate_id,
+                    "candidate": candidates[proposal.candidate_id].model_dump(mode="json"),
+                    "reason": outcome,
+                }
+            )
         else:
-            accepted[proposal.candidate_id] = outcome
+            accepted[proposal.candidate_id], updated[proposal.candidate_id] = outcome
     timing_logger.info(
         "Source plan %s rendered %d candidate(s): facts=%.1fs total=%.1fs",
         run_id,
@@ -527,25 +597,28 @@ async def render_source_plan(service, run_id, payload, request):
     if not accepted:
         raise ValueError("No composition passed: " + "; ".join(dict.fromkeys(item["reason"] for item in rejected)))
     winner = original.selected_candidate.id
-    if payload.compare and original.request.planning_mode == "manual":
+    joint = original.request.planning_mode == "manual" and any(
+        JOINT_SEARCH_ID in candidate.evidence_ids for candidate in candidates.values()
+    )
+    reviewed_ranking = None
+    if payload.compare and joint:
+        reviewed_ranking = _rank_reviewed_joint_candidates(original, candidates, accepted)
+        winner = reviewed_ranking[0]
+    elif payload.compare and (
+        (original.request.planning_mode == "manual" and original.recommendation_source is None)
+        or original.decision is None
+    ):
         requirements = original.request.requirements or DeploymentRequirements(model=original.request.model)
         pd_wanted = pd_auto_choice(requirements)[0]
-
-        def has_prefill(key):
-            return any(
-                workload["role"] == "prefill" for workload in workload_roles(bundle_documents(accepted[key]["bundle"]))
-            )
 
         # Candidate order already encodes the objective tie-breaker; P/D Auto outranks coverage.
         winner = max(
             (key for key in candidates if key in accepted),
             key=lambda key: (
                 candidates[key].slo_status != "not_satisfied",
-                has_prefill(key) == pd_wanted,
-                sum(
-                    feature["state"] == "configured" for feature in accepted[key]["bundle"]["optimizations"]["features"]
-                ),
-                has_prefill(key),
+                (updated[key].prefill_replicas is not None) == pd_wanted,
+                _configured_coverage(accepted[key]),
+                updated[key].prefill_replicas is not None,
             ),
         )
     elif payload.compare and winner not in accepted:
@@ -556,25 +629,58 @@ async def render_source_plan(service, run_id, payload, request):
             "The selected recommendation failed source checks: " + "; ".join(item["reason"] for item in rejected)
         )
     run = original.model_copy(deep=True)
-    updated = {
-        identifier: candidate_from_bundle(candidates[identifier], record["bundle"])
-        for identifier, record in accepted.items()
-    }
-    run.candidates = [updated.get(candidate.id, candidate) for candidate in run.candidates]
-    run.selected_candidate = service._agentic_candidate(updated[winner])
+    candidate_ids = (
+        [*reviewed_ranking, *(key for key in candidates if key not in accepted)]
+        if reviewed_ranking is not None
+        else list(candidates)
+    )
+    run.candidates = [updated.get(key, candidates[key]) for key in candidate_ids]
+    selected = updated[winner]
+    run.selected_candidate = service._agentic_candidate(selected)
+    if winner != original.selected_candidate.id:
+        run.decision_evidence_ids = list(selected.evidence_ids)
+        if run.decision_metadata is not None:
+            run.decision_metadata = run.decision_metadata.model_copy(
+                update={
+                    "selection_method": "Source checks selected a compatible alternative.",
+                    "score_method": "No new model score was assigned during source checks.",
+                }
+            )
+    elif reviewed_ranking is not None and run.decision_metadata is not None:
+        run.decision_metadata = run.decision_metadata.model_copy(
+            update={
+                "selection_method": "AISimulate score with verified capability coverage and GPU count "
+                "as tie-breakers among source-validated candidates."
+            }
+        )
     if run.decision is not None:
+        if winner != original.selected_candidate.id:
+            decision_update = {
+                "confidence": 0,
+                "rationale": f"Source checks selected compatible alternative {winner}. "
+                "Workload performance remains unverified.",
+                "evidence_ids": list(selected.evidence_ids),
+                "reference_material_ids": [],
+                "unmet_constraints": [],
+            }
+        else:
+            ai_evidence = run.decision.evidence_ids if original.planner == "openai-compatible" else []
+            decision_update = {"evidence_ids": list(dict.fromkeys([*ai_evidence, *selected.evidence_ids]))}
         run.decision = run.decision.model_copy(
             update={
+                **decision_update,
                 "candidate_id": winner,
+                "fallback_candidate_ids": (
+                    reviewed_ranking[1:]
+                    if reviewed_ranking is not None
+                    else [
+                        identifier
+                        for identifier in run.decision.fallback_candidate_ids
+                        if identifier != winner and identifier in accepted
+                    ]
+                ),
                 "slo_status": "unknown",
                 "slo_confidence": 0,
-                "evidence_ids": [],
-                "rationale": (
-                    f"Source checks selected compatible alternative {winner}. "
-                    if winner != original.selected_candidate.id
-                    else ""
-                )
-                + run.decision.rationale,
             }
         )
     run.revision += 1
@@ -582,7 +688,7 @@ async def render_source_plan(service, run_id, payload, request):
     run.optimization = None
     run.configuration_plan.source_candidates = accepted
     apply_source_record(run, accepted[winner], rejected=rejected)
-    if original.request.planning_mode == "agentic" and winner != original.selected_candidate.id:
+    if original.selected_candidate.id not in accepted:
         run.configuration_plan.validation["warnings"].append(
             "The first recommendation failed source checks; a validated alternative was selected. "
             "Inspect the excluded combinations and re-evaluate performance."
@@ -628,6 +734,7 @@ def apply_source_record(run, record, *, rejected):
             )
         )
     plan.decisions = decisions
+    plan.optimization_choices = applied_optimization_choices(plan.optimization_choices, decisions)
     plan.selected_capabilities = [item.catalog_id for item in decisions if item.status == "enabled"]
     bundle = record["bundle"]
     plan.resource_estimate = {
@@ -717,7 +824,7 @@ async def approve_source_plan(
         include_supplementary_evidence=False,
     )
     validate_memory(run, parsed, refreshed.facts)
-    validate_requirements(run, plan.source_bundle)
+    validate_requirements(run, plan.source_bundle, parsed=parsed)
     configuration = source_configuration(run, plan.source_bundle, run.source_endpoint)
     from llm_d_lens.deploy.application import deployment_run_manager
 

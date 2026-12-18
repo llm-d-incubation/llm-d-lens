@@ -8,7 +8,7 @@ from llm_d_lens.estimate_tools.aic import service
 
 
 def test_fixed_estimate_uses_engine_replay(monkeypatch):
-    from aisimulate.runner import EngineReplayRunner
+    from aisim.runner import EngineReplayRunner
 
     captured = []
 
@@ -154,7 +154,7 @@ def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch, re
 def test_estimate_offload_defaults_omitted_vllm_block_size_to_64(monkeypatch):
     from types import SimpleNamespace
 
-    from aisimulate import capacity
+    from aisim import capacity
 
     captured = []
 
@@ -183,7 +183,7 @@ def test_estimate_offload_defaults_omitted_vllm_block_size_to_64(monkeypatch):
                 metadata={"native_report": {"per_request": []}},
             )
 
-    monkeypatch.setattr("aisimulate.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr("aisim.runner.EngineReplayRunner", FakeRunner)
     monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 163840)
 
     service.estimate_sync(
@@ -227,7 +227,7 @@ def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
 
 
 def test_recommend_uses_engine_sweeper_without_replica_scaling(monkeypatch):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     captured = []
 
@@ -373,7 +373,7 @@ async def test_planning_policy_rejects_invalid_options_without_searching(monkeyp
 @pytest.mark.parametrize("elapsed", [60.0, 61.0])
 @pytest.mark.parametrize("feasible", [True, False])
 def test_search_stops_at_wall_budget_and_keeps_completed_predictions(monkeypatch, elapsed, feasible):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     sweep_stub(monkeypatch)
     run = Sweeper.run
@@ -428,7 +428,7 @@ def test_search_rejects_recommendation_above_capacity(monkeypatch):
 
 
 def sweep_stub(monkeypatch, *, used_gpus=4, topology=None, status="feasible", **metrics):
-    from aisimulate.sweeper import Sweeper
+    from aisim.sweeper import Sweeper
 
     captured = []
 
@@ -575,7 +575,7 @@ def test_recommend_rejects_fractional_concurrency(monkeypatch):
 
 
 def test_estimate_rejects_a_different_aggregated_topology(monkeypatch):
-    from aisimulate.runner import EngineReplayRunner
+    from aisim.runner import EngineReplayRunner
 
     def fail(*args, **kwargs):
         raise RuntimeError("replay unavailable")
@@ -768,7 +768,7 @@ def test_estimate_reports_measured_multi_replica_throughput(monkeypatch):
 
 
 def replay_stub(monkeypatch, **changes):
-    from aisimulate.runner import EngineReplayRunner
+    from aisim.runner import EngineReplayRunner
 
     captured = []
 
@@ -794,7 +794,7 @@ def replay_stub(monkeypatch, **changes):
 
 @pytest.mark.parametrize("load", [{"target_concurrency": 4}, {"target_request_rate": 2.0}])
 def test_replay_honors_explicit_load_and_request_count(monkeypatch, load):
-    from aisimulate.runner import _materialize_requests
+    from aisim.runner import _materialize_requests
 
     captured = replay_stub(monkeypatch, num_requests=8, completed_requests=8)
     service.estimate_sync(

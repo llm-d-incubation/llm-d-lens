@@ -1,5 +1,20 @@
 import { formatTimestamp } from '../../../shared/lib/formatTimestamp.js';
 
+export const JOINT_SEARCH_EVIDENCE_ID = 'aic:dynamo-joint-search';
+
+export function jointSearchSummary(run) {
+    const evidence = run?.planning_evidence?.find(item => item.id === JOINT_SEARCH_EVIDENCE_ID);
+    if (!evidence) return null;
+    const features = evidence.details?.feature_search;
+    const searched = [
+        features?.cpu_kv_offload && 'CPU KV offload',
+        features?.prefix_routing && 'Dynamo KV Router',
+    ].filter(Boolean);
+    const search = searched.length ? `AISimulate compared options for ${searched.join(' and ')}.` : 'AISimulate ran a joint search.';
+    const skipped = features?.cpu_kv_offload_skip_reason;
+    return `${search}${skipped ? ` CPU KV offload was skipped: ${skipped}` : ''} Resource checks validate the corresponding llm-d configuration, not its latency SLA.`;
+}
+
 export function retrievalBranchSummaries(run) {
     const evidence = run?.planning_evidence || [];
     const publicSql = evidence.find((item) => item.id === 'public-rag:query');
