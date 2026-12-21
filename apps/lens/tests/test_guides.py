@@ -97,6 +97,81 @@ def test_expansion_follows_the_shell():
     assert env.get("D") is None and "command's output" in env.unknown["D"]
 
 
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("${PATH_VALUE%/*}", "one/two"),
+        ("${PATH_VALUE%%/*}", "one"),
+        ("${PATH_VALUE#*/}", "two/file.yaml"),
+        ("${PATH_VALUE##*/}", "file.yaml"),
+        ("${PATH_VALUE%.[xy]a?l}", "one/two/file"),
+        ("${PATH_VALUE%.[x-z]*}", "one/two/file"),
+        ("${PATH_VALUE%.[!x]*}", "one/two/file"),
+        ("${PATH_VALUE%%*.json}", "one/two/file.yaml"),
+        ("${PATH_VALUE##}", "one/two/file.yaml"),
+        ("${PATH_VALUE%*}", "one/two/file.yaml"),
+        ("${PATH_VALUE##*}", ""),
+        ('"${PATH_VALUE##*/}"', '"file.yaml"'),
+        ("'${PATH_VALUE##*/}'", "'${PATH_VALUE##*/}'"),
+    ],
+)
+def test_literal_glob_parameter_expansion(expression, expected):
+    env = Environment()
+    env.set("PATH_VALUE", "one/two/file.yaml")
+    assert env.expand(expression) == expected
+
+
+@pytest.mark.parametrize("operator", ["%", "%%", "#", "##"])
+def test_glob_trim_distinguishes_empty_and_unknown_values(operator):
+    env = Environment()
+    env.set("EMPTY", "")
+    env.unknown["SENSITIVE"] = "not read"
+    env.assign("RESULT", f"${{EMPTY{operator}*}}")
+    assert env.get("RESULT") == ""
+    env.assign("RESULT", f"${{MISSING{operator}*}}")
+    assert env.get("RESULT") is None and env.unknown["RESULT"] == "$MISSING has no value"
+    env.assign("RESULT", f"${{SENSITIVE{operator}*}}")
+    assert env.unknown["RESULT"] == "not read"
+
+
+@pytest.mark.parametrize("pattern", ["$PATTERN", "$(date)", "`date`", '"*"', r"\*", "@(x|y)", "[[:alpha:]]", "[!]"])
+def test_glob_trim_does_not_evaluate_dynamic_or_extended_patterns(pattern):
+    env = Environment()
+    env.set("PATH_VALUE", "one/two")
+    env.set("PATTERN", "*/")
+    env.assign("RESULT", f"${{PATH_VALUE#{pattern}}}")
+    assert env.get("RESULT") is None
+    assert any(reason in env.unknown["RESULT"] for reason in ("literal glob pattern", "command's output"))
+
+
+def test_guide_passes_trimmed_paths_to_helm(llmrepo):
+    guide = load_guide(llmrepo / GUIDE, GUIDE)
+    router = llmrepo / GUIDE / "router"
+    (router / "amd.demo-baseline.values.yaml").write_text("{}\n")
+    guide.data["deploy"]["router_values"][0]["run"] += """
+        export BASENAME=${ROUTER_VALUES##*/} # ${NOT_SET}
+        export LITERAL='${ROUTER_VALUES##*/}'
+        export MIXED='${ROUTER_VALUES##*/}:'"${ROUTER_VALUES##*/}"
+        export ACCELERATOR_VALUES="-f ${ROUTER_VALUES%/*}/amd.${ROUTER_VALUES##*/}"
+        export NOT_SUPPORTED=${ROUTER_VALUES%"*"}
+    """
+    standalone = guide.data["deploy"]["standalone"][0]
+    standalone["run"] = standalone["run"].replace(
+        "-f ${ROUTER_VALUES}", "-f ${ROUTER_VALUES%/*}/${ROUTER_VALUES##*/} ${ACCELERATOR_VALUES}"
+    )
+    result = follow(guide, llmrepo, namespace="team-a", overrides={})
+    assert result.findings == []
+    assert [path.name for path in result.units[0].values] == [
+        "base.values.yaml",
+        "demo-baseline.values.yaml",
+        "amd.demo-baseline.values.yaml",
+    ]
+    assert result.variables["BASENAME"] == "demo-baseline.values.yaml"
+    assert result.variables["LITERAL"] == "${ROUTER_VALUES##*/}"
+    assert result.variables["MIXED"] == "${ROUTER_VALUES##*/}:demo-baseline.values.yaml"
+    assert "NOT_SUPPORTED" not in result.variables
+
+
 @needs_tools
 def test_guide_discovers_the_rendered_proxy_service(llmrepo):
     stack = find_stack(resolve_source(str(llmrepo)), GUIDE)

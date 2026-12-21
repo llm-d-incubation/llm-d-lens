@@ -122,6 +122,27 @@ router), as `helm install --set` would. `NAMESPACE` comes from `-n`, and
 
 Gateway Mode needs a cluster Gateway, so `llmd` follows Standalone Mode.
 
+Guide variables support `$NAME`, `${NAME}`, `${NAME:-default}` and four static
+glob trims. A single operator removes the shortest match; a doubled operator
+removes the longest:
+
+| Expression | Removes |
+| --- | --- |
+| `${NAME%pattern}` / `${NAME%%pattern}` | A matching suffix |
+| `${NAME#pattern}` / `${NAME##pattern}` | A matching prefix |
+
+For example, `${ROUTER_VALUES%/*}` extracts the directory of a path containing
+`/`, and `${ROUTER_VALUES##*/}` extracts its filename. A non-matching pattern
+leaves the value unchanged, an empty value stays empty, and an unset or unknown
+variable remains unresolved. Use bare expressions or double-quote the whole
+expression; a single-quoted expression is literal.
+
+Patterns are written directly in the expression and support `*`, `?`, and
+simple bracket sets and ranges such as `[abc]`, `[!abc]`, and `[a-z]`. This
+subset does not evaluate variables, substitutions, escapes, quotes, POSIX
+character classes, or extended globs within patterns. It matches strings, not
+files, and does not run Bash.
+
 ## Inference endpoints
 
 Lens automatically discovers endpoints from the stack's rendered resources. No

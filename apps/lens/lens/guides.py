@@ -25,6 +25,7 @@ section left with none of its steps that way blocks the plan.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -46,6 +47,10 @@ FIXED = ("REPO_ROOT", "NAMESPACE")
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _EXPORT = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_TRIM = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(%%?|##?)(.*)", re.DOTALL)
+_TRIM_REFERENCE = re.compile(r"\$\{" + _NAME.pattern + r"[%#]")
+_TRIM_PATTERN = re.compile(r"""(?:[^\s$`'"\\{}()[\];|&<>]|\[!?[^\s$`'"\\{}()[\];|&<>^!][^\s$`'"\\{}()[\];|&<>^]*\])*""")
+_SHELL_LEXEME = re.compile(r"""(?P<comment>\#.*)|(?:\\.|"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'\\;&|<>])+|[;&|<>]+""")
 _IF_TEST = re.compile(
     r'^if\s+\[\[\s+"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?\s+(==|!=)\s+"?([^"\s\]]*)"?\s+\]\]\s*;\s*then$'
 )
@@ -184,9 +189,9 @@ class Environment:
         #: Variables that have no value, and why (sensitive, or set from a command's output).
         self.unknown: dict[str, str] = {}
 
-    def assign(self, name: str, raw: str) -> None:
+    def assign(self, name: str, raw: str, *, shell_word: bool = False) -> None:
         try:
-            self.values[name] = self.expand(raw)
+            self.values[name] = self.expand(raw, shell_word=shell_word)
             self.unknown.pop(name, None)
         except _UnsetError as unset:
             self.values.pop(name, None)
@@ -196,20 +201,26 @@ class Environment:
         self.values[name] = value
         self.unknown.pop(name, None)
 
-    def expand(self, text: str) -> str:
-        """``$NAME``, ``${NAME}`` and ``${NAME:-default}``; a command substitution has no value."""
+    def expand(self, text: str, *, shell_word: bool = False) -> str:
+        """Expand without a shell; remove source quotes only for a single assignment word."""
         if "`" in text:
             raise _UnsetError("it is set from a command's output")
         out, index, quoted = [], 0, False
         while index < len(text):
             char = text[index]
             following = text[index + 1 : index + 2]
-            if char == '"':
+            if char == "\\" and following and (not quoted or following in ("$", '"', "\\", "`")):
+                out.append(following if shell_word else text[index : index + 2])
+                index += 2
+            elif char == '"':
                 quoted = not quoted
-            if char == "'" and not quoted:
+                if not shell_word:
+                    out.append(char)
+                index += 1
+            elif char == "'" and not quoted:
                 end = text.find("'", index + 1)
                 end = len(text) - 1 if end < 0 else end
-                out.append(text[index : end + 1])
+                out.append(text[index + 1 : end] if shell_word else text[index : end + 1])
                 index = end + 1
             elif char != "$" or not following:
                 out.append(char)
@@ -220,10 +231,7 @@ class Environment:
                 end = _closing(text, index + 1)
                 if end < 0:
                     raise _UnsetError(f"{text!r} has an unbalanced ${{")
-                name, separator, default = text[index + 2 : end].partition(":-")
-                if not _NAME.fullmatch(name):
-                    raise _UnsetError(f"${{{text[index + 2 : end]}}} is not a plain variable")
-                out.append(self._value(name, default if separator else None))
+                out.append(self._braced(text[index + 2 : end]))
                 index = end + 1
             elif match := _NAME.match(text, index + 1):
                 out.append(self._value(match.group(0), None))
@@ -232,6 +240,17 @@ class Environment:
                 out.append(char)
                 index += 1
         return "".join(out)
+
+    def _braced(self, expression: str) -> str:
+        if match := _TRIM.fullmatch(expression):
+            name, operator, pattern = match.groups()
+            if not _TRIM_PATTERN.fullmatch(pattern):
+                raise _UnsetError(f"${{{expression}}} does not use a supported literal glob pattern")
+            return _trim(self._value(name, None), operator, pattern)
+        name, separator, default = expression.partition(":-")
+        if not _NAME.fullmatch(name):
+            raise _UnsetError(f"${{{expression}}} is not a plain variable")
+        return self._value(name, default if separator else None)
 
     def _value(self, name: str, default: str | None) -> str:
         value = self.values.get(name)
@@ -243,6 +262,18 @@ class Environment:
 
     def get(self, name: str) -> str | None:
         return self.values.get(name)
+
+
+def _trim(value: str, operator: str, pattern: str) -> str:
+    match = re.compile(fnmatch.translate(pattern)).fullmatch
+    lengths = range(len(value) + 1)
+    for length in reversed(lengths) if len(operator) == 2 else lengths:
+        if operator[0] == "#":
+            if match(value, 0, length):
+                return value[length:]
+        elif match(value, len(value) - length):
+            return value[: len(value) - length]
+    return value
 
 
 def _closing(text: str, opening: int) -> int:
@@ -269,6 +300,16 @@ def _unquote(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
         return value[1:-1]
     return value
+
+
+def _assign_shell(env: Environment, name: str, value: str, *, unquoted: str) -> None:
+    if value.startswith("'") and value.endswith("'") and value.count("'") == 2:
+        env.set(name, value[1:-1])
+    elif _TRIM_REFERENCE.search(value):
+        # Inspect the source pattern before shlex can erase quotes or escapes inside it.
+        env.assign(name, value, shell_word=True)
+    else:
+        env.assign(name, unquoted)
 
 
 # -- the variables -------------------------------------------------------------------------------------
@@ -310,9 +351,9 @@ def _run_env_lines(env: Environment, lines: list[str]) -> None:
                 matches = (value == test.group(3)) == (test.group(2) == "==")
                 _run_env_lines(env, then_lines if matches else else_lines)
             continue
-        if match := _EXPORT.match(line):
-            value = match.group(2).split(" #", 1)[0]
-            env.assign(match.group(1), _unquote(value))
+        if match := _EXPORT.match(_without_comment(line).rstrip()):
+            value = match.group(2)
+            _assign_shell(env, match.group(1), value, unquoted=_unquote(value))
 
 
 def _if_block(lines: list[str], index: int) -> tuple[list[str], list[str], int]:
@@ -403,11 +444,39 @@ def _lines(run: str) -> list[str]:
     return lines
 
 
+def _without_comment(line: str) -> str:
+    if "#" in line:
+        for lexeme in _SHELL_LEXEME.finditer(line):
+            if lexeme.lastgroup == "comment":
+                return line[: lexeme.start()]
+    return line
+
+
 def _tokens(line: str) -> list[str]:
     lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|<>")
     lexer.whitespace_split = True
-    lexer.commenters = "#"
+    lexer.commenters = ""
     return list(lexer)
+
+
+def _assign_line(env: Environment, line: str, tokens: list[str]) -> bool:
+    """Keep the source quoting for standalone assignments before shlex discards it."""
+    if not tokens or (tokens[0] != "export" and not _ASSIGNMENT.fullmatch(tokens[0])):
+        return False
+    words = [word[0] for word in _SHELL_LEXEME.finditer(line)]
+    if tokens[:1] == ["export"]:
+        words, tokens = words[1:], tokens[1:]
+    if not words or len(words) != len(tokens):
+        return False
+    assignments = []
+    for word, token in zip(words, tokens, strict=True):
+        source, parsed = _ASSIGNMENT.fullmatch(word), _ASSIGNMENT.fullmatch(token)
+        if not source or not parsed or source[1] != parsed[1]:
+            return False
+        assignments.append((source[1], source[2], parsed[2]))
+    for name, value, unquoted in assignments:
+        _assign_shell(env, name, value, unquoted=unquoted)
+    return True
 
 
 def _redirect(token: str) -> bool:
@@ -957,13 +1026,17 @@ def follow(guide: Guide, root: Path, *, namespace: str, overrides: dict[str, str
 def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: str) -> list[tuple[str, _Outcome]]:
     outcomes = []
     for line in _lines(step.get("run") or ""):
+        command = _without_comment(line)
         try:
-            raw_tokens = _tokens(line)
+            raw_tokens = _tokens(command)
             raw = _commands(raw_tokens)
         except ValueError:
             outcomes.append((line, _Outcome("refused", "its quoting cannot be read")))
             continue
-        if "$(" in line or "`" in line:
+        if _assign_line(follower.env, command, raw_tokens):
+            outcomes.append((line, _Outcome("set")))
+            continue
+        if "$(" in command or "`" in command:
             first = raw[0][0] if raw and raw[0] else []
             if first and (first[0] == "export" or all(_ASSIGNMENT.match(word) for word in first)):
                 follower.command(raw, None, group, path)  # the variables are set without a value
@@ -974,7 +1047,7 @@ def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: st
                 outcomes.append((line, _Outcome("refused", "it runs a command substitution")))
             continue
         try:
-            expanded_tokens = _tokens(follower.env.expand(line))
+            expanded_tokens = _tokens(follower.env.expand(command))
             expanded = _commands(expanded_tokens)
         except _UnsetError as unset:
             expanded, reason = None, unset.reason
