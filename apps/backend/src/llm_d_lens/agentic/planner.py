@@ -112,7 +112,7 @@ class PlannedCandidate(BaseModel):
     )
     historical_benchmarks: list[dict[str, object]] = Field(default_factory=list)
     performance_estimate: dict[str, float | None] | None = None
-    performance_estimate_source: Literal["aic_estimate"] | None = None
+    performance_estimate_source: Literal["aic_estimate", "aic_search"] | None = None
     vllm_arguments: list[dict[str, str]] = Field(default_factory=list)
     score: float | None = Field(default=None, ge=0, le=1)
     score_source: Literal["deterministic", "openai-compatible", "aisimulate", "historical"] | None = None
@@ -1274,7 +1274,7 @@ class DeterministicPlanner:
 
     @staticmethod
     def _aic_prediction(facts: PlanningFacts, candidate: PlannedCandidate) -> AICCandidatePrediction | None:
-        if candidate.native_cpu_cache_gib or candidate.prefix_routing is not None:
+        if candidate.native_cpu_cache_gib or candidate.prefix_routing is True:
             return None
         for prediction in facts.aic_predictions:
             if (
@@ -1848,7 +1848,8 @@ class OpenAICompatiblePlanner:
                 not isinstance(result, dict)
                 or not set(_WORKLOAD_TRAIT_KEYS) <= result.keys() <= schema["properties"].keys()
                 or any(
-                    value is not None and (
+                    value is not None
+                    and (
                         type(value) is not bool if key in _WORKLOAD_TRAIT_KEYS else type(value) is not int or value < 1
                     )
                     for key, value in result.items()

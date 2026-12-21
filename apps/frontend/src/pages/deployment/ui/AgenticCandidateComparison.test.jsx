@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { displayedPlanCandidates } from '../api/agenticDeploymentBackend.js';
 import { AgenticCandidateComparison } from './AgenticCandidateComparison.jsx';
 
 const selected = {
@@ -91,4 +92,49 @@ test('candidate comparison renders each structured AI reason on its own card', (
             ['Why not selected', 'No prefix-aware routing for repeated prompts.'],
         ],
     );
+});
+
+test('candidate comparison shows source-specific AIC estimates under each reason and only renders the top three', () => {
+    const estimatedSelection = {
+        ...selected,
+        evidence_ids: ['aic:dynamo-joint-search'],
+        performance_estimate_source: 'aic_search',
+        performance_estimate: {
+            ttft_ms: 554.5458,
+            tpot_ms: 21.4075,
+            e2e_ms: 21940.6797,
+            request_throughput_rps: 0.0461,
+        },
+    };
+    const estimatedAlternative = {
+        ...alternative,
+        prefix_routing: true,
+        performance_estimate_source: 'aic_estimate',
+        performance_estimate: { ttft_ms: 600, tpot_ms: 24, throughput_tokens_per_sec: 900 },
+    };
+    const third = {
+        ...sourceRejected,
+        evidence_ids: ['aic:search'],
+        performance_estimate_source: 'aic_search',
+        performance_estimate: { ttft_ms: 700 },
+    };
+    const fourth = { ...sourceRejected, id: 'hidden-fourth-candidate' };
+    const html = renderToStaticMarkup(<AgenticCandidateComparison
+        candidates={displayedPlanCandidates([estimatedAlternative, third, fourth, estimatedSelection], estimatedSelection.id)}
+        selectedCandidate={estimatedSelection}
+        decision={{
+            candidate_id: estimatedSelection.id,
+            rationale: 'Fits the TTFT target in the AIC estimate.',
+            alternative_reasons: { [estimatedAlternative.id]: 'Same topology, but a different source estimate.' },
+        }}
+    />);
+
+    assert.match(html, /AISimulate simulation results/);
+    assert.match(html, /P95 TTFT \(ms\): <\/dt><dd class="inline">554\.55/);
+    assert.match(html, /AIC topology estimate \(not measured\)/);
+    assert.match(html, /TTFT estimate \(ms\): <\/dt><dd class="inline">600\.00/);
+    assert.match(html, /This topology estimate does not model prefix-routing behavior/);
+    assert.match(html, /AIC search estimate \(not measured\)/);
+    assert.match(html, /TTFT estimate \(ms\): <\/dt><dd class="inline">700\.00/);
+    assert.doesNotMatch(html, /Plan 4/);
 });

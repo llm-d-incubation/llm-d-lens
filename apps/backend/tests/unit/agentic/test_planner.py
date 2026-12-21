@@ -287,14 +287,16 @@ def test_ai_ranked_search_retries_missing_exclusion_reasons(monkeypatch):
     async def complete(_client, *, system_prompt, user_content, **_kwargs):
         assert "exclusion_reasons" in system_prompt
         attempts.append(user_content)
-        return json.dumps({
-            "candidate_id": winner,
-            "candidate_ids": [winner],
-            "scores": {winner: 1},
-            "confidence": 0.8,
-            "rationale": "Selected the first configuration.",
-            **({"exclusion_reasons": {omitted: reason}} if len(attempts) == 2 else {}),
-        })
+        return json.dumps(
+            {
+                "candidate_id": winner,
+                "candidate_ids": [winner],
+                "scores": {winner: 1},
+                "confidence": 0.8,
+                "rationale": "Selected the first configuration.",
+                **({"exclusion_reasons": {omitted: reason}} if len(attempts) == 2 else {}),
+            }
+        )
 
     monkeypatch.setattr(planner, "_complete_with_progress", complete)
     decision, ranked = asyncio.run(planner.recommend(facts, candidates, ranked_context="search rank"))
@@ -946,6 +948,45 @@ def test_planner_maps_exact_aggregated_aic_predictions_to_optimized_baseline():
 
     assert prediction is not None
     assert prediction.throughput_tokens_per_sec == 1000
+
+
+def test_aic_prediction_applies_to_non_routed_candidates_but_not_active_variants():
+    facts = PlanningFacts(
+        model_weight_gib=8,
+        vram_per_gpu_gib=32,
+        free_gpu_count=2,
+        aic_predictions=(
+            AICCandidatePrediction(
+                mode="agg",
+                tensor_parallel_size=1,
+                replicas=1,
+                ttft_ms=100,
+                tpot_ms=10,
+                throughput_tokens_per_sec=1000,
+            ),
+        ),
+    )
+    candidate = next(
+        candidate
+        for candidate in DeterministicPlanner().candidates(facts)
+        if candidate.provider_ref == "optimized-baseline"
+        and candidate.tensor_parallel_size == 1
+        and candidate.replicas == 1
+    )
+    non_routed = candidate.model_copy(update={"prefix_routing": False})
+
+    assert DeterministicPlanner._aic_prediction(facts, non_routed) is facts.aic_predictions[0]
+    context = OpenAICompatiblePlanner._candidate_context(facts, non_routed)
+    assert context["performance_estimate_source"] == "aic_search"
+    assert context["performance_estimate"] == {
+        "ttft_ms": 100,
+        "tpot_ms": 10,
+        "throughput_tokens_per_sec": 1000,
+    }
+    assert DeterministicPlanner._aic_prediction(facts, candidate.model_copy(update={"prefix_routing": True})) is None
+    assert (
+        DeterministicPlanner._aic_prediction(facts, non_routed.model_copy(update={"native_cpu_cache_gib": 4})) is None
+    )
 
 
 def test_balanced_policy_selects_the_smallest_resource_candidate_when_extra_capacity_is_not_proportional():
@@ -1889,8 +1930,9 @@ def test_openai_compatible_planner_sends_all_validated_candidates_without_resour
             operator_prompt="prioritize AIC recommendation",
         )
     )
-    assert "alternative_reasons as an object keyed by every ID in candidate_ids except candidate_id" in (
-        captured["json"]["messages"][0]["content"]
+    assert (
+        "alternative_reasons as an object keyed by every ID in candidate_ids except candidate_id"
+        in (captured["json"]["messages"][0]["content"])
     )
     supplied = json.loads(
         captured["json"]["messages"][1]["content"].split("Planning context (JSON):\n", 1)[1].partition("\n\n")[0]

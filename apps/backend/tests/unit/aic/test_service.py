@@ -281,8 +281,8 @@ def test_search_routes_explicit_load_to_engine_sweeper(monkeypatch, target):
     )
     config = captured[0]
     assert getattr(config.workload, "concurrency" if target == "target_concurrency" else "request_rate") == 10
-    assert config.workload.isl == 4000
-    assert config.workload.osl == 1000
+    assert config.workload.isl == 4096
+    assert config.workload.osl == 256
     assert config.goal.target == "min_gpus"
     assert config.sweep.algorithm == "random"
     assert config.sweep.seed == 42
@@ -305,10 +305,17 @@ def test_search_rejects_joint_load_targets():
 
 def test_search_replay_defaults_are_explicit():
     request = service.AICRequest(model_name="Qwen/Qwen3-8B", aic_system_name="test-system")
-    assert request.mean_input_tokens == 4000
-    assert request.mean_output_tokens == 1000
+    assert request.mean_input_tokens == 4096
+    assert request.mean_output_tokens == 256
     assert request.num_requests == 32
     assert request.max_evaluations == 32
+
+
+def test_estimate_request_defaults_match_search_workload():
+    request = estimate_request(model_name="Qwen/Qwen3-8B", scenario="inference_scheduling", gpu_count=1)
+
+    assert request.mean_input_tokens == 4096
+    assert request.mean_output_tokens == 256
 
 
 def test_search_without_load_target_uses_replay_throughput_objective(monkeypatch):

@@ -406,17 +406,19 @@ class AgenticDeploymentService:
                 }
                 preference_overrides = frozenset(lengths) | frozenset(targets)
                 if traits or lengths or targets:
-                    requirements = DeploymentRequirements.model_validate({
-                        **requirements.model_dump(),
-                        "workload": {
-                            **requirements.workload,
-                            **traits,
-                            **lengths,
-                            **({"interpretationSource": "ai_goal"} if traits else {}),
-                        },
-                        "performance_targets": {**requirements.performance_targets, **targets},
-                        "unknowns": [key for key in requirements.unknowns if key not in traits | lengths | targets],
-                    })
+                    requirements = DeploymentRequirements.model_validate(
+                        {
+                            **requirements.model_dump(),
+                            "workload": {
+                                **requirements.workload,
+                                **traits,
+                                **lengths,
+                                **({"interpretationSource": "ai_goal"} if traits else {}),
+                            },
+                            "performance_targets": {**requirements.performance_targets, **targets},
+                            "unknowns": [key for key in requirements.unknowns if key not in traits | lengths | targets],
+                        }
+                    )
                     request = request.model_copy(update={"requirements": requirements})
             workload = requirements.workload
             shared_prefix_percent = workload.get("sharedPrefixPercent")
@@ -571,6 +573,12 @@ class AgenticDeploymentService:
             decision.candidate_id,
             selected_candidates,
             ai_exclusion_reasons=decision.exclusion_reasons,
+        )
+        scored_candidates = await self._estimate_comparison_candidates(
+            request.model,
+            scored_candidates,
+            decision_facts,
+            resolved.cluster_snapshot.get("hardware") or {},
         )
         decision = decision.model_copy(update={"fallback_candidate_ids": [item.id for item in scored_candidates[1:]]})
         selected = scored_candidates[0]
@@ -1212,7 +1220,7 @@ class AgenticDeploymentService:
             and item.provider_ref in {"optimized-baseline", "pd-disaggregation"}
         ][:3]
         estimated, facts = await self._estimate_missing_topologies(
-            request.model, eligible, resolved.facts, [], aic_system_name=system
+            request.model, eligible, resolved.facts, aic_system_name=system
         )
         by_id = {item.id: item for item in estimated}
         candidates = [by_id.get(item.id, item) for item in history]
@@ -1347,15 +1355,25 @@ class AgenticDeploymentService:
             if item is None:
                 continue
             cache_gib, prefix_routing = row["cache_gib"], row["prefix_routing"]
-            candidates.append(
-                item.model_copy(
-                    update={
-                        "id": f"{item.id}-offload-{int(cache_gib is not None)}-router-{int(prefix_routing)}",
-                        "native_cpu_cache_gib": cache_gib,
-                        "prefix_routing": prefix_routing,
-                    }
+            metrics = row.get("metrics") or {}
+            performance_estimate = {
+                "ttft_ms": metrics.get("p95_ttft_ms"),
+                "tpot_ms": metrics.get("p95_tpot_ms"),
+                "e2e_ms": metrics.get("p95_e2e_latency_ms"),
+                "request_throughput_rps": metrics.get("request_throughput_rps"),
+                "goodput_request_throughput_rps": metrics.get("goodput_request_throughput_rps"),
+            }
+            update = {
+                "id": f"{item.id}-offload-{int(cache_gib is not None)}-router-{int(prefix_routing)}",
+                "native_cpu_cache_gib": cache_gib,
+                "prefix_routing": prefix_routing,
+            }
+            if any(value is not None for value in performance_estimate.values()):
+                update.update(
+                    performance_estimate=performance_estimate,
+                    performance_estimate_source="aic_search",
                 )
-            )
+            candidates.append(item.model_copy(update=update))
         if not candidates:
             reasons = sorted({reason for item in validated.rejected for reason in item.rejection_reasons})
             raise ValueError("No joint recommendation passes cluster validation: " + "; ".join(reasons))
@@ -1422,44 +1440,58 @@ class AgenticDeploymentService:
         return list(merged.values()), len(validated_seeds)
 
     @staticmethod
-    async def _estimate_missing_topologies(model, candidates, facts, tool_trace, *, aic_system_name=None):
-        searches = [item.get("arguments") for item in tool_trace if item.get("tool") == "search_candidates"]
-        arguments = (searches[-1] or {}) if searches else {}
+    async def _estimate_missing_topologies(
+        model: str,
+        candidates: list[PlannedCandidate],
+        facts: PlanningFacts,
+        *,
+        aic_system_name: str | None,
+    ) -> tuple[list[PlannedCandidate], PlanningFacts]:
         profile = facts.workload_profile
-        workload = arguments.get("workload") or {
-            "isl": profile.mean_input_tokens if profile else DEFAULT_INPUT_TOKENS,
-            "osl": profile.mean_output_tokens if profile else DEFAULT_OUTPUT_TOKENS,
-        }
-        config = arguments.get("searchConfig") or {}
-        aic_system_name = aic_system_name or config.get("aicSystemName")
-        if not aic_system_name:
-            return candidates, facts
         predictions = list(facts.aic_predictions)
         updated = []
         for candidate in candidates:
-            if candidate.provider_ref not in {"optimized-baseline", "pd-disaggregation"}:
+            if any(value is not None for value in (candidate.performance_estimate or {}).values()):
                 updated.append(candidate)
                 continue
-            if DeterministicPlanner._aic_prediction(facts, candidate):
+            prediction = DeterministicPlanner._aic_prediction(facts, candidate)
+            if prediction is not None:
+                estimate_result = {
+                    "ttft_ms": prediction.ttft_ms,
+                    "tpot_ms": prediction.tpot_ms,
+                    "throughput_tokens_per_sec": prediction.throughput_tokens_per_sec,
+                }
+                if any(value is not None for value in estimate_result.values()):
+                    updated.append(
+                        candidate.model_copy(
+                            update={
+                                "performance_estimate": estimate_result,
+                                "performance_estimate_source": "aic_search",
+                            }
+                        )
+                    )
+                    continue
+            if not aic_system_name:
                 updated.append(candidate)
                 continue
-            is_pd = candidate.provider_ref == "pd-disaggregation"
+            is_pd = candidate.provider_ref == "pd-disaggregation" or candidate.prefill_replicas is not None
             try:
                 request = AICEstimateRequest(
                     model_name=model,
                     scenario="pd_disaggregation" if is_pd else "inference_scheduling",
                     gpu_count=candidate.required_gpus,
-                    mean_input_tokens=int(workload.get("isl") or DEFAULT_INPUT_TOKENS),
-                    mean_output_tokens=int(workload.get("osl") or DEFAULT_OUTPUT_TOKENS),
+                    mean_input_tokens=(profile.mean_input_tokens if profile else None) or DEFAULT_INPUT_TOKENS,
+                    mean_output_tokens=(profile.mean_output_tokens if profile else None) or DEFAULT_OUTPUT_TOKENS,
                     aic_system_name=aic_system_name,
-                    aic_backend_name=config.get("aicBackendName") or "vllm",
-                    aic_database_mode=config.get("aicDatabaseMode") or "SILICON",
                     tp=candidate.tensor_parallel_size,
                     replicas=candidate.replicas,
                     prefill_tp=candidate.prefill_tensor_parallel_size or 1,
                     prefill_replicas=candidate.prefill_replicas or 1,
                     decode_tp=candidate.tensor_parallel_size,
                     decode_replicas=candidate.replicas,
+                    offload_bytes=(
+                        int(candidate.native_cpu_cache_gib * 1024**3) if candidate.native_cpu_cache_gib else None
+                    ),
                 )
                 result = await asyncio.wait_for(estimate(request), timeout=20)
                 prediction = AICCandidatePrediction(
@@ -1472,25 +1504,73 @@ class AgenticDeploymentService:
                     tpot_ms=result.get("tpot_ms"),
                     throughput_tokens_per_sec=result.get("throughput_tokens_per_sec"),
                 )
-                predictions.append(prediction)
                 e2e_ms = (result.get("replay_metrics") or {}).get("mean_e2e_latency_ms")
-                updated.append(
-                    candidate.model_copy(
-                        update={
-                            "performance_estimate": {
-                                "ttft_ms": prediction.ttft_ms,
-                                "tpot_ms": prediction.tpot_ms,
-                                "throughput_tokens_per_sec": prediction.throughput_tokens_per_sec,
-                                **({"e2e_ms": e2e_ms} if e2e_ms is not None else {}),
-                            },
-                            "performance_estimate_source": "aic_estimate",
-                        }
+                estimate_result = {
+                    "ttft_ms": prediction.ttft_ms,
+                    "tpot_ms": prediction.tpot_ms,
+                    "throughput_tokens_per_sec": prediction.throughput_tokens_per_sec,
+                    **({"e2e_ms": e2e_ms} if e2e_ms is not None else {}),
+                }
+                if any(value is not None for value in estimate_result.values()):
+                    predictions.append(prediction)
+                    updated.append(
+                        candidate.model_copy(
+                            update={
+                                "performance_estimate": estimate_result,
+                                "performance_estimate_source": "aic_estimate",
+                            }
+                        )
                     )
-                )
+                    continue
             except (AICError, ValueError, TimeoutError) as error:
                 logger.info("AIC estimate unavailable for candidate %s: %s", candidate.id, error)
-                updated.append(candidate)
+            updated.append(candidate)
         return updated, replace(facts, aic_predictions=tuple(predictions))
+
+    async def _estimate_comparison_candidates(
+        self,
+        model: str,
+        candidates: list[PlannedCandidate],
+        facts: PlanningFacts,
+        hardware: dict[str, Any],
+        *,
+        selected_id: str | None = None,
+    ) -> list[PlannedCandidate]:
+        """Attach search or topology estimates only to the candidates shown for comparison."""
+        # Match displayedPlanCandidates: the selected plan, then the first alternatives in rank order.
+        displayed = sorted(candidates, key=lambda candidate: candidate.id != selected_id)[:3]
+        missing = [
+            candidate
+            for candidate in displayed
+            if candidate.provider_ref
+            in {
+                "baseline-vllm",
+                "optimized-baseline",
+                "pd-disaggregation",
+                "tiered-prefix-cache",
+                "precise-prefix-cache-routing",
+                "predicted-latency-routing",
+            }
+            and not any(value is not None for value in (candidate.performance_estimate or {}).values())
+        ]
+        if not missing:
+            return candidates
+
+        from .facts import _aic_system
+
+        try:
+            system = _aic_system(hardware)
+        except ValueError as error:
+            logger.info("AIC comparison estimates unavailable: %s", error)
+            system = None
+        estimated, _ = await self._estimate_missing_topologies(
+            model,
+            missing,
+            facts,
+            aic_system_name=system,
+        )
+        estimated_by_id = {candidate.id: candidate for candidate in estimated}
+        return [estimated_by_id.get(candidate.id, candidate) for candidate in candidates]
 
     @staticmethod
     def _performance_candidates(

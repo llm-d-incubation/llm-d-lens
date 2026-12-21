@@ -12,8 +12,8 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, JsonValue, model_validator
 
-DEFAULT_INPUT_TOKENS = 4000
-DEFAULT_OUTPUT_TOKENS = 1000
+DEFAULT_INPUT_TOKENS = 4096
+DEFAULT_OUTPUT_TOKENS = 256
 
 
 class AICRequest(BaseModel):
@@ -47,11 +47,11 @@ class AICEstimateRequest(BaseModel):
     model_name: str = Field(min_length=1)
     scenario: Literal["inference_scheduling", "pd_disaggregation"]
     gpu_count: int = Field(ge=1)
-    mean_input_tokens: int = Field(default=4096, ge=1)
+    mean_input_tokens: int = Field(default=DEFAULT_INPUT_TOKENS, ge=1)
     cached_prefix_tokens: int = Field(default=0, ge=0)
     random_range_ratio: float = Field(default=1.0, strict=True, gt=0, le=1)
     seed: int | None = Field(default=None, strict=True, ge=0, le=2**64 - 1)
-    mean_output_tokens: int = Field(default=256, ge=1)
+    mean_output_tokens: int = Field(default=DEFAULT_OUTPUT_TOKENS, ge=1)
     target_concurrency: int | None = Field(default=None, ge=1)
     target_request_rate: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     num_requests: int = Field(default=32, ge=1, le=100000)

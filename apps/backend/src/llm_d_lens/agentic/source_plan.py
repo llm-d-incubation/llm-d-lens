@@ -305,14 +305,22 @@ def candidate_from_bundle(candidate: PlannedCandidate, bundle, *, parsed=None) -
         score_source=None,
         slo_status="unknown",
         slo_confidence=0,
-        performance_estimate=None,
-        performance_estimate_source=None,
         evidence_ids=[],
         historical_benchmarks=[],
         allocatable_kv_cache_gib=None,
         per_request_kv_cache_gib=None,
         max_concurrent_requests=None,
     )
+    estimate_matches = (
+        values["provider_ref"] == candidate.provider_ref
+        and all(values[key] == getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS)
+        and values["native_cpu_cache_gib"] == candidate.native_cpu_cache_gib
+        and values["prefix_routing"] == candidate.prefix_routing
+        and values["max_model_len"] == candidate.max_model_len
+        and values["gpu_memory_utilization"] == candidate.gpu_memory_utilization
+    )
+    values["performance_estimate"] = candidate.performance_estimate if estimate_matches else None
+    values["performance_estimate_source"] = candidate.performance_estimate_source if estimate_matches else None
     if JOINT_SEARCH_ID in candidate.evidence_ids:
         if any(values[key] != getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS):
             raise ValueError("The manifest changed a topology selected by joint recommendation.")
@@ -585,14 +593,6 @@ async def render_source_plan(service, run_id, payload, request):
         facts_seconds,
         time.perf_counter() - started,
     )
-    if (
-        service.get(run_id) is not original
-        or original.configuration_plan is not original_plan
-        or original.revision != payload.revision
-        or original.status != AgenticDeploymentStatus.AWAITING_APPROVAL
-        or run_id in service._approving
-    ):
-        raise ValueError("The plan changed during rendering; retry the current revision.")
     if not accepted:
         raise ValueError("No composition passed: " + "; ".join(dict.fromkeys(item["reason"] for item in rejected)))
     winner = original.selected_candidate.id
@@ -634,7 +634,25 @@ async def render_source_plan(service, run_id, payload, request):
         else list(candidates)
     )
     run.candidates = [updated.get(key, candidates[key]) for key in candidate_ids]
-    selected = updated[winner]
+    cluster_snapshot = getattr(refreshed, "cluster_snapshot", None)
+    if not isinstance(cluster_snapshot, dict):
+        cluster_snapshot = original.planning_cluster_snapshot or {}
+    run.candidates = await service._estimate_comparison_candidates(
+        original.request.model,
+        run.candidates,
+        original.request.planning_facts,
+        cluster_snapshot.get("hardware") or {},
+        selected_id=winner,
+    )
+    if (
+        service.get(run_id) is not original
+        or original.configuration_plan is not original_plan
+        or original.revision != payload.revision
+        or original.status != AgenticDeploymentStatus.AWAITING_APPROVAL
+        or run_id in service._approving
+    ):
+        raise ValueError("The plan changed during rendering; retry the current revision.")
+    selected = next(item for item in run.candidates if item.id == winner)
     run.selected_candidate = service._agentic_candidate(selected)
     if winner != original.selected_candidate.id:
         run.decision_evidence_ids = list(selected.evidence_ids)

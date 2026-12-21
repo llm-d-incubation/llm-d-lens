@@ -100,6 +100,8 @@ def test_joint_candidate_rejects_changed_topology_missing_cache_and_imprecise_ro
         gpu_memory_utilization=0.9,
         native_cpu_cache_gib=2,
         prefix_routing=True,
+        performance_estimate={"ttft_ms": 120},
+        performance_estimate_source="aic_search",
         evidence_ids=[source.JOINT_SEARCH_ID],
     )
     manifest = bundle(features=("prefix", "affinity"))
@@ -113,7 +115,10 @@ def test_joint_candidate_rejects_changed_topology_missing_cache_and_imprecise_ro
     with pytest.raises(ValueError, match="precise prefix-aware routing"):
         source.candidate_from_bundle(candidate, manifest)
     monkeypatch.setattr(source, "has_precise_router_policy", lambda _docs: True)
-    assert source.candidate_from_bundle(candidate, manifest).evidence_ids == [source.JOINT_SEARCH_ID]
+    rendered_candidate = source.candidate_from_bundle(candidate, manifest)
+    assert rendered_candidate.evidence_ids == [source.JOINT_SEARCH_ID]
+    assert rendered_candidate.performance_estimate == candidate.performance_estimate
+    assert rendered_candidate.performance_estimate_source == "aic_search"
     with pytest.raises(ValueError, match="changed a topology"):
         source.candidate_from_bundle(candidate.model_copy(update={"replicas": 2}), manifest)
 
@@ -619,7 +624,14 @@ def test_memory_and_required_exclusion_use_final_manifest(workflow):
 
 def test_final_edits_update_candidate_sizes_and_invalidate_old_predictions(workflow):
     _, run, _ = workflow
-    candidate = run.candidates[0].model_copy(update={"slo_status": "satisfied", "score": 0.9})
+    candidate = run.candidates[0].model_copy(
+        update={
+            "slo_status": "satisfied",
+            "score": 0.9,
+            "performance_estimate": {"ttft_ms": 120},
+            "performance_estimate_source": "aic_search",
+        }
+    )
     rendered = bundle()
     parsed = source.bundle_documents(rendered)
     parsed[1]["spec"]["replicas"] = 2
@@ -631,6 +643,8 @@ def test_final_edits_update_candidate_sizes_and_invalidate_old_predictions(workf
     assert updated.required_gpus == 2
     assert updated.slo_status == "unknown"
     assert updated.score is None
+    assert updated.performance_estimate is None
+    assert updated.performance_estimate_source is None
     assert candidate.slo_status == "satisfied"
 
 
