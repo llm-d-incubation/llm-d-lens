@@ -3277,3 +3277,134 @@ def test_approve_threads_target_namespace_and_non_admin_node_label_fallback(monk
     assert isinstance(resp_cap_401, JSONResponse)
     assert resp_cap_401.status_code == 401
     assert json.loads(resp_cap_401.body)["code"] == "kubeconfig_unauthorized"
+
+
+def test_manual_joint_search_features_rejects_incompatible_provider_and_features():
+    from llm_d_lens.agentic.service import _manual_joint_search_features
+    from llm_d_lens.configuration.plan_models import DeploymentRequirements
+
+    req_other_provider = _request(
+        planning_mode="manual",
+        requirements=DeploymentRequirements(
+            model="Qwen/Qwen3-32B",
+            hard_constraints={"providerRef": "baseline-vllm"},
+        ),
+    )
+    assert _manual_joint_search_features(req_other_provider) == (False, False)
+
+    req_latency_routing = _request(
+        planning_mode="manual",
+        requirements=DeploymentRequirements(
+            model="Qwen/Qwen3-32B",
+            required_features=["predicted_latency_routing"],
+        ),
+    )
+    assert _manual_joint_search_features(req_latency_routing) == (False, False)
+
+    req_streaming = _request(
+        planning_mode="manual",
+        requirements=DeploymentRequirements(model="Qwen/Qwen3-32B"),
+    )
+    req_streaming.planning_facts = replace(
+        req_streaming.planning_facts,
+        streaming_admission={"max_concurrent_requests": 4},
+    )
+    assert _manual_joint_search_features(req_streaming) == (False, False)
+
+
+def test_joint_report_candidates_filters_nan_none_and_keeps_best_score():
+    from llm_d_lens.agentic.facts import _joint_report_candidates
+
+    config = {
+        "engine": {
+            "mode": "aggregated",
+            "workers": {
+                "aggregated": {
+                    "parallelism": {"tensor": {"choices": [1]}, "replicas": {"choices": [1]}},
+                    "kv_cache": {"block_size": 16},
+                }
+            },
+        },
+        "router": {"policy": "round_robin"},
+    }
+    row_cfg = {
+        "engine": {"workers": {"aggregated": {"parallelism": {"tensor": 1, "replicas": 1}, "kv_cache": {}}}},
+        "router": {"policy": "round_robin"},
+    }
+    report = {
+        "candidates": [
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": float("nan"), "request_throughput_rps": 10.0},
+                "used_gpus": 1,
+                "score": 10.0,
+            },
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": 100.0, "request_throughput_rps": 10.0},
+                "used_gpus": 1,
+                "score": None,
+            },
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": 100.0, "request_throughput_rps": 10.0},
+                "used_gpus": 1,
+                "score": 12.0,
+            },
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": 90.0, "request_throughput_rps": 15.0},
+                "used_gpus": 1,
+                "score": 18.0,
+            },
+        ]
+    }
+    candidates, fallback = _joint_report_candidates(report, config, {1: [1]}, {}, {"p95_ttft_ms": 200.0}, None)
+    assert fallback is None
+    assert len(candidates) == 1
+    assert candidates[0]["optimization_score"] == 18.0
+
+
+def test_manual_joint_search_rejects_negative_concurrency_and_insufficient_required_offload(monkeypatch):
+    from llm_d_lens.agentic.facts import ResolvedPlanningFacts, manual_joint_search
+
+    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    facts = PlanningFacts(
+        model_weight_gib=16.0,
+        vram_per_gpu_gib=80.0,
+        free_gpu_count=2,
+        cpu_buffer_gib=1.0,
+        context_length=4096,
+        workload_profile=WorkloadProfile(concurrency=-2),
+    )
+    resolved = ResolvedPlanningFacts(facts=facts, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}})
+    with pytest.raises(ValueError, match="between 1 and 1024"):
+        asyncio.run(
+            manual_joint_search(
+                resolved,
+                "Qwen/Qwen3-32B",
+                max_num_seqs=64,
+                max_num_batched_tokens=4096,
+                provider_ref=None,
+            )
+        )
+
+    facts_low_cpu = replace(facts, workload_profile=WorkloadProfile(concurrency=4))
+    resolved_low_cpu = ResolvedPlanningFacts(
+        facts=facts_low_cpu, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}}
+    )
+    with pytest.raises(ValueError, match="CPU cache budget"):
+        asyncio.run(
+            manual_joint_search(
+                resolved_low_cpu,
+                "Qwen/Qwen3-32B",
+                max_num_seqs=64,
+                max_num_batched_tokens=4096,
+                provider_ref=None,
+                require_cpu_offload=True,
+            )
+        )

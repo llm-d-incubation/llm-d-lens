@@ -247,8 +247,8 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 
 `configuration_plan.optimization_choices` 列出五个可勾选优化
 （`prefix_routing`、`prefix_cache`、`chunked_prefill`、`external_kv_cache`、
-`pd_disaggregation`），包含 `checked`（出现在 `forbidden_features` 中时为 false）、`auto`、
-`intended` 和 `reason`。已勾选但最终决策未启用的优化即为降级。至少有两个可用加速器时 P/D 默认开启。
+`pd_disaggregation`），包含 `checked`（仅在当前决策启用该优化时为 true）、`auto`、
+`intended` 和 `reason`。优化可以有启用意向但未实际应用。至少有两个可用加速器时 P/D 默认开启。
 Manual 收到平均 `inputTokens` 和 `outputTokens` 时，比较 AIC 对 P/D 与合并服务的最佳预测（先看是否满足
 `ttftMs`/`tpotMs`，再看吞吐），并将结果写入 `requirements.workload.aicPrefillDecode` 和
 `aicPrefillDecodeReason`；没有 AIC 结果时 P/D 保持开启。Manual 还会根据同一拓扑的 AIC 预测设置每个候选的
@@ -256,12 +256,13 @@ Manual 收到平均 `inputTokens` 和 `outputTokens` 时，比较 AIC 对 P/D �
 并在源码渲染阶段将 `precise-prefix-cache-routing` 组合到兼容服务拓扑上，而不保留独立的精确路由种子候选。提供负载目标时，两种模式在 AIC 支持当前模型与硬件时都用 AIC 确定拓扑规模。
 
 **`POST /api/agentic-deployments/optimizations/preview`** 根据 `requirements` 请求体和可选的
-调用方上报 `available_accelerators` 返回相同的 `optimization_choices`。该接口为纯计算，
+调用方上报的 `available_accelerators` 返回优化选项，此时 `checked` 表示未被禁止。该接口为纯计算，
 不访问集群，需要 `deployment:agentic:read` 权限。
 
-两种模式携带结构化需求时，都会展开原生 CPU KV 缓存与聚合基线、精确路由的适配组合。
-P/D 自动禁用 CPU offload，不再生成 P/D 缓存变体，计划中的缓存控件锁定为关闭。
-显式同时要求这两项能力时会报告约束冲突。
+两种模式携带结构化需求时，只要主机内存预算允许，就可为聚合和 P/D 候选生成原生 CPU KV 缓存变体。
+P/D 缓存候选在固定源码渲染验证传输与缓存适配器之前保持待验证状态。P/D 适配器接受内置
+`NixlConnector` 的 `kv_both` 配置，或 Prefill 使用 `kv_producer` 且 Decode 使用 `kv_consumer` 的角色匹配配置；
+其他连接器或自定义连接器模块会被拒绝，并显示源码兼容性原因。不会仅因拓扑为 P/D 就拒绝同时要求这两项能力。
 独立分层缓存通过 `guideSettings.cacheCpuGiB` 设置容量，组合通过
 `guideComposition.nativeCpuCacheGiB` 设置容量。每个服务副本最多 8 GiB，
 缓存总量不超过已观察空闲主机内存的 25%；内存未知时不自动分配缓存。
@@ -273,12 +274,17 @@ P/D 自动禁用 CPU offload，不再生成 P/D 缓存变体，计划中的缓�
 `null` 保留旧提供方行为。生成配置携带 `prefixRouting`，共享 Guide 渲染器也消费此选项。
 部署包保留 `router-prefix-source.yaml`，校验最终参数与源码一致，并保留 P/D 处理器和 decode 调度配置。
 
-Manual 即使设置了并发目标也始终枚举全部已注册提供方拓扑；AIC 负载目标推荐仅用于 Agentic。
-Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、副本能否承载并发目标和偏好：吞吐优先 P/D，其次前缀路由；
+常规 Manual 候选规划即使设置了并发目标也会枚举全部已注册提供方拓扑；该路径的 AIC 负载目标推荐仅用于 Agentic。
+Manual 的独立 Dynamo 联合搜索使用 AISimulate，见下文。Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、副本能否承载并发目标和偏好：吞吐优先 P/D，其次前缀路由；
 低延迟优先前缀路由；成本优先较少加速器；可靠性优先多个服务副本。
 默认 `balanced` 及最终平局均优先较少加速器。保留候选优先覆盖不同方案 / 缓存组合。
 保留候选也覆盖独立路由选择。选择说明公开此规则，而不宣称实测最优。
 缓存与路由组合不继承未组合拓扑的性能证据。
+
+Manual 默认执行 Dynamo 联合搜索，除非 `requirements.forbidden_features` 同时禁止 `external_kv_cache` 与 `prefix_routing`，或禁止其前提 `prefix_cache`；此时改用常规 Manual 候选规划。联合搜索评估 CPU KV offload 与前缀路由可用的开关组合，关闭其中一项仍会搜索另一项。`requirements.workload.sharedPrefixPercent` 是可选的 1–99 整数，用于设置工作负载共享前缀比例。token 数和负载目标均可省略，搜索会使用合成默认值；`concurrency` 和 `requestRate` 最多填写一项。`requirements.objective` 中的 `balanced`、`latency`、`throughput` 分别映射到 `throughput_per_gpu`、`e2e_latency`、`throughput`。这三个目标的延迟约束可选；填写后会用于筛选候选。旧的 `cost` 和 `reliability` 仍使用 `min_gpus`，必须提供至少一个延迟目标。`aic:dynamo-joint-search` 记录优化目标、合成负载、启用的搜索维度和可行候选。QPS 搜索发送比目标高 5% 的负载，并要求模拟完成请求的速率不低于目标 QPS；填写延迟目标时改用模拟有效吞吐。联合搜索无结果时不会回退到普通拓扑。源码校验要求保留规划拓扑及候选启用的 offload/路由功能，不将仿真指标作为部署 SLA 的证据。
+
+`joint_ranking` 追踪在应用候选数量上限前，按 AISimulate 顺序记录通过校验的候选。初始推荐和备选方案使用同一顺序。
+源码配置比较后，先比较仿真分数，再优先 GPU 较少的候选；两者相同时，优先最终清单中已验证功能更多的候选。三项都相同时保留仿真顺序。
 
 #### 全量 Guide 源码组合
 
@@ -308,7 +314,8 @@ Manual 先排除已知不满足 SLO 的候选，再依次比较机制覆盖、�
 - **`POST /api/agentic-deployments/{run_id}/composition`** 将组合结果保存到空闲部署方案。
   提交当前 `revision`、`compare` 和 `candidates`；每项包含 `candidate_id`、
   用于恢复编辑器的 `draft` 和 `composition` 组合输入，也可携带明确的 `error`。
-  `compare=true` 必须覆盖全部保留候选。Manual 在通过校验的候选中选择最终清单覆盖最多的方案；
+  `compare=true` 必须覆盖全部保留候选。常规 Manual 在通过校验的候选中选择最终清单覆盖最多的方案，
+  而 Manual 联合搜索依次按仿真评分、更少 GPU 数量与已验证能力覆盖度排序；
   Agentic 保留有效的已选推荐，否则明确报告已验证的替代方案。
 
 成功组合后递增 `revision`，使旧审批和性能证据失效，并在 `configuration_plan` 中保存
@@ -914,7 +921,7 @@ P/D 部署可将通用设置放在 `engine_settings` 顶层，通过 `prefill` �
 各角色的设置。vLLM MoE 模型可显式指定 `moe_tp_size` 和 `moe_ep_size`，或将角色的
 `expert_parallel` 设为 `true` 以选择纯 EP。vLLM 和 SGLang 在原生模型及布局支持时可用
 `cp_size`（prefill 上下文并行）和 `dcp_size`（decode 上下文并行）；DCP 须整除 TP，
-不会增加 GPU 数。使用 vLLM 原生 G2 offload 时，在同一角色的有效设置中声明
+不会增加 GPU 数。使用 vLLM 原生 G2 主机内存（CPU）offload 时，在同一角色的有效设置中声明
 `host_offload: {"num_host_blocks": 1024}` 及对应的 `kv_cache_bytes_per_token`。
 通用 `configuration.offload` 的字节预算不会自动转换成原生块数。
 
@@ -3570,7 +3577,7 @@ payload = request.model_dump(mode="json")
 
 清理中断任务时，取消端点接受可选查询参数 `cluster_session_id`，必须指向原测试集群；其他集群会返回 HTTP 409。
 
-`guideComposition.nativeCpuCacheGiB` 支持两种角色均使用内置 NixlConnector/kv_both 的 `pd-disaggregation`。适配器生成有序 MultiConnector 子连接器及相同镜像的能力检查初始化容器，保存的清单必须保留两者。实测优化中的 `native_cpu_cache_gib` 也会添加 P/D 变体。缺少适配器、镜像不匹配、角色缺失或缓存预算被修改均会校验失败。能力检查不能替代负载正确性测试和基准测试。
+`guideComposition.nativeCpuCacheGiB` 支持两种角色均使用内置 NixlConnector/`kv_both`，或按角色匹配 `kv_producer`（Prefill）/ `kv_consumer`（Decode）的 `pd-disaggregation`。适配器生成有序 MultiConnector 子连接器及相同镜像的能力检查初始化容器，保存的清单必须保留两者。实测优化中的 `native_cpu_cache_gib` 也会添加 P/D 变体。缺少适配器、镜像不匹配、角色缺失或缓存预算被修改均会校验失败。能力检查不能替代负载正确性测试和基准测试。
 
 `GET /api/guide-planning/catalog?clusterId=...` 还返回 `rdmaAccelerators`，列出该集群
 已公布 RDMA DeviceClass 的硬件配置变体 ID。缺少对应资源或发现不可用时返回空列表。

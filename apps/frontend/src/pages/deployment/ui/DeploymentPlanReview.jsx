@@ -145,7 +145,7 @@ export function DeploymentPlanReview({ content = '', candidate, model, mode = 'm
         try {
             if (!await onRequirementsChange({
                 ...requirements,
-                requiredFeatures: requirements.requiredFeatures.filter(item => item !== id),
+                requiredFeatures: [...requirements.requiredFeatures.filter(item => item !== id), ...(!disable ? [id] : [])],
                 forbiddenFeatures: [...requirements.forbiddenFeatures.filter(item => item !== id), ...(disable ? [id] : [])],
             })) setError('The optimization change could not be applied. See the planning error and retry.');
         } catch (failure) { setError(failure.message); }

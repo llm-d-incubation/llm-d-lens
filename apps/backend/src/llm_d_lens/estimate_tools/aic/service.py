@@ -573,6 +573,12 @@ async def search(request: AICRequest, *, for_planning: bool = False) -> AICSearc
     return await asyncio.to_thread(search_sync, request, planning_options=options)
 
 
+def _read_worker_log_tail(log_path: Path) -> str:
+    with log_path.open("rb") as output:
+        output.seek(max(0, output.seek(0, os.SEEK_END) - 4096))
+        return output.read().decode(errors="replace")
+
+
 async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
     """Run the Dynamo adapter without importing its dependencies into Lens."""
     python = os.environ.get("LENS_DYNAMO_PYTHON") or str(Path(sys.prefix) / "dynamo/bin/python")
@@ -602,15 +608,19 @@ async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
                     await asyncio.wait_for(process.wait(), timeout=120)
                 except (TimeoutError, asyncio.CancelledError):
                     with suppress(ProcessLookupError):
-                        process.send_signal(signal.SIGINT)
+                        os.killpg(process.pid, signal.SIGINT)
                     try:
                         await asyncio.wait_for(process.wait(), timeout=8)
-                    except TimeoutError:
+                    except (TimeoutError, asyncio.CancelledError):
                         with suppress(ProcessLookupError):
                             os.killpg(process.pid, signal.SIGKILL)
                         await process.wait()
                     raise
             ledger = root / "output/recommendation.json"
+            diagnostic = ""
+            if process.returncode:
+                diagnostic = _read_worker_log_tail(root / "worker.log")
+                logger.warning("AISimulate Dynamo failed (%s): %s", process.returncode, diagnostic)
             if process.returncode == 0 or (process.returncode == 1 and ledger.is_file()):
                 report = json.loads(ledger.read_text(encoding="utf-8"))
                 if not isinstance(report, dict) or not isinstance(report.get("candidates"), list):
@@ -619,26 +629,18 @@ async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
                     isinstance(report.get("counts"), dict) and report["counts"].get("feasible") == 0
                 ):
                     return report
-            if process.returncode:
-                with (root / "worker.log").open("rb") as output:
-                    output.seek(max(0, output.seek(0, os.SEEK_END) - 4096))
-                    diagnostic = output.read().decode(errors="replace")
-                    logger.warning("AISimulate Dynamo failed (%s): %s", process.returncode, diagnostic)
-                topology_unsupported = any(
-                    message in diagnostic
-                    for message in (
-                        "no configured backend can run the pinned parallel_configs",
-                        "no deployment_mode has a viable parallel config",
-                    )
+            topology_unsupported = any(
+                message in diagnostic
+                for message in (
+                    "no configured backend can run the pinned parallel_configs",
+                    "no deployment_mode has a viable parallel config",
                 )
-                if process.returncode == 2 and topology_unsupported:
-                    raise AICDynamoUnsupportedTopologyError(
-                        "No simulator backend or performance data supports this topology.", public=True
-                    )
-                raise AICError(
-                    "AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True
+            )
+            if process.returncode == 2 and topology_unsupported:
+                raise AICDynamoUnsupportedTopologyError(
+                    "No simulator backend or performance data supports this topology.", public=True
                 )
-            raise AICError("AISimulate Dynamo did not write a recommendation ledger.", public=True)
+            raise AICError("AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True)
         except FileNotFoundError as error:
             if error.filename == python:
                 raise AICDynamoRuntimeMissingError(

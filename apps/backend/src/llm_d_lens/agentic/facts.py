@@ -826,6 +826,12 @@ def _joint_attempt_config(
     }
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        return None
+    return float(value)
+
+
 def _joint_report_candidates(
     report: dict[str, Any],
     config: dict[str, Any],
@@ -881,36 +887,44 @@ def _joint_report_candidates(
         if any(count not in replicas_by_tp[tp] for count in replicas.values()):
             continue
         metrics = row["metrics"]
-        if any(metrics.get(key) is None or metrics[key] > value for key, value in targets.items()):
+        if any(
+            (metric_val := _finite_number(metrics.get(key))) is None or metric_val > value
+            for key, value in targets.items()
+        ):
             continue
-        if qps is not None and (metrics.get(rate_metric) is None or metrics[rate_metric] < qps):
+        if qps is not None and ((rate_val := _finite_number(metrics.get(rate_metric))) is None or rate_val < qps):
+            continue
+        used_gpus = _finite_number(row.get("used_gpus"))
+        score = _finite_number(row.get("score"))
+        if used_gpus is None or used_gpus < 1 or not used_gpus.is_integer() or score is None:
             continue
         aggregated = engine["mode"] == "aggregated"
         prefix_routing = router_policy == "kv_router"
-        candidates.setdefault(
-            (tp, *replicas.values(), prefix_routing),
-            {
-                "provider_ref": "optimized-baseline" if aggregated else "pd-disaggregation",
-                "tensor_parallel_size": tp,
-                "replicas": replicas["aggregated" if aggregated else "decode"],
-                "prefill_tensor_parallel_size": None if aggregated else tp,
-                "prefill_replicas": replicas.get("prefill"),
-                "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB if host_blocks is not None else None,
-                "prefix_routing": prefix_routing,
-                "used_gpus": row["used_gpus"],
-                "optimization_score": round(row["score"], 1),
-                "metrics": {
-                    key: metrics.get(key)
-                    for key in (
-                        "p95_ttft_ms",
-                        "p95_tpot_ms",
-                        "p95_e2e_latency_ms",
-                        "request_throughput_rps",
-                        "goodput_request_throughput_rps",
-                    )
-                },
+        candidate_key = (tp, *replicas.values(), prefix_routing)
+        existing = candidates.get(candidate_key)
+        if existing is not None and (score, -used_gpus) <= (existing["optimization_score"], -existing["used_gpus"]):
+            continue
+        candidates[candidate_key] = {
+            "provider_ref": "optimized-baseline" if aggregated else "pd-disaggregation",
+            "tensor_parallel_size": tp,
+            "replicas": replicas["aggregated" if aggregated else "decode"],
+            "prefill_tensor_parallel_size": None if aggregated else tp,
+            "prefill_replicas": replicas.get("prefill"),
+            "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB if host_blocks is not None else None,
+            "prefix_routing": prefix_routing,
+            "used_gpus": int(used_gpus),
+            "optimization_score": score,
+            "metrics": {
+                key: _finite_number(metrics.get(key))
+                for key in (
+                    "p95_ttft_ms",
+                    "p95_tpot_ms",
+                    "p95_e2e_latency_ms",
+                    "request_throughput_rps",
+                    "goodput_request_throughput_rps",
+                )
             },
-        )
+        }
     return list(candidates.values()), None
 
 
@@ -923,6 +937,8 @@ async def manual_joint_search(
     provider_ref: str | None,
     allow_cpu_offload: bool = True,
     allow_prefix_routing: bool = True,
+    require_cpu_offload: bool = False,
+    require_prefix_routing: bool = False,
 ) -> PlanningEvidence:
     from aisim.capacity import estimate_kv_bytes_per_token
     from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
@@ -970,9 +986,15 @@ async def manual_joint_search(
     qps = profile.request_rate if profile else None
     if concurrency_value is not None and qps is not None:
         raise ValueError("Joint recommendation requires either concurrency or QPS, not both.")
-    concurrency = int(concurrency_value) if concurrency_value else 1
-    if concurrency_value is not None and (not concurrency or concurrency != concurrency_value or concurrency > 1024):
+    if qps is not None and (isinstance(qps, bool) or not isfinite(qps) or qps <= 0):
+        raise ValueError("Joint recommendation requires a positive finite QPS.")
+    if concurrency_value is not None and (
+        (finite_concurrency := _finite_number(concurrency_value)) is None
+        or not 1 <= finite_concurrency <= 1024
+        or not finite_concurrency.is_integer()
+    ):
         raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
+    concurrency = int(concurrency_value) if concurrency_value is not None else 1
     load = (
         {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
         if qps is not None
@@ -980,7 +1002,7 @@ async def manual_joint_search(
     )
     budget = min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count) if allow_cpu_offload else 0
     offload_search_enabled = allow_cpu_offload and budget >= 1
-    if allow_cpu_offload and not offload_search_enabled and not allow_prefix_routing:
+    if (require_cpu_offload or (allow_cpu_offload and not allow_prefix_routing)) and not offload_search_enabled:
         raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")
     if allow_cpu_offload and not offload_search_enabled:
         logger.info(
@@ -1162,13 +1184,18 @@ async def manual_joint_search(
         if configs and all("unsupported" in config for config in configs):
             raise ValueError("AISimulate has no supported topology for this joint search on the selected hardware.")
         raise ValueError("No evaluated topology met the selected joint-search feature constraints.")
+    if require_prefix_routing and not any(candidate["prefix_routing"] for candidate in results):
+        raise ValueError("No evaluated topology supports the required prefix routing.")
     return PlanningEvidence(
         id=JOINT_SEARCH_ID,
         source="aic",
         status="available",
         details={
             "runs": configs,
-            "candidates": sorted(results, key=joint_candidate_rank_key),
+            "candidates": [
+                {**row, "optimization_score": round(row["optimization_score"], 1)}
+                for row in sorted(results, key=joint_candidate_rank_key)
+            ],
             "optimization_target": optimization_target,
             "simulated_p95_targets": targets,
             "deployment_router": "llm-d EPP",

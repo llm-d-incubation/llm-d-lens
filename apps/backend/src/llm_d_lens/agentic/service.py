@@ -28,8 +28,13 @@ from llm_d_lens.auth.contracts import Principal
 from llm_d_lens.capacity import ValidationParams, evaluate_capacity
 from llm_d_lens.cluster.sessions import require_active_session
 from llm_d_lens.configuration.decision_engine import (
+    AIC_PD_KEY,
+    AIC_PD_REASON_KEY,
     PROVIDER_MECHANISMS,
     RUNTIME_MECHANISMS,
+    aic_pd_preference,
+    aic_sla_status,
+    aic_topology_estimate,
     candidate_mechanisms,
     candidate_requirement_errors,
     manual_combinations,
@@ -207,6 +212,19 @@ def _joint_search_features(request: AgenticDeploymentCreateRequest) -> tuple[boo
         not _MANUAL_JOINT_OFFLOAD_FEATURES.intersection(forbidden),
         not _MANUAL_JOINT_ROUTING_FEATURES.intersection(forbidden),
     )
+
+
+def _manual_joint_search_features(request: AgenticDeploymentCreateRequest) -> tuple[bool, bool]:
+    requirements = request.requirements
+    if request.planning_mode != "manual" or requirements is None:
+        return False, False
+    if request.planning_facts.streaming_admission is not None:
+        return False, False
+    if requirements.hard_constraints.get("providerRef") not in {None, "optimized-baseline", "pd-disaggregation"}:
+        return False, False
+    if set(requirements.required_features) & {"predicted_latency_routing", "latency"}:
+        return False, False
+    return _joint_search_features(request)
 
 
 def _recommendation_identity(candidate: PlannedCandidate) -> tuple:
@@ -468,6 +486,12 @@ class AgenticDeploymentService:
             resolved = self._with_cases(resolved, planning_facts, cases)
         if provider is not None and generation["fallback_reason"]:
             raise ValueError(self._ai_failure_message("candidate generation", generation["fallback_reason"]))
+        if (
+            request.planning_mode == "manual"
+            and request.requirements is not None
+            and recommendation_source == "non_joint_search"
+        ):
+            request, candidates = self._apply_aic_assessment(request, candidates, resolved.facts)
         joint_search = recommendation_source == "joint_search"
         rejected_candidates = [candidate for candidate in candidates if not candidate.deployable]
         validation_message = candidate_validation_message(candidates)
@@ -846,6 +870,31 @@ class AgenticDeploymentService:
     def _eligible_structured(candidates, requirements):
         return [item for item in candidates if item.deployable and not candidate_requirement_errors(requirements, item)]
 
+    @staticmethod
+    def _apply_aic_assessment(request, candidates, facts):
+        requirements = request.requirements
+        predictions = facts.aic_predictions
+        workload = requirements.workload
+        if workload.get("inputTokens") and workload.get("outputTokens"):
+            use_pd, reason = aic_pd_preference(predictions, requirements)
+            requirements = requirements.model_copy(
+                update={
+                    "workload": {
+                        **workload,
+                        AIC_PD_REASON_KEY: (
+                            reason or "AIC could not evaluate this model and hardware; P/D stays on by default."
+                        ),
+                        **({AIC_PD_KEY: use_pd} if use_pd is not None else {}),
+                    }
+                }
+            )
+            request = request.model_copy(update={"requirements": requirements})
+        assessed = []
+        for candidate in candidates:
+            status = aic_sla_status(aic_topology_estimate(predictions, candidate), requirements)
+            assessed.append(candidate.model_copy(update={"slo_status": status}) if status != "unknown" else candidate)
+        return request, assessed
+
     async def _generate_structured(
         self,
         request,
@@ -859,7 +908,11 @@ class AgenticDeploymentService:
         principal_id,
         run_id,
     ):
-        cpu_offload, prefix_routing = _joint_search_features(request)
+        cpu_offload, prefix_routing = (
+            _manual_joint_search_features(request)
+            if request.planning_mode == "manual"
+            else _joint_search_features(request)
+        )
         joint = cpu_offload or prefix_routing
         requirements = request.requirements
         if requirements is None:
@@ -1229,6 +1282,8 @@ class AgenticDeploymentService:
             provider_ref=provider_ref,
             allow_cpu_offload=allow_cpu_offload,
             allow_prefix_routing=allow_prefix_routing,
+            require_cpu_offload=bool(set(requirement.required_features) & _MANUAL_JOINT_OFFLOAD_FEATURES),
+            require_prefix_routing=bool(set(requirement.required_features) & _MANUAL_JOINT_ROUTING_FEATURES),
         )
         optimization_target = evidence.details["optimization_target"]
         facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))

@@ -383,6 +383,106 @@ async def test_estimate_sanitizes_and_surfaces_aic_replay_error(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dynamo_recommend_handles_exit_statuses_and_cancellation(monkeypatch):
+    import asyncio
+    import json
+    import signal
+
+    async def run_with_fake_proc(returncode, ledger_content, *, cancel=False):
+        killed = []
+
+        class FakeProc:
+            def __init__(self):
+                self.pid = 424242
+                self.returncode = None
+
+            async def wait(self):
+                if cancel and self.returncode is None:
+                    await asyncio.sleep(10)
+                self.returncode = returncode
+                return returncode
+
+        proc = FakeProc()
+
+        async def fake_exec(*args, **_kwargs):
+            out_dir = args[args.index("--output-dir") + 1]
+            if ledger_content is not None:
+                from pathlib import Path
+
+                ledger_path = Path(out_dir) / "recommendation.json"
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                ledger_path.write_text(ledger_content, encoding="utf-8")
+            return proc
+
+        def fake_killpg(pid, sig):
+            killed.append((pid, sig))
+            proc.returncode = -sig
+
+        monkeypatch.setattr(service.asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setattr(service.os, "killpg", fake_killpg)
+
+        if cancel:
+            task = asyncio.create_task(service.dynamo_recommend({"model": "example/model"}))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return killed
+        return await service.dynamo_recommend({"model": "example/model"})
+
+    ok = await run_with_fake_proc(0, json.dumps({"candidates": [{"id": 1}]}))
+    assert ok == {"candidates": [{"id": 1}]}
+
+    infeasible = await run_with_fake_proc(1, json.dumps({"candidates": [], "counts": {"feasible": 0}}))
+    assert infeasible["counts"]["feasible"] == 0
+
+    with pytest.raises(service.AICError, match="unreadable recommendation"):
+        await run_with_fake_proc(1, "{not-valid-json")
+
+    killed = await run_with_fake_proc(0, None, cancel=True)
+    assert (424242, signal.SIGINT) in killed
+
+
+@pytest.mark.asyncio
+async def test_dynamo_recommend_missing_binary_raises_not_installed(monkeypatch):
+    monkeypatch.setenv("LENS_DYNAMO_PYTHON", "/nonexistent/dynamo/python")
+    with pytest.raises(service.AICError, match="not installed"):
+        await service.dynamo_recommend({"model": "example/model"})
+
+
+@pytest.mark.asyncio
+async def test_adapter_uses_aisim_distribution_for_availability_and_revision(monkeypatch):
+    from llm_d_lens.estimate_tools.models import EstimateRequest
+
+    assert adapter.availability().available is True
+    monkeypatch.setattr(
+        adapter.service,
+        "estimate",
+        AsyncMock(
+            return_value={
+                "execution_mode": "engine_replay",
+                "ttft_ms": 10.0,
+                "tpot_ms": 2.0,
+                "throughput_tokens_per_sec": 50.0,
+                "replay_metrics": {"num_requests": 8, "completed_requests": 8, "duration_ms": 500.0},
+            }
+        ),
+    )
+    req = EstimateRequest.model_validate(
+        {
+            "tools": ["aisimulate"],
+            "model": {"name": "Qwen/Qwen3-32B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA H100", "nodes": 1, "devices_per_node": 1},
+            "configuration": {"roles": [{"role": "colocated", "tp": 1, "replicas": 1}]},
+        }
+    )
+    ev = await adapter.estimate(req)
+    assert ev.status == "succeeded"
+    assert "aisimulate" in ev.revisions
+    assert ev.revisions["aisimulate"] != "unknown"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("offload_enabled", "prefix_reuse", "first_admission"),
     [(True, 0.65, 0.4), (True, None, 0.0), (True, 0.65, None), (False, 0.0, 0.4), (False, None, None)],

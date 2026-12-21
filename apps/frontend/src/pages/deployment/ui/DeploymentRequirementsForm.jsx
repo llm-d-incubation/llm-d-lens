@@ -57,9 +57,12 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
         <Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={value[key] ?? ''} placeholder={placeholder} onChange={patch(key)} />
     </label>;
     const objectives = OPTIMIZATION_OBJECTIVES.filter(([id]) => ['balanced', 'latency', 'throughput', value.objective].includes(id));
+    const controlIds = new Set(OPTIMIZATION_CONTROLS.map(([id]) => id));
+    const controlRequired = (value.requiredFeatures || []).filter(id => controlIds.has(id));
+    const controlForbidden = (value.forbiddenFeatures || []).filter(id => controlIds.has(id));
     const optimizationSummary = [
-        value.requiredFeatures?.length ? `${value.requiredFeatures.length} required` : null,
-        value.forbiddenFeatures?.length ? `${value.forbiddenFeatures.length} turned off` : null,
+        controlRequired.length ? `${controlRequired.length} required` : null,
+        controlForbidden.length ? `${controlForbidden.length} turned off` : null,
     ].filter(Boolean).join(' · ') || 'all on';
     const autoscaling = autoscalingRequested(value);
     return <form id="deployment-requirements" className="space-y-4" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => {
@@ -97,7 +100,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         {number('outputTokens', 'Mean output tokens', 'Optional estimate')}
                         {number('sharedPrefixPercent', 'Shared input prefix (%)', 'No shared prefix assumed', 99)}
                     </div>
-                    <p className="mt-3 text-xs text-theme-muted">Joint search uses synthetic defaults for omitted workload values and assumes no shared prefix unless specified. Enter 1–99% to simulate reuse across requests. Manual search compares supported aggregated and disaggregated serving topologies.</p>
+                    <p className="mt-3 text-xs text-theme-muted">Joint search uses synthetic defaults for omitted workload values. Enter 1–99% to simulate reuse across requests. {!agentic && (autoscaling ? 'With automatic scaling, AIC only evaluates aggregated serving.' : 'When both topologies are allowed, AIC compares aggregated and disaggregated serving.')}</p>
                     <p className="mt-2 text-xs text-theme-muted">Both planning modes default to joint search. Turning off one optimization keeps the other in the search; turning off both uses non-joint topology search. If search has no usable result, planning looks for compatible historical configurations. Simulation does not verify the deployment SLA.</p>
                 </details>
                 <details open={hasValues(['ttftMs', 'tpotMs'])}>
@@ -114,7 +117,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         {number('requestTpotMs', 'Request TPOT budget (ms)', 'Required', 2147483647)}
                     </div>}
                 </details>
-                <details open={Boolean(value.forbiddenFeatures?.length || value.requiredFeatures?.length)}>
+                <details open={Boolean(controlForbidden.length || controlRequired.length)}>
                     <summary className="cursor-pointer text-sm font-medium">Optimizations <span className="font-normal text-theme-muted">/ {optimizationSummary}</span></summary>
                     <div className="mt-3"><OptimizationChecklist required={value.requiredFeatures || []} forbidden={value.forbiddenFeatures || []} disabled={disabled} locked={autoscaling ? ['pd_disaggregation'] : []} onChange={forbiddenFeatures => setValue(current => ({ ...current, forbiddenFeatures, requiredFeatures: (current.requiredFeatures || []).filter(item => !forbiddenFeatures.includes(item)) }))} /></div>
                 </details>

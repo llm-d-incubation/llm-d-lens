@@ -48,7 +48,6 @@ hits by queried prompt tokens in its measurement window. AISimulate divides
 CPU-reused tokens by input tokens at first admission, using replay records for
 requests with a terminal outcome. If one simulator cannot report a value, its
 cell shows **Not reported**, not zero.
-
 Routing composition retains the P/D profiles and uses affinity plugins from the same
 pinned source revision.
 Basic attention KV caching is distinct from cross-request prefix caching and CPU
@@ -351,7 +350,7 @@ for the hardware or constraints, the plan explains why and checks compatible
 combinations without joint simulation; a completed search with no match does not
 fall back to plain-topology planning. When the tensor-parallel choices share a host-cache block
 budget and AISimulate confirms the resulting KV layout, Lens runs one search per
-serving topology. Otherwise it searches tensor-parallel sizes separately. P/D
+serving topology and offload setting. Otherwise it searches tensor-parallel sizes separately. P/D
 candidates still use matching tensor parallelism for prefill and decode.
 **Balanced** maximizes output throughput per accelerator,
 **Low latency** minimizes mean end-to-end latency, and **High throughput** maximizes

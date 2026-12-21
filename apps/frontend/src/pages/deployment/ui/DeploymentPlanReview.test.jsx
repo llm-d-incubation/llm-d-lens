@@ -232,11 +232,14 @@ test('creation asks for business needs and lists default-on optimizations', asyn
     const { DeploymentRequirementsForm } = await import('./DeploymentRequirementsForm.jsx');
     const html = renderToStaticMarkup(<DeploymentRequirementsForm />);
     assert.match(html, /Manual setup/);
+    assert.match(html, /Manual starts with CPU KV offload and prefix-aware routing selected as automatic optimizations, not requirements/);
     assert.match(html, /SLA targets/);
     assert.doesNotMatch(html, /P95 E2E|Shared prompts|Long inputs with short answers/);
     assert.match(html, /resource limit constrains the topology/);
     assert.match(html, /Optimizations <span[^>]*>\/ all on/);
     const items = html.split('</li>');
+    assert.match(items.find(item => item.includes('KV cache offload')), /On/);
+    assert.match(items.find(item => item.includes('Prefix-aware routing')), /On/);
     assert.doesNotMatch(items.find(item => item.includes('KV cache offload')), /Required/);
     assert.doesNotMatch(items.find(item => item.includes('Prefix-aware routing')), /Required/);
     assert.match(items.find(item => item.includes('Disaggregated')), /Automatic/);

@@ -1153,6 +1153,9 @@ exit 0
   assert.match(dockerfile, /unset PIP_EXTRA_INDEX_URL/);
   assert.match(dockerfile, /--only-binary=aisim\b/);
   assert.match(dockerfile, /tomllib/);
+  assert.match(dockerfile, /\/opt\/lens-dynamo/);
+  assert.match(dockerfile, /ENV LENS_DYNAMO_PYTHON=\/opt\/lens-dynamo\/bin\/python/);
+  assert.match(dockerfile, /ai-dynamo==1\.7\.1/);
 
   // compose.dev.yaml contract: forwards both case proxy args and optional BuildKit secret mirrors without empty defaults.
   const composeDev = readFileSync(resolve('deploy/compose.dev.yaml'), 'utf8');

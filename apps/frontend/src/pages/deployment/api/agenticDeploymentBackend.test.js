@@ -150,7 +150,7 @@ test('both modes leave core optimizations automatic rather than required by defa
     }
 });
 
-test('both planning modes preserve shared-prefix inputs and let the server handle missing search targets', () => {
+test('both modes preserve shared-prefix inputs and Manual joint search accepts default workload values', () => {
     const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
@@ -163,7 +163,7 @@ test('both planning modes preserve shared-prefix inputs and let the server handl
     assert.equal(costWithoutRate.requirements.workload.requestRate, null);
     const costWithoutSla = deploymentPlanningRequest(draft, {
         ...values, objective: 'cost', requestRate: '', ttftMs: '',
-    }, 'session-a', 'manual');
+    }, 'session-a', 'agentic', 'provider');
     assert.equal(costWithoutSla.requirements.performance_targets.ttftMs, null);
     const defaultWorkloadValues = defaultRequirements();
     const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
@@ -171,6 +171,34 @@ test('both planning modes preserve shared-prefix inputs and let the server handl
     assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
     assert.deepEqual(defaultWorkloadRequest.requirements.required_features, []);
+    for (const objective of ['cost', 'reliability']) {
+        assert.throws(
+            () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective }, 'session-a', 'manual'),
+            /TTFT or TPOT target/,
+        );
+        const withTpot = deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective, tpotMs: '20' }, 'session-a', 'manual');
+        assert.equal(withTpot.requirements.performance_targets.tpotMs, 20);
+    }
+    assert.throws(
+        () => deploymentPlanningRequest(
+            draft,
+            { ...defaultWorkloadValues, objective: 'cost', requiredFeatures: ['external_kv_cache', 'prefix_routing'] },
+            'session-a',
+            'manual',
+        ),
+        /TTFT or TPOT target/,
+    );
+    for (const feature of ['external_kv_cache', 'cache', 'prefix_routing', 'affinity', 'index']) {
+        assert.throws(
+            () => deploymentPlanningRequest(
+                draft,
+                { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: [feature] },
+                'session-a',
+                'manual',
+            ),
+            /TTFT or TPOT target/,
+        );
+    }
     for (const forbiddenFeatures of [['external_kv_cache', 'prefix_routing'], ['cache', 'affinity'], ['cache', 'index'], ['prefix_cache'], ['prefix']]) {
         assert.doesNotThrow(() => deploymentPlanningRequest(
             draft, { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures }, 'session-a', 'manual',
@@ -182,6 +210,27 @@ test('both planning modes preserve shared-prefix inputs and let the server handl
         assert.equal(requestWithoutSla.requirements.objective, objective);
         assert.equal(requestWithoutSla.requirements.performance_targets.ttftMs, null);
     }
+});
+
+test('Manual footprint targets are required only when the emitted request is eligible for joint search', () => {
+    const values = { ...defaultRequirements(), objective: 'cost' };
+    const manual = patch => deploymentPlanningRequest(draft, { ...values, ...patch }, 'session-a', 'manual');
+    const admission = { allowStreamingAdmission: true, requestTtftMs: '500', requestTpotMs: '25' };
+    assert.deepEqual(manual(admission).planning_facts.streaming_admission, { ttft_ms: 500, tpot_ms: 25 });
+    for (const providerRef of ['tiered-prefix-cache', 'predicted-latency-routing', 'precise-prefix-cache-routing']) {
+        assert.equal(manual({ providerRef }).requirements.hard_constraints.providerRef, providerRef);
+    }
+    for (const feature of ['predicted_latency_routing', 'latency']) {
+        assert.deepEqual(manual({ requiredFeatures: [feature] }).requirements.required_features, [feature]);
+    }
+    for (const providerRef of ['optimized-baseline', 'pd-disaggregation']) {
+        assert.throws(() => manual({ providerRef }), /TTFT or TPOT target/);
+    }
+    const scaling = { ...admission, providerRef: 'predicted-latency-routing', requiredFeatures: ['autoscaling'] };
+    const scaled = manual({ ...scaling, ttftMs: '250' });
+    assert.equal(scaled.requirements.hard_constraints.providerRef, undefined);
+    assert.equal(scaled.planning_facts.streaming_admission, undefined);
+    assert.throws(() => manual(scaling), /TTFT or TPOT target/);
 });
 
 test('Manual and Agentic send the same workload, request shape and SLA fields', () => {

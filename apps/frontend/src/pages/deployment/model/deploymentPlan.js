@@ -41,11 +41,19 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
     const rows = OPTIMIZATION_CONTROLS.map(([id, fallbackLabel]) => {
         const choice = choices.get(id);
         const decision = decisions.find(item => item.capability_id === id);
-        const row = { id, label: fallbackLabel, selectable: true, toggleable: true, checked: choice ? choice.checked : !forbidden.has(id), parameters: optimizationParameters(id, candidate) };
-        if (mode === 'agentic' && !ACTIVE_DECISIONS.has(decision?.status)) return { ...row, checked: false, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
-        if (!row.checked) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
-        if (ACTIVE_DECISIONS.has(decision?.status)) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
-        if (mode === 'manual' && choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
+        const applied = ACTIVE_DECISIONS.has(decision?.status);
+        const row = {
+            id,
+            label: fallbackLabel,
+            selectable: true,
+            toggleable: true,
+            checked: applied,
+            parameters: optimizationParameters(id, candidate),
+        };
+        if (applied) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
+        if (forbidden.has(id)) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
+        if (mode === 'agentic') return { ...row, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
+        if (choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
         if (!checked && (!decision || decision.status === 'unknown')) return { ...row, state: 'Checks pending', tone: 'info', reason: decision?.reason || choice?.reason || 'Resource checks have not run yet.' };
         return { ...row, state: 'Degraded', tone: 'warning', reason: decision?.reason || choice?.reason || 'Not established by the checked configuration.' };
     });
