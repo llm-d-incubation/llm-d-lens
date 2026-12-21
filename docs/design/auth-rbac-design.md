@@ -835,7 +835,7 @@ The table below is the core of “refined permissions”. `R` = read-like, `W` =
 | `deployment:case:execute` | refresh/stop/restart/clean | `POST /runs/{id}/cases/{cid}/refresh|stop|restart|clean` |
 | `deployment:session:rebind` | Rebind cluster session | `POST /runs/{id}/cluster-session` |
 | `deployment:agentic:read` | View agentic deployments | `GET /api/agentic-deployments[/{id}]` |
-| `deployment:agentic:create` | create/refine/select | `POST /api/agentic-deployments`, `POST /{id}/refine`, `POST /{id}/select` |
+| `deployment:agentic:create` | create/select | `POST /api/agentic-deployments`, `POST /{id}/select` |
 | `deployment:agentic:approve` | Approve and actually deploy | `POST /api/agentic-deployments/{id}/approve` |
 | `deployment:run:share` | Share/revoke access to a single deployment (resource scope) | `GET/POST/DELETE /executions/{id}/access`, `/runs/{id}/access` |
 

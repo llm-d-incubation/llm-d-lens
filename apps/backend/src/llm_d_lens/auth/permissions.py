@@ -108,7 +108,7 @@ _PERMISSIONS: tuple[Permission, ...] = (
     _permission("deployment:case:execute", "Refresh/stop/restart deployment instances"),
     _permission("deployment:session:rebind", "Rebind a deployment cluster session"),
     _permission("deployment:agentic:read", "View agentic deployments", READ),
-    _permission("deployment:agentic:create", "Create/refine/select agentic deployments"),
+    _permission("deployment:agentic:create", "Create/select agentic deployments"),
     _permission("deployment:agentic:approve", "Approve agentic deployments", APPROVE),
     # evaluate
     _permission("evaluate:run:read", "View evaluations", READ),

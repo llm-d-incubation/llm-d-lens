@@ -778,7 +778,7 @@ Entry: [apps/backend/src/llm_d_lens/simulation/backends/analytics.py](../apps/ba
 
 ## agentic-planning-stream
 
-Deliver Agentic planning/refinement progress and terminal SSE events.
+Deliver Agentic planning progress and terminal SSE events.
 Entry: [apps/backend/src/llm_d_lens/agentic/streaming.py](../apps/backend/src/llm_d_lens/agentic/streaming.py) — `planning_stream_response`
 
 ## auth-master-key

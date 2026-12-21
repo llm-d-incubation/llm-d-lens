@@ -128,7 +128,7 @@ def _require_plan_evidence_access(run: AgenticDeploymentRun, principal: Principa
         "Evaluate an accessible saved configuration using its saved tool selection and explicit workload. "
         "Return tool-attributed evidence, unknown constraints and conflicting assessments without averaging, "
         "ranking, candidate generation, recommendation calls or deployment. This request-response operation "
-        "does not create or refine an Agentic plan; existing AIC recommendation behavior is unchanged."
+        "does not create an Agentic plan; existing AIC recommendation behavior is unchanged."
     ),
     operation_id="estimate_agentic_configuration",
 )
@@ -263,7 +263,7 @@ async def get_agentic_deployment(run_id: str, http_request: Request) -> AgenticD
     summary="Select one candidate inside an existing Agentic Deployment plan.",
     description=(
         "Select one candidate inside an existing Agentic Deployment plan. Use this when the planner produced "
-        "multiple candidates and you want to pin one before approval or refinement. Optional role, replicas and "
+        "multiple candidates and you want to pin one before approval. Optional role, replicas and "
         "tensor_parallel_size request a live-revalidated topology revision instead. Optional max_model_len, "
         "gpu_memory_utilization, max_num_seqs and max_num_batched_tokens revise all serving roles. "
         "native_cpu_cache_gib edits an already selected CPU KV cache within current host-memory limits. "

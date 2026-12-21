@@ -211,8 +211,8 @@ configuration contract, or approval, and cannot directly trigger deployment.
         │                                       │                     │
         ▼                                       ▼                     │
 ┌─────────────────────────────┐  ┌───────────────────────────────┐    │
-│ User selects validated      │  │ Recalculate: new preference   │    │
-│ candidate                   │  │ replaces old; refresh facts   ├────┘
+│ User selects validated      │  │ Start a new plan with updated │    │
+│ candidate                   │  │ requirements or preferences   ├────┘
 └───────┬─────────────────────┘  └───────────────────────────────┘
         │
         ▼
@@ -237,26 +237,21 @@ configuration contract, or approval, and cannot directly trigger deployment.
    SLO, workload profile, and preference are optional inputs.
 2. When creating a plan, the backend validates the active cluster session, and verifies that the
    selected storage is ready for the current cluster, has purpose `model-cache`, is not a
-   dynamic-PVC volume. Planning and refinement do not require downloaded model files;
+   dynamic-PVC volume. Planning does not require downloaded model files;
    approval checks model-cache readiness and resolves the current credential policy.
-3. When external AI is configured, AI Generator starts from deployment intent and uses native tool
-   calling to query cluster and AIC in parallel first; only after that may it query allowlisted
-   historical evidence. Before submission it must obtain cluster overview and attempt at least one
-   AIC search. The server normalizes facts from this MCP round, filters out invalid AIC
-   predictions or those violating explicit SLOs, and then lets the validator independently filter
-   candidates.
-4. When AI is not configured, provider/MCP is unavailable, or output is invalid,
-   `resolve_planning_facts()` refreshes facts through internal domain services and then runs the
-   Deterministic Generator; when all AI candidates are invalid, it reuses already normalized MCP
-   facts to generate deterministic candidates.
-5. The server keeps two internal views for each validated candidate: candidate-level benchmark
-   aggregates for the Deterministic scorer, and raw historical samples for the external scorer.
-   If external scoring fails, use the Deterministic scorer with aggregate evidence.
+3. Agentic mode requires an AI provider. The generator must read the bound cluster overview and
+   invoke the request-scoped deployment search before submitting proposals. Requests without
+   structured requirements use non-joint search, without CPU KV offload or prefix routing search
+   dimensions. The model cannot override the server-bound search inputs.
+4. Once evidence is collected, the generator retries a failed proposal submission once using
+   the same evidence. A second failure stops plan creation. Manual mode runs the same
+   deployment search directly, without calling an AI provider.
+5. Only validated search or historical candidates can support an Agentic recommendation. AI
+   proposals may corroborate those candidates but cannot add deployable options. An explicit
+   operator preference can trigger AI reranking of the eligible candidates.
 6. The recommendation remains in `awaiting_approval`. The user may select a different validated
-   candidate or click Recalculate. The new preference in Recalculate **replaces** the old
-   preference and reloads live facts and candidates; it does not retain the previous round's
-   preference. Refinement commits only after access revalidation and snapshot persistence;
-   failures preserve the previous plan, and concurrent plan changes reject a stale refinement.
+   candidate or start a new plan with different requirements or preferences. A new plan
+   reloads live facts and does not modify the previous plan.
    Selecting an alternative updates decision SLO/evidence metadata without rewriting the
    earlier planning audit snapshot.
 7. Deployment starts only after explicit user approval. Before approval, resources and candidate
@@ -352,9 +347,8 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   A measured ranking entry is not labelled the winner unless it is the recorded
   best candidate of a completed comparison.
 
-The existing planner/scorer details below still describe legacy API behavior.
-Structured shared workflows reject prompt-only refinement; changed requirements
-produce a new plan. The currently supported provider combinations are not an
+The legacy prompt-only refinement operation has been removed. Changed requirements
+or preferences produce a new plan. The currently supported provider combinations are not an
 exhaustive optimization catalog. Unknown mechanisms, dependency-install policy,
 and unrestricted YAML round-trip editing must not be presented as implemented.
 
@@ -855,7 +849,7 @@ Live cluster overview is also structured evidence, with the highest authority: i
 
 #### Multi-source experiment planning
 
-Creation and refinement share server-resolved evidence from authorized internal
+Plan creation uses server-resolved evidence from authorized internal
 experiments and approved public Prism experiments. Public experiments remain in
 PostgreSQL `public_benchmark_records`; they are not document search results.
 The actual authenticated principal needs global `benchmark-rag:query:read` to
@@ -878,9 +872,9 @@ Live hardware determines the public query's exact accelerator model; unknown or
 mixed models are reported rather than replaced with a cross-hardware fallback.
 Model aliases aid retrieval but do not prove unique identity or compatibility.
 
-Each creation or refinement uses one request-local hardware discovery snapshot
-for planning facts and public evidence retrieval. A new refinement discovers
-hardware again; deployment approval performs its own fresh resource validation.
+Each plan creation uses one request-local hardware discovery snapshot
+for planning facts and public evidence retrieval. Deployment approval performs
+its own fresh resource validation.
 Historical matching receives the serving backend from the deployment runtime
 configuration, while unverified runtime versions remain unknown.
 TPOT requirements accept per-token units such as `20 ms/token` and `0.02 s/token`;
@@ -1220,8 +1214,8 @@ Logs, traces, artifacts, and snapshots remain diagnostic. All unstructured evide
   Generator tool traces retain complete arguments/results, not only hashes.
 - Stage audits are written before sending and after response/failure to
   `session-artifacts/agentic-planning/<run_id>/requests/<timestamp>-<stage>-<uuid>.json`.
-  They survive cancellation, fallback, or failure before a run is created. Create and refinement
-  use separate audit files; final snapshots remain append-only. Files are atomically replaced
+  They survive cancellation, fallback, or failure before a run is created. Final snapshots
+  remain append-only. Files are atomically replaced
   with mode `0600`. Prompt content is not redacted; authentication headers and API keys are not
   recorded. Treat audits as restricted application data, not shareable logs. Existing snapshots
   cannot reconstruct exchanges that were not recorded.
@@ -1231,7 +1225,7 @@ Logs, traces, artifacts, and snapshots remain diagnostic. All unstructured evide
 
 #### Incomplete work and next steps
 
-1. Apply the same rule to plan creation and refinement: AI reads only raw history for its hard-valid shortlist; aggregation, failure blocking, and ranking remain in deterministic fallback.
+1. Keep historical context scoped to the hard-valid shortlist used during plan creation.
 2. Integrate complete actual workload into benchmark retrieval. Missing workload means unavailable historical evidence, not invented performance.
 3. Add controlled Guide/GitHub/paper summaries to AI scoring with fixed versions, access scope, and length. Query failure omits those features without affecting other decisions.
 4. Complete default-off historical priors with validated configuration/provenance only, no aggregate conclusions; record whether each plan used a prior.

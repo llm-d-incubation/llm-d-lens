@@ -347,6 +347,30 @@ def test_manual_joint_search_defaults_on_when_any_search_dimension_is_allowed(mo
     assert any(_joint_search_features(request)) is expected
 
 
+def test_create_without_requirements_uses_non_joint_search(monkeypatch, tmp_path):
+    service = AgenticDeploymentService(snapshot_store=PlanningSnapshotStore(tmp_path))
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.service.require_active_session", lambda _id: SimpleNamespace(server_id="cluster-a")
+    )
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
+    search_modes = []
+
+    async def non_joint(request, resolved):
+        assert request.requirements is None
+        search_modes.append("non_joint")
+        raise ValueError("No search evidence in this fixture.")
+
+    async def joint(*_args, **_kwargs):
+        pytest.fail("Legacy requests must not run joint search")
+
+    monkeypatch.setattr(service, "_generate_non_joint", non_joint)
+    monkeypatch.setattr(service, "_generate_manual_joint", joint)
+    run = asyncio.run(service.create(_request()))
+
+    assert search_modes == ["non_joint"]
+    assert run.request.requirements is None
+
+
 def _shared_service(monkeypatch, *, joint_search=False):
     if not joint_search:
         monkeypatch.setattr("llm_d_lens.agentic.service._joint_search_features", lambda _request: (False, False))
@@ -1920,7 +1944,7 @@ def test_create_preserves_full_prompt_in_append_only_planning_snapshot(monkeypat
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_public_rag_is_queried_before_generation_and_requeried_on_refinement(monkeypatch, tmp_path, fallback):
+def test_public_rag_is_queried_before_generation_and_ranking(monkeypatch, tmp_path, fallback):
     from llm_d_lens.agentic.generator import CandidateGenerationResult
     from llm_d_lens.agentic.planner import PlannerDecision
     from llm_d_lens.auth.contracts import Principal, RoleBinding
@@ -2046,7 +2070,15 @@ def test_public_rag_is_queried_before_generation_and_requeried_on_refinement(mon
     async def progress(event):
         events.append(event)
 
-    create_request = _request(ai_provider_id="provider", planner_prompt="ISL 2048 OSL 256 TTFT 100")
+    create_request = _request(
+        ai_provider_id="provider",
+        planner_prompt="ISL 2048 OSL 256 TTFT 100",
+        requirements={
+            "model": "Qwen/Qwen3-8B",
+            "cluster_id": "cluster-a",
+            "workload": {"prefixReuse": False, "prefillHeavy": False},
+        },
+    )
     run = asyncio.run(
         service.create(
             create_request,
@@ -2282,7 +2314,7 @@ def test_select_candidate_only_allows_a_validated_alternative(monkeypatch):
     )
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
     _mock_two_joint_candidates(monkeypatch)
-    run = asyncio.run(service.create(_request()))
+    run = asyncio.run(service.create(_shared_request(joint_search=True)))
     alternative = run.candidates[1]
     alternative.slo_status = "not_satisfied"
     alternative.slo_confidence = 0.9
@@ -2333,7 +2365,7 @@ def test_approval_blocks_selection_changes_during_preflight(monkeypatch):
     )
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
     _mock_two_joint_candidates(monkeypatch)
-    run = asyncio.run(service.create(_request()))
+    run = asyncio.run(service.create(_shared_request(joint_search=True)))
     original = run.selected_candidate.id
     alternative = run.candidates[1]
 
@@ -2678,7 +2710,14 @@ def test_create_uses_valid_ai_generated_candidates_without_falling_back(monkeypa
     monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_provider_id", lambda _id: Provider())
     monkeypatch.setattr("llm_d_lens.agentic.service.AICandidateGenerator.generate", generate)
 
-    run = asyncio.run(service.create(_request(ai_provider_id="provider-1")))
+    run = asyncio.run(
+        service.create(
+            _request(
+                ai_provider_id="provider-1",
+                requirements={"model": "Qwen/Qwen3-8B", "cluster_id": "cluster-a"},
+            )
+        )
+    )
 
     assert run.generator == "ai-mcp"
     assert run.generator_model == "generator-model"

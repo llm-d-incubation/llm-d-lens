@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -215,6 +215,15 @@ def _recommendation_identity(candidate: PlannedCandidate) -> tuple:
         candidate.native_cpu_cache_gib or 0,
         bool(candidate.prefix_routing),
     )
+
+
+@dataclass(frozen=True)
+class _StructuredSearchResult:
+    resolved: ResolvedPlanningFacts
+    candidates: list[PlannedCandidate]
+    details: dict[str, Any]
+    returned_count: int
+    failure: str | None
 
 
 class AgenticDeploymentService:
@@ -442,14 +451,9 @@ class AgenticDeploymentService:
             hardware_snapshot=hardware_snapshot,
         )
         run_id = str(uuid4())
-        structured_request = (
-            request
-            if request.requirements is not None
-            else request.model_copy(update={"requirements": DeploymentRequirements(model=request.model)})
-        )
         with self._snapshot_store.capture_requests(run_id, "generator") as generator_requests:
             candidates, generation, resolved, recommendation_source = await self._generate_structured(
-                structured_request,
+                request,
                 provider,
                 session.server_id,
                 planning_facts,
@@ -855,10 +859,11 @@ class AgenticDeploymentService:
         principal_id,
         run_id,
     ):
-        requirements = request.requirements
-        assert requirements is not None
         cpu_offload, prefix_routing = _joint_search_features(request)
         joint = cpu_offload or prefix_routing
+        requirements = request.requirements
+        if requirements is None:
+            requirements = DeploymentRequirements(model=request.model, cluster_id=cluster_id, objective=facts.objective)
         budget = requirements.hard_constraints.get("maxAccelerators")
         generation = {
             "name": "deterministic",
@@ -875,16 +880,13 @@ class AgenticDeploymentService:
         if budget is not None:
             resolved.facts = replace(resolved.facts, free_gpu_count=min(budget, resolved.facts.free_gpu_count))
 
-        def historical_candidates():
+        def historical_candidates(search_facts: PlanningFacts):
             return self._historical_seed_retriever.recommendations(
-                request.model, resolved.facts, requirements, records=records
+                request.model, search_facts, requirements, records=records
             )
 
-        history = historical_candidates() if provider is not None else []
-        searched = []
-        search_failure = None
-        search_attempted = False
-        search_returned_candidates = 0
+        history = historical_candidates(resolved.facts) if provider is not None else []
+        search_result: _StructuredSearchResult | None = None
 
         def candidate_context(items):
             return [
@@ -908,56 +910,20 @@ class AgenticDeploymentService:
             ]
 
         async def run_search():
-            nonlocal resolved, searched, search_failure, search_attempted, search_returned_candidates
-            search_attempted = True
-            try:
-                await self._emit_progress(
-                    on_progress,
-                    {
-                        "phase": "generation",
-                        "status": "running",
-                        "progress_key": "manual_joint_search_generation" if joint else "topology_search_generation",
-                        "message": (
-                            f"Joint search is comparing {_joint_feature_description(cpu_offload, prefix_routing)}."
-                            if joint
-                            else "Searching aggregated and P/D topologies without offload or prefix routing."
-                        ),
-                    },
-                )
-                if joint:
-                    options, details, resolved = await self._generate_manual_joint(
-                        request, resolved, allow_cpu_offload=cpu_offload, allow_prefix_routing=prefix_routing
-                    )
-                else:
-                    options, details, resolved = await self._generate_non_joint(request, resolved)
-                generation.update(details)
-                search_returned_candidates = len(options)
-                searched = self._eligible_structured(options, requirements)
-                if not searched:
-                    raise ValueError("No search result passed the deployment requirements.")
-            except (ValueError, AICError, TimeoutError) as error:
-                logger.info("Structured recommendation search did not return usable candidates: %s", error)
-                search_failure = str(error)
-            await self._emit_progress(
-                on_progress,
-                {
-                    "phase": "generation",
-                    "status": "complete" if searched else "fallback",
-                    "progress_key": "manual_joint_search_generation" if joint else "topology_search_generation",
-                    "message": (
-                        f"Joint search compared {_joint_feature_description(cpu_offload, prefix_routing)}. "
-                        f"{len(searched)} simulated topology candidate(s) passed initial cluster validation."
-                        if joint and searched
-                        else f"Search returned {len(searched)} validated candidate(s)."
-                        if searched
-                        else f"Search unavailable; considering historical evidence. {search_failure}"
-                    ),
-                },
+            nonlocal search_result
+            search_result = await self._search_structured(
+                request, requirements, resolved, cpu_offload, prefix_routing, on_progress
             )
-            return {"status": "available" if searched else "unavailable", "candidates": candidate_context(searched)}
+            return {
+                "status": "available" if search_result.candidates else "unavailable",
+                "candidates": candidate_context(search_result.candidates),
+            }
 
+        result = None
         if provider is None:
-            await run_search()
+            search_result = await self._search_structured(
+                request, requirements, resolved, cpu_offload, prefix_routing, on_progress
+            )
         else:
             try:
                 result = await AICandidateGenerator(provider.settings, principal_id=principal_id).generate(
@@ -977,6 +943,12 @@ class AgenticDeploymentService:
             except CandidateGenerationError as error:
                 reason = self._generator_failure_reason(error)
                 raise ValueError(self._ai_failure_message("candidate generation", reason)) from error
+        if search_result is None:
+            raise ValueError("Structured candidate generation did not run the required search.")
+        resolved = search_result.resolved
+        searched = search_result.candidates
+        generation.update(search_result.details)
+        if provider is not None and result is not None:
             validation = CandidateValidator().validate(resolved.facts, result.proposals.candidates)
             generated = self._eligible_structured(validation.accepted, requirements)
             generation.update(
@@ -991,34 +963,32 @@ class AgenticDeploymentService:
             generation["matching_proposal_candidate_ids"] = [
                 item.id for item in searched or history if _recommendation_identity(item) in proposed
             ]
+            if not searched and not history:
+                logger.warning(
+                    "event=agentic_recommendation_unavailable run_id=%s search_mode=%s search_attempted=True "
+                    "search_failure=%s search_returned_candidates=%d validated_search_candidates=0 "
+                    "qualified_historical_candidates=0 ai_generated_proposals=%d ai_eligible_proposals=%d "
+                    "ai_rejected_proposals=%d matching_proposal_candidates=0",
+                    run_id,
+                    "joint" if joint else "non_joint",
+                    search_result.failure,
+                    search_result.returned_count,
+                    len(result.proposals.candidates),
+                    len(generated),
+                    len(validation.rejected),
+                )
+                raise ValueError("No validated search or historical data supports an Agentic recommendation.")
         if searched:
             return searched, generation, resolved, "joint_search" if joint else "non_joint_search"
-        generation["search_failure"] = search_failure
+        generation["search_failure"] = search_result.failure
         if provider is None:
-            history = historical_candidates()
+            history = historical_candidates(resolved.facts)
         if history:
             if provider is not None:
-                history, resolved = await self._estimate_historical_recommendations(request, history, resolved)
+                history, resolved = await self._estimate_historical_recommendations(
+                    request, history, resolved, requirements
+                )
             return history, generation, resolved, "historical"
-        if provider is not None:
-            logger.warning(
-                "event=agentic_recommendation_unavailable run_id=%s search_mode=%s search_attempted=%s "
-                "search_failure=%s search_returned_candidates=%d validated_search_candidates=%d "
-                "qualified_historical_candidates=%d ai_generated_proposals=%d ai_eligible_proposals=%d "
-                "ai_rejected_proposals=%d matching_proposal_candidates=%d",
-                run_id,
-                "joint" if joint else "non_joint",
-                search_attempted,
-                search_failure,
-                search_returned_candidates,
-                len(searched),
-                len(history),
-                len(result.proposals.candidates),
-                len(generated),
-                len(validation.rejected),
-                len(generation["matching_proposal_candidate_ids"]),
-            )
-            raise ValueError("No validated search or historical data supports an Agentic recommendation.")
         defaults = self._eligible_structured(
             manual_combinations(
                 [
@@ -1035,6 +1005,68 @@ class AgenticDeploymentService:
             raise ValueError("No recommendation or default aggregated draft satisfies the hard constraints.")
         draft = min(defaults, key=lambda item: (item.required_gpus, -len(candidate_mechanisms(item)), item.id))
         return [draft], generation, resolved, "default_draft"
+
+    async def _search_structured(
+        self,
+        request: AgenticDeploymentCreateRequest,
+        requirements: DeploymentRequirements,
+        resolved: ResolvedPlanningFacts,
+        cpu_offload: bool,
+        prefix_routing: bool,
+        on_progress: ProgressCallback | None,
+    ) -> _StructuredSearchResult:
+        joint = cpu_offload or prefix_routing
+        progress_key = "manual_joint_search_generation" if joint else "topology_search_generation"
+        features = _joint_feature_description(cpu_offload, prefix_routing)
+        await self._emit_progress(
+            on_progress,
+            {
+                "phase": "generation",
+                "status": "running",
+                "progress_key": progress_key,
+                "message": (
+                    f"Joint search is comparing {features}."
+                    if joint
+                    else "Searching aggregated and P/D topologies without offload or prefix routing."
+                ),
+            },
+        )
+        try:
+            if joint:
+                options, details, resolved = await self._generate_manual_joint(
+                    request, resolved, allow_cpu_offload=cpu_offload, allow_prefix_routing=prefix_routing
+                )
+            else:
+                options, details, resolved = await self._generate_non_joint(request, resolved)
+            candidates = self._eligible_structured(options, requirements)
+            result = _StructuredSearchResult(
+                resolved,
+                candidates,
+                details,
+                len(options),
+                None if candidates else "No search result passed the deployment requirements.",
+            )
+        except (ValueError, AICError, TimeoutError) as error:
+            result = _StructuredSearchResult(resolved, [], {}, 0, str(error))
+        if result.failure is not None:
+            logger.info("Structured recommendation search did not return usable candidates: %s", result.failure)
+        await self._emit_progress(
+            on_progress,
+            {
+                "phase": "generation",
+                "status": "complete" if result.candidates else "fallback",
+                "progress_key": progress_key,
+                "message": (
+                    f"Search unavailable; considering historical evidence. {result.failure}"
+                    if result.failure is not None
+                    else f"Joint search compared {features}. {len(result.candidates)} simulated topology candidate(s) "
+                    "passed initial cluster validation."
+                    if joint
+                    else f"Search returned {len(result.candidates)} validated candidate(s)."
+                ),
+            },
+        )
+        return result
 
     @staticmethod
     async def _generate_non_joint(request, resolved):
@@ -1084,10 +1116,10 @@ class AgenticDeploymentService:
             resolved.model_copy(update={"facts": facts, "evidence": [*resolved.evidence, *evidence]}),
         )
 
-    async def _estimate_historical_recommendations(self, request, history, resolved):
+    async def _estimate_historical_recommendations(self, request, history, resolved, requirements):
         from .facts import _aic_system
 
-        objective = request.requirements.objective
+        objective = requirements.objective
         if objective in {"cost", "reliability"}:
             return sorted(history, key=lambda item: item.required_gpus), resolved
         try:

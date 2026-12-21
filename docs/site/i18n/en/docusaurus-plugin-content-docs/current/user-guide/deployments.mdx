@@ -811,9 +811,9 @@ In the deployment creation flow, expand **Why this option** under a validated al
 
 The **AI score** shown beside an agentic candidate is a relative ranking score out of 100; the highest-scoring candidate is normalized to 100. It is not a benchmark result, confidence level, or probability of meeting the SLO. A deterministic fallback shows **Deterministic score** instead.
 
-**Recalculate selection** works without an AI provider. It refreshes the recommendation
-using deterministic planning and the new preference; if AI scoring fails, the
-alternatives also retain deterministic scores.
+To change planning requirements or preferences, start a new recommendation with
+the updated inputs. To keep the existing requirements, select one of the validated
+alternatives without regenerating the plan.
 
 Agentic alternatives are checked using the selected vLLM GPU memory utilization
 and max model length. The same values are applied when the deployment starts;

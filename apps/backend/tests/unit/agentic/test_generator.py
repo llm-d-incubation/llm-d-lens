@@ -593,6 +593,81 @@ def test_structured_generator_rejects_bypass_or_search_overrides(monkeypatch, ca
         )
 
 
+@pytest.mark.parametrize(
+    "failure", ["provider", "malformed_response", "invalid_schema", "invalid_proposal", "extra_tool", "empty_response"]
+)
+@pytest.mark.parametrize("recovers", [True, False])
+def test_structured_generator_retries_submission_without_repeating_search(monkeypatch, failure, recovers):
+    search_count = 0
+    cluster_count = 0
+    submission_count = 0
+    proposal = {"topology_mode": "agg", "replicas": 1, "tensor_parallel_size": 1, "rationale": "Fits."}
+
+    async def run_search():
+        nonlocal search_count
+        search_count += 1
+        return {"status": "available", "candidates": [proposal]}
+
+    class Tools:
+        async def call(self, name, arguments):
+            nonlocal cluster_count
+            assert (name, arguments) == ("get_cluster_overview", {"clusterId": "cluster-a"})
+            cluster_count += 1
+            return _cluster_result()
+
+    class Provider:
+        async def complete_tool_turn(self, **request):
+            nonlocal submission_count
+            if not search_count:
+                return AIToolTurn(
+                    tool_calls=[
+                        AIToolCall(id="cluster", name="get_cluster_overview", arguments={}),
+                        AIToolCall(id="search", name="search_non_joint_deployment", arguments={}),
+                    ]
+                )
+            submission_count += 1
+            assert [tool["function"]["name"] for tool in request["tools"]] == ["submit_candidate_proposals"]
+            assert json.loads(request["messages"][2]["results"][1]["content"])["result"]["candidates"] == [proposal]
+            candidate = proposal
+            if not recovers or submission_count == 1:
+                if failure == "provider":
+                    raise AIProviderClientError("provider timed out")
+                if failure == "malformed_response":
+                    raise json.JSONDecodeError("invalid provider response", "", 0)
+                if failure == "extra_tool":
+                    return AIToolTurn(
+                        tool_calls=[AIToolCall(id="repeat", name="search_non_joint_deployment", arguments={})]
+                    )
+                if failure == "empty_response":
+                    return AIToolTurn(content="No submission")
+                candidate = {} if failure == "invalid_schema" else {**proposal, "prefix_routing": True}
+            return AIToolTurn(
+                tool_calls=[
+                    AIToolCall(
+                        id=f"submission-{submission_count}",
+                        name="submit_candidate_proposals",
+                        arguments={"candidates": [candidate]},
+                    )
+                ]
+            )
+
+    monkeypatch.setattr("llm_d_lens.agentic.generator.client_for", lambda **_kwargs: Provider())
+    generator = AICandidateGenerator(OpenAIPlannerSettings(base_url="http://provider", model="planner"), tools=Tools())
+    generation = generator.generate(
+        "cluster-a",
+        "org/model",
+        PlanningFacts(8, 32, 4),
+        None,
+        structured_search={"mode": "non_joint", "requirements": {}, "historical_candidates": [], "run": run_search},
+    )
+    if recovers:
+        assert len(asyncio.run(generation).proposals.candidates) == 1
+    else:
+        with pytest.raises(CandidateGenerationError):
+            asyncio.run(generation)
+    assert (search_count, cluster_count, submission_count) == (1, 1, 2)
+
+
 def test_structured_mcp_reuses_callback_result_on_concurrent_calls():
     callback_count = 0
 
@@ -696,7 +771,7 @@ def test_preference_constraints_accept_legacy_dict_workload():
     assert facts.ttft_slo_ms == 500
 
 
-def test_resolve_mcp_facts_discards_aic_predictions_that_fail_or_cannot_prove_slo():
+def test_resolve_mcp_facts_does_not_use_legacy_search_evidence():
     requested = PlanningFacts(
         model_weight_gib=8,
         vram_per_gpu_gib=1,
@@ -704,21 +779,11 @@ def test_resolve_mcp_facts_discards_aic_predictions_that_fail_or_cannot_prove_sl
         ttft_slo_ms=500,
         tpot_slo_ms=50,
     )
-    aic_result = {
-        "candidates": [
-            *_aic_result(ttft_ms=600, tpot_ms=30)["candidates"],
-            *_aic_result(ttft_ms=300, tpot_ms=None)["candidates"],
-            *_aic_result(ttft_ms=300, tpot_ms=30)["candidates"],
-        ]
-    }
-
     resolved = AICandidateGenerator._resolve_mcp_facts(
         "cluster-a",
         requested,
-        {"get_cluster_overview": [_cluster_result()], "search_candidates": [aic_result]},
+        {"get_cluster_overview": [_cluster_result()], "search_candidates": [_aic_result()]},
     )
 
-    assert len(resolved.facts.aic_predictions) == 1
-    assert resolved.facts.aic_predictions[0].ttft_ms == 300
-    assert resolved.facts.aic_predictions[0].tpot_ms == 30
-    assert "aic:search" in resolved.facts.evidence_ids
+    assert resolved.facts.aic_predictions == ()
+    assert "aic:search" not in resolved.facts.evidence_ids

@@ -38,7 +38,7 @@ without reimplementing business logic.
 | Remote deployment | `server/remoteDeploy.ts` | `/api/remote-deploy/{defaults,fingerprint,test,start,status,logs,teardown}` |
 | Candidate/benchmark retrieval | `server/candidateSearch.ts` | `/api/candidate-support`, `/api/candidate-search` |
 | Guide catalog/planning | `server/guidePlanning.ts` | `/api/guide-planning/{catalog,prepare,plan}` |
-| **Agentic Deployment (core)** | `llm_d_lens/agentic/router.py` | `POST /api/agentic-deployments` (create plan)<br>`GET /api/agentic-deployments` (list)<br>`GET /api/agentic-deployments/{id}` (details)<br>`POST /api/agentic-deployments/{id}/select`<br>`POST /api/agentic-deployments/{id}/refine` (Recalculate)<br>`POST /api/agentic-deployments/{id}/approve` (the sole cluster-changing write) |
+| **Agentic Deployment (core)** | `llm_d_lens/agentic/router.py` | `POST /api/agentic-deployments` (create plan)<br>`GET /api/agentic-deployments` (list)<br>`GET /api/agentic-deployments/{id}` (details)<br>`POST /api/agentic-deployments/{id}/select`<br>`POST /api/agentic-deployments/{id}/approve` (the sole cluster-changing write) |
 | Simulation | `/api/simulation/*` in `simulation-design.md` | Read-only access and task submission |
 | Prometheus/cluster monitoring | `llm_d_lens/monitoring/{cluster_stack,profiling,accelerator,deployment}` | Existing PromQL wrappers (`_query`/`_query_range`), Grafana/Prometheus links, cluster-stack status |
 
@@ -182,7 +182,6 @@ Guardrails:
 | --- | --- | --- | --- |
 | `create_agentic_plan` | Model/cluster/cache plus optional SLO/workload/preference → `awaiting_approval` recommendation | `POST /api/agentic-deployments` | DeterministicPlanner and hard constraints still bound candidates; model cannot introduce new candidates |
 | `select_plan_candidate` | Change selection among returned candidates | `POST .../select` | Validated candidate IDs only |
-| `refine_agentic_plan` | Recalculate with new preference | `POST .../refine` | Replace old preference and refresh facts/filtering |
 | `run_simulation` | Submit trace-replay/AIPerf Simulation | `/api/simulation/tasks` | Read-only cluster access; no side effects |
 
 ### 4.3 Cluster-changing tools (Phase 3, explicit confirmation)
@@ -238,7 +237,7 @@ Guardrails:
 | Phase | Scope | Result |
 | --- | --- | --- |
 | 1 | Read-only tools (§4.1) and chat UI | Ask about free GPUs or verified H100 + vLLM benchmarks |
-| 2 | Plan generation/editing (§4.2), no real deployment | Generate recommendations and recalculate preferences in conversation |
+| 2 | Plan generation and candidate selection (§4.2), no real deployment | Generate a new recommendation when preferences change |
 | 3 | Approve/teardown (§4.3), mandatory UI confirmation and audit | Conversation initiates deployment; a human performs the final action |
 | 4 | External MCP clients at `/api/mcp` | Requires separate API-key/OAuth-scope design outside this document |
 

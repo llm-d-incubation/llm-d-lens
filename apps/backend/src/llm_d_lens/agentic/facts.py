@@ -85,7 +85,7 @@ class ResolvedPlanningFacts(BaseModel):
 
 
 class PlanningHardwareSnapshot:
-    """One discovery attempt shared only by a single create/refine operation."""
+    """One discovery attempt shared by a single plan creation."""
 
     def __init__(self, cluster_id: str) -> None:
         self.cluster_id = cluster_id
