@@ -565,6 +565,7 @@ def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_ch
         fallback_candidate_ids=["b"],
         confidence=0.9,
         rationale="AI prefers candidate a based on its benchmark.",
+        alternative_reasons={"b": "Candidate b has less benchmark support."},
         evidence_ids=["benchmark:first"],
         reference_material_ids=["case:first"],
     )
@@ -582,6 +583,7 @@ def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_ch
         assert result.selected_candidate.id == "b"
         assert "Source checks selected compatible alternative b." in result.decision.rationale
         assert run.decision.rationale not in result.decision.rationale
+        assert result.decision.alternative_reasons == {}
         assert result.decision.evidence_ids == result.decision_evidence_ids == []
         assert result.decision.reference_material_ids == []
         assert result.decision.confidence == 0
@@ -595,8 +597,12 @@ def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_ch
     else:
         assert result.selected_candidate.id == "a"
         assert result.decision.rationale == run.decision.rationale
+        assert result.decision.alternative_reasons == {"b": "Candidate b has less benchmark support."}
         assert result.decision.evidence_ids == run.decision.evidence_ids
         assert result.decision_evidence_ids == run.decision_evidence_ids
+        reselected = service.select_candidate(run.id, "b")
+        assert reselected.decision.rationale == "Selected by the user from this plan's validated alternatives."
+        assert reselected.decision.alternative_reasons == {}
 
 
 def test_memory_and_required_exclusion_use_final_manifest(workflow):

@@ -146,9 +146,13 @@ def _limit_displayed_plan_candidates(
     ]
     remaining_reasons = dict(ai_exclusion_reasons or {})
     for candidate in selection_candidates or []:
-        if candidate.deployable and candidate.id not in by_id and candidate.id != selected_id:
-            if reason := remaining_reasons.pop(candidate.id, None):
-                excluded.append(AgenticCandidateExclusion(candidate=candidate, reason=reason))
+        if (
+            candidate.deployable
+            and candidate.id not in by_id
+            and candidate.id != selected_id
+            and (reason := remaining_reasons.pop(candidate.id, None))
+        ):
+            excluded.append(AgenticCandidateExclusion(candidate=candidate, reason=reason))
     return displayed, excluded
 
 
@@ -1875,6 +1879,7 @@ class AgenticDeploymentService:
                 "candidate_id": winner.selected_candidate.id,
                 "evidence_ids": list(selected.evidence_ids),
                 "fallback_candidate_ids": [item.id for item in accepted if item.id != selected.id],
+                "alternative_reasons": {},
                 "rationale": (
                     f"{len(accepted)} passed, {len(rejected)} excluded. "
                     f"Enabled {len(winner.configuration_plan.selected_capabilities)} source-checked optimizations. "
@@ -2144,6 +2149,7 @@ class AgenticDeploymentService:
                         candidate.id for candidate in run.candidates if candidate.id != selected.id
                     ][:2],
                     "rationale": "Selected by the user from this plan's validated alternatives.",
+                    "alternative_reasons": {},
                     "evidence_ids": selected.evidence_ids,
                     "slo_status": selected.slo_status,
                     "slo_confidence": selected.slo_confidence,

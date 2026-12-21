@@ -669,6 +669,11 @@ async def render_source_plan(service, run_id, payload, request):
             update={
                 **decision_update,
                 "candidate_id": winner,
+                "alternative_reasons": {
+                    identifier: reason
+                    for identifier, reason in run.decision.alternative_reasons.items()
+                    if winner == original.selected_candidate.id and identifier in accepted
+                },
                 "fallback_candidate_ids": (
                     reviewed_ranking[1:]
                     if reviewed_ranking is not None

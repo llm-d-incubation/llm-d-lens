@@ -52,7 +52,7 @@ test('candidate comparison explains topology, optimizations and planner selectio
     assert.match(html, /Stores key-value cache in host RAM as an additional tier/);
     assert.match(html, /Prefix-aware routing: Enabled/);
     assert.match(html, /Why selected:/);
-    assert.match(html, /The planner selected this because AISimulate ranked feasible joint-search candidates by throughput per GPU/);
+    assert.match(html, /Why selected: <\/strong>AISimulate ranked feasible joint-search candidates by throughput per GPU/);
     assert.match(html, /AISimulate returned a ranking only; it did not provide predicted throughput, TTFT, or TPOT values for this plan/);
     assert.match(html, /Why not selected:/);
     assert.match(html, /AISimulate ranked it below the selected plan for the same objective/);
@@ -65,4 +65,30 @@ test('candidate comparison explains topology, optimizations and planner selectio
     assert.match(html, /type="checkbox"[^>]*aria-label="Select plan 2"/);
     assert.match(html, /type="checkbox"[^>]*aria-label="Select plan 3"/);
     assert.match(html, /text-theme-muted/);
+});
+
+test('candidate comparison renders each structured AI reason on its own card', () => {
+    const third = { ...sourceRejected, score: 0.92 };
+    const html = renderToStaticMarkup(<AgenticCandidateComparison
+        candidates={[selected, alternative, third]}
+        selectedCandidate={selected}
+        decision={{
+            candidate_id: selected.id,
+            rationale: 'Best fit for long-context traffic.',
+            // Deliberately reverse the map order and keep AISimulate scores on the candidates.
+            alternative_reasons: {
+                [third.id]: 'No prefix-aware routing for repeated prompts.',
+                [alternative.id]: 'Less cache headroom without offload.',
+            },
+        }}
+    />);
+
+    assert.deepEqual(
+        [...html.matchAll(/<strong>(Why (?:not )?selected): <\/strong>([^<]*)/g)].map((match) => match.slice(1)),
+        [
+            ['Why selected', 'Best fit for long-context traffic.'],
+            ['Why not selected', 'Less cache headroom without offload.'],
+            ['Why not selected', 'No prefix-aware routing for repeated prompts.'],
+        ],
+    );
 });

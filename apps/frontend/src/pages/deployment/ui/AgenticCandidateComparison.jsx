@@ -16,8 +16,12 @@ function decisionExplanation(candidate, selected, decision, sourceRejection) {
         const rationale = decision?.rationale
             ?.replace('AISimulate ranked feasible joint candidates for throughput_per_gpu.', 'AISimulate ranked feasible joint-search candidates by throughput per GPU.')
             ?.replace('llm-d deployment SLA is not verified.', 'The LLM-D deployment SLA has not been verified.');
-        return `The planner selected this because ${rationale || 'it ranked highest among feasible candidates.'}`;
+        return rationale || 'The planner ranked this highest among feasible candidates.';
     }
+    const alternativeReason = decision?.candidate_id === selected?.id
+        ? decision?.alternative_reasons?.[candidate.id]
+        : undefined;
+    if (alternativeReason) return alternativeReason;
     const fallback = decision?.fallback_candidate_ids?.includes(candidate.id);
     if (candidate.score_source === 'aisimulate' && selected?.score_source === 'aisimulate') {
         return `Not selected because AISimulate ranked it below the selected plan for the same objective. ${fallback ? 'The planner kept it as a fallback option.' : 'It remains available as an alternative.'}`;
