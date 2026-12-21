@@ -314,7 +314,7 @@ def candidate_from_bundle(candidate: PlannedCandidate, bundle, *, parsed=None) -
         max_concurrent_requests=None,
     )
     if JOINT_SEARCH_ID in candidate.evidence_ids:
-        if any(values[key] != getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS[1:]):
+        if any(values[key] != getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS):
             raise ValueError("The manifest changed a topology selected by joint recommendation.")
         expected_offloaded_roles = set(roles) if candidate.native_cpu_cache_gib is not None else set()
         if (

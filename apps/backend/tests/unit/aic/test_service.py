@@ -101,7 +101,7 @@ def estimate_request(**kwargs):
 def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch, records, ratio):
     from types import SimpleNamespace
 
-    from aisimulate import capacity
+    from aisim import capacity
 
     captured = []
 
@@ -130,7 +130,7 @@ def test_estimate_derives_host_offload_blocks_from_offload_bytes(monkeypatch, re
                 metadata={"native_report": {"per_request": records}},
             )
 
-    monkeypatch.setattr("aisimulate.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr("aisim.runner.EngineReplayRunner", FakeRunner)
     monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 163840)
 
     result = service.estimate_sync(
@@ -202,7 +202,7 @@ def test_estimate_offload_defaults_omitted_vllm_block_size_to_64(monkeypatch):
 
 
 def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
-    from aisimulate import capacity
+    from aisim import capacity
 
     class FakeRunner:
         def __init__(self, **_kwargs):
@@ -211,7 +211,7 @@ def test_estimate_rejects_non_positive_derived_kv_bytes_per_token(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr("aisimulate.runner.EngineReplayRunner", FakeRunner)
+    monkeypatch.setattr("aisim.runner.EngineReplayRunner", FakeRunner)
     monkeypatch.setattr(capacity, "estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 0)
     with pytest.raises(service.AICError, match="bytes per token must be a positive integer"):
         service.estimate_sync(

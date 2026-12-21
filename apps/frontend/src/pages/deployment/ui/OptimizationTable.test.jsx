@@ -14,7 +14,7 @@ const plan = {
         choice('prefix_cache'),
         choice('chunked_prefill', { label: 'Chunked prefill', checked: false, intended: false, reason: 'Turned off by you.' }),
         choice('external_kv_cache', { label: 'KV cache offload' }),
-        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts aggregated serving is faster.' }),
+        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts combined serving is faster.' }),
     ],
     decisions: [
         { capability_id: 'prefix_routing', status: 'enabled', reason: 'Established by final manifest.' },
@@ -31,9 +31,9 @@ test('rows separate enabled, turned off, Auto off and degraded optimizations', (
     assert.deepEqual(rows.prefix_routing.parameters, [['Scorer', 'Prefix affinity + load']]);
     assert.equal(rows.chunked_prefill.state, 'Off');
     assert.equal(rows.pd_disaggregation.state, 'Auto: off');
-    assert.equal(rows.pd_disaggregation.checked, true);
+    assert.equal(rows.pd_disaggregation.checked, false);
     assert.equal(rows.external_kv_cache.state, 'Degraded');
-    assert.equal(rows.external_kv_cache.checked, true);
+    assert.equal(rows.external_kv_cache.checked, false);
     assert.equal(rows.external_kv_cache.reason, 'No host-memory budget.');
     assert.equal(rows['flow-control'].selectable, false);
     assert.equal(rows.tracing, undefined);
@@ -49,7 +49,7 @@ test('P/D checkbox reflects whether the plan established the split topology', ()
         decisions: [...plan.decisions, { capability_id: 'pd_disaggregation', status: 'blocked', reason }],
     };
     const blocked = optimizationRows(blockedPlan, { prefill_replicas: 1, replicas: 1 }).find(row => row.id === 'pd_disaggregation');
-    assert.equal(blocked.checked, true);
+    assert.equal(blocked.checked, false);
     assert.equal(blocked.state, 'Degraded');
     assert.equal(blocked.reason, reason);
 
@@ -65,16 +65,8 @@ test('P/D checkbox reflects whether the plan established the split topology', ()
 test('unchecked plans report pending checks and Agentic reports unselected optimizations neutrally', () => {
     const pending = optimizationRows({ ...plan, validation: { status: 'planning_checked' } }, null);
     assert.equal(pending.find(row => row.id === 'external_kv_cache').state, 'Checks pending');
-    const agenticPlan = { ...plan, decisions: [] };
-    const agentic = optimizationRows(agenticPlan, null, 'agentic');
-    for (const id of ['external_kv_cache', 'pd_disaggregation']) {
-        const row = agentic.find(item => item.id === id);
-        assert.equal(row.state, 'Not selected');
-        assert.equal(row.checked, false);
-    }
-    const html = renderToStaticMarkup(<OptimizationTable plan={agenticPlan} mode="agentic" candidate={null} onOpen={() => {}} onToggle={async () => true} />);
-    assert.match(html, /aria-label="Enable KV cache offload"/);
-    assert.doesNotMatch(html, /aria-label="Disable KV cache offload"/);
+    const agentic = optimizationRows({ ...plan, decisions: [] }, null, 'agentic');
+    assert.equal(agentic.find(row => row.id === 'pd_disaggregation').state, 'Not selected');
 });
 
 test('legacy plans without choices fall back to forbidden features', () => {
@@ -87,29 +79,14 @@ test('P/D CPU offload remains selectable while source validation is pending', ()
     const candidate = { provider_ref: 'pd-disaggregation', prefill_replicas: 1, replicas: 1, native_cpu_cache_gib: 8 };
     const pending = { ...plan, validation: { status: 'planning_checked' } };
     const row = optimizationRows(pending, candidate).find(item => item.id === 'external_kv_cache');
-    assert.equal(row.checked, true);
-    assert.equal(row.state, 'Checks pending');
+    assert.equal(row.checked, false);
     assert.equal(row.toggleable, true);
     assert.notEqual(row.configurable, false);
     assert.deepEqual(row.parameters, [['CPU cache', '8 GiB per replica']]);
     const html = renderToStaticMarkup(<OptimizationTable plan={pending} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
-    assert.match(html, /aria-label="Disable KV cache offload"/);
+    assert.match(html, /aria-label="Enable KV cache offload"/);
     assert.match(html, /aria-label="Adjust KV cache offload"/);
     assert.doesNotMatch(html, /automatically disabled for P\/D deployments/);
-});
-
-test('P/D keeps CPU offload selectable for a cached candidate', () => {
-    const candidate = { provider_ref: 'pd-disaggregation', prefill_replicas: 1, replicas: 1, native_cpu_cache_gib: 8 };
-    const row = optimizationRows(plan, candidate).find(item => item.id === 'external_kv_cache');
-    assert.equal(row.checked, true);
-    assert.equal(row.toggleable, true);
-    assert.equal(row.state, 'Degraded');
-    assert.deepEqual(row.parameters, [['CPU cache', '8 GiB per replica']]);
-    const html = renderToStaticMarkup(<OptimizationTable plan={plan} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
-    assert.doesNotMatch(html, /automatically disabled for P\/D deployments/);
-    assert.match(html, /<input[^>]*aria-label="Disable KV cache offload"/);
-    assert.doesNotMatch(html, /<input[^>]*aria-label="Disable KV cache offload"[^>]*disabled=""/);
-    assert.doesNotMatch(html, /<button[^>]*aria-label="Adjust KV cache offload"[^>]*disabled=""/);
     assert.equal(optimizationRows(plan, { replicas: 1, native_cpu_cache_gib: 8 }).find(item => item.id === 'external_kv_cache').toggleable, true);
 });
 
@@ -123,10 +100,10 @@ test('the table lists every optimization with a checkbox and explains the ones n
     assert.match(table, /aria-label="Disable Admission \/ fair queuing"/);
     assert.match(html, /3 of 6 optimizations enabled/);
     assert.match(table, /KV cache offload[\s\S]*Not applied[\s\S]*No host-memory budget\./);
-    const cacheCheckbox = table.match(/<input[^>]*aria-label="Disable KV cache offload"[^>]*>/)?.[0];
+    const cacheCheckbox = table.match(/<input[^>]*aria-label="Enable KV cache offload"[^>]*>/)?.[0];
     assert.ok(cacheCheckbox);
-    assert.match(cacheCheckbox, /checked=""/);
-    assert.match(table, /Not needed[\s\S]*AIC predicts aggregated serving is faster\./);
+    assert.doesNotMatch(cacheCheckbox, /checked=""/);
+    assert.match(table, /Not needed[\s\S]*AIC predicts combined serving is faster\./);
     assert.doesNotMatch(table, />Status<|>Why<|Turn on/);
     assert.doesNotMatch(html, /is not used in this plan|role="dialog"/);
 });

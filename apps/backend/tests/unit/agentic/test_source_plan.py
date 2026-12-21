@@ -998,3 +998,30 @@ def test_validate_requirements_enforces_autoscaling_scaled_object(workflow):
     )
     with pytest.raises(ValueError, match="Forbidden optimization autoscaling"):
         source.validate_requirements(run_forbidding_autoscaling, with_scaler)
+
+
+def test_candidate_from_bundle_rejects_changed_provider_ref_on_joint_candidate():
+    joint_candidate = PlannedCandidate(
+        id="joint-1",
+        provider_ref="optimized-baseline",
+        replicas=1,
+        tensor_parallel_size=2,
+        max_model_len=8192,
+        gpu_memory_utilization=0.9,
+        required_gpus=2,
+        deployable=True,
+        evidence_ids=[source.JOINT_SEARCH_ID],
+    )
+    altered_bundle = bundle()
+    docs = source.bundle_documents(altered_bundle)
+    docs[1]["spec"]["replicas"] = 1
+    docs[1]["spec"]["template"]["spec"]["containers"][0]["args"] = ["--tensor-parallel-size", "2"]
+    altered_bundle["files"] = [
+        {"name": "deployment.yaml", "content": dump(docs)},
+        {
+            "name": "provenance.json",
+            "content": json.dumps({"components": [{"path": "guides/tiered-prefix-cache/fixture"}]}),
+        },
+    ]
+    with pytest.raises(ValueError, match="topology selected by joint recommendation"):
+        source.candidate_from_bundle(joint_candidate, altered_bundle)

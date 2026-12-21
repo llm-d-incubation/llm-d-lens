@@ -206,7 +206,17 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
         throw new Error('Shared prefix must be between 1% and 99%.');
     }
+    const forbiddenFeatures = new Set(values.forbiddenFeatures || []);
+    const jointRequested = mode === 'manual'
+        && !['prefix_cache', 'prefix'].some(feature => forbiddenFeatures.has(feature))
+        && (
+            !['external_kv_cache', 'cache'].some(feature => forbiddenFeatures.has(feature))
+            || !['prefix_routing', 'affinity', 'index'].some(feature => forbiddenFeatures.has(feature))
+        );
     const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
+    if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
+        throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
+    }
     const scaling = autoscalingRequested(values);
     const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
     if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');
@@ -277,10 +287,6 @@ export function candidateEvidence(run) {
 
 export function streamAgenticRecommendation(payload, onEvent, signal) {
     return streamSseRequest('/api/agentic-deployments/stream', payload, onEvent, signal);
-}
-
-export function streamAgenticRefinement(runId, payload, onEvent, signal) {
-    return streamSseRequest(`/api/agentic-deployments/${encodeURIComponent(runId)}/refine/stream`, payload, onEvent, signal);
 }
 
 /** Checked state and planning intent of the user-selectable optimizations; no cluster access. */

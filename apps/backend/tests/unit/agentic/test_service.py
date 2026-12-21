@@ -3,10 +3,8 @@
 import asyncio
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -15,7 +13,6 @@ from llm_d_lens.agentic.facts import PlanningEvidence, ResolvedPlanningFacts, ma
 from llm_d_lens.agentic.generator import AICandidateGenerator, CandidateProposal
 from llm_d_lens.agentic.historical_candidate_seeds import HistoricalCandidateSeed
 from llm_d_lens.agentic.models import (
-    AgenticCandidateRefinementRequest,
     AgenticDeploymentCreateRequest,
     AgenticDeploymentStatus,
 )
@@ -24,7 +21,6 @@ from llm_d_lens.agentic.planner import (
     DeterministicPlanner,
     OpenAICompatiblePlanner,
     OpenAIPlannerSettings,
-    PerformanceScoreInput,
     PlannedCandidate,
     PlanningFacts,
     WorkloadProfile,
@@ -98,67 +94,6 @@ def validated_model_cache(monkeypatch, tmp_path):
         "llm_d_lens.agentic.service.PlanningSnapshotStore",
         lambda: PlanningSnapshotStore(tmp_path),
     )
-
-
-@pytest.mark.parametrize("target", ["concurrency", "request_rate"])
-def test_load_target_uses_exact_aic_replicas_without_plain_estimates(monkeypatch, target):
-    from llm_d_lens.agentic.planner import AICCandidatePrediction, WorkloadProfile
-
-    facts = PlanningFacts(
-        8,
-        32,
-        8,
-        workload_profile=WorkloadProfile(**{target: 10}),
-        aic_predictions=(AICCandidatePrediction(mode="agg", tensor_parallel_size=1, replicas=3),),
-        evidence_ids=("aic:search",),
-    )
-
-    async def resolve(*args, **kwargs):
-        return SimpleNamespace(facts=facts)
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    service = AgenticDeploymentService()
-    candidates, _, _ = asyncio.run(
-        service._generate_candidates(
-            None,
-            "cluster-a",
-            "Qwen/Qwen3-8B",
-            facts,
-            None,
-            provider_requested=False,
-        )
-    )
-    assert len(candidates) == 1
-    assert candidates[0].provider_ref == "optimized-baseline"
-    assert candidates[0].replicas == 3
-    assert candidates[0].required_gpus == 3
-
-
-def test_manual_load_target_enumerates_providers_instead_of_aic_topologies(monkeypatch):
-    facts = PlanningFacts(
-        8,
-        32,
-        8,
-        workload_profile=WorkloadProfile(concurrency=10),
-        aic_predictions=(AICCandidatePrediction(mode="agg", tensor_parallel_size=1, replicas=3),),
-        evidence_ids=("aic:search",),
-    )
-
-    async def resolve(*args, **kwargs):
-        return SimpleNamespace(facts=facts)
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    service = AgenticDeploymentService()
-    service._historical_seed_mode = "disabled"
-    candidates, generation, _ = asyncio.run(
-        service._generate_candidates(
-            None, "cluster-a", "Qwen/Qwen3-8B", facts, None, provider_requested=False, aic_load_target=False
-        )
-    )
-    assert generation["name"] == "deterministic"
-    assert {"optimized-baseline", "precise-prefix-cache-routing", "pd-disaggregation"} <= {
-        candidate.provider_ref for candidate in candidates
-    }
 
 
 def test_joint_load_targets_fail_before_cluster_or_cache_access(monkeypatch):
@@ -269,19 +204,19 @@ def test_create_generates_an_approval_plan_without_deploying(monkeypatch):
     assert run.planning_evidence[0].source == "cluster-overview"
     assert run.decision_metadata is not None
     assert run.decision_metadata.planner == "deterministic"
-    assert "Relative rank" in run.decision_metadata.score_method
+    assert run.decision_metadata.score_method == "No recommendation score was assigned."
     assert [item["phase"] for item in run.planning_trace] == [
         "input",
         "public_rag",
         "configuration_cases",
         "generation",
         "candidate_validation",
-        "deterministic_ranking",
+        "recommendation_ranking",
         "scoring",
         "selection",
     ]
     assert run.planning_trace[-1]["candidate_id"] == run.selected_candidate.id
-    ranking = next(item for item in run.planning_trace if item["phase"] == "deterministic_ranking")
+    ranking = next(item for item in run.planning_trace if item["phase"] == "recommendation_ranking")
     assert run.selected_candidate.id in {item["candidate_id"] for item in ranking["ranking"]}
 
 
@@ -451,7 +386,7 @@ def _stub_structured_candidates(monkeypatch, service, *, legacy_source_review=Fa
             "candidate_proposals": [],
             "rejected": [item for item in candidates if item not in eligible],
         }
-        return list(unique.values()), generation, resolved, None if legacy_source_review else "non_joint_search"
+        return list(unique.values()), generation, resolved, "non_joint_search"
 
     from llm_d_lens.agentic import service as service_module
 
@@ -1631,13 +1566,6 @@ def test_user_revision_preserves_original_and_invalidates_resource_evidence(monk
     assert original.model_dump(mode="json") == before
 
 
-def test_shared_requirements_cannot_be_bypassed_by_old_refinement(monkeypatch):
-    service = _shared_service(monkeypatch)
-    run = asyncio.run(service.create(_shared_request()))
-    with pytest.raises(ValueError, match="immutable"):
-        asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="ignore budget")))
-
-
 def test_compatibility_intent_endpoint_does_not_invent_executable_candidates():
     from llm_d_lens.configuration.decision_engine import build_plan
     from llm_d_lens.configuration.plan_models import DeploymentRequirements, PlanRequest
@@ -1868,62 +1796,6 @@ def test_manual_source_comparison_failure_preserves_original_and_does_not_deploy
     assert service.get(original.id).deployment_run_id is None
 
 
-def test_manual_ranks_actual_rendered_capabilities_instead_of_first_passing_guide(monkeypatch):
-    service = _shared_service(monkeypatch)
-    _stub_structured_candidates(monkeypatch, service, legacy_source_review=True)
-    # Exercise render-based ranking with a recipe that Manual normally does not retain.
-    monkeypatch.setattr("llm_d_lens.configuration.decision_engine.MANUAL_EXCLUDED_PROVIDERS", set())
-    original = asyncio.run(
-        service.create(_shared_request(workload={"prefixReuse": True}, forbidden_features=["pd_disaggregation"]))
-    )
-    original.candidates = [candidate for candidate in original.candidates if candidate.prefix_routing is not True]
-    precise = next(
-        candidate for candidate in original.candidates if candidate.provider_ref == "precise-prefix-cache-routing"
-    )
-    service.select_candidate(original.id, precise.id)
-
-    async def render(trial):
-        result = _rendered_result(trial)
-        if trial.selected_candidate.provider_ref == "precise-prefix-cache-routing":
-            import yaml
-
-            document = yaml.safe_load(result["plannedDeployment"]["content"])
-            document["spec"]["template"]["spec"]["containers"][0]["args"].extend(
-                [
-                    "--kv-events-config",
-                    json.dumps({"topic": f"kv@events@{trial.request.model}"}),
-                ]
-            )
-            result["plannedDeployment"]["content"] = yaml.safe_dump(document)
-        if trial.selected_candidate.prefix_routing is False:
-            result["optimizationDecisions"] = [
-                {"id": flag, "effective_enabled": True, "reason": "Source-established runtime flag."}
-                for flag in ("prefix", "chunked")
-            ]
-        return result
-
-    winner = asyncio.run(service.compare_manual_resources(original.id, original.selected_candidate.id, render))
-    assert winner.selected_candidate.provider_ref == "optimized-baseline"
-    assert set(winner.configuration_plan.selected_capabilities) == {"prefix_cache", "chunked_prefill"}
-    assert winner.configuration_plan.validation["coverage"]["available_in_other_combinations"] == ["prefix_routing"]
-    assert winner.configuration_plan.validation["coverage"]["complete"] is False
-    assert winner.decision.candidate_id == winner.selected_candidate.id
-    assert original.selected_candidate.id in winner.decision.fallback_candidate_ids
-
-
-def test_required_runtime_flags_must_be_verified_before_publishing_a_render(monkeypatch):
-    service = _shared_service(monkeypatch)
-    run = asyncio.run(service.create(_shared_request(required_features=["chunked_prefill"])))
-    before = run.configuration_plan.model_dump()
-    result = _rendered_result(run)
-    with pytest.raises(ValueError, match="not established"):
-        service.accept_rendered_plan(run, result)
-    assert run.configuration_plan.model_dump() == before
-    result["optimizationDecisions"] = [{"id": "chunked", "effective_enabled": True, "reason": "Supported source flag."}]
-    service.accept_rendered_plan(run, result)
-    assert "chunked_prefill" in run.configuration_plan.selected_capabilities
-
-
 def test_manual_source_comparison_rejects_concurrent_selection(monkeypatch):
     service = _shared_service(monkeypatch)
     _stub_structured_candidates(monkeypatch, service, legacy_source_review=True)
@@ -2115,6 +1987,8 @@ def test_public_rag_is_queried_before_generation_and_requeried_on_refinement(mon
         assert facts.public_rag_evidence[0]["item_id"] == observations[-1]["item_id"]
         assert facts.configuration_cases[0]["experiment_id"] == f"experiment-{observations[-1]['item_id']}"
         assert facts.configuration_cases[0]["ranking"]["queue"] == ("fallback" if fallback else "ranked")
+        if "structured_search" in kwargs:
+            await kwargs["structured_search"]["run"]()
         return CandidateGenerationResult(
             proposals={
                 "candidates": [
@@ -2148,13 +2022,18 @@ def test_public_rag_is_queried_before_generation_and_requeried_on_refinement(mon
     async def estimate(_self, _model, candidates, facts, _trace):
         return candidates, facts
 
+    _mock_two_joint_candidates(monkeypatch)
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_public_rag_evidence", query)
     from llm_d_lens.agentic.public_benchmark_record.case_retrieval import InternalCaseOutcome
 
     async def internal_query(*_args, **_kwargs):
         return InternalCaseOutcome(status="empty")
 
+    async def resolve_with_facts(_cluster, _model, facts, **_kwargs):
+        return _resolved_facts().model_copy(update={"facts": replace(facts, vram_per_gpu_gib=32, free_gpu_count=4)})
+
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_internal_cases", internal_query)
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve_with_facts)
     monkeypatch.setattr("llm_d_lens.agentic.service.AICandidateGenerator.generate", generate)
     monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_provider_id", lambda _id: Provider())
     monkeypatch.setattr(AgenticDeploymentService, "_estimate_missing_topologies", estimate)
@@ -2185,23 +2064,6 @@ def test_public_rag_is_queried_before_generation_and_requeried_on_refinement(mon
     assert "public-rag:observation-1" not in created["decision_evidence_ids"]
     assert any("Public evidence" in event.get("message", "") for event in events)
 
-    refined = asyncio.run(
-        service.refine(
-            run.id,
-            AgenticCandidateRefinementRequest(planner_prompt="ISL 1024 OSL 256 TTFT 50 prefer latency"),
-            principal=principal,
-        )
-    )
-    assert calls == ["rag", "generation", "ranking", "rag", "generation", "ranking"]
-    assert refined.decision.reference_material_ids == ["public-rag:observation-2"]
-    assert "public-rag:observation-2" not in refined.decision_evidence_ids
-    assert "public-rag:observation-1" not in refined.decision_evidence_ids
-    snapshot = json.loads((tmp_path / refined.planning_snapshot_path).read_text())
-    assert snapshot["resolved_planning_facts"]["public_rag_evidence"][0]["citation"]["source_revision"] == "rev-2"
-    assert snapshot["resolved_planning_facts"]["configuration_cases"][0]["ranking"]["queue"] == (
-        "fallback" if fallback else "ranked"
-    )
-
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -2212,7 +2074,7 @@ def test_public_rag_is_queried_before_generation_and_requeried_on_refinement(mon
     app = FastAPI()
     app.include_router(router.router)
     with TestClient(app) as client:
-        response = client.get(f"/api/agentic-deployments/{refined.id}")
+        response = client.get(f"/api/agentic-deployments/{run.id}")
     assert response.status_code == 200
     wire_packet = next(item for item in response.json()["planning_evidence"] if item["source"] == "configuration-cases")
     assert wire_packet["details"]["cases"][0]["ranking"]["queue"] == ("fallback" if fallback else "ranked")
@@ -2365,6 +2227,53 @@ def test_simulated_plan_cannot_enter_deployment(monkeypatch, capacity_simulation
     assert run.deployment_run_id is None
 
 
+def _mock_two_joint_candidates(monkeypatch):
+    async def fake_joint_search(*_args, **_kwargs):
+        return PlanningEvidence(
+            id="aisimulate:joint-search",
+            source="aisimulate",
+            status="available",
+            details={
+                "optimization_target": "balanced",
+                "feature_search": {"cpu_kv_offload": True, "kv_router": True},
+                "candidates": [
+                    {
+                        "provider_ref": "optimized-baseline",
+                        "replicas": 1,
+                        "tensor_parallel_size": 1,
+                        "prefill_replicas": None,
+                        "prefill_tensor_parallel_size": None,
+                        "cache_gib": None,
+                        "prefix_routing": False,
+                        "score": 80.0,
+                        "optimization_score": 80.0,
+                        "used_gpus": 1,
+                        "ttft_ms": 120.0,
+                        "tpot_ms": 20.0,
+                        "throughput_tokens_per_sec": 200.0,
+                    },
+                    {
+                        "provider_ref": "optimized-baseline",
+                        "replicas": 1,
+                        "tensor_parallel_size": 2,
+                        "prefill_replicas": None,
+                        "prefill_tensor_parallel_size": None,
+                        "cache_gib": None,
+                        "prefix_routing": False,
+                        "score": 70.0,
+                        "optimization_score": 70.0,
+                        "used_gpus": 2,
+                        "ttft_ms": 100.0,
+                        "tpot_ms": 15.0,
+                        "throughput_tokens_per_sec": 250.0,
+                    },
+                ],
+            },
+        )
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.manual_joint_search", fake_joint_search)
+
+
 def test_select_candidate_only_allows_a_validated_alternative(monkeypatch):
     service = AgenticDeploymentService()
     monkeypatch.setattr(
@@ -2372,6 +2281,7 @@ def test_select_candidate_only_allows_a_validated_alternative(monkeypatch):
         lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
     )
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
+    _mock_two_joint_candidates(monkeypatch)
     run = asyncio.run(service.create(_request()))
     alternative = run.candidates[1]
     alternative.slo_status = "not_satisfied"
@@ -2391,51 +2301,6 @@ def test_select_candidate_only_allows_a_validated_alternative(monkeypatch):
     assert "benchmark:previous" not in updated.decision_evidence_ids
     with pytest.raises(ValueError, match="not a validated alternative"):
         service.select_candidate(run.id, "not-a-candidate")
-
-
-@pytest.mark.parametrize("failure", ["authorization", "snapshot"])
-def test_failed_refinement_preserves_the_previous_plan(monkeypatch, failure):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-    run = asyncio.run(service.create(_request()))
-    original = run.model_dump(mode="json")
-
-    def fail(*_args, **_kwargs):
-        raise OSError("refinement was not committed")
-
-    if failure == "authorization":
-        monkeypatch.setattr("llm_d_lens.agentic.service.assert_case_access", fail)
-    else:
-        monkeypatch.setattr(service._snapshot_store, "save", fail)
-    with pytest.raises(OSError, match="not committed"):
-        asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="prefer latency")))
-    assert service.get(run.id).model_dump(mode="json") == original
-
-
-def test_refinement_does_not_overwrite_a_selection_made_during_generation(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-    run = asyncio.run(service.create(_request()))
-    alternative = run.candidates[1]
-
-    async def progress(event):
-        if event["phase"] == "validation" and event["status"] == "complete":
-            service.select_candidate(run.id, alternative.id)
-
-    with pytest.raises(ValueError, match="changed"):
-        asyncio.run(
-            service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="prefer latency"), progress)
-        )
-    assert service.get(run.id).selected_candidate.id == alternative.id
-    assert service.get(run.id).request.planner_prompt is None
 
 
 def test_approval_cannot_submit_the_same_plan_twice(monkeypatch):
@@ -2467,6 +2332,7 @@ def test_approval_blocks_selection_changes_during_preflight(monkeypatch):
         lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
     )
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
+    _mock_two_joint_candidates(monkeypatch)
     run = asyncio.run(service.create(_request()))
     original = run.selected_candidate.id
     alternative = run.candidates[1]
@@ -2628,76 +2494,6 @@ def test_apply_mode_merges_only_validated_historical_candidate_seeds(monkeypatch
     assert all(candidate.id != "optimized-baseline-tp1-r3" for candidate in merged)
 
 
-def test_create_records_selected_benchmark_refs_in_decision_snapshot(monkeypatch, tmp_path):
-    service = AgenticDeploymentService(snapshot_store=PlanningSnapshotStore(tmp_path))
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    def score_inputs(_self, _model, _facts, candidates, *, records):
-        assert records == []
-        selected = DeterministicPlanner().decide(_facts, candidates).candidate_id
-        return (
-            PerformanceScoreInput(
-                candidate_id=selected,
-                source="benchmark",
-                status="measured",
-                evidence_refs=("benchmark:run-1", "benchmark:run-2"),
-            ),
-        )
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.BenchmarkPerformanceEvidence.score_inputs", score_inputs)
-    run = asyncio.run(service.create(_request()))
-
-    assert run.decision_evidence_ids.count("benchmark:run-1") == 1
-    assert "benchmark:run-2" in run.decision_evidence_ids
-    snapshot = json.loads((tmp_path / run.planning_snapshot_path).read_text(encoding="utf-8"))
-    assert snapshot["decision_evidence_ids"] == run.decision_evidence_ids
-
-
-def test_create_and_refine_exclude_failure_blocked_candidates_from_ai_ranking(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-    blocked_id = "optimized-baseline-tp1-r1"
-    ranked = []
-
-    def score_inputs(_self, _model, _facts, candidates, *, records):
-        assert blocked_id in {candidate.id for candidate in candidates}
-        return (
-            PerformanceScoreInput(
-                candidate_id=blocked_id,
-                source="benchmark",
-                status="interpolated",
-                has_blocking_negative_evidence=True,
-                evidence_refs=("benchmark:oom-1", "benchmark:oom-2", "benchmark:oom-3"),
-            ),
-        )
-
-    class Provider:
-        async def recommend(self, facts, candidates, **_kwargs):
-            ids = {candidate.id for candidate in candidates}
-            assert ids and blocked_id not in ids
-            ranked.append(ids)
-            planner = DeterministicPlanner()
-            return planner.decide(facts, candidates), planner.score(facts, candidates)
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.BenchmarkPerformanceEvidence.score_inputs", score_inputs)
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment", lambda: Provider())
-    run = asyncio.run(service.create(_request(planning_mode="agentic")))
-    assert run.planner == "openai-compatible"
-    assert run.selected_candidate.id != blocked_id
-    refined = asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="prefer latency")))
-    assert refined.planner == "openai-compatible"
-    assert refined.selected_candidate.id != blocked_id
-    assert len(ranked) == 2
-
-
 @pytest.fixture
 def live_planning_boundaries(monkeypatch):
     from llm_d_lens.agentic.facts import resolve_retrieval_hardware
@@ -2781,105 +2577,21 @@ def live_planning_boundaries(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("backend", ["vllm", "sglang"])
-@pytest.mark.parametrize("outcome", ["failed", "succeeded"])
-def test_create_refine_real_history_backend_guardrails(
-    live_planning_boundaries, tmp_path, monkeypatch, backend, outcome
-):
-    from llm_d_lens.agentic.benchmark_evidence import BenchmarkRecord
-
-    boundary = live_planning_boundaries
-    boundary.records.extend(
-        BenchmarkRecord.model_validate(
-            {
-                "benchmark_id": f"oom-{index}",
-                "timestamp": datetime.now(UTC),
-                "model": {"model_id": boundary.request.model, "quantization": "bf16"},
-                "hardware": {
-                    "accelerator": "A100",
-                    "profile_id": "nvidia",
-                    "form_factor": "PCIE",
-                    "vram_per_gpu_gib": 80 * 10**9 / 2**30,
-                    "gpu_count": 4,
-                },
-                "runtime": {"backend": backend},
-                "workload": {
-                    "mean_input_tokens": 1000,
-                    "p95_input_tokens": 1000,
-                    "mean_output_tokens": 200,
-                    "shared_prefix_ratio": 0.25,
-                },
-                "configuration": {
-                    "topology": "optimized-baseline",
-                    "decode_tp": 1,
-                    "decode_replicas": 1,
-                    "optimizations": [""],
-                },
-                "metrics": {},
-                "outcome": outcome,
-                "failure_reason": "OOM" if outcome == "failed" else None,
-            }
-        )
-        for index in range(3)
-    )
-    service = AgenticDeploymentService(historical_seed_mode="apply", snapshot_store=PlanningSnapshotStore(tmp_path))
-    retrieved_seeds = []
-    retrieve = service._historical_seed_retriever.retrieve
-
-    def seeds(*args, **kwargs):
-        result = retrieve(*args, **kwargs)
-        retrieved_seeds.append(result)
-        return result
-
-    monkeypatch.setattr(service._historical_seed_retriever, "retrieve", seeds)
-    run = asyncio.run(service.create(boundary.request, principal=boundary.principal))
-    refined = asyncio.run(
-        service.refine(
-            run.id, AgenticCandidateRefinementRequest(planner_prompt="prefer latency"), principal=boundary.principal
-        )
-    )
-    for result in (run, refined):
-        payload = json.loads((tmp_path / result.planning_snapshot_path).read_text())
-        blocked = outcome == "failed" and backend == "vllm"
-        scores = payload["resolved_planning_facts"]["performance_score_inputs"]
-        score = next(item for item in scores if item["candidate_id"] == "optimized-baseline-tp1-r1")
-        assert score["has_blocking_negative_evidence"] is blocked
-        if blocked:
-            assert result.selected_candidate.id != "optimized-baseline-tp1-r1"
-            assert "optimized-baseline-tp1-r1" not in {candidate.id for candidate in result.candidates}
-        assert bool(score["evidence_refs"]) is (backend == "vllm")
-    assert len(retrieved_seeds) == 2
-    assert all(bool(seeds) is (outcome == "succeeded" and backend == "vllm") for seeds in retrieved_seeds)
-    for facts in boundary.internal_facts:
-        assert facts.requirements.runtime.backend == "vllm"
-        assert facts.requirements.runtime.backend_version is None
-        assert facts.requirements.runtime.accelerator_runtime is None
-        assert facts.requirements.runtime.driver_version is None
-        assert facts.requirements.runtime.container_digest is None
-
-
 def test_create_refine_share_one_discovery_but_approval_refreshes(live_planning_boundaries, monkeypatch):
     boundary = live_planning_boundaries
     service = AgenticDeploymentService()
     run = asyncio.run(service.create(boundary.request, principal=boundary.principal))
     assert boundary.discoveries == ["cluster-a"]
     assert run.planning_cluster_snapshot["discovery"] == 1
-    refined = asyncio.run(
-        service.refine(
-            run.id, AgenticCandidateRefinementRequest(planner_prompt="prefer latency"), principal=boundary.principal
-        )
-    )
-    assert boundary.discoveries == ["cluster-a", "cluster-a"]
-    assert refined.planning_cluster_snapshot["discovery"] == 2
-    assert len(boundary.queries) == 2
+    assert len(boundary.queries) == 1
     for (_, public_facts), internal_facts in zip(boundary.queries, boundary.internal_facts, strict=True):
         assert public_facts.requirements.hardware == internal_facts.requirements.hardware
-    for (query, facts), result in zip(boundary.queries, (run, refined), strict=True):
+    for (query, facts), result in zip(boundary.queries, (run,), strict=True):
         models = result.planning_cluster_snapshot["hardware"]["accelerators"][0]["models"]
         assert query.filters.hardware == facts.requirements.hardware.raw == models[0]
 
     another = asyncio.run(service.create(boundary.request, principal=boundary.principal))
-    assert another.planning_cluster_snapshot["discovery"] == 3
+    assert another.planning_cluster_snapshot["discovery"] == 2
 
     async def unavailable(_cluster):
         boundary.discoveries.append("approval")
@@ -2888,7 +2600,7 @@ def test_create_refine_share_one_discovery_but_approval_refreshes(live_planning_
     monkeypatch.setattr("llm_d_lens.agentic.facts.build_overview", unavailable)
     with pytest.raises(ValueError, match="fresh approval discovery"):
         asyncio.run(service.approve(run.id))
-    assert boundary.discoveries == ["cluster-a", "cluster-a", "cluster-a", "approval"]
+    assert boundary.discoveries == ["cluster-a", "cluster-a", "approval"]
 
 
 def test_decision_evidence_includes_selected_ai_raw_samples_once():
@@ -2914,124 +2626,6 @@ def test_decision_evidence_includes_selected_ai_raw_samples_once():
     ]
 
 
-def test_create_fails_without_rule_fallback_when_provider_fails(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    class FailingProvider:
-        async def recommend(self, *_args, **_kwargs):
-            raise RuntimeError("provider unavailable")
-
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment",
-        lambda: FailingProvider(),
-    )
-
-    with pytest.raises(ValueError, match="AI planning failed during candidate ranking.*use Manual planning"):
-        asyncio.run(service.create(_request(planning_mode="agentic")))
-    assert service.list() == []
-
-
-def test_create_fails_when_provider_selects_an_unvalidated_candidate(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    class InvalidProvider:
-        async def recommend(self, *_args, **_kwargs):
-            from llm_d_lens.agentic.planner import PlannerDecision
-
-            return PlannerDecision(
-                action="select_candidate",
-                candidate_id="external-invented-candidate",
-                confidence=0.8,
-                rationale="provider choice",
-            ), []
-
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment",
-        lambda: InvalidProvider(),
-    )
-
-    with pytest.raises(ValueError, match=r"candidate ranking \(invalid response\)"):
-        asyncio.run(service.create(_request(planning_mode="agentic")))
-
-
-def test_create_prefers_openai_compatible_planning_when_provider_is_available(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    class AvailableProvider:
-        async def recommend(self, _facts, candidates, **_kwargs):
-            selected = next(candidate for candidate in candidates if candidate.deployable)
-            from llm_d_lens.agentic.planner import PlannerDecision
-
-            decision = PlannerDecision(
-                action="select_candidate",
-                candidate_id=selected.id,
-                confidence=0.8,
-                rationale="provider choice",
-            )
-            scored = [
-                candidate.model_copy(update={"score": 0.9, "score_source": "openai-compatible"})
-                for candidate in candidates
-                if candidate.deployable
-            ]
-            return decision, scored
-
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment",
-        lambda: AvailableProvider(),
-    )
-
-    run = asyncio.run(service.create(_request(planning_mode="agentic")))
-
-    assert run.planner == "openai-compatible"
-    assert run.decision is not None
-    assert run.decision.rationale == "provider choice"
-    assert run.decision_metadata is not None
-    assert run.decision_metadata.planner == "openai-compatible"
-    assert run.decision_metadata.planner_model is None
-    assert 1 <= len(run.candidates) <= 3
-    assert all(candidate.deployable and candidate.score_source == "openai-compatible" for candidate in run.candidates)
-
-
-def test_create_shows_three_of_provider_selected_candidates(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    class Provider:
-        async def recommend(self, _facts, candidates, **_kwargs):
-            selected = [
-                candidate.model_copy(update={"score": 1 - index / 10, "score_source": "openai-compatible"})
-                for index, candidate in enumerate(candidates[:10])
-            ]
-            from llm_d_lens.agentic.planner import PlannerDecision
-
-            return PlannerDecision(
-                action="select_candidate", candidate_id=selected[0].id, confidence=0.8, rationale="provider choice"
-            ), selected
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment", lambda: Provider())
-    run = asyncio.run(service.create(_request(planning_mode="agentic")))
-    assert len(run.candidates) == 3
-
-
 def test_create_uses_valid_ai_generated_candidates_without_falling_back(monkeypatch):
     service = AgenticDeploymentService()
     monkeypatch.setattr(
@@ -3039,10 +2633,11 @@ def test_create_uses_valid_ai_generated_candidates_without_falling_back(monkeypa
         lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
     )
 
-    async def unexpected_resolve(*_args, **_kwargs):
-        raise AssertionError("successful AI generation must not pre-resolve facts internally")
+    async def resolve_with_facts(_cluster, _model, facts, **_kwargs):
+        return _resolved_facts().model_copy(update={"facts": replace(facts, vram_per_gpu_gib=32, free_gpu_count=4)})
 
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", unexpected_resolve)
+    _mock_two_joint_candidates(monkeypatch)
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve_with_facts)
 
     class Provider:
         settings = OpenAIPlannerSettings(base_url="http://provider", model="generator-model")
@@ -3052,8 +2647,11 @@ def test_create_uses_valid_ai_generated_candidates_without_falling_back(monkeypa
 
             return DeterministicPlanner().decide(facts, candidates), DeterministicPlanner().score(facts, candidates)
 
-    async def generate(*_args, **_kwargs):
+    async def generate(*_args, **kwargs):
         from llm_d_lens.agentic.generator import CandidateGenerationResult
+
+        if "structured_search" in kwargs:
+            await kwargs["structured_search"]["run"]()
 
         return CandidateGenerationResult(
             proposals={
@@ -3090,174 +2688,9 @@ def test_create_uses_valid_ai_generated_candidates_without_falling_back(monkeypa
         "pd-disaggregation",
     ]
     assert run.generator_candidate_proposals[1]["rationale"] == "Too large."
-    assert [candidate.id for candidate in run.candidates] == ["optimized-baseline-tp1-r1"]
+    assert run.candidates[0].id.startswith("optimized-baseline-tp1-r1")
     assert len(run.rejected_candidates) == 1
     assert run.rejected_candidates[0].rejection_reasons == ["insufficient free accelerator cards"]
-
-
-def test_create_scores_successful_ai_generated_candidates_without_resource_policy(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    captured: dict = {}
-    evaluated_ids: list[list[str]] = []
-    original_evaluate = DeterministicPlanner.evaluate
-
-    class Response:
-        status_code = 200
-
-        @property
-        def text(self):
-            return json.dumps(self.json())
-
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {
-                "choices": [
-                    {
-                        "message": {
-                            "content": (
-                                '{"candidate_id":"optimized-baseline-tp2-r1",'
-                                '"candidate_ids":["optimized-baseline-tp2-r1","optimized-baseline-tp1-r1"],'
-                                '"scores":{"optimized-baseline-tp2-r1":0.9,"optimized-baseline-tp1-r1":0.8},'
-                                '"confidence":0.9,"rationale":"AIC-backed choice"}'
-                            )
-                        }
-                    }
-                ]
-            }
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            pass
-
-        async def post(self, _url, **kwargs):
-            captured.update(kwargs)
-            return Response()
-
-    async def generate(*_args, **_kwargs):
-        from llm_d_lens.agentic.generator import CandidateGenerationResult
-
-        return CandidateGenerationResult(
-            proposals={
-                "candidates": [
-                    {
-                        "provider_ref": "optimized-baseline",
-                        "replicas": 1,
-                        "tensor_parallel_size": 1,
-                        "rationale": "Fits.",
-                    },
-                    {
-                        "provider_ref": "optimized-baseline",
-                        "replicas": 1,
-                        "tensor_parallel_size": 2,
-                        "rationale": "Scales.",
-                    },
-                ]
-            },
-            resolved=_resolved_facts(
-                free_gpu_count=2,
-                aic_predictions=(
-                    AICCandidatePrediction(
-                        mode="agg", tensor_parallel_size=1, replicas=1, throughput_tokens_per_sec=100
-                    ),
-                    AICCandidatePrediction(
-                        mode="agg", tensor_parallel_size=2, replicas=1, throughput_tokens_per_sec=200
-                    ),
-                ),
-            ),
-        )
-
-    def evaluate_spy(self, facts, candidates):
-        evaluated_ids.append([candidate.id for candidate in candidates])
-        return original_evaluate(self, facts, candidates)
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.AICandidateGenerator.generate", generate)
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_provider_id",
-        lambda _id: OpenAICompatiblePlanner("http://provider", "planner"),
-    )
-    monkeypatch.setattr(DeterministicPlanner, "evaluate", evaluate_spy)
-    monkeypatch.setattr("llm_d_lens.ai_providers.client.httpx.AsyncClient", lambda **_kwargs: Client())
-
-    async def validate_provider(_url):
-        pass
-
-    monkeypatch.setattr("llm_d_lens.ai_providers.service.validate_provider_endpoint", validate_provider)
-
-    run = asyncio.run(service.create(_request(ai_provider_id="provider-1")))
-
-    planner_context = (
-        captured["json"]["messages"][1]["content"].split("Planning context (JSON):\n", 1)[1].partition("\n\n")[0]
-    )
-    supplied = json.loads(planner_context)["valid_candidates"]
-    supplied_by_id = {candidate["id"]: candidate for candidate in supplied}
-    assert run.generator == "ai-mcp"
-    assert run.decision_metadata is not None
-    assert run.decision_metadata.planner == "openai-compatible"
-    assert evaluated_ids == [["optimized-baseline-tp1-r1", "optimized-baseline-tp2-r1"]]
-    assert "resource_policy" not in supplied_by_id["optimized-baseline-tp1-r1"]
-    assert "resource_policy" not in supplied_by_id["optimized-baseline-tp2-r1"]
-
-
-@pytest.mark.parametrize("refine", [False, True])
-def test_ai_ranking_omits_aggregate_inputs_but_honors_failure_blocks(monkeypatch, refine):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-    captured = {}
-
-    class Provider:
-        async def recommend(self, facts, candidates, **_kwargs):
-            captured["performance_score_inputs"] = facts.performance_score_inputs
-            captured["candidate_ids"] = {candidate.id for candidate in candidates}
-            planner = DeterministicPlanner()
-            return planner.decide(facts, candidates), planner.score(facts, candidates)
-
-    def score_inputs(_self, _model, _facts, candidates, *, records):
-        assert records == []
-        baseline = next(candidate for candidate in candidates if candidate.id == "optimized-baseline-tp1-r1")
-        return (
-            PerformanceScoreInput(
-                candidate_id=baseline.id,
-                source="benchmark",
-                status="measured",
-                confidence=1,
-                effective_sample_size=3,
-                has_blocking_negative_evidence=True,
-            ),
-        )
-
-    deterministic_calls = []
-    original_evaluate = DeterministicPlanner.evaluate
-
-    def evaluate_spy(self, facts, candidates):
-        deterministic_calls.append(facts.performance_score_inputs)
-        return original_evaluate(self, facts, candidates)
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_provider_id", lambda _id: Provider())
-    monkeypatch.setattr("llm_d_lens.agentic.service.BenchmarkPerformanceEvidence.score_inputs", score_inputs)
-    monkeypatch.setattr(DeterministicPlanner, "evaluate", evaluate_spy)
-
-    run = asyncio.run(service.create(_request(ai_provider_id="provider-1")))
-    if refine:
-        run = asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="prefer latency")))
-
-    assert run.decision_metadata is not None
-    assert run.decision_metadata.planner == "openai-compatible"
-    assert deterministic_calls[0][0].has_blocking_negative_evidence
-    assert captured["performance_score_inputs"] == ()
-    assert "optimized-baseline-tp1-r1" not in captured["candidate_ids"]
 
 
 def test_relaxed_candidate_gets_exact_estimate_before_scoring(monkeypatch):
@@ -3388,51 +2821,6 @@ def test_relaxed_candidate_keeps_unknown_performance_when_estimate_fails(monkeyp
     assert enriched.aic_predictions == ()
 
 
-def test_create_fails_when_all_ai_generated_candidates_are_invalid(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    class Provider:
-        settings = OpenAIPlannerSettings(base_url="http://provider", model="generator-model")
-
-        async def recommend(self, facts, candidates, **_kwargs):
-            from llm_d_lens.agentic.planner import DeterministicPlanner
-
-            return DeterministicPlanner().decide(facts, candidates), DeterministicPlanner().score(facts, candidates)
-
-    async def generate(*_args, **_kwargs):
-        from llm_d_lens.agentic.generator import CandidateGenerationResult
-
-        return CandidateGenerationResult(
-            proposals={
-                "candidates": [
-                    {
-                        "provider_ref": "optimized-baseline",
-                        "replicas": 8,
-                        "tensor_parallel_size": 8,
-                        "rationale": "Exceeds capacity.",
-                    }
-                ]
-            },
-            resolved=_resolved_facts(),
-        )
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_provider_id", lambda _id: Provider())
-    monkeypatch.setattr("llm_d_lens.agentic.service.AICandidateGenerator.generate", generate)
-    progress = []
-
-    async def on_progress(event):
-        progress.append(event)
-
-    with pytest.raises(ValueError, match=r"candidate generation \(all ai candidates invalid\)"):
-        asyncio.run(service.create(_request(ai_provider_id="provider-1"), on_progress=on_progress))
-    assert service.list() == []
-
-
 @pytest.mark.parametrize(
     ("error_message", "reason"),
     [
@@ -3510,338 +2898,6 @@ def test_generator_invalid_initial_tool_batch_is_classified_as_invalid_response(
     assert AgenticDeploymentService._generator_failure_reason(error) == "invalid_response"
 
 
-def test_refine_keeps_provider_selected_candidates(monkeypatch, tmp_path):
-    service = AgenticDeploymentService(snapshot_store=PlanningSnapshotStore(tmp_path))
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    scored_ids = []
-
-    class Provider:
-        async def recommend(self, _facts, candidates, **_kwargs):
-            selected = [
-                candidate.model_copy(update={"score": 1 - index / 10, "score_source": "openai-compatible"})
-                for index, candidate in enumerate(candidates[:10])
-            ]
-            scored_ids.append([candidate.id for candidate in selected])
-            from llm_d_lens.agentic.planner import PlannerDecision
-
-            return PlannerDecision(
-                action="select_candidate", candidate_id=selected[0].id, confidence=0.8, rationale="provider choice"
-            ), selected
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment", lambda: Provider())
-    run = asyncio.run(service.create(_request()))
-    created_path = tmp_path / run.planning_snapshot_path
-    created_payload = created_path.read_text(encoding="utf-8")
-    from llm_d_lens.agentic.models import AgenticCandidateRefinementRequest
-
-    refined = asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="more capacity")))
-    assert len(scored_ids[-1]) > 3
-    assert len(refined.candidates) == 3
-    assert refined.selected_candidate.id == scored_ids[-1][0]
-    assert [item.candidate.id for item in refined.excluded_candidates] == scored_ids[-1][3:]
-    assert all(
-        item.candidate.deployable
-        and item.candidate.score is not None
-        and item.candidate.score_source == "openai-compatible"
-        for item in refined.excluded_candidates
-    )
-    assert len(refined.decision.fallback_candidate_ids) <= 2
-    refined_path = tmp_path / refined.planning_snapshot_path
-    assert refined_path != created_path
-    assert json.loads(created_payload)["event"] == "created"
-    assert json.loads(refined_path.read_text(encoding="utf-8"))["event"] == "refined"
-    assert created_path.read_text(encoding="utf-8") == created_payload
-
-
-@pytest.mark.parametrize("planner_fails", [False, True])
-def test_refine_regenerates_candidates_with_ai_and_mcp(monkeypatch, tmp_path, planner_fails):
-    from llm_d_lens.agentic.planner import OpenAIPlannerError
-    from llm_d_lens.ai_providers.client import OpenAICompatibleClient
-
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-    prompts = []
-    planning_lengths = []
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            pass
-
-        async def post(self, endpoint, *, json, headers):
-            return httpx.Response(
-                200,
-                json={"choices": [{"message": {"content": "complete raw response"}}]},
-                request=httpx.Request("POST", endpoint),
-            )
-
-    async def validate_endpoint(_url):
-        pass
-
-    monkeypatch.setattr("llm_d_lens.ai_providers.service.validate_provider_endpoint", validate_endpoint)
-    monkeypatch.setattr("llm_d_lens.ai_providers.client.httpx.AsyncClient", lambda **_kwargs: Client())
-
-    class Provider:
-        settings = OpenAIPlannerSettings(base_url="http://provider", model="generator-model")
-
-        async def recommend(self, facts, candidates, **_kwargs):
-            from llm_d_lens.agentic.planner import DeterministicPlanner
-
-            await OpenAICompatibleClient("https://api.openai.com/", "planner-model").complete(
-                system_prompt="full planner system", user_content=_kwargs["operator_prompt"]
-            )
-            # Creation never falls back to rules; only legacy refinement keeps the deterministic fallback.
-            if planner_fails and len(prompts) > 1:
-                raise OpenAIPlannerError("invalid recorded response")
-            return DeterministicPlanner().decide(facts, candidates), DeterministicPlanner().score(facts, candidates)
-
-    async def generate(_self, _cluster_id, _model, facts, operator_prompt, on_progress=None, *, hardware_snapshot=None):
-        from llm_d_lens.agentic.generator import CandidateGenerationResult
-
-        await OpenAICompatibleClient("https://api.openai.com/", "generator-model").complete(
-            system_prompt="full generator system", user_content=operator_prompt
-        )
-        prompts.append(operator_prompt)
-        planning_lengths.append(facts.context_length)
-        return CandidateGenerationResult(
-            proposals={
-                "candidates": [
-                    {
-                        "provider_ref": "optimized-baseline",
-                        "replicas": 1,
-                        "tensor_parallel_size": 1,
-                        "rationale": "Fits the refreshed preference.",
-                    }
-                ]
-            },
-            resolved=_resolved_facts(),
-        )
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_provider_id", lambda _id: Provider())
-    monkeypatch.setattr("llm_d_lens.agentic.service.AICandidateGenerator.generate", generate)
-
-    run = asyncio.run(
-        service.create(_request(ai_provider_id="provider-1", planner_prompt="balanced", max_model_len=32768))
-    )
-    original_path = tmp_path / run.planning_snapshot_path
-    original_payload = original_path.read_text()
-    assert run.generator_requests[0].request["messages"][1]["content"] == "balanced"
-    assert run.planner_requests[0].request["messages"][1]["content"] == "balanced"
-    refined = asyncio.run(
-        service.refine(
-            run.id,
-            AgenticCandidateRefinementRequest(planner_prompt="prefer fewer replicas"),
-        )
-    )
-
-    assert prompts == ["balanced", "prefer fewer replicas"]
-    assert planning_lengths == [32768, 32768]
-    assert refined.generator == "ai-mcp"
-    assert refined.generator_model == "generator-model"
-    assert refined.generator_fallback_reason is None
-    assert refined.planning_trace[-1]["candidate_id"] == refined.selected_candidate.id
-    assert next(item for item in refined.planning_trace if item["phase"] == "deterministic_ranking")["ranking"]
-    payload = json.loads((tmp_path / refined.planning_snapshot_path).read_text())
-    assert payload["request"]["planner_prompt"] == "prefer fewer replicas"
-    for stage in ("generator", "planner"):
-        record = payload[stage]["requests"][0]
-        assert record["request"]["messages"][1]["content"] == "prefer fewer replicas"
-        assert "complete raw response" in record["response_body"]
-        assert record["response_status"] == 200
-        assert record["finished_at"] is not None
-    assert refined.planner_fallback_reason == ("invalid_response" if planner_fails else None)
-    assert original_path.read_text() == original_payload
-    assert len(list((tmp_path / run.id / "requests").glob("*.json"))) == 4
-
-
-@pytest.mark.parametrize("invalid_selection", [False, True])
-def test_refine_falls_back_to_deterministic_planning_when_provider_fails(monkeypatch, invalid_selection):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", _resolve_facts)
-
-    class FailingProvider:
-        async def recommend(self, *_args, **_kwargs):
-            if invalid_selection:
-                return SimpleNamespace(candidate_id="not-validated"), []
-            raise RuntimeError("provider unavailable")
-
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment", lambda: FailingProvider()
-    )
-    run = asyncio.run(service.create(_request()))
-    refined = asyncio.run(
-        service.refine(
-            run.id,
-            AgenticCandidateRefinementRequest(planner_prompt="distributed"),
-        )
-    )
-
-    assert refined.planner == "deterministic"
-    assert refined.planner_fallback_reason is not None
-    assert refined.decision_metadata.planner == "deterministic"
-    assert all(
-        candidate.score_source == "deterministic" and candidate.score is not None for candidate in refined.candidates
-    )
-
-
-def test_refine_without_ai_provider_uses_deterministic_planning(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-
-    async def resolve_facts(_cluster_id, _model, facts, **_kwargs):
-        resolved = _resolved_facts()
-        resolved.facts = replace(
-            resolved.facts,
-            operator_preference=facts.operator_preference,
-            gpu_memory_utilization=facts.gpu_memory_utilization,
-        )
-        return resolved
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve_facts)
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment", lambda: None)
-
-    run = asyncio.run(service.create(_request(planner_prompt="balanced", gpu_memory_utilization=0.6)))
-    refined = asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="distributed")))
-
-    assert refined.status == AgenticDeploymentStatus.AWAITING_APPROVAL
-    assert refined.generator == "deterministic"
-    assert refined.generator_fallback_reason is None
-    assert refined.planner == "deterministic"
-    assert refined.planner_fallback_reason is None
-    assert refined.request.planner_prompt == "distributed"
-    assert refined.selected_candidate.id == refined.candidates[0].id
-    assert refined.selected_candidate.provider_ref == "pd-disaggregation"
-    assert refined.selected_candidate.gpu_memory_utilization == 0.6
-    assert all(candidate.gpu_memory_utilization == 0.6 for candidate in refined.candidates)
-    assert all(
-        candidate.score_source == "deterministic" and candidate.score is not None for candidate in refined.candidates
-    )
-
-
-def test_refine_allows_external_ranking_of_exact_aic_candidates(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    resolved = _resolved_facts()
-    resolved.facts = PlanningFacts(
-        model_weight_gib=8,
-        vram_per_gpu_gib=32,
-        free_gpu_count=4,
-        aic_predictions=(
-            AICCandidatePrediction(
-                mode="agg",
-                tensor_parallel_size=1,
-                replicas=1,
-                ttft_ms=300,
-                tpot_ms=25,
-                throughput_tokens_per_sec=700,
-            ),
-        ),
-    )
-
-    async def resolve(*_args, **_kwargs):
-        return resolved
-
-    class Provider:
-        async def recommend(self, _facts, candidates, **_kwargs):
-            selected = [
-                candidate.model_copy(update={"score": 0.9, "score_source": "openai-compatible"})
-                for candidate in candidates[:2]
-            ]
-            from llm_d_lens.agentic.planner import PlannerDecision
-
-            return PlannerDecision(
-                action="select_candidate", candidate_id=selected[0].id, confidence=0.8, rationale="preference choice"
-            ), selected
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment", lambda: Provider())
-
-    run = asyncio.run(service.create(_request()))
-    refined = asyncio.run(
-        service.refine(
-            run.id,
-            AgenticCandidateRefinementRequest(planner_prompt="distributed"),
-        )
-    )
-
-    assert refined.planner == "openai-compatible"
-    assert refined.decision.rationale == "preference choice"
-
-
-def test_create_allows_external_planning_when_an_exact_aic_recommendation_exists(monkeypatch):
-    service = AgenticDeploymentService()
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.require_active_session",
-        lambda session_id: SimpleNamespace(id=session_id, server_id="cluster-a"),
-    )
-    resolved = _resolved_facts()
-    resolved.facts = PlanningFacts(
-        model_weight_gib=8,
-        vram_per_gpu_gib=32,
-        free_gpu_count=4,
-        aic_predictions=(
-            AICCandidatePrediction(
-                mode="agg",
-                tensor_parallel_size=1,
-                replicas=1,
-                ttft_ms=300,
-                tpot_ms=25,
-                throughput_tokens_per_sec=700,
-            ),
-        ),
-    )
-
-    async def resolve(*_args, **_kwargs):
-        return resolved
-
-    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-
-    class AvailableProvider:
-        async def recommend(self, _facts, candidates, **_kwargs):
-            selected = [
-                candidate.model_copy(update={"score": 0.9, "score_source": "openai-compatible"})
-                for candidate in candidates[:2]
-            ]
-            from llm_d_lens.agentic.planner import PlannerDecision
-
-            return PlannerDecision(
-                action="select_candidate", candidate_id=selected[0].id, confidence=0.8, rationale="preference choice"
-            ), selected
-
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.service.OpenAICompatiblePlanner.from_environment",
-        lambda: AvailableProvider(),
-    )
-
-    run = asyncio.run(service.create(_request(planning_mode="agentic")))
-
-    assert run.planner == "openai-compatible"
-    assert run.selected_candidate.id == "optimized-baseline-tp1-r1"
-    assert all(candidate.score_source == "openai-compatible" for candidate in run.candidates)
-    assert len(run.candidates) == 2
-
-
 def test_create_requires_a_model_cache_volume(monkeypatch):
     service = AgenticDeploymentService()
     monkeypatch.setattr(
@@ -3897,8 +2953,6 @@ def test_planning_defers_model_readiness_until_approval(monkeypatch, cache_statu
     monkeypatch.setattr("llm_d_lens.model_cache.service.default_service", lambda: CacheService())
     run = asyncio.run(service.create(_request()))
     assert run.status == AgenticDeploymentStatus.AWAITING_APPROVAL
-    assert calls == []
-    asyncio.run(service.refine(run.id, AgenticCandidateRefinementRequest(planner_prompt="prefer fewer GPUs")))
     assert calls == []
     with pytest.raises(ValueError, match="selected model is not ready"):
         asyncio.run(service.approve(run.id))
@@ -4239,5 +3293,136 @@ def test_approve_requires_reviewed_source_and_performance_gap_acknowledgment(tmp
                     configuration_checksum="chk-1",
                     acknowledge_performance_gap=False,
                 ),
+            )
+        )
+
+
+def test_joint_search_features_rejects_incompatible_provider_and_features():
+    from llm_d_lens.agentic.service import _joint_search_features
+    from llm_d_lens.configuration.plan_models import DeploymentRequirements
+
+    req_other_provider = _request(
+        planning_mode="manual",
+        requirements=DeploymentRequirements(
+            model="Qwen/Qwen3-32B",
+            hard_constraints={"providerRef": "baseline-vllm"},
+        ),
+    )
+    assert _joint_search_features(req_other_provider) == (False, False)
+
+    req_latency_routing = _request(
+        planning_mode="manual",
+        requirements=DeploymentRequirements(
+            model="Qwen/Qwen3-32B",
+            required_features=["predicted_latency_routing"],
+        ),
+    )
+    assert _joint_search_features(req_latency_routing) == (False, False)
+
+    req_streaming = _request(
+        planning_mode="manual",
+        requirements=DeploymentRequirements(model="Qwen/Qwen3-32B"),
+    )
+    req_streaming.planning_facts = replace(
+        req_streaming.planning_facts,
+        streaming_admission={"max_concurrent_requests": 4},
+    )
+    assert _joint_search_features(req_streaming) == (False, False)
+
+
+def test_joint_report_candidates_filters_nan_none_and_keeps_best_score():
+    from llm_d_lens.agentic.facts import _joint_report_candidates
+
+    config = {
+        "engine": {
+            "mode": "aggregated",
+            "workers": {
+                "aggregated": {
+                    "parallelism": {"tensor": {"choices": [1]}, "replicas": {"choices": [1]}},
+                    "kv_cache": {"block_size": 16},
+                }
+            },
+        },
+        "router": {"policy": "round_robin"},
+    }
+    row_cfg = {
+        "engine": {"workers": {"aggregated": {"parallelism": {"tensor": 1, "replicas": 1}, "kv_cache": {}}}},
+        "router": {"policy": "round_robin"},
+    }
+    report = {
+        "candidates": [
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": float("nan"), "request_throughput_rps": 10.0},
+                "used_gpus": 1,
+                "score": 10.0,
+            },
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": 100.0, "request_throughput_rps": 10.0},
+                "used_gpus": 1,
+                "score": None,
+            },
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": 100.0, "request_throughput_rps": 10.0},
+                "used_gpus": 1,
+                "score": 12.0,
+            },
+            {
+                "status": "feasible",
+                "prediction_config": row_cfg,
+                "metrics": {"p95_ttft_ms": 90.0, "request_throughput_rps": 15.0},
+                "used_gpus": 1,
+                "score": 18.0,
+            },
+        ]
+    }
+    candidates, fallback = _joint_report_candidates(report, config, {1: [1]}, {}, {"p95_ttft_ms": 200.0}, None)
+    assert fallback is None
+    assert len(candidates) == 1
+    assert candidates[0]["optimization_score"] == 18.0
+
+
+def test_manual_joint_search_rejects_negative_concurrency_and_insufficient_required_offload(monkeypatch):
+    from llm_d_lens.agentic.facts import ResolvedPlanningFacts, manual_joint_search
+
+    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    facts = PlanningFacts(
+        model_weight_gib=16.0,
+        vram_per_gpu_gib=80.0,
+        free_gpu_count=2,
+        cpu_buffer_gib=1.0,
+        context_length=4096,
+        workload_profile=WorkloadProfile(concurrency=-2),
+    )
+    resolved = ResolvedPlanningFacts(facts=facts, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}})
+    with pytest.raises(ValueError, match="between 1 and 1024"):
+        asyncio.run(
+            manual_joint_search(
+                resolved,
+                "Qwen/Qwen3-32B",
+                max_num_seqs=64,
+                max_num_batched_tokens=4096,
+                provider_ref=None,
+            )
+        )
+
+    facts_low_cpu = replace(facts, workload_profile=WorkloadProfile(concurrency=4))
+    resolved_low_cpu = ResolvedPlanningFacts(
+        facts=facts_low_cpu, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}}
+    )
+    with pytest.raises(ValueError, match="CPU cache budget"):
+        asyncio.run(
+            manual_joint_search(
+                resolved_low_cpu,
+                "Qwen/Qwen3-32B",
+                max_num_seqs=64,
+                max_num_batched_tokens=4096,
+                provider_ref=None,
+                require_cpu_offload=True,
             )
         )

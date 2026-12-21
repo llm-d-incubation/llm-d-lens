@@ -282,9 +282,9 @@ the exact deployable `configuration`, and separate completed/pending checks.
 
 `configuration_plan.optimization_choices` lists the five user-selectable optimizations
 (`prefix_routing`, `prefix_cache`, `chunked_prefill`, `external_kv_cache`,
-`pd_disaggregation`) with `checked` (false when listed in `forbidden_features`), `auto`,
-`intended` and `reason`. A checked optimization whose final decision is not enabled was
-degraded. P/D is on by default with at least two usable accelerators. When Manual
+`pd_disaggregation`) with `checked` (true only when the current decision enables it),
+`auto`, `intended` and `reason`. A feature can be intended but not applied. P/D is on by
+default with at least two usable accelerators. When Manual
 receives mean `inputTokens` and `outputTokens`, it compares AIC's best P/D and combined
 predictions (meeting `ttftMs`/`tpotMs` first, then throughput) and records the result in
 `requirements.workload.aicPrefillDecode` and `aicPrefillDecodeReason`; without an AIC
@@ -295,17 +295,20 @@ checked optimizations, keeps SLA misses (ranked last) instead of failing, and co
 rather than retaining a standalone precise seed. With a load target, both modes size topologies from AIC
 when it supports the model and hardware.
 
-**`POST /api/agentic-deployments/optimizations/preview`** returns the same
-`optimization_choices` for a `requirements` body and an optional caller-reported
+**`POST /api/agentic-deployments/optimizations/preview`** returns choices for a
+`requirements` body (`checked` means not forbidden) and an optional caller-reported
 `available_accelerators`. It is pure computation with no cluster access and requires
 `deployment:agentic:read`.
 
-For both modes with structured requirements, planning also expands native CPU
-KV-cache adapters for aggregated baseline and precise routing. P/D automatically
-disables CPU offload: no P/D cache variants are generated, and the plan's cache
-controls are locked off. Explicitly requiring both capabilities is rejected.
-Standalone tiered cache
-is sized through `guideSettings.cacheCpuGiB`; compositions use
+For both modes with structured requirements, planning can expand native CPU
+KV-cache variants for aggregated and P/D candidates when the host-memory budget
+allows. P/D cache variants remain pending until source-bound rendering validates
+the pinned transport and cache adapter. The P/D adapter accepts the built-in
+`NixlConnector` with `kv_both`, or role-matched `kv_producer` on Prefill and
+`kv_consumer` on Decode; other connectors and custom connector modules are
+rejected with the source compatibility reason. Explicitly requiring both
+capabilities is not rejected solely because the topology is P/D.
+Standalone tiered cache is sized through `guideSettings.cacheCpuGiB`; compositions use
 `guideComposition.nativeCpuCacheGiB`. Each serving replica receives at most
 8 GiB; total cache allocation is at most 25% of observed free host memory.
 Unknown memory does not authorize an automatic cache allocation.
@@ -322,15 +325,44 @@ and `null` preserves legacy provider routing. Generated configuration carries
 The saved bundle retains `router-prefix-source.yaml` and validates effective
 values against that source, preserving P/D handlers and decode profiles.
 
-Manual always enumerates every registered provider topology, even with a concurrency
-target; AIC load-target recommendations are Agentic only. Manual excludes known SLO
-misses, then ranks mechanism coverage first, then whether replicas admit the concurrency
-target, then the objective:
+Regular Manual candidate planning enumerates every registered provider topology, even
+with a concurrency target; AIC load-target recommendations are Agentic-only there.
+Manual's separate joint Dynamo path uses AISimulate as described below. Manual excludes
+known SLO misses, then ranks mechanism coverage first, then whether replicas admit the
+concurrency target, then the objective:
 throughput prefers P/D then prefix routing; latency prefers prefix routing;
 cost prefers fewer accelerators; reliability prefers multiple serving replicas.
 The default `balanced` objective and remaining ties prefer fewer accelerators. Retained alternatives favor recipe/cache
 diversity, including independent routing choices. Rationale exposes this policy, not a measured optimum. Cache and routing compositions
 do not inherit performance evidence from their uncomposed topology.
+
+In Manual, joint Dynamo search runs by default when `prefix_cache` is allowed
+and at least one of `external_kv_cache` and `prefix_routing` is allowed. The search
+evaluates available on/off combinations of CPU KV offload and prefix routing;
+forbidding one feature leaves the other dimension active. Forbidding both (or
+the prerequisite `prefix_cache`) uses regular Manual candidate planning.
+`requirements.workload.sharedPrefixPercent` is an optional integer from 1–99 that sets the workload's shared-prefix ratio.
+Token counts and load are optional; the search uses synthetic defaults when
+omitted. Set at most one of `concurrency` and `requestRate`. `requirements.objective`
+maps `balanced` to `throughput_per_gpu`, `latency` to `e2e_latency`, and
+`throughput` to `throughput`. For these goals, latency targets are optional;
+if provided, they constrain candidate selection. The legacy `cost` and
+`reliability` goals retain `min_gpus` and require at least one latency target.
+`aic:dynamo-joint-search` records the optimization target, synthetic workload,
+enabled search dimensions, and feasible candidates. The `joint_ranking` trace
+lists validated candidates in AISimulate order, before applying the candidate limit.
+The same order determines the initial recommendation and its alternatives.
+After source comparison, the recommendation and alternatives rank by simulation score,
+then fewer GPUs, then more capabilities verified in the final manifests. If all three
+are equal, the simulator order is preserved.
+The QPS search offers 5% extra
+load and requires at least the requested rate in simulated completed requests
+(or simulated goodput when latency targets are provided).
+If joint search is unavailable, Manual checks compatible configurations without
+joint simulation. A completed joint search with no match does not trigger a
+plain-topology fallback. Source validation
+requires the planned topology and only the candidate's selected offload/routing features, and
+does not reuse simulated metrics as deployment SLA evidence.
 
 #### Full Guide source composition
 
@@ -368,9 +400,10 @@ five hardcoded optimization controls:
   into an idle deployment plan. Submit the current `revision`, `compare`, and
   `candidates`, each containing `candidate_id`, restorable `draft` and composer
   inputs in `composition`. A proposal may instead carry an explicit `error`.
-  `compare=true` must account for every retained candidate. Manual selects maximum
-  final-manifest coverage among passing proposals; Agentic retains its selected
-  recommendation when valid, or explicitly reports a validated fallback.
+  `compare=true` must account for every retained candidate. Regular Manual selects maximum
+  final-manifest coverage among passing proposals, whereas Manual joint search ranks passing
+  proposals by simulation score, then fewer GPUs, then verified capability coverage; Agentic
+  retains its selected recommendation when valid, or explicitly reports a validated fallback.
 
 Successful plan composition increments `revision`, invalidates old approval and
 performance evidence, and stores `source_bundle`, `source_draft`, `source_request`,
@@ -496,8 +529,7 @@ set to its `digest`. Unknown preflight constraints require explicit `acknowledge
 The execution response contains `deployment_run_id`. Generation is not a guarantee of
 admission or readiness. Legacy approval remains compatible.
 
-Shared plans reject the legacy `/refine` prompt-only operation with `409`:
-create another plan with changed structured requirements instead.
+To change structured requirements, create another plan.
 Completed new runs/revisions are recoverable from snapshots through the existing
 `GET /api/agentic-deployments/{run_id}` endpoint.
 
@@ -868,18 +900,12 @@ Python deployment providers use `guide_overlays` (above) and
 `llm_d_lens.hardware.resolver.deployment_mode(profile, access_mode)` for the
 corresponding source and hardware contracts.
 
-Agentic create and refinement streams use `llm_d_lens.agentic.streaming.planning_stream_response`. The routes retain principal resolution, expected-error classification, and their existing generic error messages. Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels and awaits unfinished planning. Gateway operation/log streams remain separate.
+Agentic plan creation streams use `llm_d_lens.agentic.streaming.planning_stream_response`.
+Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels
+and awaits unfinished planning. Gateway operation/log streams remain separate.
 
-Recalculating an Agentic plan does not require an AI provider. Without one,
-`AgenticDeploymentService.refine()` refreshes planning facts and uses deterministic
-candidate generation and scoring with the new preference. If an available AI
-scorer fails, recalculation keeps the validated candidates and returns
-deterministically scored alternatives instead.
-
-Refinement replaces the current plan only after evidence access is rechecked and
-the new audit snapshot is saved. A failed refinement preserves the previous plan;
-if the plan changes while recalculation or approval is in progress, reload it
-before retrying. Selecting an alternative updates the decision's SLO status and
+If the plan changes while approval is in progress, reload it before retrying.
+Selecting an alternative updates the decision's SLO status and
 evidence to that candidate without rewriting the earlier audit snapshot.
 Approval leaves `awaiting_approval` before submitting to Deploy, so the same plan
 cannot be submitted twice. An interrupted or failed submission marks the Agentic
@@ -895,14 +921,14 @@ cache at startup.
 
 ### Multi-source evidence in Agentic plans
 
-`AgenticDeploymentService.create()` and `.refine()` resolve evidence using the
+`AgenticDeploymentService.create()` resolves evidence using the
 actual request principal. REST and streaming calls retain that identity.
 Public Prism observations use exact model/live hardware filters and require global
 `benchmark-rag:query:read`; internal experiments retain their resource authorization.
 Client-supplied public observations and cases are not trusted.
 Plans containing public observations keep the same read-permission requirement.
 
-Each `create()` or `refine()` call shares one request-local hardware discovery
+Each `create()` call shares one request-local hardware discovery
 snapshot between planning facts and public evidence retrieval. Later calls and
 deployment approval discover resources afresh. Accelerator identity and usable
 VRAM come only from live automatic discovery; test-only hardware and VRAM
@@ -1040,7 +1066,7 @@ Planning-fact collection matches discovered accelerator models against registere
 to select one AIC system. Unknown, ambiguous, or mixed systems leave AIC evidence unavailable.
 
 AISimulate support checks and estimates use the release pinned in
-`pyproject.toml` (currently 0.13.0), including its bundled support matrix and
+`pyproject.toml` (currently `aisim==0.14.0`), including its bundled support matrix and
 performance data. The existing `/api/v1/aic` routes and request fields remain
 for compatibility. An unsupported P/D result describes the installed matrix,
 not a hardware-level prohibition; candidate availability also depends on the
@@ -1137,7 +1163,7 @@ For P/D, put common settings at the top level of `engine_settings` and use
 flag to select pure EP. `cp_size` (prefill context parallelism) and `dcp_size`
 (decode context parallelism) are available for vLLM and SGLang where the native
 model and layout support them. DCP divides TP and does not add GPUs. For vLLM
-native G2 offload, set `host_offload: {"num_host_blocks": 1024}` and the matching
+native G2 host-memory (CPU) offload, set `host_offload: {"num_host_blocks": 1024}` and the matching
 `kv_cache_bytes_per_token` in the same effective role settings. The generic
 byte-based `configuration.offload` is not converted to a native block count.
 
@@ -3913,7 +3939,7 @@ payload = request.model_dump(mode="json")
 
 For interrupted cleanup, the cancel endpoint accepts the optional `cluster_session_id` query parameter. It must resolve to the original test cluster; a different cluster is rejected with HTTP 409.
 
-`guideComposition.nativeCpuCacheGiB` also supports `pd-disaggregation` with built-in NixlConnector/kv_both on both roles. The adapter emits ordered MultiConnector children and an image-matched capability init container; saved manifests must retain both. `native_cpu_cache_gib` in measured optimization adds P/D variants as well. Missing adapters, mismatched images, missing roles, and modified cache budgets fail validation. Capability checks do not replace workload correctness tests or benchmarks.
+`guideComposition.nativeCpuCacheGiB` also supports `pd-disaggregation` with built-in NixlConnector/`kv_both` on both roles or role-matched `kv_producer` (Prefill) / `kv_consumer` (Decode). The adapter emits ordered MultiConnector children and an image-matched capability init container; saved manifests must retain both. `native_cpu_cache_gib` in measured optimization adds P/D variants as well. Missing adapters, mismatched images, missing roles, and modified cache budgets fail validation. Capability checks do not replace workload correctness tests or benchmarks.
 
 `GET /api/guide-planning/catalog?clusterId=...` also returns `rdmaAccelerators`,
 the hardware-profile variant IDs whose RDMA DeviceClass is advertised by that

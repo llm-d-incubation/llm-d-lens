@@ -136,11 +136,13 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             previewOptimizations({
                 model: selected.repository, objective, maxAccelerators: workload.maxAccelerators,
                 inputTokens: workload.inputTokens, outputTokens: workload.outputTokens,
-                forbiddenFeatures: forbidden, availableAccelerators: hardware?.usableGpuCount,
+                requiredFeatures: autoscaling ? ['autoscaling'] : [],
+                forbiddenFeatures: autoscaling ? [...new Set([...forbidden, 'pd_disaggregation'])] : forbidden,
+                availableAccelerators: hardware?.usableGpuCount,
             }).then(items => { if (active) setChoices(items); }).catch(() => { if (active) setChoices([]); });
         }, 300);
         return () => { active = false; clearTimeout(timer); };
-    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, forbidden, hardware?.usableGpuCount]);
+    }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, autoscaling, forbidden, hardware?.usableGpuCount]);
     usePolling(loadClusters, { enabled: isActive });
     useEffect(() => {
         let active = true;
@@ -184,6 +186,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             requestRate: restored.requestRate,
             inputTokens: restored.inputTokens,
             outputTokens: restored.outputTokens,
+            sharedPrefixPercent: restored.sharedPrefixPercent || '',
             ttftMs: restored.ttftMs,
             tpotMs: restored.tpotMs,
             requestTtftMs: restored.requestTtftMs || '',
@@ -207,8 +210,13 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const begin = event => {
         event.preventDefault(); setError('');
         if (!cacheReady) { setError('The selected model must be ready in the selected model cache.'); return; }
-        const invalid = Object.entries(workload).find(([key, value]) => value !== '' && (key === 'requestRate' ? !(Number(value) > 0) : !/^[1-9]\d*$/.test(String(value))));
-        if (invalid) { setError(`${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
+        const invalid = Object.entries(workload).find(([key, value]) => {
+            if (value === '' || (key === 'sharedPrefixPercent' && mode !== 'manual')) return false;
+            if (key === 'requestRate') return !(Number(value) > 0);
+            if (!/^[1-9]\d*$/.test(String(value))) return true;
+            return key === 'sharedPrefixPercent' && Number(value) > 99;
+        });
+        if (invalid) { setError(invalid[0] === 'sharedPrefixPercent' ? 'sharedPrefixPercent must be a whole number between 1 and 99.' : `${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
         if (!autoscaling && allowAdmission && !(workload.requestTtftMs && workload.requestTpotMs)) { setError('SLO-aware admission needs both the TTFT and TPOT request budgets.'); return; }
         if (mode === 'agentic' && !provider) { setError('Select an AI provider or switch back to Manual.'); return; }
         const plannerPrompt = mode === 'agentic' ? planner.prompt.trim() : '';
@@ -233,7 +241,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                 ...(!autoscaling && allowAdmission ? { allowStreamingAdmission: true, requestTtftMs, requestTpotMs } : {}),
                 ...(mode === 'agentic' ? { plannerPrompt } : {}),
                 forbiddenFeatures: forbidden,
-                sharedPrefixPercent,
+                ...(mode === 'manual' ? { sharedPrefixPercent } : {}),
             },
         });
     };
@@ -269,8 +277,8 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         setMode(previous.mode || previous.draft.planningMode || 'manual');
         setDraft(previous.draft);
     };
-    const workloadField = (key, label, placeholder) => <label key={key} className="block text-xs font-medium text-theme-text">{label}<Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} value={workload[key]} placeholder={placeholder} onChange={event => setWorkload(current => ({ ...current, [key]: event.target.value }))} /></label>;
-    const customCount = Object.values(workload).filter(Boolean).length;
+    const workloadField = (key, label, placeholder, max) => <label key={key} className="block text-xs font-medium text-theme-text">{label}<Input className="mt-1.5" type="number" min={key === 'requestRate' ? '0.01' : '1'} step={key === 'requestRate' ? 'any' : '1'} max={max} value={workload[key]} placeholder={placeholder} onChange={event => setWorkload(current => ({ ...current, [key]: event.target.value }))} /></label>;
+    const customCount = Object.entries(workload).filter(([key, value]) => Boolean(value) && (mode === 'manual' || key !== 'sharedPrefixPercent')).length;
     const workloadDetail = [
         autoscaling && 'Automatic scaling on',
         customCount > 0 && `${customCount} custom value${customCount === 1 ? '' : 's'}`,
@@ -347,7 +355,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('inputTokens', 'Mean input tokens', 'Full context')}
                                     {workloadField('outputTokens', 'Mean output tokens', 'Full context')}
                                     {mode === 'manual' && <div>
-                                        {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Automatic')}
+                                        {workloadField('sharedPrefixPercent', 'Shared input prefix (%)', 'Automatic', 99)}
                                         <p className="mt-1 text-xs text-theme-muted">Optional: enter 1–99 to set the shared-prefix ratio for joint search. Blank workload fields use synthetic defaults. Simulated latency is not a deployment SLA.</p>
                                     </div>}
                                 </div>

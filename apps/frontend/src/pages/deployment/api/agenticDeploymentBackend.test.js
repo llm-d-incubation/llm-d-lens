@@ -24,7 +24,6 @@ import {
     parseDeploymentCleanupHandoff,
     requirementsFromRun,
     streamAgenticRecommendation,
-    streamAgenticRefinement,
     verifiedTargetNamespacesMap,
     verifyDeploymentBootstrap,
     verifyDeploymentCleanup,
@@ -151,7 +150,7 @@ test('both modes leave core optimizations automatic rather than required by defa
     }
 });
 
-test('both planning modes preserve shared-prefix inputs and let the server handle missing search targets', () => {
+test('both modes preserve shared-prefix inputs and Manual joint search enforces latency targets for cost objectives', () => {
     const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
@@ -164,7 +163,7 @@ test('both planning modes preserve shared-prefix inputs and let the server handl
     assert.equal(costWithoutRate.requirements.workload.requestRate, null);
     const costWithoutSla = deploymentPlanningRequest(draft, {
         ...values, objective: 'cost', requestRate: '', ttftMs: '',
-    }, 'session-a', 'manual');
+    }, 'session-a', 'agentic', 'provider');
     assert.equal(costWithoutSla.requirements.performance_targets.ttftMs, null);
     const defaultWorkloadValues = defaultRequirements();
     const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
@@ -172,6 +171,30 @@ test('both planning modes preserve shared-prefix inputs and let the server handl
     assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
     assert.deepEqual(defaultWorkloadRequest.requirements.required_features, []);
+    assert.throws(
+        () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective: 'cost' }, 'session-a', 'manual'),
+        /TTFT or TPOT target/,
+    );
+    assert.throws(
+        () => deploymentPlanningRequest(
+            draft,
+            { ...defaultWorkloadValues, objective: 'cost', requiredFeatures: ['external_kv_cache', 'prefix_routing'] },
+            'session-a',
+            'manual',
+        ),
+        /TTFT or TPOT target/,
+    );
+    for (const feature of ['external_kv_cache', 'cache', 'prefix_routing', 'affinity', 'index']) {
+        assert.throws(
+            () => deploymentPlanningRequest(
+                draft,
+                { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures: [feature] },
+                'session-a',
+                'manual',
+            ),
+            /TTFT or TPOT target/,
+        );
+    }
     for (const forbiddenFeatures of [['external_kv_cache', 'prefix_routing'], ['cache', 'affinity'], ['cache', 'index'], ['prefix_cache'], ['prefix']]) {
         assert.doesNotThrow(() => deploymentPlanningRequest(
             draft, { ...defaultWorkloadValues, objective: 'cost', forbiddenFeatures }, 'session-a', 'manual',
@@ -315,32 +338,6 @@ test('agentic recommendation stream preserves events across response chunks', as
         ['complete', { id: 'run-1' }],
     ]);
 });
-
-test('agentic recalculation streams through the run-specific refine endpoint', async (t) => {
-    const encoder = new TextEncoder();
-    t.mock.method(globalThis, 'fetch', async (url, options) => {
-        assert.equal(url, '/api/agentic-deployments/run%2F1/refine/stream');
-        assert.deepEqual(JSON.parse(options.body), { planner_prompt: 'prefer latency' });
-        return new Response(new ReadableStream({
-            start(controller) {
-                controller.enqueue(encoder.encode('event: progress\ndata: {"phase":"scoring","status":"running"}\n\n'));
-                controller.enqueue(encoder.encode('event: complete\ndata: {"id":"run/1","status":"awaiting_approval"}\n\n'));
-                controller.close();
-            },
-        }));
-    });
-    const events = [];
-
-    await streamAgenticRefinement(
-        'run/1', { planner_prompt: 'prefer latency' }, (...event) => events.push(event),
-    );
-
-    assert.deepEqual(events, [
-        ['progress', { phase: 'scoring', status: 'running' }],
-        ['complete', { id: 'run/1', status: 'awaiting_approval' }],
-    ]);
-});
-
 
 test('explicit method and SLOs survive planning and restoration', () => {
     const values = { ...DEFAULT_REQUIREMENTS, providerRef: 'optimized-baseline', tpotMs: '40',

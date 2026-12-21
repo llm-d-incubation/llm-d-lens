@@ -1005,3 +1005,46 @@ async def test_aisimulate_recommendation_supports_backend_modes_and_heterogeneou
     agg_result = await adapter.recommend(RecommendationRequest.model_validate(agg_data))
     assert agg_result.status == "unsupported"
     assert agg_result.reason.code == "settings_not_representable"
+
+
+def test_recommendation_topologies_uses_moe_tp_1_for_dense_models_with_aisim_014():
+    from aisim.sweeper.config import SmartSearchConfig
+    from aisim.sweeper.search_space import enumerate_branches
+
+    dense_request = RecommendationRequest.model_validate(
+        recommendation_payload() | {"model": {"name": "Qwen/Qwen3-32B"}}
+    )
+    dense_topologies = adapter.recommendation_topologies(dense_request, 8)
+    assert [
+        (s["tp"], s["moe_tp"], s["moe_ep"]) for s in dense_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]
+    ] == [
+        (1, 1, 1),
+        (2, 1, 1),
+        (4, 1, 1),
+    ]
+
+    branches = enumerate_branches(
+        SmartSearchConfig(
+            search_space={
+                "model_name": "Qwen/Qwen3-32B",
+                "hardware_sku": "h100_sxm",
+                "deployment_mode": ["agg"],
+                "gpu_budget": 8,
+                **dense_topologies,
+            },
+            workload={"isl": 128, "osl": 128, "request_rate": 2.0, "request_count": 8},
+        )
+    )
+    assert sorted({c.shape.tp for b in branches for c in b.parallel_configs}) == [2, 4]
+
+    moe_request = RecommendationRequest.model_validate(
+        recommendation_payload() | {"model": {"name": "Qwen/Qwen3-30B-A3B"}}
+    )
+    moe_topologies = adapter.recommendation_topologies(moe_request, 8)
+    assert [
+        (s["tp"], s["moe_tp"], s["moe_ep"]) for s in moe_topologies["parallel_custom_configs_by_mode"]["agg"]["agg"]
+    ] == [
+        (1, 1, 1),
+        (2, 2, 1),
+        (4, 4, 1),
+    ]

@@ -832,6 +832,12 @@ def _joint_attempt_config(
     }
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        return None
+    return float(value)
+
+
 def _joint_report_candidates(
     report: dict[str, Any],
     config: dict[str, Any],
@@ -851,6 +857,7 @@ def _joint_report_candidates(
     allowed_routers = router["choices"] if isinstance(router, dict) else [router]
     rate_metric = "goodput_request_throughput_rps" if targets else "request_throughput_rps"
     candidates: dict[tuple[int, ...], _JointCandidate] = {}
+    raw_scores: dict[tuple[int, ...], float] = {}
     for row in report["candidates"]:
         if row["status"] != "feasible":
             continue
@@ -887,36 +894,44 @@ def _joint_report_candidates(
         if any(count not in replicas_by_tp[tp] for count in replicas.values()):
             continue
         metrics = row["metrics"]
-        if any(metrics.get(key) is None or metrics[key] > value for key, value in targets.items()):
+        if any(
+            (actual := _finite_number(metrics.get(key))) is None or actual > value for key, value in targets.items()
+        ):
             continue
-        if qps is not None and (metrics.get(rate_metric) is None or metrics[rate_metric] < qps):
+        if qps is not None and ((rate := _finite_number(metrics.get(rate_metric))) is None or rate < qps):
+            continue
+        used_gpus = _finite_number(row.get("used_gpus"))
+        score = _finite_number(row.get("score"))
+        if used_gpus is None or not used_gpus.is_integer() or used_gpus < 1 or score is None:
             continue
         aggregated = engine["mode"] == "aggregated"
         prefix_routing = router_policy == "kv_router"
-        candidates.setdefault(
-            (tp, *replicas.values(), prefix_routing),
-            {
-                "provider_ref": "optimized-baseline" if aggregated else "pd-disaggregation",
-                "tensor_parallel_size": tp,
-                "replicas": replicas["aggregated" if aggregated else "decode"],
-                "prefill_tensor_parallel_size": None if aggregated else tp,
-                "prefill_replicas": replicas.get("prefill"),
-                "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB if host_blocks is not None else None,
-                "prefix_routing": prefix_routing,
-                "used_gpus": row["used_gpus"],
-                "optimization_score": round(row["score"], 1),
-                "metrics": {
-                    key: metrics.get(key)
-                    for key in (
-                        "p95_ttft_ms",
-                        "p95_tpot_ms",
-                        "p95_e2e_latency_ms",
-                        "request_throughput_rps",
-                        "goodput_request_throughput_rps",
-                    )
-                },
+        key = (tp, *replicas.values(), prefix_routing)
+        existing = candidates.get(key)
+        if existing is not None and (score, -used_gpus) <= (raw_scores[key], -existing["used_gpus"]):
+            continue
+        raw_scores[key] = score
+        candidates[key] = {
+            "provider_ref": "optimized-baseline" if aggregated else "pd-disaggregation",
+            "tensor_parallel_size": tp,
+            "replicas": replicas["aggregated" if aggregated else "decode"],
+            "prefill_tensor_parallel_size": None if aggregated else tp,
+            "prefill_replicas": replicas.get("prefill"),
+            "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB if host_blocks is not None else None,
+            "prefix_routing": prefix_routing,
+            "used_gpus": int(used_gpus),
+            "optimization_score": round(score, 1),
+            "metrics": {
+                key: _finite_number(metrics.get(key))
+                for key in (
+                    "p95_ttft_ms",
+                    "p95_tpot_ms",
+                    "p95_e2e_latency_ms",
+                    "request_throughput_rps",
+                    "goodput_request_throughput_rps",
+                )
             },
-        )
+        }
     return list(candidates.values()), None
 
 
@@ -952,9 +967,15 @@ def _resolve_joint_workload(facts: PlanningFacts) -> tuple[int, int, float, int,
     qps = profile.request_rate if profile else None
     if concurrency_value is not None and qps is not None:
         raise ValueError("Joint recommendation requires either concurrency or QPS, not both.")
-    concurrency = int(concurrency_value) if concurrency_value else 1
-    if concurrency_value is not None and (not concurrency or concurrency != concurrency_value or concurrency > 1024):
+    if qps is not None and (_finite_number(qps) is None or qps <= 0):
+        raise ValueError("Joint recommendation requires a positive finite QPS.")
+    if concurrency_value is not None and (
+        _finite_number(concurrency_value) is None
+        or not 1 <= concurrency_value <= 1024
+        or int(concurrency_value) != concurrency_value
+    ):
         raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
+    concurrency = int(concurrency_value) if concurrency_value is not None else 1
     return input_tokens, output_tokens, shared_prefix_ratio, concurrency, qps
 
 
@@ -967,6 +988,7 @@ async def manual_joint_search(
     provider_ref: str | None,
     allow_cpu_offload: bool = True,
     allow_prefix_routing: bool = True,
+    require_cpu_offload: bool = False,
 ) -> PlanningEvidence:
     from aisim.capacity import estimate_kv_bytes_per_token
     from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
@@ -992,7 +1014,7 @@ async def manual_joint_search(
     )
     budget = min(8.0, facts.cpu_buffer_gib * CPU_CACHE_BUFFER_SHARE / facts.free_gpu_count) if allow_cpu_offload else 0
     offload_search_enabled = allow_cpu_offload and budget >= 1
-    if allow_cpu_offload and not offload_search_enabled and not allow_prefix_routing:
+    if (require_cpu_offload or (allow_cpu_offload and not allow_prefix_routing)) and not offload_search_enabled:
         raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")
     if allow_cpu_offload and not offload_search_enabled:
         logger.info(

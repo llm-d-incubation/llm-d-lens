@@ -2314,10 +2314,10 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     assert "rank a feasible higher-replica candidate above the resource-preferred candidate" in system_prompt
     assert "GPU memory pressure" in system_prompt
     assert "baseline-vllm" not in system_prompt
-    assert "optimized-baseline: vLLM with llm-d prefix-affinity" in system_prompt
-    assert "pd-disaggregation: separate prefill and decode roles" in system_prompt
-    assert "tiered-prefix-cache: vLLM with tiered prefix caching that uses available CPU buffer" in system_prompt
-    assert "to relieve GPU VRAM pressure" in system_prompt
+    assert "optimized-baseline (agg): aggregated vLLM deployment" in system_prompt
+    assert "pd-disaggregation (disagg): separate prefill and decode roles" in system_prompt
+    assert "native_cpu_cache_gib" in system_prompt
+    assert "prefix_routing" in system_prompt
     assert "historical_benchmarks are immutable measurements from past runs" in system_prompt
     assert "name every other returned candidate ID" in system_prompt
     assert "candidate-specific reason" in system_prompt
