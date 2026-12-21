@@ -218,8 +218,8 @@ def _rb_stack(tmp_path, command):
         "oc --namespace=${NAMESPACE} create rolebinding fma-launcher-pod-state-writer "
         "--role fma-launcher-pod-state-writer --serviceaccount ${NAMESPACE}:fma-launcher",
         "kubectl -n ${NAMESPACE} create rolebinding fma-launcher-pod-state-writer "
-        "--role=fma-launcher-pod-state-writer --serviceaccount=${NAMESPACE}:fma-launcher "
-        "--dry-run=client --output=yaml | oc --namespace=${NAMESPACE} apply --filename=-",
+        "--role=fma-launcher-pod-state-writer --serviceaccount=${NAMESPACE}:fma-launcher -n ${NAMESPACE} "
+        "--dry-run=client --output=yaml | oc --namespace=${NAMESPACE} apply --filename=- -n ${NAMESPACE}",
     ],
 )
 def test_create_rolebinding_is_synthesized_statically(tmp_path, command):
@@ -291,9 +291,13 @@ def test_standalone_rolebinding_dry_run_is_not_rendered(tmp_path, mode):
         (_CREATE + _PREVIEW + " | kubectl apply -f other.yaml", "expected kubectl apply -f -"),
         (_CREATE + _PREVIEW + " | kubectl apply -f - -f other.yaml", "expected kubectl apply -f -"),
         (_CREATE + _PREVIEW + " | kubectl apply -f - -n team-b", "namespace team-b"),
+        (_CREATE + _PREVIEW + " | kubectl -n team-b apply -f - -n team-a", "namespace team-b"),
         (_CREATE + _PREVIEW + " | kubectl --context staging apply -f -", "unsupported option --context"),
         (_CREATE.replace("kubectl ", "kubectl -n team-b "), "namespace team-b"),
+        (_CREATE.replace("kubectl ", "kubectl -n team-b ") + " -n team-a", "namespace team-b"),
         (_CREATE.replace("kubectl ", "kubectl --context=staging "), "unsupported option --context"),
+        (_CREATE + " --clusterrole=admin", "exactly one --role or --clusterrole"),
+        (_CREATE + " --dry-run client", "use --dry-run=client or --dry-run=server"),
         (_CREATE + " --serviceaccount demo", "<namespace>:<name>"),
         (_CREATE + _PREVIEW + " |& kubectl apply -f -", "plain pipe"),
         ("false && " + _CREATE, "plain pipe"),

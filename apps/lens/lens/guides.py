@@ -483,11 +483,12 @@ def _value_options(words: list[str], options: dict[str, str]) -> tuple[list[str]
     return positional, values
 
 
-def _namespace_flags(words: list[str], index: int) -> list[str]:
+def _namespace_flags(words: list[str], index: int, flags: dict[str, list[str]]) -> list[str]:
+    """Keep every namespace on either side of the verb so each can be checked."""
     positional, options = _value_options(words[1:index], _NAMESPACE_OPTIONS)
     if positional:
         raise ValueError("expected only namespace options before the command verb")
-    return options.get("--namespace", [])
+    return options.get("--namespace", []) + flags.get("--namespace", [])
 
 
 @dataclass
@@ -526,8 +527,9 @@ class _Follower:
                 return _Outcome("admin", f"llmd does not run {program}")
             return _Outcome("refused", f"it runs {program}")
         tools = [segment[0] for segment in raw]
-        if tools[0] in ("kubectl", "oc") and _verb(first)[0] == "create":
-            kind = (_verb(first)[1] or [""])[0]
+        verb, args = _verb(first) if tools[0] in ("kubectl", "oc") else ("", [])
+        if verb == "create":
+            kind = args[0] if args else ""
             if kind in ("rolebinding", "clusterrolebinding"):
                 if expanded is None:
                     return _Outcome("refused", "its variables have no value")
@@ -539,11 +541,11 @@ class _Follower:
                     return _Outcome("yours", "llmd does not create namespaces; the namespace exists already")
                 if kind == "secret":
                     return _Outcome("yours", "create the Secret yourself; the plan checks that it exists")
-        if len(raw) == 2 and tools == ["kubectl", "kubectl"] and _verb(first)[0] == "kustomize":
+        if tools == ["kubectl", "kubectl"] and verb == "kustomize":
             if expanded is None:
                 return _Outcome("refused", "its variables have no value")
             return self.apply(expanded[1], group, step, piped=_verb(expanded[0])[1])
-        if len(raw) == 1 and tools[0] in ("kubectl", "oc") and _verb(first)[0] == "apply":
+        if len(raw) == 1 and verb == "apply":
             if expanded is None:
                 return _Outcome("refused", "its variables have no value")
             return self.apply(expanded[0], group, step)
@@ -620,9 +622,9 @@ class _Follower:
         if binding_kind not in ("rolebinding", "clusterrolebinding"):
             return _Outcome("refused", "expected RoleBinding or ClusterRoleBinding")
         cluster_scoped = binding_kind == "clusterrolebinding"
-        role_flags = (
-            {"--clusterrole": "ClusterRole"} if cluster_scoped else {"--role": "Role", "--clusterrole": "ClusterRole"}
-        )
+        role_flags = {"--clusterrole": "ClusterRole"}
+        if not cluster_scoped:
+            role_flags["--role"] = "Role"
         subject_flags = {"--user": "User", "--group": "Group"}
         options = {
             **_NAMESPACE_OPTIONS,
@@ -631,7 +633,7 @@ class _Follower:
         }
         try:
             names, flags = _value_options(words[index + 2 :], options)
-            namespaces = _namespace_flags(words, index) + flags.get("--namespace", [])
+            namespaces = _namespace_flags(words, index, flags)
             if cluster_scoped and namespaces:
                 raise ValueError("ClusterRoleBinding must not specify a namespace")
             roles = [(kind, name) for flag, kind in role_flags.items() for name in flags.get(flag, [])]
@@ -752,7 +754,7 @@ def _stdin_apply_namespaces(words: list[str]) -> list[str]:
     positional, flags = _value_options(words[index + 1 :], options)
     if positional or flags.get("--filename") != ["-"]:
         raise ValueError("expected kubectl apply -f -")
-    return _namespace_flags(words, index) + flags.get("--namespace", [])
+    return _namespace_flags(words, index, flags)
 
 
 def _is_helm_install(words: list[str]) -> bool:
