@@ -1101,14 +1101,24 @@ def test_manual_uses_historical_ranking_when_non_joint_search_fails(monkeypatch)
     assert run.decision_evidence_ids == ["benchmark:test"]
 
 
-def test_agentic_unsupported_recommendation_logs_diagnostic_summary(monkeypatch, caplog):
+@pytest.mark.parametrize("joint_search", [False, True])
+def test_agentic_uses_manual_draft_when_search_and_history_fail(monkeypatch, caplog, joint_search):
     from llm_d_lens.agentic.generator import CandidateGenerationResult
 
-    service = _shared_service(monkeypatch)
+    service = _shared_service(monkeypatch, joint_search=joint_search)
     monkeypatch.setattr(service._historical_seed_retriever, "recommendations", lambda *_args, **_kwargs: [])
 
-    class Provider:
-        settings = OpenAIPlannerSettings(base_url="http://provider", model="generator-model")
+    async def unavailable(*_args, **_kwargs):
+        raise ValueError("No matching search evidence in this fixture.")
+
+    monkeypatch.setattr(AgenticDeploymentService, "_generate_manual_joint", staticmethod(unavailable))
+    provider = OpenAICompatiblePlanner("https://example.test", "generator-model")
+    monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", lambda _id: provider)
+
+    async def recommend(*_args, **_kwargs):
+        pytest.fail("The AI must not rank a draft without recommendation evidence.")
+
+    monkeypatch.setattr(provider, "recommend", recommend)
 
     async def generate(*_args, structured_search, **_kwargs):
         await structured_search["run"]()
@@ -1127,34 +1137,26 @@ def test_agentic_unsupported_recommendation_logs_diagnostic_summary(monkeypatch,
         )
 
     monkeypatch.setattr("llm_d_lens.agentic.service.AICandidateGenerator.generate", generate)
-    request = _shared_request(
-        mode="agentic",
-        forbidden_features=["external_kv_cache", "prefix_routing"],
+    requirements = {
+        "forbidden_features": [] if joint_search else ["external_kv_cache", "prefix_routing"],
+        "workload": {"prefixReuse": False, "prefillHeavy": False},
+    }
+    request = _shared_request(mode="agentic", joint_search=joint_search, **requirements).model_copy(
+        update={"ai_provider_id": "test-provider", "planner_prompt": "Prefer fewer GPUs."}
     )
-    facts = PlanningFacts(model_weight_gib=8, vram_per_gpu_gib=32, free_gpu_count=4)
+    manual = asyncio.run(service.create(_shared_request(joint_search=joint_search, **requirements)))
+    with caplog.at_level("WARNING", logger="llm_d_lens.agentic.service"):
+        run = asyncio.run(service.create(request))
 
-    with (
-        caplog.at_level("WARNING", logger="llm_d_lens.agentic.service"),
-        pytest.raises(ValueError, match="No validated search or historical data"),
-    ):
-        asyncio.run(
-            service._generate_structured(
-                request,
-                Provider(),
-                "cluster-a",
-                facts,
-                None,
-                [],
-                None,
-                None,
-                None,
-                "diagnostic-test-run",
-            )
-        )
-
+    assert run.recommendation_source == manual.recommendation_source == "default_draft"
+    assert run.selected_candidate == manual.selected_candidate
+    assert run.decision == manual.decision
+    assert run.decision.action == "cannot_satisfy"
+    assert run.candidates[0].score is None
+    assert run.planner == "deterministic"
     assert "event=agentic_recommendation_unavailable" in caplog.text
-    assert "run_id=diagnostic-test-run" in caplog.text
-    assert "search_mode=non_joint" in caplog.text
+    assert f"run_id={run.id}" in caplog.text
+    assert f"search_mode={'joint' if joint_search else 'non_joint'}" in caplog.text
     assert "search_attempted=True" in caplog.text
     assert "search_failure=No matching search evidence in this fixture." in caplog.text
     assert "search_returned_candidates=0" in caplog.text

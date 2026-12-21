@@ -1061,7 +1061,6 @@ class AgenticDeploymentService:
                 len(validation.rejected),
                 len(generation["matching_proposal_candidate_ids"]),
             )
-            raise ValueError("No validated search or historical data supports an Agentic recommendation.")
         defaults = self._eligible_structured(
             manual_combinations(
                 [
@@ -1186,7 +1185,7 @@ class AgenticDeploymentService:
                 item.model_copy(update={"score": 1 - index / len(ranked), "score_source": "aisimulate"})
                 for index, item in enumerate(ranked)
             ]
-        if provider is not None and preference:
+        if source != "default_draft" and provider is not None and preference:
             try:
                 return await provider.recommend(
                     facts,

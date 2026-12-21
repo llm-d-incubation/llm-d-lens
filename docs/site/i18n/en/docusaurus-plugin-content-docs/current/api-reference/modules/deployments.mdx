@@ -358,11 +358,14 @@ are equal, the simulator order is preserved.
 The QPS search offers 5% extra
 load and requires at least the requested rate in simulated completed requests
 (or simulated goodput when latency targets are provided).
-If joint search is unavailable, Manual checks compatible configurations without
-joint simulation. A completed joint search with no match does not trigger a
-plain-topology fallback. Source validation
-requires the planned topology and only the candidate's selected offload/routing features, and
-does not reuse simulated metrics as deployment SLA evidence.
+If the selected search returns no usable candidates, both Manual and Agentic
+planning look for compatible historical evidence. If none qualifies, both modes
+offer a deterministic, minimum-GPU aggregated draft that meets the hard constraints,
+or report an error if no such draft fits. The API labels this result `default_draft`:
+it is not AI-ranked and does not establish performance or SLA compliance. Source
+validation requires the planned topology and only the candidate's selected
+offload/routing features, and does not reuse simulated metrics as deployment SLA
+evidence.
 
 #### Full Guide source composition
 
