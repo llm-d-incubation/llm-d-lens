@@ -109,7 +109,9 @@ def render(
         return Rendered(*_kustomize(stack.path, stack.id, runner, tools))
     root = stack.source.root
     guide = guides.load_guide(stack.path, stack.id)
-    followed = guides.follow(guide, root, namespace=namespace, overrides=dict(variables or {}))
+    followed = guides.follow(
+        guide, root, namespace=namespace, overrides=dict(variables or {}), selected_from=stack.selected_from
+    )
     documents: list[dict[str, Any]] = []
     commands = []
     if not any(finding.severity == "error" for finding in followed.findings):

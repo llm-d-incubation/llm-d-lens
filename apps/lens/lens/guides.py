@@ -410,6 +410,19 @@ def _tokens(line: str) -> list[str]:
     return list(lexer)
 
 
+def _redirect(token: str) -> bool:
+    return set(token) <= set("<>&") and ("<" in token or ">" in token)
+
+
+def _plain_pipeline(tokens: list[str]) -> bool:
+    return (
+        tokens.count("|") <= 1
+        and tokens[:1] != ["|"]
+        and tokens[-1:] != ["|"]
+        and not any(word in _SEPARATORS or word == "|&" or _redirect(word) for word in tokens)
+    )
+
+
 def _commands(tokens: list[str]) -> list[list[list[str]]]:
     """Commands separated by ``;``, ``&&`` and ``||``, each a pipeline of words; redirections and
     braces are left out."""
@@ -423,7 +436,7 @@ def _commands(tokens: list[str]) -> list[list[list[str]]]:
             commands.append([[]])
         elif token in _PIPES:
             commands[-1].append([])
-        elif set(token) <= set("<>&") and ("<" in token or ">" in token):
+        elif _redirect(token):
             segment = commands[-1][-1]
             if segment and segment[-1] in ("0", "1", "2"):
                 segment.pop()
@@ -433,12 +446,48 @@ def _commands(tokens: list[str]) -> list[list[list[str]]]:
     return [[segment for segment in pipeline if segment] for pipeline in commands if any(pipeline)]
 
 
-def _verb(words: list[str]) -> tuple[str, list[str]]:
-    """A kubectl or helm verb and the words after it, skipping global flags before the verb."""
+def _verb_index(words: list[str]) -> int:
     index = 1
     while index < len(words) and words[index].startswith("-"):
         index += 2 if words[index] in ("-n", "--namespace", "--context", "--kubeconfig") else 1
+    return index
+
+
+def _verb(words: list[str]) -> tuple[str, list[str]]:
+    """A kubectl or helm verb and the words after it, skipping global flags before the verb."""
+    index = _verb_index(words)
     return (words[index], words[index + 1 :]) if index < len(words) else ("", [])
+
+
+_NAMESPACE_OPTIONS = {"-n": "--namespace", "--namespace": "--namespace"}
+
+
+def _value_options(words: list[str], options: dict[str, str]) -> tuple[list[str], dict[str, list[str]]]:
+    """Read an explicit allowlist of value flags, with either a separate or an attached value."""
+    positional: list[str] = []
+    values: dict[str, list[str]] = {}
+    args = iter(words)
+    for word in args:
+        if not word.startswith("-"):
+            positional.append(word)
+            continue
+        flag, equals, value = word.partition("=")
+        if flag not in options:
+            raise ValueError(f"unsupported option {flag}")
+        if flag == "--dry-run" and not equals:
+            raise ValueError("use --dry-run=client or --dry-run=server")
+        value = value if equals else next(args, "")
+        if not value or (not equals and value.startswith("-") and value != "-"):
+            raise ValueError(f"{flag} requires a value")
+        values.setdefault(options[flag], []).append(value)
+    return positional, values
+
+
+def _namespace_flags(words: list[str], index: int) -> list[str]:
+    positional, options = _value_options(words[1:index], _NAMESPACE_OPTIONS)
+    if positional:
+        raise ValueError("expected only namespace options before the command verb")
+    return options.get("--namespace", [])
 
 
 @dataclass
@@ -453,7 +502,15 @@ class _Follower:
     def __init__(self, guide: Guide, root: Path, env: Environment, namespace: str) -> None:
         self.guide, self.root, self.env, self.namespace = guide, root, env, namespace
 
-    def command(self, raw: list[list[str]], expanded: list[list[str]] | None, group: str, step: str):
+    def command(
+        self,
+        raw: list[list[str]],
+        expanded: list[list[str]] | None,
+        group: str,
+        step: str,
+        *,
+        plain_pipeline: bool = True,
+    ):
         """What one command (a pipeline) of a step means."""
         first = raw[0]
         if first[0] == "export" or all(_ASSIGNMENT.match(word) for word in first):
@@ -471,15 +528,17 @@ class _Follower:
         tools = [segment[0] for segment in raw]
         if tools[0] in ("kubectl", "oc") and _verb(first)[0] == "create":
             kind = (_verb(first)[1] or [""])[0]
-            rest = [segment for segment in raw[1:] if not _is_apply_stdin(segment)]
-            if kind in ("namespace", "ns") and not rest:
-                return _Outcome("yours", "llmd does not create namespaces; the namespace exists already")
-            if kind == "secret" and not rest:
-                return _Outcome("yours", "create the Secret yourself; the plan checks that it exists")
-            if kind == "rolebinding" and not rest:
+            if kind in ("rolebinding", "clusterrolebinding"):
                 if expanded is None:
                     return _Outcome("refused", "its variables have no value")
-                return self.create_rolebinding(expanded[0], group, step)
+                if not plain_pipeline or len(raw) != len(expanded):
+                    return _Outcome("refused", "expected a direct RBAC binding command or a plain pipe to apply")
+                return self.create_rbac_binding(expanded, group, step)
+            if all(_is_apply_stdin(segment) for segment in raw[1:]):
+                if kind in ("namespace", "ns"):
+                    return _Outcome("yours", "llmd does not create namespaces; the namespace exists already")
+                if kind == "secret":
+                    return _Outcome("yours", "create the Secret yourself; the plan checks that it exists")
         if len(raw) == 2 and tools == ["kubectl", "kubectl"] and _verb(first)[0] == "kustomize":
             if expanded is None:
                 return _Outcome("refused", "its variables have no value")
@@ -501,6 +560,13 @@ class _Follower:
             tool = changing[0] in ("kubectl", "oc", "helm")
             return _Outcome("admin", "for an administrator" if tool else f"llmd does not run {changing[0]}")
         return _Outcome("refused", f"it runs {' '.join(changing[:2])}")
+
+    def _namespace_outcome(self, namespace: str | None, group: str) -> _Outcome | None:
+        if namespace not in (None, self.namespace):
+            return _Outcome("admin" if group != "deploy" else "refused", f"it applies to namespace {namespace}")
+        if namespace is None and group != "deploy":
+            return _Outcome("admin", "no target namespace specified, for an administrator")
+        return None
 
     def apply(self, words: list[str], group: str, step: str, piped: list[str] | None = None) -> _Outcome:
         """``kubectl apply -k DIR`` / ``-f FILE`` (or ``-f -`` after ``kubectl kustomize DIR``)."""
@@ -528,12 +594,8 @@ class _Follower:
             return _Outcome("refused", "it names nothing to apply")
         if "://" in target:
             return _Outcome("admin", "a manifest from the network; llmd reads only the source's files")
-        if namespace not in (None, self.namespace):
-            if group != "deploy":
-                return _Outcome("admin", f"it applies to namespace {namespace}")
-            return _Outcome("refused", f"it applies to namespace {namespace}")
-        if namespace is None and group != "deploy":
-            return _Outcome("admin", "cluster-wide, for an administrator")
+        if outcome := self._namespace_outcome(namespace, group):
+            return outcome
         path = self._local(target)
         if path is None:
             return _Outcome("refused", f"{target} is outside the source checkout")
@@ -548,67 +610,76 @@ class _Follower:
             return _Outcome("refused", f"{shown} holds no Kubernetes manifests")
         return _Outcome("unit", f"read {shown}", [Unit("manifests", step, path=path)])
 
-    def create_rolebinding(self, words: list[str], group: str, step: str) -> _Outcome:
-        """Statically synthesize a ``RoleBinding`` from ``kubectl create rolebinding ...``."""
-        _, rest = _verb(words)
-        # Drop the ``rolebinding`` subcommand word.
-        args = rest[1:] if rest and rest[0] == "rolebinding" else rest
-        name: str | None = None
-        namespace: str | None = None
-        role_ref: dict[str, str] | None = None
-        subjects: list[dict[str, str]] = []
-        index = 0
-        while index < len(args):
-            word = args[index]
-            flag, eq_val = word.split("=", 1) if "=" in word else (word, None)
-            following = eq_val if eq_val is not None else (args[index + 1] if index + 1 < len(args) else None)
-            step_by = 1 if eq_val is not None else 2
-            if not word.startswith("-") and name is None:
-                name, index = word, index + 1
-            elif flag in ("-n", "--namespace") and following is not None:
-                namespace, index = following, index + step_by
-            elif flag in ("--role", "--clusterrole") and following is not None:
-                if role_ref is not None:
-                    return _Outcome("refused", "kubectl create rolebinding specifies multiple roles")
-                role_kind = "ClusterRole" if flag == "--clusterrole" else "Role"
-                role_ref = {"apiGroup": "rbac.authorization.k8s.io", "kind": role_kind, "name": following}
-                index += step_by
-            elif flag == "--serviceaccount" and following is not None:
-                if ":" in following:
-                    sa_ns, sa_name = following.split(":", 1)
-                    if not sa_ns or not sa_name:
-                        return _Outcome("refused", f"invalid --serviceaccount {following!r}")
-                else:
-                    sa_ns, sa_name = namespace or self.namespace, following
-                subjects.append({"kind": "ServiceAccount", "name": sa_name, "namespace": sa_ns})
-                index += step_by
-            elif flag in ("--user", "--group") and following is not None:
-                subj_kind = "User" if flag == "--user" else "Group"
-                subjects.append({"kind": subj_kind, "name": following, "apiGroup": "rbac.authorization.k8s.io"})
-                index += step_by
-            elif flag == "--dry-run" or flag in ("-o", "--output"):
-                if following is None and flag in ("-o", "--output"):
-                    return _Outcome("refused", f"kubectl create rolebinding missing value for {flag}")
-                has_val = following is not None and (eq_val is not None or not args[index + 1].startswith("-"))
-                index += step_by if has_val else 1
-            else:
-                return _Outcome("refused", f"kubectl create rolebinding {word}")
-        if not name or role_ref is None:
-            return _Outcome("refused", "kubectl create rolebinding requires a name and --role or --clusterrole")
-        if namespace not in (None, self.namespace):
-            if group != "deploy":
-                return _Outcome("admin", f"it applies to namespace {namespace}")
-            return _Outcome("refused", f"it applies to namespace {namespace}")
-        if namespace is None and group != "deploy":
-            return _Outcome("admin", "cluster-wide, for an administrator")
+    def create_rbac_binding(self, pipeline: list[list[str]], group: str, step: str) -> _Outcome:
+        """Synthesize direct binding creates and client-generated YAML applied from stdin."""
+        words, *downstream = pipeline
+        index = _verb_index(words)
+        if words[0] not in ("kubectl", "oc") or words[index] != "create":
+            return _Outcome("refused", "expected kubectl create binding")
+        binding_kind = words[index + 1]
+        if binding_kind not in ("rolebinding", "clusterrolebinding"):
+            return _Outcome("refused", "expected RoleBinding or ClusterRoleBinding")
+        cluster_scoped = binding_kind == "clusterrolebinding"
+        role_flags = (
+            {"--clusterrole": "ClusterRole"} if cluster_scoped else {"--role": "Role", "--clusterrole": "ClusterRole"}
+        )
+        subject_flags = {"--user": "User", "--group": "Group"}
+        options = {
+            **_NAMESPACE_OPTIONS,
+            **{flag: flag for flag in (*role_flags, *subject_flags, "--serviceaccount", "--dry-run", "--output")},
+            "-o": "--output",
+        }
+        try:
+            names, flags = _value_options(words[index + 2 :], options)
+            namespaces = _namespace_flags(words, index) + flags.get("--namespace", [])
+            if cluster_scoped and namespaces:
+                raise ValueError("ClusterRoleBinding must not specify a namespace")
+            roles = [(kind, name) for flag, kind in role_flags.items() for name in flags.get(flag, [])]
+            if len(names) != 1 or len(roles) != 1:
+                raise ValueError("expected one name and exactly one --role or --clusterrole")
+            dry_run, output = flags.get("--dry-run", []), flags.get("--output", [])
+            if downstream:
+                if dry_run != ["client"] or output != ["yaml"] or len(downstream) != 1:
+                    raise ValueError("expected --dry-run=client -o yaml piped to kubectl apply -f -")
+                apply_namespaces = _stdin_apply_namespaces(downstream[0])
+                if cluster_scoped and apply_namespaces:
+                    raise ValueError("ClusterRoleBinding apply must not specify a namespace")
+                namespaces += apply_namespaces
+            elif dry_run or output:
+                if dry_run in (["client"], ["server"]) and len(output) <= 1:
+                    return _Outcome("read")
+                raise ValueError("direct create must not use --dry-run or --output")
+            if not cluster_scoped:
+                for namespace in namespaces or [None]:
+                    if outcome := self._namespace_outcome(namespace, group):
+                        return outcome
+            api_group = "rbac.authorization.k8s.io"
+            subjects = [
+                {"kind": kind, "name": name, "apiGroup": api_group}
+                for flag, kind in subject_flags.items()
+                for name in flags.get(flag, [])
+            ]
+            for account in flags.get("--serviceaccount", []):
+                parts = account.split(":")
+                if len(parts) != 2 or not all(parts):
+                    raise ValueError("--serviceaccount must be <namespace>:<name>")
+                subjects.append({"kind": "ServiceAccount", "name": parts[1], "namespace": parts[0]})
+        except ValueError as error:
+            return _Outcome("refused", str(error))
+        name = names[0]
+        kind, role = roles[0]
+        document_kind = "ClusterRoleBinding" if cluster_scoped else "RoleBinding"
+        metadata = {"name": name}
+        if not cluster_scoped:
+            metadata["namespace"] = self.namespace
         doc: dict[str, Any] = {
-            "apiVersion": "rbac.authorization.k8s.io/v1",
-            "kind": "RoleBinding",
-            "metadata": {"name": name, "namespace": namespace or self.namespace},
-            "roleRef": role_ref,
+            "apiVersion": f"{api_group}/v1",
+            "kind": document_kind,
+            "metadata": metadata,
+            "roleRef": {"apiGroup": api_group, "kind": kind, "name": role},
             "subjects": subjects,
         }
-        summary = f"RoleBinding/{name}"
+        summary = f"{document_kind}/{name}"
         return _Outcome("unit", f"synthesize {summary}", [Unit("inline", step, documents=(doc,), summary=summary)])
 
     def helm(self, words: list[str], step: str) -> _Outcome:
@@ -671,6 +742,17 @@ class _Follower:
 
 def _is_apply_stdin(segment: list[str]) -> bool:
     return segment[:1] in (["kubectl"], ["oc"]) and _verb(segment)[0] == "apply" and "-" in segment
+
+
+def _stdin_apply_namespaces(words: list[str]) -> list[str]:
+    index = _verb_index(words)
+    if words[0] not in ("kubectl", "oc") or words[index : index + 1] != ["apply"]:
+        raise ValueError("expected kubectl apply -f -")
+    options = {**_NAMESPACE_OPTIONS, "-f": "--filename", "--filename": "--filename"}
+    positional, flags = _value_options(words[index + 1 :], options)
+    if positional or flags.get("--filename") != ["-"]:
+        raise ValueError("expected kubectl apply -f -")
+    return _namespace_flags(words, index) + flags.get("--namespace", [])
 
 
 def _is_helm_install(words: list[str]) -> bool:
@@ -736,10 +818,75 @@ def _shown_command(raw_line: str) -> str:
     return text if len(text) <= 110 else text[:107] + "..."
 
 
-def follow(guide: Guide, root: Path, *, namespace: str, overrides: dict[str, str]) -> Followed:
+def _parent_guide_overrides(guide: Guide, selected_from: str, overrides: dict[str, str]) -> dict[str, str] | Finding:
+    """Resolve the caller's topology selectors before evaluating guide variables."""
+    allowed = next((item.get("values", []) for item in guide.variables() if item["name"] == "TOPOLOGY"), [])
+    selectors: list[tuple[str, str]] = []
+    if "TOPOLOGY" in overrides:
+        chosen = overrides["TOPOLOGY"]
+        selectors.append((chosen, f"TOPOLOGY={chosen}"))
+    directory = Path(selected_from).name
+    if directory in allowed:
+        selectors.append((directory, f"directory {selected_from}"))
+
+    normalized = overrides.copy()
+    provider = overrides.get("INFRA_PROVIDER", "")
+    prefix, separator, name = provider.partition("/")
+    if separator and prefix in allowed:
+        if not name:
+            return Finding(
+                "error", "guide-provider-required", f"INFRA_PROVIDER={provider} must include a provider after {prefix}/"
+            )
+        selectors.append((prefix, f"INFRA_PROVIDER={provider}"))
+        normalized["INFRA_PROVIDER"] = name
+
+    if len({topology for topology, _ in selectors}) > 1:
+        return Finding(
+            "error",
+            "guide-topology-conflict",
+            "Conflicting topology selectors: " + ", ".join(label for _, label in selectors),
+            hint="Make the directory, TOPOLOGY, and INFRA_PROVIDER prefix agree.",
+        )
+    selected = selectors[0][0] if selectors else None
+    if len(allowed) > 1 and selected not in allowed:
+        return Finding(
+            "error",
+            "guide-topology-required",
+            f"{selected_from} resolves to guide {guide.id}; choose a topology explicitly with --var TOPOLOGY=VALUE",
+            hint=f"Allowed values: {', '.join(allowed)}.",
+        )
+    if selected is not None:
+        normalized["TOPOLOGY"] = selected
+    return normalized
+
+
+def follow(guide: Guide, root: Path, *, namespace: str, overrides: dict[str, str], selected_from: str = "") -> Followed:
     """The units a guide's steps apply to ``namespace``, every step's outcome, and the findings."""
-    env = environment(guide, root, namespace=namespace, overrides=overrides)
     result = Followed()
+    if selected_from:
+        resolved = _parent_guide_overrides(guide, selected_from, overrides)
+        if isinstance(resolved, Finding):
+            result.findings.append(resolved)
+            return result
+        overrides = resolved
+    env = environment(guide, root, namespace=namespace, overrides=overrides)
+    if selected_from:
+        selected = overrides.get("TOPOLOGY")
+        topology = env.get("TOPOLOGY")
+        if selected is not None and topology != selected:
+            result.findings.append(
+                Finding(
+                    "error",
+                    "guide-topology-conflict",
+                    f"Guide environment changed TOPOLOGY from {selected!r} to {topology!r}",
+                    hint="Check the guide's env.source files for assignments to TOPOLOGY.",
+                )
+            )
+            return result
+        detail = f"{selected_from} resolves to guide {guide.id}"
+        if topology:
+            detail += f" with TOPOLOGY={topology}"
+        result.findings.append(Finding("info", "guide-parent-selected", detail))
     follower = _Follower(guide, root, env, namespace)
     sections: dict[str, list[str]] = {}
     for group in ("prerequisites", "deploy"):
@@ -809,7 +956,8 @@ def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: st
     outcomes = []
     for line in _lines(step.get("run") or ""):
         try:
-            raw = _commands(_tokens(line))
+            raw_tokens = _tokens(line)
+            raw = _commands(raw_tokens)
         except ValueError:
             outcomes.append((line, _Outcome("refused", "its quoting cannot be read")))
             continue
@@ -824,7 +972,8 @@ def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: st
                 outcomes.append((line, _Outcome("refused", "it runs a command substitution")))
             continue
         try:
-            expanded = _commands(_tokens(follower.env.expand(line)))
+            expanded_tokens = _tokens(follower.env.expand(line))
+            expanded = _commands(expanded_tokens)
         except _UnsetError as unset:
             expanded, reason = None, unset.reason
         except ValueError:
@@ -833,8 +982,11 @@ def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: st
             reason = ""
             if len(expanded) != len(raw):
                 expanded, reason = None, "a variable holds shell operators"
+        plain_pipeline = expanded is not None and _plain_pipeline(raw_tokens) and _plain_pipeline(expanded_tokens)
         for position, pipeline in enumerate(raw):
-            outcome = follower.command(pipeline, expanded[position] if expanded else None, group, path)
+            outcome = follower.command(
+                pipeline, expanded[position] if expanded else None, group, path, plain_pipeline=plain_pipeline
+            )
             if outcome.state == "refused" and reason and outcome.detail == "its variables have no value":
                 outcome.detail = reason
             outcomes.append((line, outcome))

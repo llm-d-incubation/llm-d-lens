@@ -41,6 +41,7 @@ class Stack:
     id: str  # the path in the source, e.g. guides/optimized-baseline
     kind: str  # guide | kustomize | manifests
     source: Source
+    selected_from: str = ""  # a subdirectory that resolved to its parent guide
 
     @property
     def path(self) -> Path:
@@ -241,7 +242,8 @@ def source_stacks(source: Source, runner: Runner, prefix: str = "") -> list[Stac
 def find_stack(source: Source, reference: str, *, runner: Runner | None = None, listed=None) -> Stack:
     """A stack by its path in the source: a guide, a kustomize unit, a directory of manifests, or one
     file. A directory with none of those walks up to the nearest parent directory that has a
-    ``guide.yaml``. A path the source does not have is looked up among the listed stacks (``listed``,
+    ``guide.yaml`` below the checkout root, keeping the selected subdirectory for guide variant checks.
+    A path the source does not have is looked up among the listed stacks (``listed``,
     or :func:`list_stacks` with ``runner``) by the end of their path: ``optimized-baseline`` finds
     ``guides/optimized-baseline`` when no other listed stack ends the same way."""
     reference = reference.strip().strip("/")
@@ -272,7 +274,9 @@ def find_stack(source: Source, reference: str, *, runner: Runner | None = None, 
             if parent == root or not parent.is_relative_to(root):
                 break
             if (parent / GUIDE_FILE).is_file():
-                return Stack(id=parent.relative_to(root).as_posix(), kind="guide", source=source)
+                return Stack(
+                    id=parent.relative_to(root).as_posix(), kind="guide", source=source, selected_from=identifier
+                )
     if path.exists():
         raise UsageError(f"{reference} holds no Kubernetes manifests and no {GUIDE_FILE}")
     raise NotFoundError(
