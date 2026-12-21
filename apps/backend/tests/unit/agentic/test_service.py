@@ -4184,3 +4184,60 @@ def test_approve_threads_target_namespace_and_non_admin_node_label_fallback(monk
     assert isinstance(resp_cap_401, JSONResponse)
     assert resp_cap_401.status_code == 401
     assert json.loads(resp_cap_401.body)["code"] == "kubeconfig_unauthorized"
+
+
+def test_approve_requires_reviewed_source_and_performance_gap_acknowledgment(tmp_path):
+    from llm_d_lens.agentic.models import AgenticApprovalRequest, AgenticCandidate, AgenticDeploymentRun
+    from llm_d_lens.configuration.plan_models import ConfigurationPlan, DeploymentRequirements
+
+    service = AgenticDeploymentService(snapshot_store=PlanningSnapshotStore(tmp_path / "snapshots"))
+    run = AgenticDeploymentRun(
+        id="run-gap-1",
+        status=AgenticDeploymentStatus.AWAITING_APPROVAL,
+        request=_request(),
+        selected_candidate=AgenticCandidate(
+            id="optimized-baseline-tp1-r1",
+            provider_ref="optimized-baseline",
+            replicas=1,
+            tensor_parallel_size=1,
+            required_gpus=1,
+            max_model_len=8192,
+            gpu_memory_utilization=0.9,
+            rationale="Fallback candidate",
+        ),
+        performance_gaps=["The selected recommendation has not been verified by simulation."],
+        configuration_plan=ConfigurationPlan(
+            plan_id="plan-gap-1",
+            mode="manual",
+            requirements=DeploymentRequirements(model="Qwen/Qwen3-8B"),
+            configuration={"checksum": "chk-1", "provider_ref": "optimized-baseline", "content": {}},
+        ),
+    )
+    service._runs[run.id] = run
+
+    with pytest.raises(ValueError, match="Review and validate the source configuration"):
+        asyncio.run(
+            service.approve(
+                run.id,
+                approval=AgenticApprovalRequest(
+                    configuration_checksum="chk-1",
+                    acknowledge_performance_gap=True,
+                ),
+            )
+        )
+
+    run.configuration_plan.source_bundle = {"files": [{"name": "deployment.yaml", "content": "kind: Service\n"}]}
+    run.configuration_plan.validation = {"status": "resources_checked"}
+    run.configuration_plan.endpoints = [{"value": "svc:80"}]
+
+    with pytest.raises(ValueError, match="Explicitly acknowledge the performance gaps"):
+        asyncio.run(
+            service.approve(
+                run.id,
+                source_endpoint="svc:80",
+                approval=AgenticApprovalRequest(
+                    configuration_checksum="chk-1",
+                    acknowledge_performance_gap=False,
+                ),
+            )
+        )

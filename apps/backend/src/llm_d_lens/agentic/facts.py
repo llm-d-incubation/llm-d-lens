@@ -53,7 +53,13 @@ from llm_d_lens.estimate_tools.aic.service import (
 from llm_d_lens.hardware.models import HardwareProfile
 from llm_d_lens.hardware.registry import all_profiles
 
-from .planner import AICCandidatePrediction, PlanningFacts, public_rag_workload, resolve_workload_signals
+from .planner import (
+    CPU_CACHE_BUFFER_SHARE,
+    AICCandidatePrediction,
+    PlanningFacts,
+    public_rag_workload,
+    resolve_workload_signals,
+)
 from .planning_requirements import NumericRequirement, enrich_planning_requirements
 
 _GIB = 1024**3
@@ -914,22 +920,8 @@ def _joint_report_candidates(
     return list(candidates.values()), None
 
 
-async def manual_joint_search(
-    resolved: ResolvedPlanningFacts,
-    model: str,
-    *,
-    max_num_seqs: int,
-    max_num_batched_tokens: int,
-    provider_ref: str | None,
-    allow_cpu_offload: bool = True,
-    allow_prefix_routing: bool = True,
-) -> PlanningEvidence:
-    from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
-
-    facts = resolved.facts
-    if not allow_cpu_offload and not allow_prefix_routing:
-        raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
+def _resolve_joint_workload(facts: PlanningFacts) -> tuple[int, int, float, int, float | None]:
+    """Validate and resolve token counts, shared-prefix ratio, and load for joint search."""
     profile = facts.workload_profile
     input_value = profile.mean_input_tokens if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
     output_value = profile.mean_output_tokens if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
@@ -956,16 +948,6 @@ async def manual_joint_search(
         raise ValueError("Joint recommendation shared-prefix ratio must be between 0 and 1.")
     if shared_prefix_ratio > 0 and input_tokens * shared_prefix_ratio < _MIN_SHARED_PREFIX_TOKENS:
         raise ValueError("Joint recommendation needs at least one 16-token shared block.")
-    if facts.free_gpu_count < 1:
-        raise ValueError("Joint recommendation requires available accelerators.")
-    if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
-        raise ValueError("Joint recommendation supports aggregated vLLM or P/D serving.")
-    hardware = _aic_system(resolved.cluster_snapshot.get("hardware") or {})
-    try:
-        backend_version = resolve_backend_version(hardware, "vllm")
-    except NoPerfDatabase as error:
-        raise ValueError(f"No AISimulate vLLM performance database is available for {hardware}.") from error
-    block_size = 16
     concurrency_value = profile.concurrency if profile else None
     qps = profile.request_rate if profile else None
     if concurrency_value is not None and qps is not None:
@@ -973,12 +955,42 @@ async def manual_joint_search(
     concurrency = int(concurrency_value) if concurrency_value else 1
     if concurrency_value is not None and (not concurrency or concurrency != concurrency_value or concurrency > 1024):
         raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
+    return input_tokens, output_tokens, shared_prefix_ratio, concurrency, qps
+
+
+async def manual_joint_search(
+    resolved: ResolvedPlanningFacts,
+    model: str,
+    *,
+    max_num_seqs: int,
+    max_num_batched_tokens: int,
+    provider_ref: str | None,
+    allow_cpu_offload: bool = True,
+    allow_prefix_routing: bool = True,
+) -> PlanningEvidence:
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
+
+    facts = resolved.facts
+    if not allow_cpu_offload and not allow_prefix_routing:
+        raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
+    if facts.free_gpu_count < 1:
+        raise ValueError("Joint recommendation requires available accelerators.")
+    if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
+        raise ValueError("Joint recommendation supports aggregated vLLM or P/D serving.")
+    input_tokens, output_tokens, shared_prefix_ratio, concurrency, qps = _resolve_joint_workload(facts)
+    hardware = _aic_system(resolved.cluster_snapshot.get("hardware") or {})
+    try:
+        backend_version = resolve_backend_version(hardware, "vllm")
+    except NoPerfDatabase as error:
+        raise ValueError(f"No AISimulate vLLM performance database is available for {hardware}.") from error
+    block_size = 16
     load = (
         {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
         if qps is not None
         else {"type": "concurrency", "concurrency": concurrency}
     )
-    budget = min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count) if allow_cpu_offload else 0
+    budget = min(8.0, facts.cpu_buffer_gib * CPU_CACHE_BUFFER_SHARE / facts.free_gpu_count) if allow_cpu_offload else 0
     offload_search_enabled = allow_cpu_offload and budget >= 1
     if allow_cpu_offload and not offload_search_enabled and not allow_prefix_routing:
         raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")

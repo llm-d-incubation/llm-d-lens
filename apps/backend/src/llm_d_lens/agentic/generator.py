@@ -51,6 +51,8 @@ from .planner import (
     OpenAIPlannerSettings,
     PlannedCandidate,
     PlanningFacts,
+    fits_cpu_cache_budget,
+    format_candidate_id,
     latency_target_passes,
     normalize_planning_facts,
     planning_reference_map,
@@ -1627,10 +1629,17 @@ class CandidateValidator:
             reasons.append("insufficient free accelerator cards")
         if proposal.provider_ref == "tiered-prefix-cache" and facts.cpu_buffer_gib < facts.required_cpu_buffer_gib:
             reasons.append("insufficient CPU buffer for tiered prefix cache")
-        if isinstance(proposal, _StructuredProposal) and proposal.native_cpu_cache_gib is not None:
-            instances = proposal.replicas + (proposal.prefill_replicas or 0)
-            if proposal.native_cpu_cache_gib * instances > facts.cpu_buffer_gib:
-                reasons.append("insufficient CPU buffer for native KV offload")
+        if (
+            isinstance(proposal, _StructuredProposal)
+            and proposal.native_cpu_cache_gib is not None
+            and not fits_cpu_cache_budget(
+                proposal.native_cpu_cache_gib,
+                proposal.replicas,
+                proposal.prefill_replicas,
+                facts.cpu_buffer_gib,
+            )
+        ):
+            reasons.append("insufficient CPU buffer for native KV offload")
         return reasons
 
     @staticmethod
@@ -1643,10 +1652,11 @@ class CandidateValidator:
         else:
             topology_id = f"{proposal.provider_ref}-tp{proposal.tensor_parallel_size}-r{proposal.replicas}"
         if isinstance(proposal, _StructuredProposal):
-            if proposal.native_cpu_cache_gib is not None:
-                topology_id += f"-offload-{proposal.native_cpu_cache_gib}"
-            if proposal.prefix_routing is not None:
-                topology_id += f"-router-{int(proposal.prefix_routing)}"
+            return format_candidate_id(
+                topology_id,
+                native_cpu_cache_gib=proposal.native_cpu_cache_gib,
+                prefix_routing=proposal.prefix_routing,
+            )
         return topology_id
 
     @staticmethod

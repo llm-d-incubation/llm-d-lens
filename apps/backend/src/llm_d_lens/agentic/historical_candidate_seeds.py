@@ -24,7 +24,13 @@ from .benchmark_evidence import (
 )
 from .benchmark_store import JsonBenchmarkRecordStore
 from .generator import CandidateProposal, CandidateValidator
-from .planner import PlannedCandidate, PlanningFacts, WeightedBenchmarkSample
+from .planner import (
+    PlannedCandidate,
+    PlanningFacts,
+    WeightedBenchmarkSample,
+    fits_cpu_cache_budget,
+    format_candidate_id,
+)
 from .public_benchmark_record.contracts import EXPERIMENT_RANKING_POLICY, experiment_rank_key
 
 
@@ -287,18 +293,19 @@ class HistoricalCandidateSeedRetriever:
             type(cache) not in (int, float)
             or not isfinite(cache)
             or not 0 < cache <= 1024
-            or cache * (proposal.replicas + (proposal.prefill_replicas or 0)) > 0.25 * facts.cpu_buffer_gib
+            or not fits_cpu_cache_budget(cache, proposal.replicas, proposal.prefill_replicas, facts.cpu_buffer_gib)
         ):
             return None
         accepted = validator.validate(facts, [proposal]).accepted
         if not accepted:
             return None
         candidate = accepted[0]
-        suffix = "" if routing is None else "-prefix" if routing else "-load"
-        if cache is not None:
-            suffix += f"-cpu-cache-{float(cache)!r}"
         candidate = candidate.model_copy(
-            update={"id": candidate.id + suffix, "prefix_routing": routing, "native_cpu_cache_gib": cache}
+            update={
+                "id": format_candidate_id(candidate.id, native_cpu_cache_gib=cache, prefix_routing=routing),
+                "prefix_routing": routing,
+                "native_cpu_cache_gib": cache,
+            }
         )
         return None if candidate_requirement_errors(requirements, candidate) else candidate
 

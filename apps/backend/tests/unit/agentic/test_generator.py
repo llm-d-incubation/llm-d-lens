@@ -2311,3 +2311,35 @@ def test_ai_generator_emits_sanitized_progress_events(monkeypatch):
     assert {events[3]["tool"], events[4]["tool"]} == {"get_cluster_overview", "search_candidates"}
     assert all("private reasoning" not in event["message"] for event in events)
     assert all("arguments" not in event for event in events)
+
+
+def test_structured_candidate_validator_enforces_quarter_cpu_buffer_limit():
+    from llm_d_lens.agentic.generator import _StructuredTopology
+
+    facts = PlanningFacts(
+        free_gpu_count=4,
+        vram_per_gpu_gib=80,
+        model_weight_gib=16,
+        cpu_buffer_gib=40,
+        model_name="Qwen/Qwen3-8B",
+    )
+    within_budget = _StructuredTopology(
+        topology_mode="agg",
+        replicas=2,
+        tensor_parallel_size=1,
+        native_cpu_cache_gib=5.0,
+        rationale="2 * 5 = 10 GiB <= 25% of 40 GiB",
+    ).to_proposal()
+    over_budget = _StructuredTopology(
+        topology_mode="agg",
+        replicas=2,
+        tensor_parallel_size=1,
+        native_cpu_cache_gib=6.0,
+        rationale="2 * 6 = 12 GiB > 25% of 40 GiB",
+    ).to_proposal()
+
+    result = CandidateValidator().validate(facts, [within_budget, over_budget])
+
+    assert [item.native_cpu_cache_gib for item in result.accepted] == [5.0]
+    assert len(result.rejected) == 1
+    assert "insufficient CPU buffer for native KV offload" in result.rejected[0].rejection_reasons
