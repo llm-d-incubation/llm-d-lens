@@ -24,7 +24,6 @@ import {
     parseDeploymentCleanupHandoff,
     requirementsFromRun,
     streamAgenticRecommendation,
-    streamAgenticRefinement,
     verifiedTargetNamespacesMap,
     verifyDeploymentBootstrap,
     verifyDeploymentCleanup,
@@ -315,32 +314,6 @@ test('agentic recommendation stream preserves events across response chunks', as
         ['complete', { id: 'run-1' }],
     ]);
 });
-
-test('agentic recalculation streams through the run-specific refine endpoint', async (t) => {
-    const encoder = new TextEncoder();
-    t.mock.method(globalThis, 'fetch', async (url, options) => {
-        assert.equal(url, '/api/agentic-deployments/run%2F1/refine/stream');
-        assert.deepEqual(JSON.parse(options.body), { planner_prompt: 'prefer latency' });
-        return new Response(new ReadableStream({
-            start(controller) {
-                controller.enqueue(encoder.encode('event: progress\ndata: {"phase":"scoring","status":"running"}\n\n'));
-                controller.enqueue(encoder.encode('event: complete\ndata: {"id":"run/1","status":"awaiting_approval"}\n\n'));
-                controller.close();
-            },
-        }));
-    });
-    const events = [];
-
-    await streamAgenticRefinement(
-        'run/1', { planner_prompt: 'prefer latency' }, (...event) => events.push(event),
-    );
-
-    assert.deepEqual(events, [
-        ['progress', { phase: 'scoring', status: 'running' }],
-        ['complete', { id: 'run/1', status: 'awaiting_approval' }],
-    ]);
-});
-
 
 test('explicit method and SLOs survive planning and restoration', () => {
     const values = { ...DEFAULT_REQUIREMENTS, providerRef: 'optimized-baseline', tpotMs: '40',

@@ -278,10 +278,6 @@ export function streamAgenticRecommendation(payload, onEvent, signal) {
     return streamSseRequest('/api/agentic-deployments/stream', payload, onEvent, signal);
 }
 
-export function streamAgenticRefinement(runId, payload, onEvent, signal) {
-    return streamSseRequest(`/api/agentic-deployments/${encodeURIComponent(runId)}/refine/stream`, payload, onEvent, signal);
-}
-
 /** Checked state and planning intent of the user-selectable optimizations; no cluster access. */
 export function previewOptimizations({ model, objective = 'balanced', maxAccelerators, inputTokens, outputTokens, prefixReuse, requiredFeatures = [], forbiddenFeatures = [], availableAccelerators }) {
     const positive = value => (Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null);

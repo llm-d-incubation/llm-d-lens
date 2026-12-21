@@ -75,10 +75,6 @@ class AgenticDeploymentCreateRequest(StandardKubernetesServiceRequest):
     )
 
 
-class AgenticCandidateRefinementRequest(BaseModel):
-    planner_prompt: str = Field(min_length=1, max_length=2_000)
-
-
 class OptimizationPreviewRequest(BaseModel):
     requirements: DeploymentRequirements
     available_accelerators: int | None = Field(

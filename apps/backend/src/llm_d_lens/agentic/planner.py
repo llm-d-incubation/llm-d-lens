@@ -54,14 +54,11 @@ logger = logging.getLogger(__name__)
 PlannerProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 _PROVIDER_GUIDANCE = (
-    "- optimized-baseline: vLLM with llm-d prefix-affinity and load-aware routing; useful for repeated prefixes, "
-    "multiple replicas, or uneven request load.\n"
-    "- pd-disaggregation: separate prefill and decode roles; useful for prefill-heavy or long-input workloads.\n"
-    "- tiered-prefix-cache: vLLM with tiered prefix caching that uses available CPU buffer for eligible KV/cache data "
-    "to relieve GPU VRAM pressure.\n"
-    "- precise-prefix-cache-routing: vLLM deployment with precise prefix-cache routing.\n"
-    "- predicted-latency-routing: compare predicted latency across serving replicas; routing only unless the "
-    "operator granted streaming admission, which you cannot grant or infer."
+    "- optimized-baseline (agg): aggregated vLLM deployment; combine with orthogonal optimizations such as "
+    "native_cpu_cache_gib (native CPU KV cache offload) and prefix_routing (prefix-aware KV routing) when "
+    "supported and beneficial.\n"
+    "- pd-disaggregation (disagg): separate prefill and decode roles for prefill-heavy or long-input workloads; "
+    "can also combine with compatible orthogonal optimizations such as native_cpu_cache_gib and prefix_routing."
 )
 
 
@@ -1533,9 +1530,9 @@ class OpenAICompatiblePlanner:
             "Supporting passages are qualitative documents, never measurements. "
             "Do not invent or return historical case, measurement, or document identifiers.\n"
             "2. Consider TTFT, TPOT, and throughput targets, but all supplied candidates remain eligible for scoring. "
-            "A null performance_estimate is unknown, not zero. AIC supports only aggregated and disaggregated "
-            "topologies; when performance_estimate_applicability is not_applicable, the missing estimate is neutral "
-            "and must not lower, exclude, or penalize that guide. Among candidates with comparable estimates that "
+            "A null performance_estimate is unknown, not zero. When performance_estimate_applicability is "
+            "not_applicable, the missing estimate is neutral and must not lower, exclude, or penalize that "
+            "candidate. Among candidates with comparable estimates that "
             "miss the same latency targets, prioritize the smaller relative SLO violation before GPU savings. "
             "Do not claim a relaxed estimate satisfies the original SLO.\n"
             "3. After hard constraints, operator_preference must be the primary scoring criterion.\n"

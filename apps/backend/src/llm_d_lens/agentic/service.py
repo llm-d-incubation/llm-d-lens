@@ -23,7 +23,7 @@ from llm_d_lens.agentic.public_benchmark_record.case_retrieval import (
     candidate_evidence_results,
     resolve_internal_cases,
 )
-from llm_d_lens.ai_providers.client import AIProviderClientError, AIRequestRecord
+from llm_d_lens.ai_providers.client import AIProviderClientError
 from llm_d_lens.auth.contracts import Principal
 from llm_d_lens.capacity import ValidationParams, evaluate_capacity
 from llm_d_lens.cluster.sessions import require_active_session
@@ -33,7 +33,6 @@ from llm_d_lens.configuration.decision_engine import (
     candidate_mechanisms,
     candidate_requirement_errors,
     manual_combinations,
-    rank_manual_candidates,
     resolved_plan,
     workload_applicability,
 )
@@ -76,7 +75,6 @@ from .historical_candidate_seeds import HistoricalCandidateSeedRetriever
 from .models import (
     AgenticCandidate,
     AgenticCandidateExclusion,
-    AgenticCandidateRefinementRequest,
     AgenticCandidateSelectionRequest,
     AgenticDecisionMetadata,
     AgenticDeploymentCreateRequest,
@@ -444,56 +442,29 @@ class AgenticDeploymentService:
             hardware_snapshot=hardware_snapshot,
         )
         run_id = str(uuid4())
-        recommendation_source = None
+        structured_request = (
+            request
+            if request.requirements is not None
+            else request.model_copy(update={"requirements": DeploymentRequirements(model=request.model)})
+        )
         with self._snapshot_store.capture_requests(run_id, "generator") as generator_requests:
-            if request.requirements is not None:
-                candidates, generation, resolved, recommendation_source = await self._generate_structured(
-                    request,
-                    provider,
-                    session.server_id,
-                    planning_facts,
-                    operator_preference,
-                    list(internal.records),
-                    hardware_snapshot,
-                    on_progress,
-                    principal_id,
-                    run_id,
-                )
-            else:
-                candidates, generation, resolved = await self._generate_candidates(
-                    provider,
-                    session.server_id,
-                    request.model,
-                    planning_facts,
-                    request.planner_prompt,
-                    provider_requested=bool(request.ai_provider_id) and request.planning_mode == "agentic",
-                    aic_load_target=True,
-                    on_progress=on_progress,
-                    principal_id=principal_id,
-                    authorized_records=list(internal.records),
-                    hardware_snapshot=hardware_snapshot,
-                )
+            candidates, generation, resolved, recommendation_source = await self._generate_structured(
+                structured_request,
+                provider,
+                session.server_id,
+                planning_facts,
+                operator_preference,
+                list(internal.records),
+                hardware_snapshot,
+                on_progress,
+                principal_id,
+                run_id,
+            )
             resolved = with_public_rag_evidence(resolved, public_rag)
             resolved = self._with_cases(resolved, planning_facts, cases)
         if provider is not None and generation["fallback_reason"]:
             raise ValueError(self._ai_failure_message("candidate generation", generation["fallback_reason"]))
         joint_search = recommendation_source == "joint_search"
-        if recommendation_source is None:
-            await self._emit_aic_summary(on_progress, resolved)
-        if request.requirements is not None and recommendation_source is None:
-            checked_candidates = []
-            for candidate in candidates:
-                errors = candidate_requirement_errors(request.requirements, candidate)
-                checked_candidates.append(
-                    candidate.model_copy(
-                        update={
-                            "deployable": candidate.deployable and not errors,
-                            "rejection_reasons": [*candidate.rejection_reasons, *errors],
-                        }
-                    )
-                )
-            candidates = checked_candidates
-        valid_candidate_count = sum(candidate.deployable for candidate in candidates)
         rejected_candidates = [candidate for candidate in candidates if not candidate.deployable]
         validation_message = candidate_validation_message(candidates)
         if joint_search:
@@ -509,123 +480,41 @@ class AgenticDeploymentService:
         planner_name = "deterministic"
         planner_fallback_reason: str | None = None
         planner_model: str | None = None
-        planner_requests: list[AIRequestRecord] = []
-        if recommendation_source is not None:
-            ranked = [item for item in candidates if item.deployable]
-            if not ranked:
-                raise ValueError("No candidate meets the deployment requirements: " + validation_message)
-            decision_facts = resolved.facts
-            selected_candidates = ranked
-            with self._snapshot_store.capture_requests(run_id, "planner") as planner_requests:
-                decision, scored_candidates = await self._score_structured(
-                    decision_facts,
-                    ranked,
-                    recommendation_source,
-                    generation,
-                    provider,
-                    operator_preference,
-                    on_progress,
-                )
-            scoring_source = "aisimulate" if recommendation_source.endswith("_search") else recommendation_source
-            if provider is not None and scored_candidates[0].score_source == "openai-compatible":
-                planner_name = scoring_source = "openai-compatible"
-                planner_model = provider.settings.model
-            ranking_event = {
-                "phase": "joint_ranking" if joint_search else "recommendation_ranking",
-                "status": "complete",
-                "source": scoring_source,
-                "ranking": [
-                    {"rank": rank, "candidate_id": item.id} for rank, item in enumerate(scored_candidates, start=1)
-                ],
-            }
-            await self._emit_progress(
+        ranked = [item for item in candidates if item.deployable]
+        if not ranked:
+            raise ValueError("No candidate meets the deployment requirements: " + validation_message)
+        decision_facts = resolved.facts
+        selected_candidates = ranked
+        with self._snapshot_store.capture_requests(run_id, "planner") as planner_requests:
+            decision, scored_candidates = await self._score_structured(
+                decision_facts,
+                ranked,
+                recommendation_source,
+                generation,
+                provider,
+                operator_preference,
                 on_progress,
-                {
-                    "phase": "scoring",
-                    "status": "complete",
-                    "message": decision.rationale,
-                },
             )
-        else:
-            deterministic = DeterministicPlanner()
-            deterministic_facts, deterministic_candidates, ai_candidates = self._performance_candidates(
-                request.model, resolved.facts, candidates, list(internal.records)
-            )
-            decision, scored_candidates, ranking = deterministic.evaluate(deterministic_facts, deterministic_candidates)
-            decision_facts = deterministic_facts
-            selected_candidates = deterministic_candidates
-            ranking_event = {
-                "phase": "deterministic_ranking",
+        scoring_source = "aisimulate" if recommendation_source.endswith("_search") else recommendation_source
+        if provider is not None and scored_candidates[0].score_source == "openai-compatible":
+            planner_name = scoring_source = "openai-compatible"
+            planner_model = provider.settings.model
+        ranking_event = {
+            "phase": "joint_ranking" if joint_search else "recommendation_ranking",
+            "status": "complete",
+            "source": scoring_source,
+            "ranking": [
+                {"rank": rank, "candidate_id": item.id} for rank, item in enumerate(scored_candidates, start=1)
+            ],
+        }
+        await self._emit_progress(
+            on_progress,
+            {
+                "phase": "scoring",
                 "status": "complete",
-                "ranking": ranking,
-            }
-            if (
-                provider is not None
-                and decision.action == "select_candidate"
-                and any(candidate.deployable for candidate in ai_candidates)
-            ):
-                try:
-                    with self._snapshot_store.capture_requests(run_id, "planner") as planner_requests:
-                        decision, provider_candidates = await provider.recommend(
-                            resolved.facts,
-                            ai_candidates,
-                            operator_prompt=request.planner_prompt,
-                            on_progress=on_progress,
-                        )
-                    if decision.candidate_id not in {candidate.id for candidate in ai_candidates}:
-                        raise OpenAIPlannerError("external planner selected an unvalidated candidate")
-                    scored_candidates = provider_candidates
-                    decision_facts = resolved.facts
-                    selected_candidates = ai_candidates
-                    planner_name = "openai-compatible"
-                    planner_model = getattr(getattr(provider, "settings", None), "model", None)
-                    message = (
-                        f"AI planner ranked {len(provider_candidates)} candidate(s) and selected "
-                        f"{decision.candidate_id}."
-                    )
-                except OpenAIPlannerError as error:
-                    logger.warning("External candidate ranking failed: %s", error)
-                    raise ValueError(self._ai_failure_message("candidate ranking", "invalid_response")) from error
-                except Exception as error:
-                    logger.warning("External candidate ranking failed: %s", error)
-                    raise ValueError(
-                        self._ai_failure_message("candidate ranking", self._planner_failure_reason(error))
-                    ) from error
-            else:
-                message = (
-                    f"Deterministic ranking evaluated {valid_candidate_count} valid candidate(s) and selected "
-                    f"{decision.candidate_id}."
-                )
-            scoring_source = planner_name
-            await self._emit_progress(on_progress, {"phase": "scoring", "status": "complete", "message": message})
-            if decision.action != "select_candidate" or decision.candidate_id is None:
-                raise ValueError("no deployable Agentic candidate: " + "; ".join(decision.unmet_constraints))
-            if request.planning_mode == "manual":
-                manual_requirements = request.requirements or DeploymentRequirements(model=request.model)
-                ranked = rank_manual_candidates(deterministic_candidates, manual_requirements, deterministic_facts)
-                if not ranked:
-                    raise ValueError("No Manual candidate satisfies the configured resource and performance targets.")
-                # Keep recipe diversity, not three sizes of the same mechanism set.
-                scored_candidates = []
-                seen = set()
-                for item in ranked:
-                    signature = (item.provider_ref, item.prefix_routing, bool(item.native_cpu_cache_gib))
-                    if signature not in seen:
-                        scored_candidates.append(item)
-                        seen.add(signature)
-                decision = decision.model_copy(
-                    update={
-                        "candidate_id": scored_candidates[0].id,
-                        "rationale": (
-                            f"Combine applicable optimizations within current capacity. Compared {len(ranked)} "
-                            f"configurations; the {manual_requirements.objective} preference chooses the topology "
-                            "after capability coverage and the concurrency target. Source checks determine the "
-                            "final enabled set."
-                        ),
-                        "slo_status": scored_candidates[0].slo_status,
-                        "slo_confidence": scored_candidates[0].slo_confidence,
-                    }
-                )
+                "message": decision.rationale,
+            },
+        )
         scored_candidate_count = len(scored_candidates)
         scored_candidates, excluded_candidates = _limit_displayed_plan_candidates(
             scored_candidates,
@@ -1376,215 +1265,6 @@ class AgenticDeploymentService:
             resolved,
         )
 
-    async def _generate_candidates(
-        self,
-        provider: Any,
-        cluster_id: str,
-        model: str,
-        facts,
-        operator_prompt: str | None,
-        *,
-        provider_requested: bool,
-        aic_load_target: bool = True,
-        on_progress: ProgressCallback | None = None,
-        principal_id: str | None = None,
-        authorized_records: list[BenchmarkRecord] | None = None,
-        hardware_snapshot: PlanningHardwareSnapshot | None = None,
-    ) -> tuple[list, dict[str, Any], Any]:
-        generation: dict[str, Any] = {
-            "name": "deterministic",
-            "model": None,
-            "fallback_reason": "provider_unavailable" if provider_requested and provider is None else None,
-            "fallback_detail": None,
-            "tool_trace": [],
-            "candidate_proposals": [],
-            "rejected": [],
-        }
-        profile = facts.workload_profile
-        resolved = None
-        if profile and (profile.concurrency is not None or profile.request_rate is not None):
-            resolved = await resolve_planning_facts(cluster_id, model, facts, hardware_snapshot=hardware_snapshot)
-        # With a load target, both modes size topologies from AIC when it supports the model and hardware.
-        if (
-            aic_load_target
-            and resolved is not None
-            and (resolved.facts.aic_predictions or profile.request_rate is not None)
-        ):
-            proposals = [
-                CandidateProposal(
-                    provider_ref="pd-disaggregation" if prediction.mode == "disagg" else "optimized-baseline",
-                    replicas=prediction.replicas,
-                    tensor_parallel_size=prediction.tensor_parallel_size,
-                    prefill_replicas=prediction.prefill_replicas,
-                    prefill_tensor_parallel_size=prediction.prefill_tensor_parallel_size,
-                    rationale="AIC recommendation for the requested load target.",
-                    evidence_ids=["aic:search"],
-                )
-                for prediction in resolved.facts.aic_predictions
-            ]
-            validated = CandidateValidator().validate(resolved.facts, proposals)
-            generation["candidate_proposals"] = [proposal.model_dump() for proposal in proposals]
-            generation["rejected"] = validated.rejected
-            if not validated.accepted:
-                reasons = sorted({reason for item in validated.rejected for reason in item.rejection_reasons})
-                raise ValueError(
-                    "No AIC load-target recommendation passes deployment validation: "
-                    + ("; ".join(reasons) or "AIC returned no matching prediction")
-                    + ". Reduce the load target or select more compatible accelerator capacity."
-                )
-            await self._emit_progress(
-                on_progress,
-                {
-                    "phase": "generation",
-                    "status": "complete",
-                    "message": f"Validated {len(validated.accepted)} AIC load-target recommendation(s).",
-                },
-            )
-            return validated.accepted, generation, resolved
-        if provider is None or not hasattr(provider, "settings"):
-            await self._emit_progress(
-                on_progress,
-                {
-                    "phase": "generation",
-                    "status": "running",
-                    "message": "Generating candidates with deterministic planning.",
-                },
-            )
-            resolved = resolved or await resolve_planning_facts(
-                cluster_id, model, facts, hardware_snapshot=hardware_snapshot
-            )
-            candidates = DeterministicPlanner().candidates(resolved.facts)
-            if provider_requested:
-                candidates, resolved.facts = await self._estimate_fallback_topologies(
-                    model,
-                    candidates,
-                    resolved.facts,
-                    generation["tool_trace"],
-                )
-            candidates, seed_count = await self._merge_historical_seeds(
-                model,
-                resolved.facts,
-                candidates,
-                on_progress=on_progress,
-                records=authorized_records,
-            )
-            generation["historical_seed_count"] = seed_count
-            await self._emit_progress(
-                on_progress,
-                {
-                    "phase": "generation",
-                    "status": "complete",
-                    "message": f"Deterministic planning generated {len(candidates)} candidate(s).",
-                },
-            )
-            return candidates, generation, resolved
-        try:
-            await self._emit_progress(
-                on_progress,
-                {
-                    "phase": "generation",
-                    "status": "running",
-                    "message": "AI generator is gathering planning evidence.",
-                },
-            )
-            result = await AICandidateGenerator(provider.settings, principal_id=principal_id).generate(
-                cluster_id,
-                model,
-                facts,
-                operator_prompt,
-                on_progress=on_progress,
-                hardware_snapshot=hardware_snapshot,
-            )
-            generation["tool_trace"] = result.proposals.tool_trace
-            generation["candidate_proposals"] = [proposal.model_dump() for proposal in result.proposals.candidates]
-            validated = CandidateValidator().validate(result.resolved.facts, result.proposals.candidates)
-            generation["rejected"] = validated.rejected
-            if validated.accepted:
-                validated.accepted, result.resolved.facts = await self._estimate_missing_topologies(
-                    model,
-                    validated.accepted,
-                    result.resolved.facts,
-                    generation["tool_trace"],
-                )
-            if not validated.accepted:
-                generation["fallback_reason"] = "all_ai_candidates_invalid"
-                await self._emit_progress(
-                    on_progress,
-                    {
-                        "phase": "generation",
-                        "status": "fallback",
-                        "message": (
-                            "All AI-generated candidates failed validation; deterministic generation is continuing."
-                        ),
-                    },
-                )
-                candidates = DeterministicPlanner().candidates(result.resolved.facts)
-                candidates, result.resolved.facts = await self._estimate_fallback_topologies(
-                    model,
-                    candidates,
-                    result.resolved.facts,
-                    generation["tool_trace"],
-                )
-                candidates, seed_count = await self._merge_historical_seeds(
-                    model,
-                    result.resolved.facts,
-                    candidates,
-                    on_progress=on_progress,
-                    records=authorized_records,
-                )
-                generation["historical_seed_count"] = seed_count
-                return candidates, generation, result.resolved
-            candidates, seed_count = await self._merge_historical_seeds(
-                model,
-                result.resolved.facts,
-                validated.accepted,
-                on_progress=on_progress,
-                records=authorized_records,
-            )
-            generation["historical_seed_count"] = seed_count
-            generation.update({"name": "ai-mcp", "model": provider.settings.model, "fallback_reason": None})
-            return candidates, generation, result.resolved
-        except CandidateGenerationError as error:
-            logger.warning("AI candidate generation fell back: %s", error)
-            generation["fallback_reason"] = self._generator_failure_reason(error)
-            if generation["fallback_reason"] == "context_budget_exceeded" or any(
-                limit in str(error).lower()
-                for limit in ("too many tool calls", "tool-round limit", "tool-result budget")
-            ):
-                generation["fallback_detail"] = str(error)
-            await self._emit_progress(
-                on_progress,
-                {
-                    "phase": "generation",
-                    "status": "fallback",
-                    "message": "AI candidate generation was unavailable; deterministic generation is continuing.",
-                },
-            )
-            resolved = await resolve_planning_facts(cluster_id, model, facts, hardware_snapshot=hardware_snapshot)
-            candidates = DeterministicPlanner().candidates(resolved.facts)
-            candidates, resolved.facts = await self._estimate_fallback_topologies(
-                model,
-                candidates,
-                resolved.facts,
-                generation["tool_trace"],
-            )
-            candidates, seed_count = await self._merge_historical_seeds(
-                model,
-                resolved.facts,
-                candidates,
-                on_progress=on_progress,
-                records=authorized_records,
-            )
-            generation["historical_seed_count"] = seed_count
-            return candidates, generation, resolved
-
-    @classmethod
-    async def _estimate_fallback_topologies(cls, model, candidates, facts, tool_trace):
-        priority_candidates = DeterministicPlanner().score(facts, candidates)[:3]
-        estimated, facts = await cls._estimate_missing_topologies(model, priority_candidates, facts, tool_trace)
-        estimates_by_id = {candidate.id: candidate for candidate in estimated}
-        return [estimates_by_id.get(candidate.id, candidate) for candidate in candidates], facts
-
     async def _merge_historical_seeds(
         self, model: str, facts, candidates: list, *, on_progress=None, records: list[BenchmarkRecord] | None = None
     ) -> tuple[list, int]:
@@ -1701,218 +1381,6 @@ class AgenticDeploymentService:
                 logger.info("AIC estimate unavailable for candidate %s: %s", candidate.id, error)
                 updated.append(candidate)
         return updated, replace(facts, aic_predictions=tuple(predictions))
-
-    async def refine(
-        self,
-        run_id: str,
-        request: AgenticCandidateRefinementRequest,
-        on_progress: ProgressCallback | None = None,
-        *,
-        principal_id: str | None = None,
-        principal: Principal | None = None,
-    ) -> AgenticDeploymentRun:
-        await self._emit_progress(
-            on_progress,
-            {
-                "phase": "validation",
-                "status": "running",
-                "message": "Validating the current plan and refinement request.",
-            },
-        )
-        run = self._runs.get(run_id)
-        if run is None:
-            raise KeyError("agentic deployment run not found")
-        if run.status != AgenticDeploymentStatus.AWAITING_APPROVAL:
-            raise ValueError("only an awaiting approval Agentic deployment can be recalculated")
-        if run.request.requirements is not None:
-            raise ValueError("Change shared requirements and generate a new plan; the reviewed revision is immutable.")
-        previous = run
-        previous_updated_at = run.updated_at
-        run = run.model_copy(deep=True)
-        provider = OpenAICompatiblePlanner.from_provider_id(run.request.ai_provider_id)
-
-        session = require_active_session(run.request.cluster_session_id)
-        await self._emit_progress(
-            on_progress,
-            {
-                "phase": "validation",
-                "status": "complete",
-                "message": "The current plan is eligible for recalculation.",
-            },
-        )
-        planning_facts = self._planning_only_facts(
-            run.request.planning_facts,
-            max_model_len=run.request.max_model_len,
-            gpu_memory_utilization=run.request.gpu_memory_utilization,
-            operator_preference=request.planner_prompt,
-        )
-        hardware_snapshot = PlanningHardwareSnapshot(session.server_id)
-        planning_facts, public_rag, internal, cases = await self._retrieval_context(
-            session.server_id,
-            run.request.model,
-            planning_facts,
-            principal,
-            on_progress,
-            hardware_snapshot=hardware_snapshot,
-        )
-        deterministic = DeterministicPlanner()
-        with self._snapshot_store.capture_requests(run.id, "generator") as generator_requests:
-            candidates, generation, refreshed = await self._generate_candidates(
-                provider,
-                session.server_id,
-                run.request.model,
-                planning_facts,
-                request.planner_prompt,
-                provider_requested=bool(run.request.ai_provider_id),
-                aic_load_target=run.request.planning_mode == "agentic",
-                on_progress=on_progress,
-                principal_id=principal_id,
-                authorized_records=list(internal.records),
-                hardware_snapshot=hardware_snapshot,
-            )
-            refreshed = with_public_rag_evidence(refreshed, public_rag)
-            refreshed = self._with_cases(refreshed, planning_facts, cases)
-        await self._emit_aic_summary(on_progress, refreshed)
-        validation_message = candidate_validation_message(candidates)
-        await self._emit_progress(
-            on_progress,
-            {
-                "phase": "candidate_validation",
-                "status": "complete",
-                "message": validation_message,
-            },
-        )
-        deterministic_facts, deterministic_candidates, ai_candidates = self._performance_candidates(
-            run.request.model, refreshed.facts, candidates, list(internal.records)
-        )
-        decision, scored_candidates, ranking = deterministic.evaluate(deterministic_facts, deterministic_candidates)
-        if decision.action != "select_candidate" or decision.candidate_id is None:
-            raise ValueError("no deployable Agentic candidate: " + "; ".join(decision.unmet_constraints))
-
-        planner_name = "deterministic"
-        planner_fallback_reason: str | None = None
-        planner_model = None
-        decision_facts = deterministic_facts
-        planner_requests: list[AIRequestRecord] = []
-        if provider is not None:
-            try:
-                with self._snapshot_store.capture_requests(run.id, "planner") as planner_requests:
-                    provider_decision, provider_candidates = await provider.recommend(
-                        refreshed.facts,
-                        ai_candidates,
-                        operator_prompt=request.planner_prompt,
-                        on_progress=on_progress,
-                    )
-                validated_candidate_ids = {candidate.id for candidate in ai_candidates}
-                if provider_decision.candidate_id not in validated_candidate_ids:
-                    raise OpenAIPlannerError("external planner selected an unvalidated candidate")
-                provider_model = getattr(getattr(provider, "settings", None), "model", None)
-                await self._emit_progress(
-                    on_progress,
-                    {
-                        "phase": "scoring",
-                        "status": "complete",
-                        "message": f"AI planner selected {provider_decision.candidate_id} after recalculation.",
-                    },
-                )
-            except Exception as error:
-                logger.warning("External candidate ranking fell back during recalculation: %s", error)
-                planner_fallback_reason = self._planner_failure_reason(error)
-                selected_id = decision.candidate_id
-                await self._emit_progress(
-                    on_progress,
-                    {
-                        "phase": "scoring",
-                        "status": "fallback",
-                        "message": f"AI reranking was unavailable; deterministic ranking selected {selected_id}.",
-                    },
-                )
-            else:
-                decision, scored_candidates = provider_decision, provider_candidates
-                planner_name = "openai-compatible"
-                decision_facts = refreshed.facts
-                planner_model = provider_model
-        else:
-            await self._emit_progress(
-                on_progress,
-                {
-                    "phase": "scoring",
-                    "status": "complete",
-                    "message": f"Deterministic ranking selected {decision.candidate_id} after recalculation.",
-                },
-            )
-        scored_candidate_count = len(scored_candidates)
-        scored_candidates, excluded_candidates = _limit_displayed_plan_candidates(
-            scored_candidates,
-            decision.candidate_id,
-            ai_candidates,
-        )
-        decision = decision.model_copy(update={"fallback_candidate_ids": [item.id for item in scored_candidates[1:]]})
-        selected = scored_candidates[0]
-        run.selected_candidate = self._agentic_candidate(selected)
-        run.candidates = scored_candidates
-        run.excluded_candidates = excluded_candidates
-        run.candidate_evidence = candidate_evidence_results(scored_candidates, cases, decision_facts)
-        run.decision = decision
-        run.planning_evidence = refreshed.evidence
-        run.decision_evidence_ids = self._decision_evidence_ids(decision_facts, selected, decision)
-        run.decision_metadata = self._decision_metadata(
-            planner_name,
-            planner_model,
-            scored_candidate_count,
-        )
-        run.planning_cluster_snapshot = refreshed.cluster_snapshot
-        run.generator = generation["name"]
-        run.generator_model = generation["model"]
-        run.generator_fallback_reason = generation["fallback_reason"]
-        run.generator_fallback_detail = generation["fallback_detail"]
-        run.generator_tool_trace = generation["tool_trace"]
-        run.generator_requests = generator_requests
-        run.planner_requests = planner_requests
-        run.planning_trace = self._planning_trace(
-            run.request,
-            planning_facts,
-            refreshed,
-            generation,
-            candidates,
-            {
-                "phase": "deterministic_ranking",
-                "status": "complete",
-                "ranking": ranking,
-            },
-            scored_candidates,
-            decision,
-            planner_name,
-            planner_fallback_reason,
-        )
-        run.generator_candidate_proposals = generation["candidate_proposals"]
-        run.rejected_candidates = generation["rejected"]
-        run.planner = planner_name
-        run.planner_fallback_reason = planner_fallback_reason
-        run.request = run.request.model_copy(update={"planner_prompt": request.planner_prompt})
-        run.updated_at = datetime.now(UTC)
-        run.optimization = None
-        if (
-            self._runs.get(run_id) is not previous
-            or previous.status != AgenticDeploymentStatus.AWAITING_APPROVAL
-            or previous.updated_at != previous_updated_at
-        ):
-            raise ValueError("Agentic plan changed during recalculation; reload the current plan")
-        assert_case_access(planning_facts.configuration_cases, principal, check_public_sources=True)
-        snapshot = self._snapshot_store.save(run, decision_facts, event="refined")
-        run.planning_snapshot_id = snapshot.snapshot_id
-        run.planning_snapshot_path = snapshot.relative_path
-        self._runs[run.id] = run
-        logger.info(
-            "Agentic plan %s recalculated: generator=%s planner=%s candidates=%d selected=%s fallback=%s",
-            run.id,
-            run.generator,
-            run.planner,
-            len(candidates),
-            decision.candidate_id,
-            run.planner_fallback_reason or run.generator_fallback_reason,
-        )
-        return run
 
     @staticmethod
     def _performance_candidates(

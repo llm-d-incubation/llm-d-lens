@@ -26,7 +26,6 @@ from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
 from .configuration import planning_resource_request
 from .models import (
     AgenticApprovalRequest,
-    AgenticCandidateRefinementRequest,
     AgenticCandidateSelectionRequest,
     AgenticDeploymentCreateRequest,
     AgenticDeploymentRun,
@@ -375,58 +374,6 @@ async def select_agentic_candidate(
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-
-
-@router.post(
-    "/{run_id}/refine",
-    response_model=AgenticDeploymentRun,
-    summary="Ask Lens to refine an Agentic Deployment plan with a new planner prompt.",
-    description=(
-        "Ask Lens to refine an Agentic Deployment plan with a new planner prompt. Use this to request another "
-        "planning pass with tighter constraints or different priorities."
-    ),
-    operation_id="refine_agentic_plan",
-)
-async def refine_agentic_deployment(
-    run_id: str,
-    request: AgenticCandidateRefinementRequest,
-    http_request: Request,
-) -> AgenticDeploymentRun:
-    try:
-        principal = current_principal(http_request)
-        run = service.get(run_id)
-        if run is not None:
-            _require_plan_evidence_access(run, principal)
-        return await service.refine(run_id, request, principal_id=owner_for_create(principal), principal=principal)
-    except KeyError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except ValueError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
-
-
-@router.post("/{run_id}/refine/stream", summary="Refine an Agentic Deployment plan with live progress events.")
-async def stream_refine_agentic_deployment(
-    run_id: str,
-    request: AgenticCandidateRefinementRequest,
-    http_request: Request,
-) -> StreamingResponse:
-    principal = current_principal(http_request)
-    principal_id = owner_for_create(principal)
-    run = service.get(run_id)
-    if run is not None:
-        _require_plan_evidence_access(run, principal)
-
-    return planning_stream_response(
-        lambda on_progress: service.refine(
-            run_id,
-            request,
-            on_progress=on_progress,
-            principal_id=principal_id,
-            principal=principal,
-        ),
-        expected_errors=(KeyError, ValueError),
-        failure_message="Unable to recalculate the Agentic recommendation.",
-    )
 
 
 @router.post(
