@@ -247,8 +247,10 @@ configuration contract, or approval, and cannot directly trigger deployment.
    the same evidence. A second failure stops plan creation. Manual mode runs the same
    deployment search directly, without calling an AI provider.
 5. Only validated search or historical candidates can support an Agentic recommendation. AI
-   proposals may corroborate those candidates but cannot add deployable options. An explicit
-   operator preference can trigger AI reranking of the eligible candidates.
+   proposals may corroborate those candidates but cannot add deployable options. The configured
+   AI provider always ranks the eligible candidates; an explicit operator preference additionally
+   guides that ranking. For each candidate it reviews but omits from the shortlist, the scorer must return
+   a candidate-specific reason, which is displayed with the excluded candidate.
 6. The recommendation remains in `awaiting_approval`. The user may select a different validated
    candidate or start a new plan with different requirements or preferences. A new plan
    reloads live facts and does not modify the previous plan.
@@ -275,10 +277,14 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   independent general-chat requests and remain editable. Cluster inventory is backend-discovered. Manual builds
   immediately without Notes or a workload questionnaire. Workload traits guide
   benefits and tuning, never exclude technically compatible combinations.
-  An explicitly selected AI provider can interpret missing prefix-reuse and
-  prefill-heavy traits from a goal in any language; structured facts take precedence.
-  The interpretation is displayed and editable, never used to invent numeric limits.
-  Interpretation failure is explicit rather than a silently ignored goal.
+  An explicitly selected AI provider can interpret preferences in any language.
+  Explicit mean ISL/OSL (whole tokens) and P95 TTFT/TPOT targets (whole
+  milliseconds) override the corresponding form values before joint search,
+  historical matching and scoring. Unspecified fields are unchanged. Prefix
+  reuse and prefill-heavy traits still only fill unknowns; hardware and other
+  constraints cannot be overridden by this step. The effective requirements
+  are saved with the run and prefill the editable form. Interpretation failure
+  is explicit rather than silently ignoring the preference.
 - Manual can pin `requirements.hard_constraints.providerRef`; candidate filtering,
   revision checks and approval enforce it without substituting another provider.
   Mean input length and optional P95 input length remain independent. TTFT, TPOT

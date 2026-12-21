@@ -129,6 +129,7 @@ class PlannerDecision(BaseModel):
     fallback_candidate_ids: list[str] = Field(default_factory=list)
     confidence: float = Field(ge=0, le=1)
     rationale: str
+    exclusion_reasons: dict[str, str] = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
     reference_material_ids: list[str] = Field(
         default_factory=list,
@@ -160,6 +161,12 @@ class OpenAIPlannerRecommendation(BaseModel):
     scores: dict[str, Annotated[float, Field(ge=0, le=1)]]
     confidence: float = Field(ge=0, le=1)
     rationale: str = Field(min_length=1, max_length=2_000)
+    exclusion_reasons: dict[str, Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=dict)
+
+
+WORKLOAD_PREFERENCE_TOKEN_KEYS = ("inputTokens", "outputTokens")
+WORKLOAD_PREFERENCE_TARGET_KEYS = ("ttftMs", "tpotMs")
+_WORKLOAD_TRAIT_KEYS = ("prefixReuse", "prefillHeavy")
 
 
 class OpenAIPlannerError(RuntimeError):
@@ -419,7 +426,9 @@ def apply_planning_requirements(facts: PlanningFacts, requirements: PlanningRequ
     return replace(facts, workload_profile=profile, requirements=requirements, **values)
 
 
-def normalize_planning_facts(facts: PlanningFacts, preference: str | None) -> PlanningFacts:
+def normalize_planning_facts(
+    facts: PlanningFacts, preference: str | None, *, preference_overrides: frozenset[str] = frozenset()
+) -> PlanningFacts:
     """Normalize only explicit form/text values, retaining their independent sources."""
     if facts.requirements is not None:
         return apply_planning_requirements(facts, facts.requirements)
@@ -437,6 +446,7 @@ def normalize_planning_facts(facts: PlanningFacts, preference: str | None) -> Pl
         normalize_requirements(
             preference,
             form=form,
+            preference_overrides=preference_overrides,
         ),
     )
 
@@ -1699,6 +1709,7 @@ class OpenAICompatiblePlanner:
             fallback_candidate_ids=[candidate.id for candidate in ranked[1:3]],
             confidence=recommendation.confidence,
             rationale=recommendation.rationale,
+            exclusion_reasons=recommendation.exclusion_reasons,
             evidence_ids=[
                 reference
                 for reference in facts.evidence_ids
@@ -1726,6 +1737,10 @@ class OpenAICompatiblePlanner:
                 f"Ranking basis: {ranked_context}. Preserve that ordering unless a relevant explicit user preference "
                 "justifies a change among feasible candidates. Name the preference and trade-off when changing it. "
                 "Never substitute an unknown performance result for evidence of meeting a hard target."
+                "\nReturn exclusion_reasons as an object keyed by every supplied candidate ID omitted from "
+                "candidate_ids (or {} if none). For each exclusion, explain the decisive trade-off or unmet "
+                "preference using that candidate's evidence, in the user's language. Do not cite the shortlist "
+                "size alone, invent measurements, or add entries for selected or unknown IDs."
             )
         client = self._client()
         json_schema = self._recommendation_schema(valid_ids) if self.settings.provider_type != "anthropic" else None
@@ -1760,6 +1775,11 @@ class OpenAICompatiblePlanner:
                 )
                 recommendation = _parse_recommendation(content)
                 self._validate_recommendation(recommendation, valid_ids)
+                if ranked_context is not None and (
+                    len(recommendation.candidate_ids) > 3
+                    or recommendation.exclusion_reasons.keys() != valid_ids.difference(recommendation.candidate_ids)
+                ):
+                    raise OpenAIPlannerError("Expected up to three selected candidates and a reason for each omission.")
                 self._validate_unmet_slo_ranking(facts, candidates, recommendation)
             except (AIProviderClientError, ValueError, OpenAIPlannerError) as error:
                 if attempt:
@@ -1769,6 +1789,8 @@ class OpenAICompatiblePlanner:
                     "Return exactly one valid JSON object "
                     "using only the supplied candidate IDs, with matching candidate_ids and scores keys."
                 )
+                if ranked_context is not None:
+                    retry_instruction += " Provide exclusion_reasons for exactly the omitted candidate IDs."
                 await self._emit_progress(
                     on_progress,
                     "The first AI scoring response was invalid; retrying with a stricter JSON instruction.",
@@ -1782,20 +1804,31 @@ class OpenAICompatiblePlanner:
             return facts, recommendation
         raise AssertionError("AI ranking retry loop must return or raise")
 
-    async def interpret_workload(self, goal: str) -> dict[str, bool | None]:
-        """Extract only explicitly stated workload traits; never infer hardware or numeric limits."""
+    async def interpret_workload(self, goal: str) -> dict[str, bool | int | None]:
+        """Extract explicitly stated workload traits, token lengths and latency targets."""
         client = self._client()
+        numeric_keys = (*WORKLOAD_PREFERENCE_TOKEN_KEYS, *WORKLOAD_PREFERENCE_TARGET_KEYS)
         schema = {
             "type": "object",
             "additionalProperties": False,
-            "properties": {key: {"type": ["boolean", "null"]} for key in ("prefixReuse", "prefillHeavy")},
-            "required": ["prefixReuse", "prefillHeavy"],
+            "properties": {
+                **{key: {"type": ["boolean", "null"]} for key in _WORKLOAD_TRAIT_KEYS},
+                **{key: {"type": ["integer", "null"], "minimum": 1} for key in numeric_keys},
+            },
+            "required": [*_WORKLOAD_TRAIT_KEYS, *numeric_keys],
         }
         try:
             content = await client.complete(
                 system_prompt=(
                     "Extract deployment workload facts from the user's goal, in any language. "
-                    "Return exactly one JSON object with prefixReuse and prefillHeavy, each true, false or null. "
+                    "Return exactly one JSON object. Map mean input sequence length (ISL) to inputTokens and mean "
+                    "output sequence length (OSL) to outputTokens, in tokens. Map the requested P95 time to first "
+                    "token (TTFT) to ttftMs and time per output token (TPOT) to tpotMs. Treat TTFT and TPOT targets "
+                    "without a percentile as P95 and without a unit as milliseconds. Convert explicit seconds to "
+                    "milliseconds and k tokens to thousands. Return positive whole numbers or null. "
+                    "Do not use measured results, other percentiles, examples, ranges, or ambiguous values as targets. "
+                    "Use null for any numeric field not explicitly specified. "
+                    "Return prefixReuse and prefillHeavy as true, false or null. "
                     "prefixReuse is true only for explicitly repeated/shared prompt prefixes or documents. "
                     "prefillHeavy is true only for explicitly long inputs with short outputs or prefill-heavy traffic. "
                     "Use false only for an explicit negative statement; otherwise use null. "
@@ -1809,10 +1842,15 @@ class OpenAICompatiblePlanner:
             result = json.loads(content)
             if (
                 not isinstance(result, dict)
-                or set(result) != {"prefixReuse", "prefillHeavy"}
-                or any(value is not None and type(value) is not bool for value in result.values())
+                or not set(_WORKLOAD_TRAIT_KEYS) <= result.keys() <= schema["properties"].keys()
+                or any(
+                    value is not None and (
+                        type(value) is not bool if key in _WORKLOAD_TRAIT_KEYS else type(value) is not int or value < 1
+                    )
+                    for key, value in result.items()
+                )
             ):
-                raise ValueError("Expected boolean or null workload traits.")
+                raise ValueError("Expected boolean workload traits and positive whole-number workload values or null.")
             return result
         except (AIProviderClientError, ValueError) as error:
             raise OpenAIPlannerError(f"Unable to interpret the deployment goal: {error}") from error
@@ -1859,6 +1897,10 @@ class OpenAICompatiblePlanner:
             raise OpenAIPlannerError("OpenAI-compatible planner selected an invalid candidate")
         if recommendation.scores.keys() != selected:
             raise OpenAIPlannerError("OpenAI-compatible planner returned invalid candidate scores")
+        if not recommendation.exclusion_reasons.keys() <= valid_ids - selected or any(
+            not reason.strip() for reason in recommendation.exclusion_reasons.values()
+        ):
+            raise OpenAIPlannerError("OpenAI-compatible planner returned invalid exclusion reasons")
         highest_score = max(recommendation.scores.values())
         if recommendation.scores[recommendation.candidate_id] != highest_score:
             raise OpenAIPlannerError("OpenAI-compatible planner selected an invalid candidate")

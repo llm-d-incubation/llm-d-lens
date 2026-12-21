@@ -89,6 +89,8 @@ from .models import (
 )
 from .performance_evidence import BenchmarkPerformanceEvidence
 from .planner import (
+    WORKLOAD_PREFERENCE_TARGET_KEYS,
+    WORKLOAD_PREFERENCE_TOKEN_KEYS,
     AICCandidatePrediction,
     DeterministicPlanner,
     OpenAICompatiblePlanner,
@@ -113,6 +115,8 @@ def _limit_displayed_plan_candidates(
     candidates: list[PlannedCandidate],
     selected_id: str | None,
     selection_candidates: list[PlannedCandidate] | None = None,
+    *,
+    ai_exclusion_reasons: dict[str, str] | None = None,
 ) -> tuple[list[PlannedCandidate], list[AgenticCandidateExclusion]]:
     by_id: dict[str, PlannedCandidate] = {}
     for candidate in candidates:
@@ -140,6 +144,11 @@ def _limit_displayed_plan_candidates(
         )
         for candidate in ordered[MAX_DISPLAYED_PLAN_CANDIDATES:]
     ]
+    remaining_reasons = dict(ai_exclusion_reasons or {})
+    for candidate in selection_candidates or []:
+        if candidate.deployable and candidate.id not in by_id and candidate.id != selected_id:
+            if reason := remaining_reasons.pop(candidate.id, None):
+                excluded.append(AgenticCandidateExclusion(candidate=candidate, reason=reason))
     return displayed, excluded
 
 
@@ -308,6 +317,7 @@ class AgenticDeploymentService:
         )
         session = require_active_session(request.cluster_session_id)
         operator_preference = request.planner_prompt
+        preference_overrides: frozenset[str] = frozenset()
         provider = (
             OpenAICompatiblePlanner.from_provider_id(request.ai_provider_id)
             if request.planning_mode == "agentic"
@@ -366,12 +376,7 @@ class AgenticDeploymentService:
                         for item in inventory.get("resources") or []
                     ):
                         raise ValueError(error)
-            if (
-                request.planner_prompt
-                and request.ai_provider_id
-                and provider is not None
-                and any(requirements.workload.get(key) is None for key in ("prefixReuse", "prefillHeavy"))
-            ):
+            if request.planner_prompt and provider is not None:
                 await self._emit_progress(
                     on_progress,
                     {
@@ -384,18 +389,30 @@ class AgenticDeploymentService:
                     interpreted = await provider.interpret_workload(request.planner_prompt)
                 except OpenAIPlannerError as error:
                     raise ValueError(str(error)) from error
-                additions = {
+                traits = {
                     key: value
-                    for key, value in interpreted.items()
-                    if value is not None and requirements.workload.get(key) is None
+                    for key in ("prefixReuse", "prefillHeavy")
+                    if (value := interpreted.get(key)) is not None and requirements.workload.get(key) is None
                 }
-                if additions:
-                    requirements = requirements.model_copy(
-                        update={
-                            "workload": {**requirements.workload, **additions, "interpretationSource": "ai_goal"},
-                            "unknowns": [key for key in requirements.unknowns if key not in additions],
-                        }
-                    )
+                lengths = {
+                    key: value for key in WORKLOAD_PREFERENCE_TOKEN_KEYS if (value := interpreted.get(key)) is not None
+                }
+                targets = {
+                    key: value for key in WORKLOAD_PREFERENCE_TARGET_KEYS if (value := interpreted.get(key)) is not None
+                }
+                preference_overrides = frozenset(lengths) | frozenset(targets)
+                if traits or lengths or targets:
+                    requirements = DeploymentRequirements.model_validate({
+                        **requirements.model_dump(),
+                        "workload": {
+                            **requirements.workload,
+                            **traits,
+                            **lengths,
+                            **({"interpretationSource": "ai_goal"} if traits else {}),
+                        },
+                        "performance_targets": {**requirements.performance_targets, **targets},
+                        "unknowns": [key for key in requirements.unknowns if key not in traits | lengths | targets],
+                    })
                     request = request.model_copy(update={"requirements": requirements})
             workload = requirements.workload
             shared_prefix_percent = workload.get("sharedPrefixPercent")
@@ -458,6 +475,7 @@ class AgenticDeploymentService:
             max_model_len=request.max_model_len,
             gpu_memory_utilization=request.gpu_memory_utilization,
             operator_preference=request.planner_prompt or "",
+            preference_overrides=preference_overrides,
         )
         hardware_snapshot = PlanningHardwareSnapshot(session.server_id)
         planning_facts, public_rag, internal, cases = await self._retrieval_context(
@@ -548,6 +566,7 @@ class AgenticDeploymentService:
             scored_candidates,
             decision.candidate_id,
             selected_candidates,
+            ai_exclusion_reasons=decision.exclusion_reasons,
         )
         decision = decision.model_copy(update={"fallback_candidate_ids": [item.id for item in scored_candidates[1:]]})
         selected = scored_candidates[0]
@@ -1227,7 +1246,7 @@ class AgenticDeploymentService:
                 item.model_copy(update={"score": 1 - index / len(ranked), "score_source": "aisimulate"})
                 for index, item in enumerate(ranked)
             ]
-        if provider is not None and preference:
+        if provider is not None:
             try:
                 return await provider.recommend(
                     facts,
@@ -1520,7 +1539,12 @@ class AgenticDeploymentService:
 
     @staticmethod
     def _planning_only_facts(
-        facts: PlanningFacts, *, max_model_len: int, gpu_memory_utilization: float, operator_preference: str = ""
+        facts: PlanningFacts,
+        *,
+        max_model_len: int,
+        gpu_memory_utilization: float,
+        operator_preference: str = "",
+        preference_overrides: frozenset[str] = frozenset(),
     ) -> PlanningFacts:
         facts = replace(
             facts,
@@ -1536,7 +1560,7 @@ class AgenticDeploymentService:
                 reference for reference in facts.evidence_ids if not reference.startswith("public-rag:")
             ),
         )
-        facts = normalize_planning_facts(facts, operator_preference)
+        facts = normalize_planning_facts(facts, operator_preference, preference_overrides=preference_overrides)
         assert facts.requirements is not None
         return replace(
             facts,

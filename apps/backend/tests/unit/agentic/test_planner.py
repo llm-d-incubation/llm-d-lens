@@ -234,6 +234,34 @@ def test_ai_shortlist_places_winner_first_then_sorts_fallbacks_by_score(monkeypa
     assert ranked[0].score == 1
 
 
+def test_ai_ranked_search_retries_missing_exclusion_reasons(monkeypatch):
+    facts = PlanningFacts(8, 80, 5)
+    candidates = [item for item in DeterministicPlanner().candidates(facts) if item.deployable][:2]
+    winner, omitted = (item.id for item in candidates)
+    reason = "The alternative uses more accelerators without a matching performance gain."
+    attempts = []
+    planner = OpenAICompatiblePlanner("http://provider", "planner")
+
+    async def complete(_client, *, system_prompt, user_content, **_kwargs):
+        assert "exclusion_reasons" in system_prompt
+        attempts.append(user_content)
+        return json.dumps({
+            "candidate_id": winner,
+            "candidate_ids": [winner],
+            "scores": {winner: 1},
+            "confidence": 0.8,
+            "rationale": "Selected the first configuration.",
+            **({"exclusion_reasons": {omitted: reason}} if len(attempts) == 2 else {}),
+        })
+
+    monkeypatch.setattr(planner, "_complete_with_progress", complete)
+    decision, ranked = asyncio.run(planner.recommend(facts, candidates, ranked_context="search rank"))
+    assert len(attempts) == 2
+    assert "exactly the omitted candidate IDs" in attempts[1]
+    assert [item.id for item in ranked] == [winner]
+    assert decision.exclusion_reasons == {omitted: reason}
+
+
 def test_ai_rejects_winner_missing_from_the_scored_shortlist(monkeypatch):
     facts = PlanningFacts(8, 80, 5)
     candidates = [
@@ -720,6 +748,7 @@ def test_planner_selects_the_smallest_feasible_standard_vllm_topology():
     [
         '{"prefixReuse": true, "prefillHeavy": null}',
         '{"prefixReuse": null, "prefillHeavy": false}',
+        '{"prefixReuse": null, "prefillHeavy": null, "inputTokens": 2048, "outputTokens": 256, "ttftMs": 100, "tpotMs": 20}',
     ],
 )
 def test_goal_interpretation_preserves_explicit_traits_and_unknowns(monkeypatch, result):
@@ -727,6 +756,7 @@ def test_goal_interpretation_preserves_explicit_traits_and_unknowns(monkeypatch,
         async def complete(self, **kwargs):
             assert kwargs["user_content"] == "The user goal"
             assert kwargs["json_schema"]["additionalProperties"] is False
+            assert {"inputTokens", "outputTokens", "ttftMs", "tpotMs"} <= set(kwargs["json_schema"]["required"])
             return result
 
     monkeypatch.setattr("llm_d_lens.agentic.planner.client_for", lambda **_kwargs: Client())
@@ -740,6 +770,8 @@ def test_goal_interpretation_preserves_explicit_traits_and_unknowns(monkeypatch,
         '{"prefixReuse": "yes", "prefillHeavy": false}',
         '{"prefixReuse": 1, "prefillHeavy": false}',
         '{"prefixReuse": true, "prefillHeavy": null, "maxAccelerators": 100}',
+        '{"prefixReuse": null, "prefillHeavy": null, "inputTokens": true}',
+        '{"prefixReuse": null, "prefillHeavy": null, "ttftMs": 0}',
         "not JSON",
     ],
 )

@@ -507,7 +507,7 @@ class _FirstCandidateProvider:
 
 
 @pytest.mark.parametrize("preference", [None, "Prefer a single accelerator."])
-def test_structured_agentic_search_is_bound_and_only_reranked_for_explicit_preference(monkeypatch, preference):
+def test_structured_agentic_search_is_bound_and_always_ai_ranked(monkeypatch, preference):
     from llm_d_lens.agentic.planner import PlannerDecision
 
     service = _shared_service(monkeypatch, joint_search=True)
@@ -566,14 +566,26 @@ def test_structured_agentic_search_is_bound_and_only_reranked_for_explicit_prefe
         assert operator_prompt == preference
         assert [item.replicas for item in candidates] == [2, 1]
         calls.append("rerank")
+        if preference is None:
+            return PlannerDecision(
+                action="select_candidate",
+                candidate_id=candidates[0].id,
+                confidence=0.8,
+                rationale="The first candidate matches the balanced objective.",
+            ), candidates
         return PlannerDecision(
             action="select_candidate",
             candidate_id=candidates[1].id,
             confidence=0.8,
             rationale="The operator prefers one accelerator.",
-        ), list(reversed(candidates))
+            exclusion_reasons={candidates[0].id: "This alternative uses two accelerators."},
+        ), [candidates[1]]
 
-    provider = SimpleNamespace(settings=SimpleNamespace(model="fixture"), recommend=recommend)
+    async def interpret(goal):
+        assert goal == preference
+        return {}
+
+    provider = SimpleNamespace(settings=SimpleNamespace(model="fixture"), recommend=recommend, interpret_workload=interpret)
     monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", lambda _id: provider)
     monkeypatch.setattr(AICandidateGenerator, "generate", generate)
     monkeypatch.setattr("llm_d_lens.agentic.facts._supplementary_evidence", evidence)
@@ -586,8 +598,11 @@ def test_structured_agentic_search_is_bound_and_only_reranked_for_explicit_prefe
     run = asyncio.run(service.create(request))
     assert run.recommendation_source == "non_joint_search"
     assert run.selected_candidate.replicas == (1 if preference else 2)
+    assert [(item.candidate.replicas, item.reason) for item in run.excluded_candidates] == (
+        [(2, "This alternative uses two accelerators.")] if preference else []
+    )
     assert run.decision.slo_status == "unknown"
-    assert calls == (["search", "rerank"] if preference else ["search"])
+    assert calls == ["search", "rerank"]
 
 
 def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(monkeypatch):
@@ -1347,7 +1362,13 @@ def test_agentic_goal_fills_unknown_traits_but_preserves_explicit_requirements(m
 
     async def recommend(facts, candidates, **_kwargs):
         planner = DeterministicPlanner()
-        return planner.decide(facts, candidates), planner.score(facts, candidates)
+        decision, ranked = planner.decide(facts, candidates), planner.score(facts, candidates)
+        return decision.model_copy(update={
+            "exclusion_reasons": {
+                item.id: "This alternative is lower ranked for the declared workload."
+                for item in ranked[3:]
+            }
+        }), ranked[:3]
 
     monkeypatch.setattr(provider, "interpret_workload", interpret)
     monkeypatch.setattr(provider, "recommend", recommend)
@@ -1977,7 +1998,7 @@ def test_public_rag_is_queried_before_generation_and_ranking(monkeypatch, tmp_pa
         observation = {
             "item_id": item_id,
             "metric": "ttft",
-            "statistic": "p95" if fallback else None,
+            "statistic": "p99" if fallback else None,
             "value": "125.50",
             "unit": "ms",
             "citation": {"source_revision": f"rev-{len(observations) + 1}", "sha256": "a" * 64},
@@ -2008,6 +2029,10 @@ def test_public_rag_is_queried_before_generation_and_ranking(monkeypatch, tmp_pa
     async def generate(_self, _cluster, _model, facts, _prompt, **kwargs):
         calls.append("generation")
         assert facts.requirements.hardware.device_model == "H100"
+        assert facts.workload_profile.mean_input_tokens == 2048
+        assert facts.workload_profile.mean_output_tokens == 256
+        assert facts.tpot_slo_ms == 20
+        assert kwargs["structured_search"]["requirements"]["workload"]["outputTokens"] == 256
         assert facts.public_rag_evidence[0]["item_id"] == observations[-1]["item_id"]
         assert facts.configuration_cases[0]["experiment_id"] == f"experiment-{observations[-1]['item_id']}"
         assert facts.configuration_cases[0]["ranking"]["queue"] == ("fallback" if fallback else "ranked")
@@ -2030,9 +2055,16 @@ def test_public_rag_is_queried_before_generation_and_ranking(monkeypatch, tmp_pa
     class Provider:
         settings = SimpleNamespace(model="planner")
 
+        async def interpret_workload(self, goal):
+            assert goal == "ISL 2048 OSL 256 TTFT 100 ms TPOT 20 ms"
+            return {"inputTokens": 2048, "outputTokens": 256, "ttftMs": 100, "tpotMs": 20}
+
         async def recommend(self, facts, candidates, **kwargs):
             calls.append("ranking")
             assert facts.requirements.hardware.device_model == "H100"
+            assert facts.workload_profile.mean_input_tokens == 2048
+            assert facts.ttft_slo_ms == 100
+            assert facts.tpot_slo_ms == 20
             reference = f"public-rag:{observations[-1]['item_id']}"
             assert facts.public_rag_evidence[0]["evidence_id"] == reference
             return PlannerDecision(
@@ -2065,6 +2097,22 @@ def test_public_rag_is_queried_before_generation_and_ranking(monkeypatch, tmp_pa
         "llm_d_lens.agentic.service.require_active_session", lambda _id: SimpleNamespace(server_id="cluster-a")
     )
     service = AgenticDeploymentService(snapshot_store=PlanningSnapshotStore(tmp_path))
+    joint_search = service._generate_manual_joint
+
+    async def checked_joint(request, resolved, **kwargs):
+        assert resolved.facts.workload_profile.mean_output_tokens == 256
+        assert resolved.facts.ttft_slo_ms == 100
+        assert request.requirements.performance_targets == {"ttftMs": 100, "tpotMs": 20}
+        return await joint_search(request, resolved, **kwargs)
+
+    def checked_history(_model, facts, requirements, *, records):
+        assert facts.workload_profile.mean_input_tokens == 2048
+        assert requirements.workload["outputTokens"] == 256
+        assert requirements.performance_targets == {"ttftMs": 100, "tpotMs": 20}
+        return []
+
+    monkeypatch.setattr(service, "_generate_manual_joint", checked_joint)
+    monkeypatch.setattr(service._historical_seed_retriever, "recommendations", checked_history)
     events = []
 
     async def progress(event):
@@ -2072,11 +2120,12 @@ def test_public_rag_is_queried_before_generation_and_ranking(monkeypatch, tmp_pa
 
     create_request = _request(
         ai_provider_id="provider",
-        planner_prompt="ISL 2048 OSL 256 TTFT 100",
+        planner_prompt="ISL 2048 OSL 256 TTFT 100 ms TPOT 20 ms",
         requirements={
             "model": "Qwen/Qwen3-8B",
             "cluster_id": "cluster-a",
-            "workload": {"prefixReuse": False, "prefillHeavy": False},
+            "workload": {"prefixReuse": False, "prefillHeavy": False, "inputTokens": 512, "outputTokens": 128},
+            "performance_targets": {"ttftMs": 900, "tpotMs": 25},
         },
     )
     run = asyncio.run(
@@ -2086,6 +2135,9 @@ def test_public_rag_is_queried_before_generation_and_ranking(monkeypatch, tmp_pa
             on_progress=progress,
         )
     )
+    assert run.request.requirements.workload["inputTokens"] == 2048
+    assert run.request.requirements.workload["outputTokens"] == 256
+    assert run.request.requirements.performance_targets == {"ttftMs": 100, "tpotMs": 20}
     created = json.loads((tmp_path / run.planning_snapshot_path).read_text())
     public = next(item for item in created["planning_evidence"] if item["source"] == "public-benchmark-rag")
     assert public["details"]["response"]["evidence"][0]["citation"]["source_revision"] == "rev-1"

@@ -329,6 +329,7 @@ def normalize_requirements(
     model: ModelIdentity | None = None,
     runtime: RuntimeIdentity | None = None,
     provenance: tuple[Provenance, ...] = (),
+    preference_overrides: frozenset[str] = frozenset(),
 ) -> PlanningRequirements:
     """Parse common numeric statements, retaining errors and conflicting sources."""
     numeric: list[NumericRequirement] = []
@@ -344,9 +345,16 @@ def normalize_requirements(
         "tpot_slo_ms": ("tpot", "unspecified", "ms"),
         "end_to_end_latency_slo_ms": ("e2e", "unspecified", "ms"),
     }
+    preference_keys = {"input_tokens": "inputTokens", "output_tokens": "outputTokens", "ttft": "ttftMs", "tpot": "tpotMs"}
     text = text or ""
     for match in _PATTERN.finditer(text):
         field, canonical_unit = _FIELDS[match["field"].lower()]
+        statistic = (match["before"] or match["after"] or "unspecified").lower()
+        # Already resolved into the form; do not reinterpret the same field from raw text.
+        if preference_keys.get(field, "") in preference_overrides and not (
+            field == "input_tokens" and statistic == "p95"
+        ):
+            continue
         text_provenance = Provenance(
             source="text",
             field=field,
@@ -404,7 +412,6 @@ def normalize_requirements(
             continue
         if canonical_unit == "ms" and unit in {"s", "sec", "secs", "second", "seconds", "\u79d2"}:
             value *= 1000
-        statistic = (match["before"] or match["after"] or "unspecified").lower()
         statistic = "mean" if statistic in {"average", "\u5e73\u5747"} else statistic
         operator = (match["op"] or ("<=" if canonical_unit == "ms" else "=")).lower()
         numeric.append(
@@ -442,7 +449,9 @@ def normalize_requirements(
     for key, (field, statistic, unit) in form_fields.items():
         value = form.get(key)
         if value is not None:
-            if unit == "ms":
+            if unit == "ms" and preference_keys.get(field, "") in preference_overrides:
+                statistic = "p95"
+            elif unit == "ms":
                 text_statistics = {item.statistic for item in numeric if item.field == field}
                 if len(text_statistics) == 1:
                     statistic = next(iter(text_statistics))

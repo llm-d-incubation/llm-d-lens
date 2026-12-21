@@ -33,7 +33,7 @@ export function selectedPlanningProvider(providers, preferred) {
     return providers.items.find(item => item.id === preferred)?.id || providers.items[0]?.id || '';
 }
 
-export default function AgenticPlanningControls({ enabled, onEnabledChange, providers, provider, onProviderChange, preference, onPreferenceChange }) {
+export default function AgenticPlanningControls({ enabled, onEnabledChange, providers, provider, onProviderChange, preference, onPreferenceChange, preferenceHelp }) {
     const auth = useAuth();
     return <Panel id="deployment-planner" tone="soft" aria-label="Planning mode" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -58,6 +58,7 @@ export default function AgenticPlanningControls({ enabled, onEnabledChange, prov
                 </div>
                 <label className="block text-xs font-medium text-theme-text">User preference (optional)
                     <Textarea className="mt-1.5" rows={3} maxLength={1800} value={preference} placeholder="For example: prefer lower first-token latency when plans have similar throughput." onChange={event => onPreferenceChange(event.target.value)} />
+                    {preferenceHelp && <span className="mt-1 block font-normal text-theme-muted">{preferenceHelp}</span>}
                 </label>
             </div>
             <FormError message={providers.error} />

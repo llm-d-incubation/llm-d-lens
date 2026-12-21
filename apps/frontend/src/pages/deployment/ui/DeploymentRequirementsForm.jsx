@@ -123,7 +123,8 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                 </details>
                 {value.providerRef && <p role="status" className="text-sm">This saved plan pins a deployment method. <Button type="button" size="xs" variant="link" onClick={() => setValue(current => ({ ...current, providerRef: '' }))}>Remove method restriction</Button></p>}
                 <AgenticPlanningControls enabled={agentic} onEnabledChange={setAgentic} providers={providers} provider={provider} onProviderChange={setPreferredProvider}
-                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))} />
+                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))}
+                    preferenceHelp="Explicit ISL/OSL (tokens) and TTFT/TPOT (ms) here override the corresponding form values." />
                 <div id="deployment-generate" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border pt-4">
                     <p className="text-xs text-theme-muted">No live deployment is changed.</p>
                     <Button type="submit" isLoading={disabled} disabled={submitBlocked}>{submitLabel || (runtime ? 'Rebuild plan' : 'Generate plan')}<ArrowRight size={15} /></Button>

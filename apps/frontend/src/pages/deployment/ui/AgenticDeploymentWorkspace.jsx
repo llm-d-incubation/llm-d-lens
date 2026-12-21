@@ -498,7 +498,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         ...(run?.excluded_candidates || []),
         ...overflowCandidates.map(candidate => ({
             candidate,
-            reason: 'Excluded from display because only the top 3 plans are shown.',
+            reason: run?.decision?.exclusion_reasons?.[candidate.id] || 'No candidate-specific exclusion reason was recorded.',
         })),
     ];
     const [busy, setBusy] = useState(false), [building, setBuilding] = useState(false), [error, setError] = useState(''), [events, setEvents] = useState([]);
