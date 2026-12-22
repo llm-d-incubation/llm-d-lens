@@ -635,9 +635,9 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
         (
             "balanced",
             "throughput_per_gpu",
-            {"concurrency": 4},
+            {"concurrency": 20},
             {},
-            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "prefixReuse": False, "concurrency": 4},
+            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "prefixReuse": False, "concurrency": 20},
             [],
         ),
         (
@@ -711,9 +711,10 @@ def test_manual_joint_search_ranks_simulated_topologies(
             if "concurrency" in load
             else {"type": "constant_rate", "sessions_per_second": load["requestRate"] * 1.05 / 2}
             if "requestRate" in load
-            else {"type": "concurrency", "concurrency": 1}
+            else {"type": "concurrency"}
         )
         assert config["traffic"]["load"] == expected_load
+        assert config["traffic"]["stop"] == {"sessions": max(64, 4 * load.get("concurrency", 0))}
         source = config["traffic"]["source"]
         assert source["new_input_tokens_per_turn"] == workload.get("inputTokens", 4000)
         assert source["output_tokens_per_turn"] == workload.get("outputTokens", 1000)
@@ -1102,6 +1103,131 @@ def test_manual_offers_a_non_recommended_draft_when_search_and_history_fail(monk
     assert run.decision.action == "cannot_satisfy"
     assert run.candidates[0].score is None
     assert run.selected_candidate.provider_ref == "optimized-baseline"
+
+
+@pytest.mark.parametrize("outcome", ["passes", "misses_ttft", "wrong_topology", "unsupported"])
+def test_agentic_joint_capacity_adaptation_requires_exact_simulation(monkeypatch, outcome):
+    from llm_d_lens.agentic.generator import CandidateGenerationResult, _StructuredTopology
+    from llm_d_lens.estimate_tools.aic.service import AICDynamoUnsupportedTopologyError
+
+    service = _shared_service(monkeypatch, joint_search=True)
+    monkeypatch.setattr(service._historical_seed_retriever, "recommendations", lambda *_args, **_kwargs: [])
+    pinned_calls = []
+    broad_inputs = []
+
+    async def resolve(_cluster, _model, requested, **_kwargs):
+        return ResolvedPlanningFacts(
+            facts=replace(requested, free_gpu_count=8, vram_per_gpu_gib=48, cpu_buffer_gib=256, context_length=8192),
+            cluster_snapshot={},
+        )
+
+    async def recommend(config):
+        engine = config["engine"]
+        if engine["mode"] != "aggregated":
+            raise AICDynamoUnsupportedTopologyError("Fixture supports only aggregated.")
+        worker = engine["workers"]["aggregated"]
+        pinned = config["optimizer"]["max_trials"] == 1
+        if pinned:
+            pinned_calls.append(config)
+            assert worker["parallelism"]["tensor"]["choices"] == [4]
+            assert worker["parallelism"]["replicas"]["choices"] == [2]
+            assert config["router"]["policy"] == {"choices": ["kv_router"]}
+            assert worker["kv_cache"]["bytes_per_token"] == 1024
+            assert worker["kv_cache"]["host_offload"]["num_host_blocks"] == 131072
+            assert config["traffic"] == broad_inputs[0]["traffic"]
+            assert config["optimization"] == broad_inputs[0]["optimization"]
+            assert config["evaluation"] == broad_inputs[0]["evaluation"]
+            if outcome == "unsupported":
+                raise AICDynamoUnsupportedTopologyError("Unsupported pinned topology.")
+        else:
+            broad_inputs.append(config)
+        return {
+            "counts": {"evaluated": 1},
+            "candidates": [
+                {
+                    "status": "feasible",
+                    "used_gpus": 8,
+                    "score": 12 if pinned else 9,
+                    "metrics": {"p95_ttft_ms": 220 if pinned and outcome == "misses_ttft" else 125},
+                    "prediction_config": {
+                        "router": {"policy": "kv_router" if pinned else "round_robin"},
+                        "engine": {
+                            "workers": {
+                                "aggregated": {
+                                    **worker,
+                                    "kv_cache": {**worker["kv_cache"], "bytes_per_token": 1024 if pinned else 512},
+                                    "parallelism": {
+                                        "tensor": 4 if pinned else 8,
+                                        "replicas": 2 if pinned and outcome != "wrong_topology" else 1,
+                                    },
+                                }
+                            }
+                        },
+                    },
+                }
+            ],
+        }
+
+    async def generate(*_args, structured_search, **_kwargs):
+        search = await structured_search["run"]()
+        assert search["status"] == "available"
+        assert all(item["tensor_parallel_size"] == 8 for item in search["candidates"])
+        return CandidateGenerationResult(
+            proposals={
+                "candidates": [
+                    _StructuredTopology(
+                        topology_mode="agg",
+                        replicas=replicas,
+                        tensor_parallel_size=tp,
+                        native_cpu_cache_gib=8,
+                        prefix_routing=tp == 4,
+                        rationale="Fit the available GPU groups.",
+                        evidence_ids=[search["candidates"][0]["id"]],
+                    ).to_proposal()
+                    for tp, replicas in ((8, 1), (4, 2), (4, 3))
+                ]
+            },
+            resolved=_resolved_facts(),
+        )
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
+    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "fixture")
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.resolve_backend_version", lambda *_args: "fixture")
+    monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda _model, *, tp_size, pp_size: 4096 // tp_size)
+    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
+    monkeypatch.setattr(AICandidateGenerator, "generate", generate)
+    request = _shared_request(
+        "agentic", hard_constraints={"maxAccelerators": 8}, performance_targets={"ttftMs": 200}
+    )
+    candidates, _, resolved, source = asyncio.run(
+        service._generate_structured(
+            request,
+            SimpleNamespace(settings=SimpleNamespace(model="fixture")),
+            "cluster-a",
+            PlanningFacts(model_weight_gib=16, vram_per_gpu_gib=48, free_gpu_count=8, ttft_slo_ms=200),
+            None,
+            [],
+            None,
+            None,
+            None,
+            "adaptation-test",
+        )
+    )
+    assert source == "joint_search"
+    assert len(pinned_calls) == 1
+    details = next(item.details for item in resolved.evidence if item.id == "aic:dynamo-joint-search")
+    (attempt,) = details["adaptations"]
+    if outcome == "passes":
+        assert "failure" not in attempt
+        assert candidates[0].tensor_parallel_size == 4
+        assert candidates[0].evidence_ids == ["aic:dynamo-joint-search"]
+        assert details["candidates"][0]["optimization_score"] == 12
+    else:
+        assert all(candidate.tensor_parallel_size == 8 for candidate in candidates)
+        assert "failure" in attempt
+        if outcome == "misses_ttft":
+            assert attempt["result"]["metrics"]["p95_ttft_ms"] == 220
+            assert "200" in attempt["failure"]
 
 
 def test_manual_uses_historical_ranking_when_non_joint_search_fails(monkeypatch):
@@ -2461,8 +2587,7 @@ def test_planning_uses_deployment_context_length_and_preserves_workload_signals(
                 vram_per_gpu_gib=32,
                 free_gpu_count=4,
                 context_length=4096,
-                use_case="long-inputs",
-                workload_profile=WorkloadProfile(mean_input_tokens=16384, concurrency=32),
+                workload_profile=WorkloadProfile(mean_input_tokens=16384, concurrency=32, prefill_heavy=True),
                 vllm_arguments=(("enforce-eager", "true"),),
             )
         }
@@ -2472,8 +2597,8 @@ def test_planning_uses_deployment_context_length_and_preserves_workload_signals(
     facts = captured["facts"]
     assert facts.context_length == 32768
     assert facts.gpu_memory_utilization == 0.6
-    assert facts.use_case == "long-inputs"
     assert facts.workload_profile is not None
+    assert facts.workload_profile.prefill_heavy is True
     assert facts.workload_profile.mean_input_tokens == 16384
     assert facts.vllm_arguments == ()
 
@@ -3147,6 +3272,23 @@ def test_shared_planning_preserves_percentiles_end_to_end_target_and_preference(
     assert run.request.planner_prompt == "Prefer simpler operations."
     unknown = asyncio.run(service.create(_shared_request(workload={"inputTokens": 1024})))
     assert unknown.request.planning_facts.workload_profile.p95_input_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("workload", "ratio", "prefill_heavy"),
+    [
+        ({}, None, None),
+        ({"prefixReuse": False, "prefillHeavy": False}, 0, False),
+        ({"sharedPrefixPercent": 60, "inputTokens": 4096, "outputTokens": 128}, 0.6, True),
+    ],
+)
+def test_shared_planning_projects_workload_without_flat_fields(monkeypatch, workload, ratio, prefill_heavy):
+    service = _shared_service(monkeypatch)
+    run = asyncio.run(service.create(_shared_request(workload=workload)))
+    facts = run.request.model_dump()["planning_facts"]
+    assert not {"use_case", "shared_prefix_ratio", "prefill_heavy"} & facts.keys()
+    assert facts["workload_profile"]["shared_prefix_ratio"] == ratio
+    assert facts["workload_profile"]["prefill_heavy"] is prefill_heavy
 
 
 def test_approve_threads_target_namespace_and_non_admin_node_label_fallback(monkeypatch):

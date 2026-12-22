@@ -392,7 +392,7 @@ def test_public_latency_does_not_mix_series_and_preserves_missing_metrics_and_st
 
 def test_public_no_workload_or_latency_returns_all_records_without_inferred_targets():
     records = [_observation(f"record-{index:03}") for index in range(75)]
-    ranked, matches = rank_public_rag_evidence(records, PlanningFacts(8, 80, 5, use_case="code-generation"))
+    ranked, matches = rank_public_rag_evidence(records, PlanningFacts(8, 80, 5))
     assert len(ranked) == 75
     assert all(match["workload"]["requested"] == {} for match in matches)
     assert all(match["latency"]["status"] == "not_requested" for match in matches)
@@ -514,7 +514,7 @@ def test_public_rag_is_public_only_exact_model_and_preserves_citations(
             "Qwen/Qwen3-8B",
             principal,
             cluster_server_id="cluster-a",
-            planning_facts=PlanningFacts(8, 32, 4, use_case="code-generation", workload_profile=profile),
+            planning_facts=PlanningFacts(8, 32, 4, workload_profile=profile),
         )
     )
     query, caller = calls[0]

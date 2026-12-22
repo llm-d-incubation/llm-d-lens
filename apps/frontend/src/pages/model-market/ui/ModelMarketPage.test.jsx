@@ -8,12 +8,38 @@ import { AuthContext } from '../../auth/AuthContext.js';
 import AgenticDeploymentWorkspace from '../../deployment/ui/AgenticDeploymentWorkspace.jsx';
 import ManualDeploymentWorkspace from '../../deployment/ui/ManualDeploymentWorkspace.jsx';
 import { DeploymentRequirementsForm } from '../../deployment/ui/DeploymentRequirementsForm.jsx';
+import SimulationLoadField, { simulationLoadError } from '../../deployment/ui/SimulationLoadField.jsx';
 import { DeploymentPlanReview } from '../../deployment/ui/DeploymentPlanReview.jsx';
 import ModelMarketPage, { ModelCard } from './ModelMarketPage.jsx';
 import { servingArguments } from '../../deployment/api/agenticDeploymentBackend.js';
 import { standardRecommendation } from '../model/standardRecommendation.js';
 
 const authenticated = child => createElement(AuthContext.Provider, { value: { can: () => true } }, child);
+
+function assertSimulationDefaults(html) {
+    assert.match(html, /aria-pressed="true"[^>]*>Concurrency</);
+    assert.match(html, /<input(?=[^>]*aria-label="Concurrent requests")(?=[^>]*placeholder="10 \(recommended default\)")(?=[^>]*value="")(?![^>]* required)[^>]*>/);
+    assert.match(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*If blank, joint simulation starts with 4,000 input \/ 1,000 output tokens and 50% shared prefix/);
+    for (const [label, placeholder] of [
+        ['Mean input tokens', '4,000'],
+        ['Mean output tokens', '1,000'],
+        ['Shared input prefix \\(%\\)', '50%'],
+    ]) {
+        assert.match(html, new RegExp(`${label}<input(?=[^>]*placeholder="${placeholder} \\(simulation default\\)")(?=[^>]*value="")`));
+    }
+    assert.match(html, /not measured traffic/);
+}
+
+test('QPS is required only when selected and accepts positive decimals below 0.01', () => {
+    const html = renderToStaticMarkup(createElement(SimulationLoadField, { loadTarget: 'requestRate', value: '' }));
+    assert.match(html, /<input(?=[^>]*aria-label="Request rate \(QPS\)")(?=[^>]*step="any")(?=[^>]*required="")(?![^>]* min=)[^>]*>/);
+    assert.match(html, /Enter a QPS greater than 0\. Decimals are allowed\./);
+    for (const invalid of ['', '0', '-0.1', 'Infinity', 'abc']) {
+        assert.match(simulationLoadError('requestRate', invalid), /greater than 0/);
+    }
+    assert.equal(simulationLoadError('requestRate', '0.001'), '');
+    assert.equal(simulationLoadError('concurrency', ''), '');
+});
 
 test('model cards retain catalog styling, natural height and full-width model type', () => {
     const html = renderToStaticMarkup(createElement(ModelCard, { model: MODELS[0], onSelect() {} }));
@@ -59,8 +85,7 @@ test('workload inputs are optional hints, not assumed traffic or compatibility g
         assert.match(html, /aria-label="Concurrent requests"[^>]*value=""/);
         assert.match(html, /Load target/);
         assert.match(html, /sizes serving replicas/);
-        assert.match(html, /Mean input tokens<input[^>]*value=""/);
-        assert.match(html, /Mean output tokens<input[^>]*value=""/);
+        assertSimulationDefaults(html);
         assert.match(html, /<details[^>]*><summary[^>]*>Request shape/);
         assert.match(html, /P95 TTFT/);
         assert.match(html, /QPS requires AIC prediction support/);
@@ -156,7 +181,7 @@ test('model catalog preserves search and removes legacy pre-generation runtime c
     assert.match(html, /Restore model defaults/);
     assert.match(html, /Load target[\s\S]*aria-label="Concurrent requests"/);
     assert.doesNotMatch(html, /P95 E2E|P95 input tokens/);
-    assert.match(html, /Mean input tokens/);
+    assertSimulationDefaults(html);
     assert.match(html, /P95 TTFT/);
     assert.match(html, /aria-label="Cluster"/);
     assert.match(html, /aria-label="Deployment name"/);

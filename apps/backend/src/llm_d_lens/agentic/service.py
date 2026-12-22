@@ -73,6 +73,7 @@ from .facts import (
     resolve_planning_facts,
     resolve_public_rag_evidence,
     resolve_retrieval_hardware,
+    simulate_joint_adaptation,
     with_public_rag_evidence,
 )
 from .generator import AICandidateGenerator, CandidateGenerationError, CandidateProposal, CandidateValidator
@@ -98,7 +99,7 @@ from .planner import (
     PlanningFacts,
     WorkloadProfile,
     normalize_planning_facts,
-    resolve_workload_signals,
+    validate_workload_profile,
 )
 from .planning_requirements import Provenance, RuntimeIdentity
 from .planning_snapshot import PlanningSnapshotStore
@@ -235,6 +236,11 @@ def _recommendation_identity(candidate: PlannedCandidate) -> tuple:
     )
 
 
+def _joint_variant(candidate: PlannedCandidate) -> tuple:
+    identity = _recommendation_identity(candidate)
+    return (*identity[:-2], bool(identity[-2]), identity[-1])
+
+
 @dataclass(frozen=True)
 class _StructuredSearchResult:
     resolved: ResolvedPlanningFacts
@@ -295,7 +301,7 @@ class AgenticDeploymentService:
                 "AIC accepts only one load target: Concurrent requests or Request rate (QPS). "
                 "Both were provided; choose one and clear the other because AIC does not support joint load targets."
             )
-        resolve_workload_signals(request.planning_facts)
+        validate_workload_profile(request.planning_facts)
         await self._emit_progress(
             on_progress,
             {
@@ -424,13 +430,6 @@ class AgenticDeploymentService:
                         tpot_slo_ms=tpot_slo_ms,
                         streaming_admission=streaming_admission,
                         end_to_end_latency_slo_ms=requirements.performance_targets.get("e2eMs"),
-                        use_case=(
-                            "long-inputs"
-                            if workload_applicability(requirements)["pd_disaggregation"] is True
-                            else "general-chat"
-                        ),
-                        shared_prefix_ratio=shared_prefix_ratio or 0,
-                        prefill_heavy=workload_applicability(requirements)["pd_disaggregation"] is True,
                         workload_profile=WorkloadProfile(
                             mean_input_tokens=workload.get("inputTokens"),
                             p95_input_tokens=workload.get("p95InputTokens"),
@@ -438,6 +437,7 @@ class AgenticDeploymentService:
                             concurrency=workload.get("concurrency"),
                             request_rate=workload.get("requestRate"),
                             shared_prefix_ratio=shared_prefix_ratio,
+                            prefill_heavy=workload_applicability(requirements)["pd_disaggregation"],
                         ),
                     ),
                 }
@@ -1011,7 +1011,11 @@ class AgenticDeploymentService:
                 candidate_proposals=[proposal.model_dump() for proposal in result.proposals.candidates],
                 rejected=[*generation["rejected"], *validation.rejected],
             )
-            # Proposals can corroborate an exact configuration, but cannot attach new evidence to it.
+            if joint and generated:
+                searched, resolved = await self._validate_joint_adaptations(
+                    resolved, searched, generated, requirements
+                )
+            # Only independently simulated configurations can enter the joint ranking.
             proposed = {_recommendation_identity(item) for item in generated}
             generation["matching_proposal_candidate_ids"] = [
                 item.id for item in searched or history if _recommendation_identity(item) in proposed
@@ -1058,6 +1062,69 @@ class AgenticDeploymentService:
             raise ValueError("No recommendation or default aggregated draft satisfies the hard constraints.")
         draft = min(defaults, key=lambda item: (item.required_gpus, -len(candidate_mechanisms(item)), item.id))
         return [draft], generation, resolved, "default_draft"
+
+    async def _validate_joint_adaptations(
+        self,
+        resolved: ResolvedPlanningFacts,
+        searched: list[PlannedCandidate],
+        generated: list[PlannedCandidate],
+        requirements: DeploymentRequirements,
+    ) -> tuple[list[PlannedCandidate], ResolvedPlanningFacts]:
+        evidence = next((item for item in resolved.evidence if item.id == JOINT_SEARCH_ID), None)
+        if evidence is None:
+            return searched, resolved
+        existing = {_joint_variant(item) for item in searched}
+        pending: dict[tuple, PlannedCandidate] = {}
+        for item in generated:
+            variant = _joint_variant(item)
+            if variant not in existing:
+                pending.setdefault(variant, item)
+        if not pending:
+            return searched, resolved
+
+        slots = asyncio.Semaphore(3)
+
+        async def evaluate(item: PlannedCandidate):
+            try:
+                async with asyncio.timeout(120):
+                    async with slots:
+                        return await simulate_joint_adaptation(evidence, resolved.facts, item)
+            except TimeoutError:
+                return {"candidate_id": item.id, "failure": "Joint adaptation simulation timed out."}, None
+
+        outcomes = await asyncio.gather(*(evaluate(item) for item in pending.values()))
+        rows = list(evidence.details["candidates"])
+        attempts = []
+        candidates = list(searched)
+        for item, (attempt, row) in zip(pending.values(), outcomes, strict=True):
+            attempts.append(attempt)
+            if row is None:
+                continue
+            simulated = item.model_copy(
+                update={
+                    "native_cpu_cache_gib": row["cache_gib"],
+                    "prefix_routing": row["prefix_routing"],
+                    "evidence_ids": [JOINT_SEARCH_ID],
+                }
+            )
+            if not self._eligible_structured([simulated], requirements):
+                attempt["failure"] = "The simulated configuration did not satisfy the deployment requirements."
+                continue
+            candidates.append(simulated)
+            rows.append({**row, "optimization_score": round(row["optimization_score"], 1)})
+
+        rows.sort(key=joint_candidate_rank_key)
+        rank_by_variant = {
+            (*(row[field] for field in JOINT_TOPOLOGY_FIELDS), row["cache_gib"] or 0, row["prefix_routing"]): index
+            for index, row in enumerate(rows)
+        }
+        candidates.sort(key=lambda item: rank_by_variant[_recommendation_identity(item)])
+        updated = evidence.model_copy(
+            update={"details": {**evidence.details, "candidates": rows, "adaptations": attempts}}
+        )
+        return candidates, resolved.model_copy(
+            update={"evidence": [updated if item.id == JOINT_SEARCH_ID else item for item in resolved.evidence]}
+        )
 
     async def _search_structured(
         self,
