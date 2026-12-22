@@ -637,7 +637,13 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
             "throughput_per_gpu",
             {"concurrency": 20},
             {},
-            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "prefixReuse": False, "concurrency": 20},
+            {
+                "inputTokens": 256,
+                "outputTokens": 16,
+                "sharedPrefixPercent": 50,
+                "prefixReuse": False,
+                "concurrency": 20,
+            },
             [],
         ),
         (
@@ -1193,12 +1199,12 @@ def test_agentic_joint_capacity_adaptation_requires_exact_simulation(monkeypatch
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
     monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "fixture")
     monkeypatch.setattr("aisim.sweeper.kv_estimate.resolve_backend_version", lambda *_args: "fixture")
-    monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda _model, *, tp_size, pp_size: 4096 // tp_size)
+    monkeypatch.setattr(
+        "aisim.capacity.estimate_kv_bytes_per_token", lambda _model, *, tp_size, pp_size: 4096 // tp_size
+    )
     monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
     monkeypatch.setattr(AICandidateGenerator, "generate", generate)
-    request = _shared_request(
-        "agentic", hard_constraints={"maxAccelerators": 8}, performance_targets={"ttftMs": 200}
-    )
+    request = _shared_request("agentic", hard_constraints={"maxAccelerators": 8}, performance_targets={"ttftMs": 200})
     candidates, _, resolved, source = asyncio.run(
         service._generate_structured(
             request,

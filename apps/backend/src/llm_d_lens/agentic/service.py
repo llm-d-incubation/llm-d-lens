@@ -1012,9 +1012,7 @@ class AgenticDeploymentService:
                 rejected=[*generation["rejected"], *validation.rejected],
             )
             if joint and generated:
-                searched, resolved = await self._validate_joint_adaptations(
-                    resolved, searched, generated, requirements
-                )
+                searched, resolved = await self._validate_joint_adaptations(resolved, searched, generated, requirements)
             # Only independently simulated configurations can enter the joint ranking.
             proposed = {_recommendation_identity(item) for item in generated}
             generation["matching_proposal_candidate_ids"] = [

@@ -837,9 +837,7 @@ def _finite_number(value: Any) -> float | None:
     return float(value)
 
 
-def _joint_performance_failures(
-    metrics: dict[str, Any], targets: dict[str, float], qps: float | None
-) -> list[str]:
+def _joint_performance_failures(metrics: dict[str, Any], targets: dict[str, float], qps: float | None) -> list[str]:
     failures = [
         f"{key} must be at most {limit:g} (observed: {metrics.get(key)})"
         for key, limit in targets.items()
