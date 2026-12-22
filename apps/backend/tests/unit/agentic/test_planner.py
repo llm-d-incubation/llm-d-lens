@@ -1035,7 +1035,7 @@ def test_planner_generates_registered_guides_independently_of_workload_shape():
                 model_weight_gib=8,
                 vram_per_gpu_gib=32,
                 free_gpu_count=8,
-                shared_prefix_ratio=0.8,
+                workload_profile=WorkloadProfile(shared_prefix_ratio=0.8),
             )
         ),
     )
@@ -2273,7 +2273,7 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     assert system_prompt.index("explicit operator requirements") < system_prompt.index("Provider semantics:")
     assert "Never pad the result with a forbidden topology" in system_prompt
     assert "operator_preference must be the primary scoring criterion" in system_prompt
-    assert "deployment use case and planning_facts workload signals" in system_prompt
+    assert "planning_facts workload signals as scenario-specific ranking guidance" in system_prompt
     assert (
         "Do not let minimum GPU usage override a candidate that better fits significant workload signals"
         in system_prompt
@@ -2323,7 +2323,7 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     )
     context = json.loads(facts_content)
     assert not {"use_case", "shared_prefix_ratio", "prefill_heavy"} & context["planning_facts"].keys()
-    assert context["explicit_workload"] == {}
+    assert context["explicit_workload"] == {"mean_input_tokens": 4096}
     valid_candidate = context["valid_candidates"][0]
     assert valid_candidate["id"] == candidate.id
     assert "resource_policy" not in valid_candidate
