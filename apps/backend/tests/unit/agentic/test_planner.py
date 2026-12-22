@@ -166,9 +166,7 @@ def test_planner_sends_semantic_technique_hints_without_source_or_case_markers(m
     monkeypatch.setattr(planner, "_complete_with_progress", complete)
     decision, _ = asyncio.run(planner.recommend(facts, candidates))
     (request,) = requests
-    context = json.loads(
-        request["user_content"].split("Planning context (JSON):\n", 1)[1].split("\n\nDeployment use case", 1)[0]
-    )
+    context = json.loads(request["user_content"].split("Planning context (JSON):\n", 1)[1])
     (hint,) = context["configuration_cases"][0]["configuration"]["technique_hints"]
     assert hint == {
         "related_provider_ref": "precise-prefix-cache-routing",
@@ -596,9 +594,7 @@ def test_planner_records_only_reference_material_in_actual_budgeted_request(monk
             **{key: value for key, value in kwargs.items() if key not in {"max_tokens", "on_progress"}},
         }
         validate_request_context_budget(planner.settings, request, completion_tokens=8192)
-        context = json.loads(
-            kwargs["user_content"].split("Planning context (JSON):\n", 1)[1].split("\n\nDeployment use case", 1)[0]
-        )
+        context = json.loads(kwargs["user_content"].split("Planning context (JSON):\n", 1)[1])
         requests.append(context)
         return json.dumps(
             {
@@ -1050,7 +1046,7 @@ def test_prefill_heavy_workload_prioritizes_pd_over_default_minimum_gpu_policy()
         model_weight_gib=8,
         vram_per_gpu_gib=32,
         free_gpu_count=4,
-        prefill_heavy=True,
+        workload_profile=WorkloadProfile(prefill_heavy=True),
         aic_predictions=(
             AICCandidatePrediction(mode="agg", tensor_parallel_size=1, replicas=1, throughput_tokens_per_sec=100),
             AICCandidatePrediction(
@@ -1138,7 +1134,7 @@ def test_planner_generates_registered_guides_independently_of_workload_shape():
             model_weight_gib=8,
             vram_per_gpu_gib=32,
             free_gpu_count=8,
-            prefill_heavy=True,
+            workload_profile=WorkloadProfile(prefill_heavy=True),
         )
     )
 
@@ -1149,7 +1145,7 @@ def test_planner_generates_registered_guides_independently_of_workload_shape():
     }
     assert any(candidate.provider_ref == "pd-disaggregation" for candidate in prefill_heavy)
     decision = planner.decide(
-        PlanningFacts(model_weight_gib=8, vram_per_gpu_gib=32, free_gpu_count=8, shared_prefix_ratio=0.8),
+        PlanningFacts(8, 32, 8, workload_profile=WorkloadProfile(shared_prefix_ratio=0.8)),
         planner.candidates(
             PlanningFacts(
                 model_weight_gib=8,
@@ -1308,28 +1304,13 @@ def test_planner_derives_heuristics_from_measured_workload_profile():
     assert planner.decide(facts, candidates).candidate_id.startswith("tiered-prefix-cache")
 
 
-def test_planner_uses_case_defaults_when_workload_profile_is_missing_or_empty():
+@pytest.mark.parametrize(
+    "profile", [None, WorkloadProfile(), WorkloadProfile(shared_prefix_ratio=0, prefill_heavy=False)]
+)
+def test_planner_does_not_assume_prefix_reuse_or_heavy_prefill(profile):
     planner = DeterministicPlanner()
-    common = {"model_weight_gib": 8, "vram_per_gpu_gib": 32, "free_gpu_count": 8}
-
-    code_candidates = planner.candidates(PlanningFacts(use_case="code-generation", **common))
-    long_input_candidates = planner.candidates(
-        PlanningFacts(
-            use_case="long-inputs",
-            workload_profile=WorkloadProfile(),
-            **common,
-        )
-    )
-
-    assert planner.decide(PlanningFacts(use_case="code-generation", **common), code_candidates).candidate_id.startswith(
-        "tiered-prefix-cache"
-    )
-    assert planner.decide(
-        PlanningFacts(use_case="long-inputs", **common), long_input_candidates
-    ).candidate_id.startswith("pd-disaggregation")
-    assert {candidate.provider_ref for candidate in code_candidates} == {
-        candidate.provider_ref for candidate in planner.candidates(PlanningFacts(use_case="general-chat", **common))
-    }
+    facts = PlanningFacts(8, 32, 8, workload_profile=profile)
+    assert planner.decide(facts, planner.candidates(facts)).candidate_id.startswith("optimized-baseline")
 
 
 def test_planner_rejects_incomplete_measured_prefill_profile():
@@ -1382,7 +1363,7 @@ def test_planner_does_not_demote_aic_unsupported_guide_without_latency_slos():
         model_weight_gib=8,
         vram_per_gpu_gib=32,
         free_gpu_count=4,
-        use_case="code-generation",
+        workload_profile=WorkloadProfile(shared_prefix_ratio=0.6),
         aic_predictions=(
             AICCandidatePrediction(
                 mode="agg",
@@ -2458,15 +2439,13 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     assert "Operator preference" in captured["json"]["messages"][1]["content"]
     assert "primary scoring criterion after hard constraints" in captured["json"]["messages"][1]["content"]
     assert "Prefer prefix cache routing when feasible." in captured["json"]["messages"][1]["content"]
-    assert (
-        "Deployment use case (important scenario-specific planning input):"
-        in captured["json"]["messages"][1]["content"]
-    )
-    assert "general-chat" in captured["json"]["messages"][1]["content"]
     facts_content = (
         captured["json"]["messages"][1]["content"].split("Planning context (JSON):\n", 1)[1].partition("\n\n")[0]
     )
-    valid_candidate = json.loads(facts_content)["valid_candidates"][0]
+    context = json.loads(facts_content)
+    assert not {"use_case", "shared_prefix_ratio", "prefill_heavy"} & context["planning_facts"].keys()
+    assert context["explicit_workload"] == {}
+    valid_candidate = context["valid_candidates"][0]
     assert valid_candidate["id"] == candidate.id
     assert "resource_policy" not in valid_candidate
     assert valid_candidate["performance_estimate"] == {

@@ -333,7 +333,8 @@ plan from the same inputs. Neither path establishes a measured optimum.
 Resource limits, workload, request sizes and latency targets are collapsed optional
 sections. Both modes accept mean input/output tokens and P95 TTFT/TPOT SLA
 targets; the **Load target** switch chooses concurrency or QPS. Shared-prompt and long-input hints for Agentic are inferred by
-the AI from the goal and can be corrected after planning in Deployment settings. Manual also has an
+the AI from the goal and can be corrected after planning in Deployment settings. If no shared-prefix
+hint is supplied or inferred, ranking treats it as unknown, not as zero reuse. Manual also has an
 **Optimizations** checklist; unchecked items become forbidden features. With P/D set to
 **Automatic**, a supplied request shape lets AIC compare P/D with aggregated serving.
 Changing P/D to **Required** in Deployment settings excludes aggregated serving. Blank inputs remain
@@ -343,9 +344,16 @@ Manual runs AISimulate joint search by default, comparing CPU KV offload and
 Dynamo prefix routing independently. Turn off one optimization to exclude it;
 turn off both, or disable engine prefix caching, to use regular Manual planning.
 **Shared input prefix (%)** (1–99) optionally sets the simulated shared-prefix ratio.
-Blank workload fields use labeled synthetic defaults; the shared-prefix ratio uses
-the workload profile when available and otherwise defaults to 0%. Supplied mean
-token counts and a load target refine the search. If joint simulation is unavailable
+Both planning modes show the joint simulation's starting defaults before submission:
+4,000 mean input tokens, 1,000 mean output tokens, and 50% shared input prefix.
+Blank fields remain unspecified in the request; these are synthetic assumptions,
+not observed traffic. The simulator may reduce default lengths to fit the context
+window or raise the default prefix share to fit a 16-token block. An explicit
+no-reuse hint uses 0%. Supplied mean token counts and a load target refine the search.
+**Concurrency** is selected by default and shows a recommended value of 10.
+Leave it blank to use AISimulate's native concurrency default for joint simulation.
+If you select **QPS**, enter a number greater than zero before submitting; decimals
+are accepted. If joint simulation is unavailable
 for the hardware or constraints, the plan explains why and checks compatible
 combinations without joint simulation; a completed search with no match does not
 fall back to plain-topology planning. When the tensor-parallel choices share a host-cache block

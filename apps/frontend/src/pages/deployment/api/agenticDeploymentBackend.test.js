@@ -83,7 +83,7 @@ test('restoring a saved plan preserves requirements, unknowns and trial limits',
         DEFAULT_REQUIREMENTS,
         { ...DEFAULT_REQUIREMENTS, objective: 'latency', maxAccelerators: '8', ttftMs: '200', tpotMs: '40',
             inputTokens: '1024', outputTokens: '256', requestRate: '0.5', prefixReuse: 'no',
-            useCase: 'summarization', requiredFeatures: ['pd_disaggregation'],
+            useCase: 'long-inputs', requiredFeatures: ['pd_disaggregation'],
             forbiddenFeatures: ['external_kv_cache'], maxCandidates: '5', maxDuration: '20', allowTrial: true },
     ]) {
         const request = deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider-a');
@@ -126,9 +126,9 @@ test('both modes leave workload traits unspecified by default', () => {
         const request = deploymentPlanningRequest(draft, defaultRequirements(mode), 'session-a', mode, 'provider');
         assert.equal(request.planning_mode, mode);
         assert.equal(request.max_model_len, 40960);
-        assert.equal(request.planning_facts.workload_profile.mean_input_tokens, null);
-        assert.equal(request.planning_facts.workload_profile.mean_output_tokens, null);
-        assert.equal(request.planning_facts.workload_profile.shared_prefix_ratio, null);
+        for (const field of ['workload_profile', 'shared_prefix_ratio', 'prefill_heavy', 'use_case']) {
+            assert.equal(Object.hasOwn(request.planning_facts, field), false);
+        }
         assert.equal(request.planning_facts.ttft_slo_ms, null);
         assert.equal(request.requirements.workload.prefixReuse, null);
         assert.equal(request.requirements.workload.prefillHeavy, null);
@@ -151,9 +151,10 @@ test('both modes leave core optimizations automatic rather than required by defa
 });
 
 test('both modes preserve shared-prefix inputs and Manual joint search accepts default workload values', () => {
-    const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
+    const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '0.001', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
+    assert.equal(request.requirements.workload.requestRate, 0.001);
     assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
     assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, 60);
     assert.equal(deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual').requirements.workload.requestRate, null);
@@ -169,6 +170,7 @@ test('both modes preserve shared-prefix inputs and Manual joint search accepts d
     const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
     assert.equal(defaultWorkloadRequest.requirements.workload.inputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
+    assert.equal(defaultWorkloadRequest.requirements.workload.concurrency, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
     assert.deepEqual(defaultWorkloadRequest.requirements.required_features, []);
     for (const objective of ['cost', 'reliability']) {
@@ -387,7 +389,7 @@ test('explicit method and SLOs survive planning and restoration', () => {
         plannerPrompt: 'Prefer simpler operations.' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'ai');
     assert.equal(request.requirements.hard_constraints.providerRef, 'optimized-baseline');
-    assert.equal(request.planning_facts.workload_profile.mean_input_tokens, null);
+    assert.equal(request.requirements.workload.inputTokens, null);
     assert.equal(request.planning_facts.tpot_slo_ms, 40);
     assert.deepEqual(requirementsFromRun({ request }), values);
     for (const invalid of [{ tpotMs: '0' }, { plannerPrompt: 'x'.repeat(1801) }]) {

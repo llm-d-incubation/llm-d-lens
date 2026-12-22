@@ -300,7 +300,11 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   ranking is the default; ties favor more compatible optimizations, then fewer
   accelerators. Agentic requires the corresponding MCP search tool and can
   change the ranking for an explicit operator preference without breaking hard
-  constraints. If search produces no usable ranking, consider validated
+  constraints. Placeable capacity adaptations proposed by the Agentic generator
+  are simulated as fixed joint variants with the original workload and objective.
+  Only exact simulator results that satisfy the same performance constraints enter
+  the ranking; planning evidence records adaptation attempts and failures.
+  If search produces no usable ranking, consider validated
   historical configurations. Only Manual can offer a minimum aggregated draft
   when no recommendation is supported, and the draft is labelled as such.
   Agentic selectively recommends among compatible combinations. Cache capacity is
@@ -458,14 +462,16 @@ prefill and decode resources.
 
 **Current implementation**
 
-Use case and workload shape affect only candidate priority; they are not hard thresholds for
+Workload shape affects only candidate priority; it is not a hard threshold for
 candidate generation or resource validation. Explicit preference provider mapping takes precedence
 over general workload heuristics; otherwise, when shared-prefix ratio is at least $0.5$, or the
 user preference explicitly requests cache/routing, tiered cache/routing is preferred; when the
-workload is prefill-heavy, PD is preferred; otherwise optimized baseline is preferred. When
-workload shape is not measured, `code-generation` defaults to `shared_prefix_ratio=0.6`, and
-`long-inputs` plus `summarization` default to `prefill_heavy=true`; old fields explicitly provided
-by existing requests remain valid.
+workload is prefill-heavy, PD is preferred; otherwise optimized baseline is preferred.
+Structured requests supply workload through `requirements.workload`. The planner preserves an
+unspecified shared-prefix ratio as unknown and does not infer it from a use-case label.
+Prefill heaviness comes from the structured hint or token counts, or from measured prefill/decode
+P95 timings when available. Joint AIC search can use a synthetic prefix ratio when none was
+specified; that assumption is not used as workload evidence for ranking.
 
 AIC integration is controlled and exact:
 
@@ -1097,8 +1103,7 @@ Illustrative first user message, without real credentials, tool results, or full
       "tpot_slo_ms": 35,
       "workload": {
          "mean_input_tokens": 2048,
-         "mean_output_tokens": 256,
-         "prefill_heavy": true
+         "mean_output_tokens": 256
       }
    }
 }

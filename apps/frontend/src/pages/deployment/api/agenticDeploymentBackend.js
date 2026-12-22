@@ -166,7 +166,7 @@ export function requirementsFromRun(run) {
         concurrency: text(workload.concurrency), requestRate: text(workload.requestRate),
         ...(workload.sharedPrefixPercent == null ? {} : { sharedPrefixPercent: text(workload.sharedPrefixPercent) }),
         prefixReuse: workload.prefixReuse == null ? DEFAULT_REQUIREMENTS.prefixReuse : workload.prefixReuse ? 'yes' : 'no',
-        useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : request.planning_facts?.use_case || DEFAULT_REQUIREMENTS.useCase,
+        useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : workload.prefillHeavy ? 'long-inputs' : 'general-chat',
         requiredFeatures: required,
         forbiddenFeatures: (requirements.forbidden_features || []).filter(item => !scaling || item !== 'pd_disaggregation' || prior?.feature === 'forbidden'),
         maxCandidates: text(request.planning_facts?.max_candidates || DEFAULT_REQUIREMENTS.maxCandidates),
@@ -229,7 +229,7 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (plannerPrompt.length > 1800) throw new Error('Deployment preference must be at most 1800 characters.');
     if (plannerPrompt && !aiProviderId) throw new Error('Select an AI provider to interpret your goal, or use the structured traffic and limits.');
     if (mode === 'agentic' && !aiProviderId) throw new Error('Agentic planning requires an AI provider. Add one under AI Providers, or use Manual.');
-    const prefillHeavy = ['long-inputs', 'summarization'].includes(values.useCase);
+    const prefillHeavy = values.useCase === 'long-inputs';
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
     const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy, ...(sharedPrefixPercent == null ? {} : { sharedPrefixPercent }) };
@@ -254,12 +254,6 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
             operator_preference: values.objective, max_candidates: mode === 'manual' ? 10 : maxCandidates,
             ttft_slo_ms: ttft, tpot_slo_ms: tpot,
             ...(streamingAdmission ? { streaming_admission: streamingAdmission } : {}),
-            use_case: values.useCase === 'unknown' ? 'general-chat' : values.useCase,
-            workload_profile: {
-                mean_input_tokens: inputTokens,
-                mean_output_tokens: outputTokens, concurrency, request_rate: requestRate,
-                shared_prefix_ratio: prefixReuse === null ? null : prefixReuse ? 1 : 0,
-            },
         },
         requirements: {
             model: draft.model, cluster_id: draft.clusterId, objective: values.objective,
