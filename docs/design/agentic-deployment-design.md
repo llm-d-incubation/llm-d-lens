@@ -1132,6 +1132,10 @@ The system prompt requires selection only from `valid_candidates`, respecting ha
 
 The AI's `rationale` explains only the winner (**Why selected**). `alternative_reasons` maps each shortlisted non-winner ID to its trade-off against the winner (**Why not selected**). `exclusion_reasons` is for IDs outside the shortlist and must cover every omission when ranking server search or historical candidates. The server retries invalid responses, including missing, extra, or blank alternative reasons. The UI displays reasons by ID without splitting prose. If the user or source checks change the winner, previous comparisons against the original winner no longer apply and are cleared. Older snapshots without `alternative_reasons` remain readable.
 
+Candidate comparison labels latency percentiles and throughput units from the retained estimate, not from the candidate's ranking evidence. A reviewed joint-search candidate can retain its original ranking evidence even when its displayed estimate comes from a different AIC path.
+
+Fixed-topology fallback replay uses the plan's concurrency or request-rate target. It does not retry at a different load. If no estimate is available, comparison reports that explicitly. The fallback runs in the bounded AISimulate worker; timeout and cancellation terminate and reap its process group.
+
 Example candidate in scoring context: historical values are measurements. The current `match_confidence` expresses configuration, workload, time, and runtime relevance without aggregate SLO conclusions. Incorporating SLO-performance fit into `match_similarity` is defined here but remains future implementation work:
 
 ```json

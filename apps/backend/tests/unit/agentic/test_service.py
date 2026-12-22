@@ -2897,7 +2897,16 @@ def test_comparison_uses_exact_aic_search_prediction_without_calling_estimate(mo
     }
 
 
-def test_topology_estimate_includes_native_cpu_offload_bytes(monkeypatch):
+@pytest.mark.parametrize(
+    ("concurrency", "request_rate", "num_requests"), [(None, None, 32), (64.0, None, 128), (None, 2.5, 32)]
+)
+def test_topology_estimate_uses_workload_load_and_native_cpu_offload(
+    monkeypatch, concurrency, request_rate, num_requests
+):
+    from dataclasses import replace
+
+    from llm_d_lens.agentic.planner import WorkloadProfile
+
     calls = []
 
     async def estimated(request):
@@ -2906,6 +2915,7 @@ def test_topology_estimate_includes_native_cpu_offload_bytes(monkeypatch):
 
     monkeypatch.setattr("llm_d_lens.agentic.service.estimate", estimated)
     facts = _resolved_facts().facts
+    facts = replace(facts, workload_profile=WorkloadProfile(concurrency=concurrency, request_rate=request_rate))
     candidate = next(
         item for item in DeterministicPlanner().candidates(facts) if item.provider_ref == "optimized-baseline"
     ).model_copy(update={"native_cpu_cache_gib": 2, "prefix_routing": True})
@@ -2919,6 +2929,9 @@ def test_topology_estimate_includes_native_cpu_offload_bytes(monkeypatch):
     )
 
     assert calls[0].offload_bytes == 2 * 1024**3
+    assert calls[0].target_concurrency == concurrency
+    assert calls[0].target_request_rate == request_rate
+    assert calls[0].num_requests == num_requests
     assert candidates[0].performance_estimate_source == "aic_estimate"
     assert candidates[0].performance_estimate == {
         "ttft_ms": 180,
@@ -3004,14 +3017,19 @@ def test_missing_aic_predictions_estimate_each_supported_candidate_for_ai_scorin
 
 
 def test_relaxed_candidate_keeps_unknown_performance_when_estimate_fails(monkeypatch):
+    from dataclasses import replace
+
+    from llm_d_lens.agentic.planner import WorkloadProfile
     from llm_d_lens.estimate_tools.aic.service import AICError
 
-    async def unavailable(_request):
+    async def unavailable(request):
+        assert request.target_concurrency == 16
         raise AICError("no matching topology")
 
     monkeypatch.setattr("llm_d_lens.agentic.service.estimate", unavailable)
     facts = _resolved_facts().facts
     candidate = DeterministicPlanner().candidates(facts)[0]
+    facts = replace(facts, workload_profile=WorkloadProfile(concurrency=16))
     candidates, enriched = asyncio.run(
         AgenticDeploymentService._estimate_missing_topologies(
             "Qwen/Qwen3-8B",

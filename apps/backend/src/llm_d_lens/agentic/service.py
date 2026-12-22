@@ -54,9 +54,15 @@ from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRunCr
 from llm_d_lens.deploy.providers.hardware_profile import cluster_accelerator, resolve_cluster_vllm_image
 from llm_d_lens.deploy.providers.target_node import validate_placement
 from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
-from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICEstimateRequest
-from llm_d_lens.estimate_tools.aic.service import AICError, estimate, search_rank_key
+from llm_d_lens.estimate_tools.aic.models import (
+    DEFAULT_INPUT_TOKENS,
+    DEFAULT_OUTPUT_TOKENS,
+    DEFAULT_REPLAY_REQUESTS,
+    AICEstimateRequest,
+)
+from llm_d_lens.estimate_tools.aic.service import AICError, search_rank_key
 from llm_d_lens.estimate_tools.models import BatchResult
+from llm_d_lens.estimate_tools.service import estimate_aic_topology as estimate
 from llm_d_lens.infrastructure.artifacts.manifests import configuration_checksum, text_checksum
 from llm_d_lens.infrastructure.kubernetes import list_resources, run_kubectl
 
@@ -1476,12 +1482,19 @@ class AgenticDeploymentService:
                 continue
             is_pd = candidate.provider_ref == "pd-disaggregation" or candidate.prefill_replicas is not None
             try:
+                concurrency = profile.concurrency if profile else None
+                if concurrency is not None and concurrency % 1 != 0:
+                    raise ValueError("AIC topology estimates require whole-number concurrency.")
+                replay_concurrency = int(concurrency) if concurrency is not None else None
                 request = AICEstimateRequest(
                     model_name=model,
                     scenario="pd_disaggregation" if is_pd else "inference_scheduling",
                     gpu_count=candidate.required_gpus,
                     mean_input_tokens=(profile.mean_input_tokens if profile else None) or DEFAULT_INPUT_TOKENS,
                     mean_output_tokens=(profile.mean_output_tokens if profile else None) or DEFAULT_OUTPUT_TOKENS,
+                    target_concurrency=replay_concurrency,
+                    target_request_rate=profile.request_rate if profile else None,
+                    num_requests=max(DEFAULT_REPLAY_REQUESTS, 2 * (replay_concurrency or 1)),
                     aic_system_name=aic_system_name,
                     tp=candidate.tensor_parallel_size,
                     replicas=candidate.replicas,
@@ -1522,8 +1535,10 @@ class AgenticDeploymentService:
                         )
                     )
                     continue
-            except (AICError, ValueError, TimeoutError) as error:
-                logger.info("AIC estimate unavailable for candidate %s: %s", candidate.id, error)
+            except (AICError, OSError, ValueError, TimeoutError) as error:
+                logger.info(
+                    "AIC estimate unavailable for candidate %s: %s", candidate.id, str(error) or type(error).__name__
+                )
             updated.append(candidate)
         return updated, replace(facts, aic_predictions=tuple(predictions))
 
@@ -1537,21 +1552,13 @@ class AgenticDeploymentService:
         selected_id: str | None = None,
     ) -> list[PlannedCandidate]:
         """Attach search or topology estimates only to the candidates shown for comparison."""
-        # Match displayedPlanCandidates: the selected plan, then the first alternatives in rank order.
-        displayed = sorted(candidates, key=lambda candidate: candidate.id != selected_id)[:3]
+        displayed = sorted(candidates, key=lambda candidate: candidate.id != selected_id)[
+            :MAX_DISPLAYED_PLAN_CANDIDATES
+        ]
         missing = [
             candidate
             for candidate in displayed
-            if candidate.provider_ref
-            in {
-                "baseline-vllm",
-                "optimized-baseline",
-                "pd-disaggregation",
-                "tiered-prefix-cache",
-                "precise-prefix-cache-routing",
-                "predicted-latency-routing",
-            }
-            and not any(value is not None for value in (candidate.performance_estimate or {}).values())
+            if not any(value is not None for value in (candidate.performance_estimate or {}).values())
         ]
         if not missing:
             return candidates

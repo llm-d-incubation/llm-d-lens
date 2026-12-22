@@ -311,9 +311,10 @@ def candidate_from_bundle(candidate: PlannedCandidate, bundle, *, parsed=None) -
         per_request_kv_cache_gib=None,
         max_concurrent_requests=None,
     )
+    topology_matches = all(values[key] == getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS)
     estimate_matches = (
         values["provider_ref"] == candidate.provider_ref
-        and all(values[key] == getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS)
+        and topology_matches
         and values["native_cpu_cache_gib"] == candidate.native_cpu_cache_gib
         and values["prefix_routing"] == candidate.prefix_routing
         and values["max_model_len"] == candidate.max_model_len
@@ -322,7 +323,7 @@ def candidate_from_bundle(candidate: PlannedCandidate, bundle, *, parsed=None) -
     values["performance_estimate"] = candidate.performance_estimate if estimate_matches else None
     values["performance_estimate_source"] = candidate.performance_estimate_source if estimate_matches else None
     if JOINT_SEARCH_ID in candidate.evidence_ids:
-        if any(values[key] != getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS):
+        if not topology_matches:
             raise ValueError("The manifest changed a topology selected by joint recommendation.")
         expected_offloaded_roles = set(roles) if candidate.native_cpu_cache_gib is not None else set()
         if (

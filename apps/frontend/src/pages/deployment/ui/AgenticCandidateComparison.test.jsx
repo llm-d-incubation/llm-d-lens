@@ -114,9 +114,10 @@ test('candidate comparison shows source-specific AIC estimates under each reason
     };
     const third = {
         ...sourceRejected,
-        evidence_ids: ['aic:search'],
+        // A topology can retain joint recommendation evidence after its estimate is refreshed.
+        evidence_ids: ['aic:dynamo-joint-search'],
         performance_estimate_source: 'aic_search',
-        performance_estimate: { ttft_ms: 700 },
+        performance_estimate: { ttft_ms: 700, throughput_tokens_per_sec: 1000 },
     };
     const fourth = { ...sourceRejected, id: 'hidden-fourth-candidate' };
     const html = renderToStaticMarkup(<AgenticCandidateComparison
@@ -136,5 +137,16 @@ test('candidate comparison shows source-specific AIC estimates under each reason
     assert.match(html, /This topology estimate does not model prefix-routing behavior/);
     assert.match(html, /AIC search estimate \(not measured\)/);
     assert.match(html, /TTFT estimate \(ms\): <\/dt><dd class="inline">700\.00/);
+    assert.match(html, /Throughput estimate \(tokens\/s\): <\/dt><dd class="inline">1000\.00/);
     assert.doesNotMatch(html, /Plan 4/);
+});
+
+test('candidate comparison explains missing estimates at the requested load', () => {
+    const html = renderToStaticMarkup(<AgenticCandidateComparison
+        candidates={[selected]}
+        selectedCandidate={selected}
+        hasLoadTarget
+    />);
+
+    assert.match(html, /No AIC estimate is available at the requested load/);
 });

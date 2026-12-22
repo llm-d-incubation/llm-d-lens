@@ -43,8 +43,7 @@ function performanceStatus(candidate, hasEstimate) {
 function aicEstimateSummary(candidate) {
     const source = candidate.performance_estimate_source;
     const estimate = candidate.performance_estimate || {};
-    const jointSearch = source === 'aic_search'
-        && candidate.evidence_ids?.includes('aic:dynamo-joint-search');
+    const jointSearch = source === 'aic_search' && Object.hasOwn(estimate, 'request_throughput_rps');
     const metrics = (jointSearch
         ? [
             ['P95 TTFT (ms)', 'ttft_ms'],
@@ -74,6 +73,7 @@ export function AgenticCandidateComparison({
     candidates = [],
     selectedCandidate,
     decision,
+    hasLoadTarget = false,
     sourceRejections = [],
     disabled = false,
     onChoose,
@@ -128,7 +128,9 @@ export function AgenticCandidateComparison({
                         {estimate.metrics.length > 0
                             ? <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs">{estimate.metrics.map(({ label, field, value }) =>
                                 <div key={field}><dt className="inline text-theme-muted">{label}: </dt><dd className="inline">{value.toFixed(2)}</dd></div>)}</dl>
-                            : <p className="mt-1 text-xs text-theme-muted">No AIC search result or topology estimate is available for this candidate.</p>}
+                            : <p className="mt-1 text-xs text-theme-muted">{hasLoadTarget
+                                ? 'No AIC estimate is available at the requested load.'
+                                : 'No AIC search result or topology estimate is available for this candidate.'}</p>}
                         {candidate.performance_estimate_source === 'aic_estimate' && candidate.prefix_routing === true
                             && <p className="mt-2 text-xs text-theme-muted">This topology estimate does not model prefix-routing behavior.</p>}
                     </div>

@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 
 DEFAULT_INPUT_TOKENS = 4096
 DEFAULT_OUTPUT_TOKENS = 256
+DEFAULT_REPLAY_REQUESTS = 32
 
 
 class AICRequest(BaseModel):
@@ -29,7 +30,7 @@ class AICRequest(BaseModel):
     aic_backend_name: str = Field(default="vllm", min_length=1)
     aic_database_mode: str = Field(default="SILICON", min_length=1)
     max_candidates: int = Field(default=10, ge=1, le=50)
-    num_requests: int = Field(default=32, ge=1, le=100000)
+    num_requests: int = Field(default=DEFAULT_REPLAY_REQUESTS, ge=1, le=100000)
     max_evaluations: int = Field(default=32, ge=1, le=256)
 
     @model_validator(mode="after")
@@ -54,7 +55,7 @@ class AICEstimateRequest(BaseModel):
     mean_output_tokens: int = Field(default=DEFAULT_OUTPUT_TOKENS, ge=1)
     target_concurrency: int | None = Field(default=None, ge=1)
     target_request_rate: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    num_requests: int = Field(default=32, ge=1, le=100000)
+    num_requests: int = Field(default=DEFAULT_REPLAY_REQUESTS, ge=1, le=100000)
     ttft_target_ms: float | None = Field(default=None, gt=0)
     max_virtual_time_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     tpot_target_ms: float | None = Field(default=None, gt=0)

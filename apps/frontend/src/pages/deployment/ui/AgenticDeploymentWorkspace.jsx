@@ -1173,6 +1173,8 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     candidates={displayedCandidates}
                     selectedCandidate={run.selected_candidate}
                     decision={run.decision}
+                    hasLoadTarget={Boolean(run.request?.planning_facts?.workload_profile?.concurrency
+                        || run.request?.planning_facts?.workload_profile?.request_rate)}
                     sourceRejections={plan?.validation?.coverage?.rejected || []}
                     disabled={locked || editing}
                     onChoose={choose}
