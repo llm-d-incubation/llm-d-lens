@@ -2059,6 +2059,40 @@ class _SearchLimits(Contract):
     max_grid_size: PositiveInt = 4096
 
 
+TopologyTarget = Literal["balanced", "latency", "throughput"]
+_TERMINATING_WINDOW = "simulated:first_arrival_after_warmup:last_completion"
+
+
+def topology_objective(target: TopologyTarget) -> Objective:
+    """Build a BLIS ranking objective for the standard terminating frame."""
+    if target == "latency":
+        return Objective(
+            metric=MetricDefinition(
+                name="e2e_mean_ms",
+                unit="ms",
+                statistic="mean",
+                formula="e2el",
+                population="per_request",
+                window=_TERMINATING_WINDOW,
+            ),
+            direction="minimize",
+            tie_breaks=["device_count"],
+        )
+    name = {"balanced": "output_tok_s_per_gpu", "throughput": "output_tok_s"}[target]
+    return Objective(
+        metric=MetricDefinition(
+            name=name,
+            unit="tokens_per_s",
+            statistic="rate",
+            formula="output_throughput",
+            population="pooled_tokens",
+            window=_TERMINATING_WINDOW,
+        ),
+        direction="maximize",
+        tie_breaks=["device_count"],
+    )
+
+
 class _TopologySearchResult(Contract):
     candidates: list[Candidate]
     ranked_fingerprints: list[Digest]
@@ -2269,7 +2303,7 @@ def _assess_joint_validation(point: _SweepPoint, request: _JointSweepRequest | _
             if metric.name == "e2e_mean_ms"
             and metric.formula == "e2el"
             and metric.statistic == "mean"
-            and metric.window == "simulated:first_arrival_after_warmup:last_completion"
+            and metric.window == _TERMINATING_WINDOW
         ),
         0,
     )
@@ -2397,7 +2431,7 @@ async def _search_joint(
                     statistic=statistic,
                     formula=formula,
                     population="requests_min_2_output_tokens" if family == "tpot" else "per_request",
-                    window="simulated:first_arrival_after_warmup:last_completion",
+                    window=_TERMINATING_WINDOW,
                 ),
                 comparison="le",
                 threshold=target,
@@ -2429,7 +2463,7 @@ async def _search_joint(
         statistic="rate",
         formula="request_throughput",
         population="per_request",
-        window="simulated:first_arrival_after_warmup:last_completion",
+        window=_TERMINATING_WINDOW,
     )
     ranked = []
     for point in result.points:
