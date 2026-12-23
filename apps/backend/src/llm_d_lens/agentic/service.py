@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from aisim.config.common import CandidateConstraints
 from kubernetes.aio.config.config_exception import ConfigException
 
 from llm_d_lens.agentic.public_benchmark_record.case_retrieval import (
@@ -55,8 +56,6 @@ from llm_d_lens.deploy.providers.hardware_profile import cluster_accelerator, re
 from llm_d_lens.deploy.providers.target_node import validate_placement
 from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
 from llm_d_lens.estimate_tools.aic.models import (
-    DEFAULT_INPUT_TOKENS,
-    DEFAULT_OUTPUT_TOKENS,
     DEFAULT_REPLAY_REQUESTS,
     AICEstimateRequest,
 )
@@ -69,6 +68,7 @@ from llm_d_lens.infrastructure.kubernetes import list_resources, run_kubectl
 from .benchmark_evidence import BenchmarkRecord
 from .configuration import AGENTIC_RUNTIME_BACKEND, build_agentic_configuration
 from .facts import (
+    DEFAULT_PLANNING_TRAFFIC,
     JOINT_SEARCH_ID,
     JOINT_TOPOLOGY_FIELDS,
     PlanningEvidence,
@@ -523,6 +523,7 @@ class AgenticDeploymentService:
         ):
             request, candidates = self._apply_aic_assessment(request, candidates, resolved.facts)
         joint_search = recommendation_source == "joint_search"
+        is_draft = recommendation_source == "default_draft"
         rejected_candidates = [candidate for candidate in candidates if not candidate.deployable]
         validation_message = candidate_validation_message(candidates)
         if joint_search:
@@ -559,17 +560,17 @@ class AgenticDeploymentService:
             planner_model = provider.settings.model
         ranking_event = {
             "phase": "joint_ranking" if joint_search else "recommendation_ranking",
-            "status": "complete",
+            "status": "skipped" if is_draft else "complete",
             "source": scoring_source,
-            "ranking": [
-                {"rank": rank, "candidate_id": item.id} for rank, item in enumerate(scored_candidates, start=1)
-            ],
+            "ranking": [{"rank": rank, "candidate_id": item.id} for rank, item in enumerate(scored_candidates, start=1)]
+            if not is_draft
+            else [],
         }
         await self._emit_progress(
             on_progress,
             {
                 "phase": "scoring",
-                "status": "complete",
+                "status": "skipped" if is_draft else "complete",
                 "message": decision.rationale,
             },
         )
@@ -580,12 +581,13 @@ class AgenticDeploymentService:
             selected_candidates,
             ai_exclusion_reasons=decision.exclusion_reasons,
         )
-        scored_candidates = await self._estimate_comparison_candidates(
-            request.model,
-            scored_candidates,
-            decision_facts,
-            resolved.cluster_snapshot.get("hardware") or {},
-        )
+        if not is_draft:
+            scored_candidates = await self._estimate_comparison_candidates(
+                request.model,
+                scored_candidates,
+                decision_facts,
+                resolved.cluster_snapshot.get("hardware") or {},
+            )
         decision = decision.model_copy(update={"fallback_candidate_ids": [item.id for item in scored_candidates[1:]]})
         selected = scored_candidates[0]
         candidate = self._agentic_candidate(selected)
@@ -708,6 +710,7 @@ class AgenticDeploymentService:
                 "source": generation["name"],
                 "fallback_reason": generation["fallback_reason"],
                 "fallback_detail": generation["fallback_detail"],
+                **({"search_failure": generation["search_failure"]} if generation.get("search_failure") else {}),
                 "proposed_count": len(generation["candidate_proposals"]),
                 **(
                     {"matching_proposal_candidate_ids": generation["matching_proposal_candidate_ids"]}
@@ -732,7 +735,7 @@ class AgenticDeploymentService:
             ranking_event,
             {
                 "phase": "scoring",
-                "status": "complete",
+                "status": "skipped" if scoring_source == "default_draft" else "complete",
                 "source": scoring_source,
                 "fallback_reason": planner_fallback_reason,
                 "candidates": [
@@ -967,8 +970,8 @@ class AgenticDeploymentService:
         resolved = await resolve_planning_facts(
             cluster_id, request.model, facts, hardware_snapshot=hardware_snapshot, include_supplementary_evidence=False
         )
-        if budget is not None:
-            resolved.facts = replace(resolved.facts, free_gpu_count=min(budget, resolved.facts.free_gpu_count))
+        accelerator_limit = budget if budget is not None else CandidateConstraints().max_candidate_gpus
+        resolved.facts = replace(resolved.facts, free_gpu_count=min(accelerator_limit, resolved.facts.free_gpu_count))
 
         def historical_candidates(search_facts: PlanningFacts):
             return self._historical_seed_retriever.recommendations(
@@ -1049,9 +1052,7 @@ class AgenticDeploymentService:
                 rejected=[*generation["rejected"], *validation.rejected],
             )
             if joint and generated:
-                searched, resolved = await self._validate_joint_adaptations(
-                    resolved, searched, generated, requirements
-                )
+                searched, resolved = await self._validate_joint_adaptations(resolved, searched, generated, requirements)
             # Only independently simulated configurations can enter the joint ranking.
             proposed = {_recommendation_identity(item) for item in generated}
             generation["matching_proposal_candidate_ids"] = [
@@ -1071,7 +1072,6 @@ class AgenticDeploymentService:
                     len(generated),
                     len(validation.rejected),
                 )
-                raise ValueError("No validated search or historical data supports an Agentic recommendation.")
         if searched:
             return searched, generation, resolved, "joint_search" if joint else "non_joint_search"
         generation["search_failure"] = search_result.failure
@@ -1096,7 +1096,10 @@ class AgenticDeploymentService:
             requirements,
         )
         if not defaults:
-            raise ValueError("No recommendation or default aggregated draft satisfies the hard constraints.")
+            message = "No recommendation or default aggregated draft satisfies the hard constraints."
+            if search_result.failure:
+                message += f" Search failure: {search_result.failure}"
+            raise ValueError(message)
         draft = min(defaults, key=lambda item: (item.required_gpus, -len(candidate_mechanisms(item)), item.id))
         return [draft], generation, resolved, "default_draft"
 
@@ -1324,14 +1327,19 @@ class AgenticDeploymentService:
             "historical": (
                 "No usable search ranking. Ranked compatible historical evidence; current performance is unverified."
             ),
-            "default_draft": "No recommendation is available. Showing a minimum aggregated draft for review.",
+            "default_draft": (
+                "No recommendation is available. This minimum aggregated draft is for review only "
+                "and has not been validated by simulation."
+            ),
         }
+        if source == "default_draft" and generation.get("search_failure"):
+            descriptions[source] += f" Search failure: {generation['search_failure']}"
         if source in {"joint_search", "non_joint_search"}:
             ranked = [
                 item.model_copy(update={"score": 1 - index / len(ranked), "score_source": "aisimulate"})
                 for index, item in enumerate(ranked)
             ]
-        if provider is not None:
+        if provider is not None and source != "default_draft":
             try:
                 return await provider.recommend(
                     facts,
@@ -1557,8 +1565,10 @@ class AgenticDeploymentService:
                     model_name=model,
                     scenario="pd_disaggregation" if is_pd else "inference_scheduling",
                     gpu_count=candidate.required_gpus,
-                    mean_input_tokens=(profile.mean_input_tokens if profile else None) or DEFAULT_INPUT_TOKENS,
-                    mean_output_tokens=(profile.mean_output_tokens if profile else None) or DEFAULT_OUTPUT_TOKENS,
+                    mean_input_tokens=(profile.mean_input_tokens if profile else None)
+                    or DEFAULT_PLANNING_TRAFFIC.input_tokens,
+                    mean_output_tokens=(profile.mean_output_tokens if profile else None)
+                    or DEFAULT_PLANNING_TRAFFIC.output_tokens,
                     target_concurrency=replay_concurrency,
                     target_request_rate=profile.request_rate if profile else None,
                     num_requests=max(DEFAULT_REPLAY_REQUESTS, 2 * (replay_concurrency or 1)),

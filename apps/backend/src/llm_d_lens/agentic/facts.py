@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from math import isfinite
 from typing import Any, TypedDict
 
+from aisim.config.traffic import SyntheticSessionSource, SyntheticSource
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -41,7 +42,7 @@ from llm_d_lens.core.exceptions import (
     UnauthenticatedError,
 )
 from llm_d_lens.db.dao.public_benchmark_record_query import PublicBenchmarkRecordQueryDao
-from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICRequest
+from llm_d_lens.estimate_tools.aic.models import AICRequest
 from llm_d_lens.estimate_tools.aic.service import (
     AICDynamoUnsupportedTopologyError,
     AICError,
@@ -64,7 +65,7 @@ from .planning_requirements import NumericRequirement, enrich_planning_requireme
 
 _GIB = 1024**3
 _MIN_SHARED_PREFIX_TOKENS = 16
-_DEFAULT_SHARED_PREFIX_RATIO = 0.5
+DEFAULT_PLANNING_TRAFFIC = SyntheticSource()
 JOINT_SEARCH_ID = "aic:dynamo-joint-search"
 JOINT_TOPOLOGY_FIELDS = (
     "provider_ref",
@@ -713,10 +714,10 @@ async def resolve_planning_facts(
                     "gpu_count": max(selected_gpu_count, 1),
                     "mean_input_tokens": int(facts.workload_profile.mean_input_tokens)
                     if facts.workload_profile and facts.workload_profile.mean_input_tokens
-                    else DEFAULT_INPUT_TOKENS,
+                    else DEFAULT_PLANNING_TRAFFIC.input_tokens,
                     "mean_output_tokens": int(facts.workload_profile.mean_output_tokens)
                     if facts.workload_profile and facts.workload_profile.mean_output_tokens
-                    else DEFAULT_OUTPUT_TOKENS,
+                    else DEFAULT_PLANNING_TRAFFIC.output_tokens,
                     "target_concurrency": facts.workload_profile.concurrency if facts.workload_profile else None,
                     "target_request_rate": facts.workload_profile.request_rate if facts.workload_profile else None,
                     "ttft_target_ms": facts.ttft_slo_ms,
@@ -837,9 +838,7 @@ def _finite_number(value: Any) -> float | None:
     return float(value)
 
 
-def _joint_performance_failures(
-    metrics: dict[str, Any], targets: dict[str, float], qps: float | None
-) -> list[str]:
+def _joint_performance_failures(metrics: dict[str, Any], targets: dict[str, float], qps: float | None) -> list[str]:
     failures = [
         f"{key} must be at most {limit:g} (observed: {metrics.get(key)})"
         for key, limit in targets.items()
@@ -1065,30 +1064,26 @@ async def manual_joint_search(
     if not allow_cpu_offload and not allow_prefix_routing:
         raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
     profile = facts.workload_profile
-    input_value = profile.mean_input_tokens if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
-    output_value = profile.mean_output_tokens if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
-    input_tokens, output_tokens = int(input_value), int(output_value)
-    if (input_tokens, output_tokens) != (input_value, output_value):
-        raise ValueError("Joint recommendation requires whole input and output token counts.")
-    input_is_default = not profile or not profile.mean_input_tokens
-    output_is_default = not profile or not profile.mean_output_tokens
-    if input_tokens + output_tokens > facts.context_length:
-        if input_is_default and output_is_default:
-            output_tokens = min(output_tokens, max(1, facts.context_length // 5))
-            input_tokens = min(input_tokens, max(1, facts.context_length - output_tokens))
-        elif input_is_default:
-            input_tokens = max(1, facts.context_length - output_tokens)
-        elif output_is_default:
-            output_tokens = max(1, facts.context_length - input_tokens)
-    if input_tokens + output_tokens > facts.context_length:
-        raise ValueError("Joint recommendation workload exceeds the model context length.")
-    if profile and profile.shared_prefix_ratio is not None:
-        shared_prefix_ratio = profile.shared_prefix_ratio
-    else:
-        shared_prefix_ratio = min(1.0, max(_DEFAULT_SHARED_PREFIX_RATIO, _MIN_SHARED_PREFIX_TOKENS / input_tokens))
-    if not 0 <= shared_prefix_ratio <= 1:
-        raise ValueError("Joint recommendation shared-prefix ratio must be between 0 and 1.")
-    if shared_prefix_ratio > 0 and input_tokens * shared_prefix_ratio < _MIN_SHARED_PREFIX_TOKENS:
+    traffic: dict[str, Any] = {"type": "synthetic-session", "session": {"turns": 2, "prefix_groups": 8}}
+    if profile:
+        for field, value in (
+            ("new_input_tokens_per_turn", profile.mean_input_tokens),
+            ("output_tokens_per_turn", profile.mean_output_tokens),
+        ):
+            if value is not None:
+                if int(value) != value:
+                    raise ValueError("Joint recommendation requires whole input and output token counts.")
+                traffic[field] = int(value)
+        if profile.shared_prefix_ratio is not None:
+            traffic["session"]["shared_prefix_ratio"] = profile.shared_prefix_ratio
+    source = SyntheticSessionSource.model_validate(traffic)
+    if source.new_input_tokens_per_turn + source.output_tokens_per_turn > facts.context_length:
+        raise ValueError(
+            "Joint recommendation workload exceeds the model context length. "
+            "Specify shorter input/output token counts or increase the context length."
+        )
+    ratio = source.session.shared_prefix_ratio
+    if ratio > 0 and source.new_input_tokens_per_turn * ratio < _MIN_SHARED_PREFIX_TOKENS:
         raise ValueError("Joint recommendation needs at least one 16-token shared block.")
     if facts.free_gpu_count < 1:
         raise ValueError("Joint recommendation requires available accelerators.")
@@ -1178,12 +1173,7 @@ async def manual_joint_search(
     }
     base_config = {
         "traffic": {
-            "source": {
-                "type": "synthetic-session",
-                "new_input_tokens_per_turn": input_tokens,
-                "output_tokens_per_turn": output_tokens,
-                "session": {"turns": 2, "prefix_groups": 8, "shared_prefix_ratio": shared_prefix_ratio},
-            },
+            "source": source.model_dump(exclude_unset=True),
             "load": load,
             "stop": {"sessions": stop_sessions},
         },
@@ -1350,10 +1340,10 @@ async def _supplementary_evidence(
             gpu_count=max(gpu_count, 1),
             mean_input_tokens=int(facts.workload_profile.mean_input_tokens)
             if facts.workload_profile and facts.workload_profile.mean_input_tokens
-            else DEFAULT_INPUT_TOKENS,
+            else DEFAULT_PLANNING_TRAFFIC.input_tokens,
             mean_output_tokens=int(facts.workload_profile.mean_output_tokens)
             if facts.workload_profile and facts.workload_profile.mean_output_tokens
-            else DEFAULT_OUTPUT_TOKENS,
+            else DEFAULT_PLANNING_TRAFFIC.output_tokens,
             target_concurrency=facts.workload_profile.concurrency if facts.workload_profile else None,
             target_request_rate=facts.workload_profile.request_rate if facts.workload_profile else None,
             ttft_target_ms=facts.ttft_slo_ms,

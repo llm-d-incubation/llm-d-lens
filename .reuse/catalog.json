@@ -1825,8 +1825,7 @@
       "symbols": [
         "historicalEvidenceSummary",
         "historicalBenchmarkLabel",
-        "generatorLabel",
-        "candidateAnalysis"
+        "generatorLabel"
       ],
       "purpose": "Presentation helpers for historical benchmarks, candidate estimates and generator provenance.",
       "boundaries": "Presentation only. It formats server-provided measurements, relevance and outcomes without aggregating metrics, calculating confidence, or changing candidate eligibility.",

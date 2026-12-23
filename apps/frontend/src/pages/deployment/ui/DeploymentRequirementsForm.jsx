@@ -5,7 +5,7 @@ import { FormError } from '../../../shared/ui/FormError';
 import { defaultRequirements, OPTIMIZATION_CONTROLS, autoscalingRequested, withAutoscaling } from '../api/agenticDeploymentBackend';
 import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
-import { SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../model/simulationWorkloadDefaults';
+import { acceleratorLimitPlaceholder, SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../model/simulationWorkloadDefaults';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from './AgenticPlanningControls';
 import SimulationLoadField, { simulationLoadError } from './SimulationLoadField';
 
@@ -91,7 +91,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         <AutoscalingControl checked={autoscaling} disabled={disabled}
                             onChange={checked => setValue(current => withAutoscaling(current, checked))} />
                         <div className="grid items-start gap-4 md:grid-cols-2">
-                            {number('maxAccelerators', 'Accelerator limit', 'Use available capacity')}
+                            {number('maxAccelerators', 'Accelerator limit', acceleratorLimitPlaceholder(resourceEstimate?.available_accelerators))}
                             <SimulationLoadField loadTarget={loadTarget} value={value[loadTarget]}
                                 onTargetChange={target => { setLoadError(''); setLoadTarget(target); setValue(current => ({ ...current, concurrency: '', requestRate: '' })); }}
                                 onChange={event => { setLoadError(''); patch(loadTarget)(event); }} />

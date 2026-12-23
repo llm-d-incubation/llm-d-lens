@@ -1003,6 +1003,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         return true;
     };
     const plan = run?.configuration_plan;
+    const draftSearchFailure = run?.planning_trace?.find(event => event.phase === 'generation')?.search_failure;
     const autoscalingOn = isPlanAutoscalingEnabled(plan, run);
     const manifest = deploymentPlanManifest(plan);
     const checked = Boolean(manifest) && plan?.validation?.status === 'resources_checked';
@@ -1165,7 +1166,10 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     <details><summary className="cursor-pointer text-sm text-theme-muted">Legacy plan preview</summary><DeploymentPlanReview content={manifest} candidate={run.selected_candidate} model={draft.model} mode={mode} decisions={plan?.decisions || []} onEdit={edit} onEditingChange={setEditing} onRequirementsChange={value => generate({ ...requirements, ...value })} onCheck={render} onWorkload={reset} requirements={requirements} disabled={locked} validation={plan?.validation} revision={run.revision} runtime={run.request} maxAccelerators={plan?.requirements?.hard_constraints?.maxAccelerators} resourceEstimate={plan?.resource_estimate} evidence={candidateEvidence(run)} rationale={run.decision?.rationale} /></details>
                 </>)}
             {run.recommendation_source === 'default_draft' && <Panel title="No recommendation available">
-                <p role="status" className="text-sm text-theme-muted">This minimum aggregated configuration is a default draft, not a recommendation. Review its settings and run the resource checks before using it.</p>
+                <p role="status" className="text-sm text-theme-muted">This minimum aggregated draft has not been validated by simulation. Review its settings and run the resource checks before using it.</p>
+                {draftSearchFailure && <p className="mt-2 text-sm text-theme-muted">
+                    Search failure: {draftSearchFailure}
+                </p>}
             </Panel>}
             {(run.generator_fallback_reason || run.planner_fallback_reason) && <details className="text-sm text-theme-muted"><summary className="cursor-pointer">Rules were used for part of this recommendation</summary><p role="status" className="mt-2">An AI step was unavailable. Resource checks and confirmation are still required; this is not a performance guarantee.</p><p className="mt-2">{run.generator_fallback_reason || run.planner_fallback_reason}</p></details>}
             {workspaceView === 'compare' && <>

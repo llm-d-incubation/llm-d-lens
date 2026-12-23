@@ -217,7 +217,8 @@ def test_create_generates_an_approval_plan_without_deploying(monkeypatch):
     ]
     assert run.planning_trace[-1]["candidate_id"] == run.selected_candidate.id
     ranking = next(item for item in run.planning_trace if item["phase"] == "recommendation_ranking")
-    assert run.selected_candidate.id in {item["candidate_id"] for item in ranking["ranking"]}
+    assert ranking["status"] == "skipped"
+    assert ranking["ranking"] == []
 
 
 def test_agentic_planning_requires_an_ai_provider(monkeypatch):
@@ -321,6 +322,27 @@ def _shared_request(mode="manual", *, joint_search=False, **requirements):
             **requirements,
         },
     )
+
+
+@pytest.mark.parametrize(
+    ("available", "budget", "expected"),
+    [(8, None, 8), (64, None, 32), (64, 48, 48), (8, 48, 8)],
+)
+def test_planning_caps_accelerators_by_requested_or_native_limit(monkeypatch, available, budget, expected):
+    service = _shared_service(monkeypatch, joint_search=True)
+
+    async def resolve(_cluster, _model, requested, **_kwargs):
+        return ResolvedPlanningFacts(facts=replace(requested, free_gpu_count=available), cluster_snapshot={})
+
+    async def search(_request, _requirements, resolved, *_args):
+        assert resolved.facts.free_gpu_count == expected
+        raise ValueError("stop after verifying search budget")
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
+    monkeypatch.setattr(service, "_search_structured", search)
+    constraints = {} if budget is None else {"maxAccelerators": budget}
+    with pytest.raises(ValueError, match="stop after verifying search budget"):
+        asyncio.run(service.create(_shared_request(joint_search=True, hard_constraints=constraints)))
 
 
 @pytest.mark.parametrize(
@@ -654,7 +676,13 @@ def test_manual_uses_live_candidates_without_calling_ai_and_preserves_unknowns(m
             "throughput_per_gpu",
             {"concurrency": 20},
             {},
-            {"inputTokens": 256, "outputTokens": 16, "sharedPrefixPercent": 50, "prefixReuse": False, "concurrency": 20},
+            {
+                "inputTokens": 256,
+                "outputTokens": 16,
+                "sharedPrefixPercent": 50,
+                "prefixReuse": False,
+                "concurrency": 20,
+            },
             [],
         ),
         (
@@ -704,6 +732,8 @@ def test_manual_joint_search_ranks_simulated_topologies(
 ):
     from dataclasses import replace
 
+    from aisim.config.traffic import SyntheticSessionSource
+
     from llm_d_lens.estimate_tools.aic.service import AICDynamoUnsupportedTopologyError
 
     service = _shared_service(monkeypatch, joint_search=True)
@@ -733,10 +763,18 @@ def test_manual_joint_search_ranks_simulated_topologies(
         assert config["traffic"]["load"] == expected_load
         assert config["traffic"]["stop"] == {"sessions": max(64, 4 * load.get("concurrency", 0))}
         source = config["traffic"]["source"]
-        assert source["new_input_tokens_per_turn"] == workload.get("inputTokens", 4096)
-        assert source["output_tokens_per_turn"] == workload.get("outputTokens", 256)
-        expected_ratio = workload.get("sharedPrefixPercent", 0 if workload.get("prefixReuse") is False else 50) / 100
-        assert source["session"]["shared_prefix_ratio"] == expected_ratio
+        assert source.get("new_input_tokens_per_turn") == workload.get("inputTokens")
+        assert source.get("output_tokens_per_turn") == workload.get("outputTokens")
+        expected_ratio = workload.get("sharedPrefixPercent")
+        if expected_ratio is not None:
+            expected_ratio /= 100
+        elif workload.get("prefixReuse") is False:
+            expected_ratio = 0
+        assert source["session"].get("shared_prefix_ratio") == expected_ratio
+        native_source = SyntheticSessionSource.model_validate(source)
+        assert native_source.new_input_tokens_per_turn == workload.get("inputTokens", 1024)
+        assert native_source.output_tokens_per_turn == workload.get("outputTokens", 128)
+        assert native_source.session.shared_prefix_ratio == (expected_ratio or 0)
         assert config["optimization"] == {"target": target, "constraints": {"max_candidate_gpus": 2}}
         if sla:
             assert config["evaluation"] == {"sla": {"ttft_ms": 200}}
@@ -1235,12 +1273,12 @@ def test_agentic_joint_capacity_adaptation_requires_exact_simulation(monkeypatch
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
     monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "fixture")
     monkeypatch.setattr("aisim.sweeper.kv_estimate.resolve_backend_version", lambda *_args: "fixture")
-    monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda _model, *, tp_size, pp_size: 4096 // tp_size)
+    monkeypatch.setattr(
+        "aisim.capacity.estimate_kv_bytes_per_token", lambda _model, *, tp_size, pp_size: 4096 // tp_size
+    )
     monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
     monkeypatch.setattr(AICandidateGenerator, "generate", generate)
-    request = _shared_request(
-        "agentic", hard_constraints={"maxAccelerators": 8}, performance_targets={"ttftMs": 200}
-    )
+    request = _shared_request("agentic", hard_constraints={"maxAccelerators": 8}, performance_targets={"ttftMs": 200})
     candidates, _, resolved, source = asyncio.run(
         service._generate_structured(
             request,
@@ -1293,14 +1331,22 @@ def test_manual_uses_historical_ranking_when_non_joint_search_fails(monkeypatch)
     assert run.decision_evidence_ids == ["benchmark:test"]
 
 
-def test_agentic_unsupported_recommendation_logs_diagnostic_summary(monkeypatch, caplog):
+def test_agentic_unsupported_recommendation_returns_manual_draft_and_logs_failure(monkeypatch, caplog):
+    from aisim.sweeper.kv_estimate import NoPerfDatabase
+
     from llm_d_lens.agentic.generator import CandidateGenerationResult
 
-    service = _shared_service(monkeypatch)
+    service = _shared_service(monkeypatch, joint_search=True)
     monkeypatch.setattr(service._historical_seed_retriever, "recommendations", lambda *_args, **_kwargs: [])
 
     class Provider:
         settings = OpenAIPlannerSettings(base_url="http://provider", model="generator-model")
+
+        async def recommend(self, *_args, **_kwargs):
+            pytest.fail("A default draft must not be sent to the AI ranker")
+
+    def missing_database(*_args):
+        raise NoPerfDatabase("No vLLM database")
 
     async def generate(*_args, structured_search, **_kwargs):
         await structured_search["run"]()
@@ -1319,41 +1365,41 @@ def test_agentic_unsupported_recommendation_logs_diagnostic_summary(monkeypatch,
         )
 
     monkeypatch.setattr("llm_d_lens.agentic.service.AICandidateGenerator.generate", generate)
-    request = _shared_request(
-        mode="agentic",
-        forbidden_features=["external_kv_cache", "prefix_routing"],
-    )
-    facts = PlanningFacts(model_weight_gib=8, vram_per_gpu_gib=32, free_gpu_count=4)
+    monkeypatch.setattr(OpenAICompatiblePlanner, "from_provider_id", lambda _id: Provider())
+    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "a100_pcie")
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.resolve_backend_version", missing_database)
 
-    with (
-        caplog.at_level("WARNING", logger="llm_d_lens.agentic.service"),
-        pytest.raises(ValueError, match="No validated search or historical data"),
-    ):
-        asyncio.run(
-            service._generate_structured(
-                request,
-                Provider(),
-                "cluster-a",
-                facts,
-                None,
-                [],
-                None,
-                None,
-                None,
-                "diagnostic-test-run",
-            )
-        )
-
+    with caplog.at_level("WARNING", logger="llm_d_lens.agentic.service"):
+        run = asyncio.run(service.create(_shared_request(mode="agentic", joint_search=True)))
+    manual = asyncio.run(service.create(_shared_request(joint_search=True)))
+    failure = "No AISimulate vLLM performance database is available for a100_pcie."
+    assert run.recommendation_source == manual.recommendation_source == "default_draft"
+    assert run.selected_candidate == manual.selected_candidate
+    assert run.decision.action == "cannot_satisfy"
+    assert "has not been validated by simulation" in run.decision.rationale
+    assert failure in run.decision.rationale
+    trace = {event["phase"]: event for event in run.planning_trace}
+    assert trace["generation"]["search_failure"] == failure
+    assert trace["recommendation_ranking"]["ranking"] == []
+    assert trace["scoring"]["status"] == "skipped"
+    assert run.candidates[0].performance_estimate is None
+    assert run.candidates[0].score is None
     assert "event=agentic_recommendation_unavailable" in caplog.text
-    assert "run_id=diagnostic-test-run" in caplog.text
-    assert "search_mode=non_joint" in caplog.text
+    assert f"run_id={run.id}" in caplog.text
+    assert "search_mode=joint" in caplog.text
     assert "search_attempted=True" in caplog.text
-    assert "search_failure=No matching search evidence in this fixture." in caplog.text
+    assert f"search_failure={failure}" in caplog.text
     assert "search_returned_candidates=0" in caplog.text
     assert "qualified_historical_candidates=0" in caplog.text
     assert "ai_generated_proposals=1" in caplog.text
     assert "ai_eligible_proposals=0" in caplog.text
     assert "ai_rejected_proposals=1" in caplog.text
+    incompatible = _shared_request(mode="agentic", joint_search=True, required_features=["pd_disaggregation"])
+    with pytest.raises(
+        ValueError, match="No recommendation or default aggregated draft satisfies the hard constraints"
+    ) as rejected:
+        asyncio.run(service.create(incompatible))
+    assert failure in str(rejected.value)
 
 
 def test_manual_selects_applicable_mechanism_and_enforces_required_budget(monkeypatch):
@@ -2970,8 +3016,8 @@ def test_relaxed_candidate_gets_exact_estimate_before_scoring(monkeypatch):
 
     assert calls[0].gpu_count == 2
     assert calls[0].aic_system_name == "h100_sxm"
-    assert calls[0].mean_input_tokens == 4096
-    assert calls[0].mean_output_tokens == 256
+    assert calls[0].mean_input_tokens == 1024
+    assert calls[0].mean_output_tokens == 128
     assert calls[0].ttft_target_ms is None
     assert calls[0].tpot_target_ms is None
     assert candidates[0].performance_estimate["ttft_ms"] == 180

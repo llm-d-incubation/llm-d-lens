@@ -300,13 +300,15 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   ranking is the default; ties favor more compatible optimizations, then fewer
   accelerators. Agentic requires the corresponding MCP search tool and can
   change the ranking for an explicit operator preference without breaking hard
-  constraints. Placeable capacity adaptations proposed by the Agentic generator
-  are simulated as fixed joint variants with the original workload and objective.
-  Only exact simulator results that satisfy the same performance constraints enter
-  the ranking; planning evidence records adaptation attempts and failures.
+  constraints. Placeable capacity adaptations proposed by the
+  Agentic generator are simulated as fixed joint variants with the original
+  workload and objective. Only exact simulator results that satisfy the same
+  performance constraints enter the ranking; planning evidence records
+  adaptation attempts and failures.
   If search produces no usable ranking, consider validated
-  historical configurations. Only Manual can offer a minimum aggregated draft
-  when no recommendation is supported, and the draft is labelled as such.
+  historical configurations. If neither supports a recommendation, both modes
+  can offer a minimum aggregated draft that meets the hard constraints. It is
+  not ranked or validated by simulation, and displays the reason search failed.
   Agentic selectively recommends among compatible combinations. Cache capacity is
   initially at most 8 GiB per serving replica and 25% of observed free host memory in total;
   source compatibility remains pending until rendering. No uncomposed performance
@@ -467,11 +469,12 @@ candidate generation or resource validation. Explicit preference provider mappin
 over general workload heuristics; otherwise, when shared-prefix ratio is at least $0.5$, or the
 user preference explicitly requests cache/routing, tiered cache/routing is preferred; when the
 workload is prefill-heavy, PD is preferred; otherwise optimized baseline is preferred.
-Structured requests supply workload through `requirements.workload`. The planner preserves an
-unspecified shared-prefix ratio as unknown and does not infer it from a use-case label.
-Prefill heaviness comes from the structured hint or token counts, or from measured prefill/decode
-P95 timings when available. Joint AIC search can use a synthetic prefix ratio when none was
-specified; that assumption is not used as workload evidence for ranking.
+Structured requests supply workload through `requirements.workload`. The planner
+preserves an unspecified shared-prefix ratio as unknown and does not infer it from
+a use-case label. Prefill heaviness comes from the structured hint or token counts,
+or from measured prefill/decode P95 timings when available. Joint AIC search can
+use a synthetic prefix ratio when none was specified; that assumption is not used
+as workload evidence for ranking.
 
 AIC integration is controlled and exact:
 

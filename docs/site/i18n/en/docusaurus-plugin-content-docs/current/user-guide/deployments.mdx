@@ -344,12 +344,13 @@ Manual runs AISimulate joint search by default, comparing CPU KV offload and
 Dynamo prefix routing independently. Turn off one optimization to exclude it;
 turn off both, or disable engine prefix caching, to use regular Manual planning.
 **Shared input prefix (%)** (1–99) optionally sets the simulated shared-prefix ratio.
-Both planning modes show the joint simulation's starting defaults before submission:
-4,000 mean input tokens, 1,000 mean output tokens, and 50% shared input prefix.
+Both planning modes show AISimulate's defaults before submission:
+1,024 mean input tokens, 128 mean output tokens, and 0% shared input prefix.
+The default accelerator limit is 32, bounded by the selected cluster capacity.
 Blank fields remain unspecified in the request; these are synthetic assumptions,
-not observed traffic. The simulator may reduce default lengths to fit the context
-window or raise the default prefix share to fit a 16-token block. An explicit
-no-reuse hint uses 0%. Supplied mean token counts and a load target refine the search.
+not observed traffic. If the workload does not fit the context window, enter
+shorter lengths or increase the context length. An explicit no-reuse hint also
+uses 0%. Supplied mean token counts and a load target refine the search.
 **Concurrency** is selected by default and shows a recommended value of 10.
 Leave it blank to use AISimulate's native concurrency default for joint simulation.
 If you select **QPS**, enter a number greater than zero before submitting; decimals

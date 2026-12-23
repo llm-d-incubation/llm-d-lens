@@ -361,6 +361,7 @@ test('workload overrides display actual context and capacity without inventing t
     const html = renderToStaticMarkup(<DeploymentRequirementsForm runtime={{ max_model_len: 8192 }} resourceEstimate={{ available_accelerators: 4 }} initialValue={{ concurrency: '12' }} />);
     assert.match(html, /Context 8,192 tokens/);
     assert.match(html, /4 accelerators available/);
+    assert.match(html, /Accelerator limit<input(?=[^>]*placeholder="4 \(available capacity\)")(?=[^>]*value="")/);
     assert.match(html, /value="12"/);
     assert.match(html, /Rebuild plan/);
     assert.match(html, /Mean input tokens<input[^>]*value=""/);
@@ -1966,6 +1967,39 @@ test('ModelMarketPage syncs automatic scaling on return from plan and regenerate
         assert.ok(!streamPayloads[1].requirements.forbidden_features.includes('pd_disaggregation'));
         void findButton;
         void clickButton;
+    });
+});
+
+test('DeploymentWorkflow identifies a restored Agentic draft and displays why search failed', async t => {
+    const candidate = { id: 'draft-1', provider_ref: 'optimized-baseline', replicas: 1, tensor_parallel_size: 1 };
+    const failure = 'No AISimulate vLLM performance database is available for a100_pcie.';
+    const run = {
+        id: 'unverified-draft', status: 'awaiting_approval', revision: 1, recommendation_source: 'default_draft',
+        request: { cluster_id: 'cluster-a', deployment_name: 'demo', model: 'test/model', requirements: {} },
+        selected_candidate: candidate, candidates: [candidate],
+        planning_trace: [{ phase: 'generation', search_failure: failure }],
+    };
+    await withWorkflowDom(t, async url => {
+        const path = new URL(url, 'http://localhost').pathname;
+        if (path === `/api/agentic-deployments/${run.id}`) return jsonResponse(run);
+        if (path === '/api/v1/hardware-profiles') return jsonResponse([]);
+        if (path === '/api/v1/namespaces/pool/claim') return jsonResponse({ namespace: 'ns-a', warnings: [] });
+        return jsonResponse({});
+    }, async ({ root, doc }) => {
+        await act(async () => root.render(
+            <AuthContext.Provider value={{ can: () => true }}>
+                <DeploymentWorkflow
+                    mode="agentic"
+                    draft={{ clusterId: 'cluster-a', deploymentName: 'demo', model: 'test/model', resumeRunId: run.id }}
+                    autoGenerate={false}
+                />
+            </AuthContext.Provider>,
+        ));
+        for (let i = 0; i < 6; i++) await act(async () => {});
+
+        assert.match(doc.body.textContent, /No recommendation available/);
+        assert.match(doc.body.textContent, /minimum aggregated draft has not been validated by simulation/);
+        assert.ok(doc.body.textContent.includes(`Search failure: ${failure}`));
     });
 });
 
