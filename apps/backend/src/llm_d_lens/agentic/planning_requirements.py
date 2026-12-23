@@ -345,7 +345,12 @@ def normalize_requirements(
         "tpot_slo_ms": ("tpot", "unspecified", "ms"),
         "end_to_end_latency_slo_ms": ("e2e", "unspecified", "ms"),
     }
-    preference_keys = {"input_tokens": "inputTokens", "output_tokens": "outputTokens", "ttft": "ttftMs", "tpot": "tpotMs"}
+    preference_keys = {
+        "input_tokens": "inputTokens",
+        "output_tokens": "outputTokens",
+        "ttft": "ttftMs",
+        "tpot": "tpotMs",
+    }
     text = text or ""
     for match in _PATTERN.finditer(text):
         field, canonical_unit = _FIELDS[match["field"].lower()]
