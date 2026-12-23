@@ -41,6 +41,10 @@ from .model import Finding
 OTHER_MODES = {"gateway"}
 #: Variables that pick the guide's variant, in the order the plan names them.
 VARIANT_VARIABLES = ("ACCELERATOR_TYPE", "MODEL_SERVER", "INFRA_PROVIDER")
+#: Standard caller variables (e.g. CI workflow inputs) ignored if a guide does not declare them.
+OPTIONAL_CALLER_VARIABLES = frozenset(
+    {"ACCELERATOR_TYPE", "MODEL_SERVER", "INFRA_PROVIDER", "MODEL", "MONITORING", "CONNECTOR", "VARIANT"}
+)
 #: Set by llmd itself: the checkout, and the target namespace (``-n``).
 FIXED = ("REPO_ROOT", "NAMESPACE")
 
@@ -390,7 +394,9 @@ def environment(guide: Guide, root: Path, *, namespace: str, overrides: dict[str
             )
     files = _env_files(guide, root, env)
     known = set(static) | {name for path in files for name in _exported(path)}
-    unknown = sorted(set(overrides) - known)
+    ignored = OPTIONAL_CALLER_VARIABLES - known
+    active_overrides = {name: value for name, value in overrides.items() if name not in ignored}
+    unknown = sorted(set(active_overrides) - known)
     if unknown:
         raise UsageError(
             f"guide {guide.id} has no variable {', '.join(unknown)}",
@@ -399,15 +405,15 @@ def environment(guide: Guide, root: Path, *, namespace: str, overrides: dict[str
     for name, spec in static.items():
         if name in FIXED:
             continue
-        if name in overrides:
-            env.set(name, overrides[name])
+        if name in active_overrides:
+            env.set(name, active_overrides[name])
             continue
         spec = spec if isinstance(spec, dict) else {"default": spec}
         if spec.get("sensitive"):
             env.unknown[name] = f"${name} is sensitive; llmd does not read it"
         elif spec.get("default") is not None:
             env.assign(name, _text(spec["default"]))
-    for name, value in overrides.items():
+    for name, value in active_overrides.items():
         if name not in static:
             env.set(name, value)  # an env file's ``${NAME:-default}`` keeps it, as the shell would
     for path in files:
@@ -889,57 +895,75 @@ def _shown_command(raw_line: str) -> str:
     return text if len(text) <= 110 else text[:107] + "..."
 
 
-def _parent_guide_overrides(guide: Guide, selected_from: str, overrides: dict[str, str]) -> dict[str, str] | Finding:
-    """Resolve the caller's topology selectors before evaluating guide variables."""
-    allowed = next((item.get("values", []) for item in guide.variables() if item["name"] == "TOPOLOGY"), [])
-    selectors: list[tuple[str, str]] = []
-    if "TOPOLOGY" in overrides:
-        chosen = overrides["TOPOLOGY"]
-        selectors.append((chosen, f"TOPOLOGY={chosen}"))
-    directory = Path(selected_from).name
-    if directory in allowed:
-        selectors.append((directory, f"directory {selected_from}"))
-
+def _normalize_guide_overrides(
+    guide: Guide, selected_from: str, overrides: dict[str, str]
+) -> dict[str, str] | Finding:
+    """Resolve parent-guide topology selectors and combine CONNECTOR into INFRA_PROVIDER when needed."""
     normalized = overrides.copy()
-    provider = overrides.get("INFRA_PROVIDER", "")
-    prefix, separator, name = provider.partition("/")
-    if separator and prefix in allowed:
-        if not name:
-            return Finding(
-                "error", "guide-provider-required", f"INFRA_PROVIDER={provider} must include a provider after {prefix}/"
-            )
-        selectors.append((prefix, f"INFRA_PROVIDER={provider}"))
-        normalized["INFRA_PROVIDER"] = name
+    if selected_from:
+        allowed = next((item.get("values", []) for item in guide.variables() if item["name"] == "TOPOLOGY"), [])
+        selectors: list[tuple[str, str]] = []
+        if "TOPOLOGY" in overrides:
+            chosen = overrides["TOPOLOGY"]
+            selectors.append((chosen, f"TOPOLOGY={chosen}"))
+        directory = Path(selected_from).name
+        if directory in allowed:
+            selectors.append((directory, f"directory {selected_from}"))
 
-    if len({topology for topology, _ in selectors}) > 1:
-        return Finding(
-            "error",
-            "guide-topology-conflict",
-            "Conflicting topology selectors: " + ", ".join(label for _, label in selectors),
-            hint="Make the directory, TOPOLOGY, and INFRA_PROVIDER prefix agree.",
+        provider = normalized.get("INFRA_PROVIDER", "")
+        prefix, separator, name = provider.partition("/")
+        if separator and prefix in allowed:
+            if not name:
+                return Finding(
+                    "error",
+                    "guide-provider-required",
+                    f"INFRA_PROVIDER={provider} must include a provider after {prefix}/",
+                )
+            selectors.append((prefix, f"INFRA_PROVIDER={provider}"))
+            normalized["INFRA_PROVIDER"] = name
+
+        if len({topology for topology, _ in selectors}) > 1:
+            return Finding(
+                "error",
+                "guide-topology-conflict",
+                "Conflicting topology selectors: " + ", ".join(label for _, label in selectors),
+                hint="Make the directory, TOPOLOGY, and INFRA_PROVIDER prefix agree.",
+            )
+        selected = selectors[0][0] if selectors else None
+        if len(allowed) > 1 and selected not in allowed:
+            return Finding(
+                "error",
+                "guide-topology-required",
+                f"{selected_from} resolves to guide {guide.id}; choose a topology explicitly with --var TOPOLOGY=VALUE",
+                hint=f"Allowed values: {', '.join(allowed)}.",
+            )
+        if selected is not None:
+            normalized["TOPOLOGY"] = selected
+
+    static = guide.static()
+    connector = normalized.get("CONNECTOR", "")
+    provider = normalized.get("INFRA_PROVIDER", "")
+    if "CONNECTOR" not in static and connector and "/" not in provider:
+        combined = f"{connector}/{provider or 'base'}"
+        allowed_providers = next(
+            (item.get("values", []) for item in guide.variables() if item["name"] == "INFRA_PROVIDER"),
+            [],
         )
-    selected = selectors[0][0] if selectors else None
-    if len(allowed) > 1 and selected not in allowed:
-        return Finding(
-            "error",
-            "guide-topology-required",
-            f"{selected_from} resolves to guide {guide.id}; choose a topology explicitly with --var TOPOLOGY=VALUE",
-            hint=f"Allowed values: {', '.join(allowed)}.",
-        )
-    if selected is not None:
-        normalized["TOPOLOGY"] = selected
+        if not allowed_providers or combined in allowed_providers:
+            normalized["INFRA_PROVIDER"] = combined
+        normalized.pop("CONNECTOR", None)
+
     return normalized
 
 
 def follow(guide: Guide, root: Path, *, namespace: str, overrides: dict[str, str], selected_from: str = "") -> Followed:
     """The units a guide's steps apply to ``namespace``, every step's outcome, and the findings."""
     result = Followed()
-    if selected_from:
-        resolved = _parent_guide_overrides(guide, selected_from, overrides)
-        if isinstance(resolved, Finding):
-            result.findings.append(resolved)
-            return result
-        overrides = resolved
+    resolved = _normalize_guide_overrides(guide, selected_from, overrides)
+    if isinstance(resolved, Finding):
+        result.findings.append(resolved)
+        return result
+    overrides = resolved
     env = environment(guide, root, namespace=namespace, overrides=overrides)
     if selected_from:
         selected = overrides.get("TOPOLOGY")

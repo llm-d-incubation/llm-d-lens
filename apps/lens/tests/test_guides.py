@@ -504,3 +504,35 @@ def test_parent_guide_rejects_topology_changed_by_its_environment(multi_topology
     [finding] = rendered.findings
     assert finding.code == "guide-topology-conflict"
     assert "changed TOPOLOGY from 'split' to 'combined'" in finding.message
+
+
+def test_undeclared_optional_caller_variables_are_ignored(llmrepo):
+    result = followed(llmrepo, VARIANT="cpu", CONNECTOR="nixl", MODEL="Qwen/Qwen3-0.6B")
+    assert not [finding for finding in result.findings if finding.severity == "error"]
+    assert "VARIANT" not in result.variables
+
+
+def test_connector_combines_with_infra_provider_when_undeclared(tmp_path):
+    guide_dir = tmp_path / "guides/pd"
+    (guide_dir / "nixl/base").mkdir(parents=True)
+    (guide_dir / "nixl/base/deploy.yaml").write_text(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: pd-cfg\n",
+        encoding="utf-8",
+    )
+    (guide_dir / "guide.yaml").write_text(
+        """
+env:
+  static:
+    INFRA_PROVIDER:
+      default: base
+      values: [base, nixl/base]
+deploy:
+  workloads:
+    - run: kubectl apply -n "${NAMESPACE}" -f "${REPO_ROOT}/guides/pd/${INFRA_PROVIDER}/deploy.yaml"
+""",
+        encoding="utf-8",
+    )
+    stack = find_stack(Source("local", str(tmp_path), tmp_path, "local"), "guides/pd")
+    rendered = render(stack, runner=None, variables={"INFRA_PROVIDER": "base", "CONNECTOR": "nixl"})
+    assert not [finding for finding in rendered.findings if finding.severity == "error"]
+    assert [doc["metadata"]["name"] for doc in rendered.documents] == ["pd-cfg"]
