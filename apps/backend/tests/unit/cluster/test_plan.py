@@ -32,7 +32,6 @@ def _plan_data() -> dict:
     return {
         "gateway": {
             "provider": "envoy-ai-gateway",
-            "namespace": "lens-gateway",
             "namespaceMode": "create",
             "name": "lens-gateway",
             "publicUrl": "https://gateway.example.test",
@@ -224,8 +223,8 @@ def test_storage_and_hf_always_use_the_lens_namespace():
     assert omitted_cluster_plan.storage.namespace == "lens-system"
     assert omitted_cluster_plan.storage.namespace_mode == "create"
 
-    # A user-chosen Lens namespace forces every namespaced component, including
-    # values left over from legacy per-component fields.
+    # A user-chosen Lens namespace keeps the other namespaced components there
+    # while an explicit distinct Gateway namespace is preserved.
     custom = _normalized(
         lensNamespace="my-lens",
         gateway={"provider": "envoy-ai-gateway", "namespace": "old-gateway", "name": "lens-gateway"},
@@ -246,7 +245,8 @@ def test_storage_and_hf_always_use_the_lens_namespace():
         stack={"imagePrepullEnabled": True, "imagesNamespace": "old-images"},
     )
     assert custom.lens_namespace == "my-lens"
-    assert custom.gateway.namespace == "my-lens"
+    assert custom.gateway.namespace == "old-gateway"
+    assert custom.lens_namespace_mode == "create"
     assert custom.storage.namespace == "my-lens"
     assert custom.hf_token_secret.secret_namespace == "my-lens"  # noqa: S105 - namespace value, not a credential
     assert custom.monitoring.namespace == "old-monitoring"
@@ -266,6 +266,175 @@ def test_storage_and_hf_always_use_the_lens_namespace():
         kubeconfig_namespace="kube-system",
     )
     assert allowed.lens_namespace == "kube-system"
+
+
+def test_gateway_namespace_defaults_to_lens_and_keeps_legacy_hash():
+    omitted = _normalized()
+    equal = _normalized(
+        gateway={
+            **_plan_data()["gateway"],
+            "namespace": LENS_NAMESPACE,
+        }
+    )
+
+    assert omitted.gateway.namespace == LENS_NAMESPACE
+    assert equal.gateway.namespace == LENS_NAMESPACE
+    assert omitted.lens_namespace_mode == "create"
+    assert equal == omitted
+    assert canonical_plan_json(equal) == canonical_plan_json(omitted)
+    assert plan_hash(equal) == plan_hash(omitted)
+    payload = json.loads(canonical_plan_json(omitted))
+    assert "lens_namespace_mode" not in payload
+    # An unnormalized plan with no explicit mode also omits the field.
+    unnormalized = ProvisioningPlan.model_validate(
+        {
+            **_plan_data(),
+            "lensNamespace": LENS_NAMESPACE,
+            "gateway": {**_plan_data()["gateway"], "namespace": LENS_NAMESPACE},
+        }
+    )
+    assert "lens_namespace_mode" not in json.loads(canonical_plan_json(unnormalized))
+
+
+def test_gateway_namespace_accepts_distinct_create_and_existing():
+    created = _normalized(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "envoy-ai-gateway",
+            "namespace": "gateway-ops",
+            "namespaceMode": "create",
+            "name": "lens-gateway",
+        },
+    )
+    assert created.lens_namespace == "lens-ops"
+    assert created.gateway.namespace == "gateway-ops"
+    assert created.lens_namespace_mode == "create"
+
+    existing = _normalized(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "envoy-ai-gateway",
+            "namespace": "gateway-ops",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert existing.gateway.namespace == "gateway-ops"
+    assert existing.gateway.namespace_mode == "existing"
+    assert existing.lens_namespace_mode == "create"
+
+    # Protected namespaces are refused in create mode but may be reused.
+    for protected in ("kube-system", "default", "istio-system"):
+        with pytest.raises(PlanValidationError, match="protected"):
+            _normalized(
+                lensNamespace="lens-ops",
+                gateway={
+                    "provider": "envoy-ai-gateway",
+                    "namespace": protected,
+                    "namespaceMode": "create",
+                    "name": "lens-gateway",
+                },
+            )
+        reused = _normalized(
+            lensNamespace="lens-ops",
+            gateway={
+                "provider": "envoy-ai-gateway",
+                "namespace": protected,
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        assert reused.gateway.namespace == protected
+
+    # The reserved deployment pool is rejected in every mode.
+    for mode in ("create", "existing"):
+        with pytest.raises(PlanValidationError, match="lens-deploy-"):
+            _normalized(
+                lensNamespace="lens-ops",
+                gateway={
+                    "provider": "envoy-ai-gateway",
+                    "namespace": "lens-deploy-01",
+                    "namespaceMode": mode,
+                    "name": "lens-gateway",
+                },
+            )
+
+    # A kubeconfig-owned protected namespace stays allowed in create mode.
+    allowed = normalize_plan(
+        {
+            **_plan_data(),
+            "lensNamespace": "lens-ops",
+            "gateway": {
+                "provider": "envoy-ai-gateway",
+                "namespace": "kube-system",
+                "namespaceMode": "create",
+                "name": "lens-gateway",
+            },
+        },
+        cluster_id=CLUSTER_ID,
+        kubeconfig_namespace="kube-system",
+    )
+    assert allowed.gateway.namespace == "kube-system"
+
+    with pytest.raises(PlanValidationError):
+        _normalized(
+            lensNamespace="lens-ops",
+            gateway={
+                "provider": "envoy-ai-gateway",
+                "namespace": "Bad_Gateway",
+                "namespaceMode": "create",
+                "name": "lens-gateway",
+            },
+        )
+
+
+def test_lens_namespace_mode_normalization_and_canonical_json():
+    equal = _normalized(
+        lensNamespace="shared-lens",
+        lensNamespaceMode="create",
+        gateway={
+            "provider": "envoy-ai-gateway",
+            "namespace": "shared-lens",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert equal.lens_namespace_mode == "existing"
+
+    equal_ignores_supplied_mode = _normalized(lensNamespaceMode="existing")
+    assert equal_ignores_supplied_mode.lens_namespace_mode == "create"
+
+    separated_default = _normalized(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "envoy-ai-gateway",
+            "namespace": "gateway-ops",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert separated_default.lens_namespace_mode == "create"
+    separated_existing = _normalized(
+        lensNamespace="lens-ops",
+        lensNamespaceMode="existing",
+        gateway={
+            "provider": "envoy-ai-gateway",
+            "namespace": "gateway-ops",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert separated_existing.lens_namespace_mode == "existing"
+
+    assert json.loads(canonical_plan_json(separated_default))["lens_namespace_mode"] == "create"
+    assert json.loads(canonical_plan_json(separated_existing))["lens_namespace_mode"] == "existing"
+    assert plan_hash(separated_default) != plan_hash(separated_existing)
+
+    assert effective_namespaces(separated_default)["lens"] == "lens-ops"
+    assert effective_namespaces(separated_default)["gateway"] == "gateway-ops"
+    equal_namespaces = effective_namespaces(equal)
+    assert equal_namespaces["lens"] == "shared-lens"
+    assert equal_namespaces["gateway"] == "shared-lens"
 
 
 def test_effective_namespaces_uses_the_lens_namespace_for_model_cache():
@@ -1731,8 +1900,107 @@ def test_adopted_storage_populates_the_source_when_the_pv_is_readable():
             "adoptExisting": {
                 "pvcName": "prism-storage-storage-07754e68",
                 "pvName": "prism-storage-storage-07754e68",
+                "capacity": "50Gi",
             },
         }
     )
     assert plan.storage.host_path == "/mnt/data/huggingface-cache"
+    # A size the claim reports stays evidence; normalization does not rewrite it.
     assert plan.storage.adopt_existing.capacity == "50Gi"
+    assert plan.storage.capacity == "50Gi"
+
+
+def test_adopted_storage_does_not_mirror_the_applied_capacity_into_the_adopt_block():
+    plan = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "hostPath": "/mnt/data/huggingface-cache",
+            "capacity": "100Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+            },
+        }
+    )
+    # The claim reported no size: the adopt block must not claim the applied
+    # (here nominal) size as a measurement, while the plan still records it.
+    assert plan.storage.capacity == "100Gi"
+    assert plan.storage.adopt_existing is not None
+    assert plan.storage.adopt_existing.capacity is None
+
+
+def test_reloading_a_stored_adopted_plan_keeps_its_plan_hash():
+    saved = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "hostPath": "/mnt/data/huggingface-cache",
+            "capacity": "50Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "storage-07754e68",
+                "capacity": "50Gi",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+    # A plan saved before the adopt block stopped mirroring the recorded size
+    # carries that size there. ``guard.load_plan`` re-normalizes the stored
+    # document; the adopt capacity must survive as input so the canonical JSON,
+    # the plan hash and any permission report keyed on it stay unchanged.
+    stored_document = saved.model_dump(mode="json", by_alias=True)
+    assert stored_document["storage"]["adoptExisting"]["capacity"] == "50Gi"
+    reloaded = normalize_plan(stored_document, cluster_id=CLUSTER_ID)
+    assert canonical_plan_json(reloaded) == canonical_plan_json(saved)
+    assert plan_hash(reloaded) == plan_hash(saved)
+
+
+def test_reloading_a_stored_adopted_plan_without_a_reported_capacity_keeps_its_plan_hash():
+    saved = _normalized(
+        storage={
+            "kind": "local-disk",
+            "namespaceMode": "existing",
+            "hostPath": "/mnt/data/huggingface-cache",
+            "capacity": "100Gi",
+            "purposes": ["model-cache"],
+            "adoptExisting": {
+                "pvcName": "prism-storage-storage-07754e68",
+                "pvName": "prism-storage-storage-07754e68",
+                "ownerId": "storage-07754e68",
+                "accessMode": "ReadWriteMany",
+            },
+        }
+    )
+    # The new default shape: the claim reported no size, so the stored adopt
+    # block carries ``capacity: null``. ``guard.load_plan`` re-normalizes the
+    # stored document without inventing a reported size, so the canonical JSON,
+    # the plan hash and any permission report keyed on it stay unchanged.
+    stored_document = saved.model_dump(mode="json", by_alias=True)
+    assert stored_document["storage"]["adoptExisting"]["capacity"] is None
+    reloaded = normalize_plan(stored_document, cluster_id=CLUSTER_ID)
+    assert reloaded.storage.adopt_existing is not None
+    assert reloaded.storage.adopt_existing.capacity is None
+    assert reloaded.storage.capacity == "100Gi"
+    assert canonical_plan_json(reloaded) == canonical_plan_json(saved)
+    assert plan_hash(reloaded) == plan_hash(saved)
+
+
+def test_gateway_namespace_rejects_surrounding_whitespace_and_newlines():
+    for bad_namespace in (" gw-ops", "gw-ops ", " gw-ops ", "gw-ops\n", "\tgw-ops"):
+        with pytest.raises(
+            PlanValidationError,
+            match=r"gateway\.namespace must not contain surrounding whitespace or newlines",
+        ):
+            _normalized(
+                lensNamespace="lens-ops",
+                gateway={
+                    "provider": "envoy-ai-gateway",
+                    "namespace": bad_namespace,
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            )

@@ -3427,8 +3427,65 @@ def test_approve_threads_target_namespace_and_non_admin_node_label_fallback(monk
     assert json.loads(resp_cap_401.body)["code"] == "kubeconfig_unauthorized"
 
 
-def test_manual_joint_search_features_rejects_incompatible_provider_and_features():
-    from llm_d_lens.agentic.service import _manual_joint_search_features
+def test_approve_requires_reviewed_source_and_performance_gap_acknowledgment(tmp_path):
+    from llm_d_lens.agentic.models import AgenticApprovalRequest, AgenticCandidate, AgenticDeploymentRun
+    from llm_d_lens.configuration.plan_models import ConfigurationPlan, DeploymentRequirements
+
+    service = AgenticDeploymentService(snapshot_store=PlanningSnapshotStore(tmp_path / "snapshots"))
+    run = AgenticDeploymentRun(
+        id="run-gap-1",
+        status=AgenticDeploymentStatus.AWAITING_APPROVAL,
+        request=_request(),
+        selected_candidate=AgenticCandidate(
+            id="optimized-baseline-tp1-r1",
+            provider_ref="optimized-baseline",
+            replicas=1,
+            tensor_parallel_size=1,
+            required_gpus=1,
+            max_model_len=8192,
+            gpu_memory_utilization=0.9,
+            rationale="Fallback candidate",
+        ),
+        performance_gaps=["The selected recommendation has not been verified by simulation."],
+        configuration_plan=ConfigurationPlan(
+            plan_id="plan-gap-1",
+            mode="manual",
+            requirements=DeploymentRequirements(model="Qwen/Qwen3-8B"),
+            configuration={"checksum": "chk-1", "provider_ref": "optimized-baseline", "content": {}},
+        ),
+    )
+    service._runs[run.id] = run
+
+    with pytest.raises(ValueError, match="Review and validate the source configuration"):
+        asyncio.run(
+            service.approve(
+                run.id,
+                approval=AgenticApprovalRequest(
+                    configuration_checksum="chk-1",
+                    acknowledge_performance_gap=True,
+                ),
+            )
+        )
+
+    run.configuration_plan.source_bundle = {"files": [{"name": "deployment.yaml", "content": "kind: Service\n"}]}
+    run.configuration_plan.validation = {"status": "resources_checked"}
+    run.configuration_plan.endpoints = [{"value": "svc:80"}]
+
+    with pytest.raises(ValueError, match="Explicitly acknowledge the performance gaps"):
+        asyncio.run(
+            service.approve(
+                run.id,
+                source_endpoint="svc:80",
+                approval=AgenticApprovalRequest(
+                    configuration_checksum="chk-1",
+                    acknowledge_performance_gap=False,
+                ),
+            )
+        )
+
+
+def test_joint_search_features_rejects_incompatible_provider_and_features():
+    from llm_d_lens.agentic.service import _joint_search_features
     from llm_d_lens.configuration.plan_models import DeploymentRequirements
 
     req_other_provider = _request(
@@ -3438,7 +3495,7 @@ def test_manual_joint_search_features_rejects_incompatible_provider_and_features
             hard_constraints={"providerRef": "baseline-vllm"},
         ),
     )
-    assert _manual_joint_search_features(req_other_provider) == (False, False)
+    assert _joint_search_features(req_other_provider) == (False, False)
 
     req_latency_routing = _request(
         planning_mode="manual",
@@ -3447,7 +3504,7 @@ def test_manual_joint_search_features_rejects_incompatible_provider_and_features
             required_features=["predicted_latency_routing"],
         ),
     )
-    assert _manual_joint_search_features(req_latency_routing) == (False, False)
+    assert _joint_search_features(req_latency_routing) == (False, False)
 
     req_streaming = _request(
         planning_mode="manual",
@@ -3457,7 +3514,7 @@ def test_manual_joint_search_features_rejects_incompatible_provider_and_features
         req_streaming.planning_facts,
         streaming_admission={"max_concurrent_requests": 4},
     )
-    assert _manual_joint_search_features(req_streaming) == (False, False)
+    assert _joint_search_features(req_streaming) == (False, False)
 
 
 def test_joint_report_candidates_filters_nan_none_and_keeps_best_score():

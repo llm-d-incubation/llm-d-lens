@@ -68,13 +68,23 @@ export function componentDetection(clusterId, { signal } = {}) {
 
 /**
  * POST /api/cluster/clusters/{id}/inspect-lens-namespace — read-only discovery
- * of an existing Lens namespace the wizard wants to reuse.
+ * of an existing Lens namespace (and optional separate Gateway namespace) the
+ * wizard wants to reuse.
  */
-export function inspectLensNamespace(clusterId, lensNamespace, { signal } = {}) {
+export function inspectLensNamespace(
+    clusterId,
+    lensNamespace,
+    { gatewayNamespace, signal } = {},
+) {
+    const body = { lensNamespace };
+    const lensTarget = String(lensNamespace ?? '').trim();
+    const gatewayTarget = String(gatewayNamespace ?? '').trim();
+    // Preserve the existing request shape when the Gateway follows Lens.
+    if (gatewayTarget && gatewayTarget !== lensTarget) body.gatewayNamespace = gatewayTarget;
     return requestJson(clusterUrl(clusterId, '/inspect-lens-namespace'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lensNamespace }),
+        body: JSON.stringify(body),
         signal,
     });
 }
@@ -108,9 +118,15 @@ export function permissionCheck(clusterId) {
     return requestJson(clusterUrl(clusterId, '/permission-check'), { method: 'POST' });
 }
 
-/** POST /api/cluster/clusters/{id}/permission-remediation — admin operation script. */
-export function permissionRemediation(clusterId) {
-    return requestJson(clusterUrl(clusterId, '/permission-remediation'), { method: 'POST' });
+/** POST /api/cluster/clusters/{id}/permission-remediation — admin operation script.
+ *  ``includeAdvisory`` (default true) decides whether optional advisory upgrades
+ *  are rendered into the script; a bodyless server default keeps old clients inclusive. */
+export function permissionRemediation(clusterId, { includeAdvisory = true } = {}) {
+    return requestJson(clusterUrl(clusterId, '/permission-remediation'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeAdvisory }),
+    });
 }
 
 /** GET /api/cluster/clusters/{id}/admin-handoff/status — marker state, read-only. */
@@ -255,20 +271,23 @@ export async function waitForOperationProgress(
 }
 
 /**
- * GET /api/cluster/clusters/{id}/deletion-preview — deployments, lens namespace,
- * CRDs Lens can prove it installed, and warnings for the selected delete options.
+ * GET /api/cluster/clusters/{id}/deletion-preview — deployments, Lens and
+ * Gateway namespaces, CRDs Lens can prove it installed, and warnings for the
+ * selected delete options.
  */
 export function previewClusterDeletion(
     clusterId,
     {
         cleanDeployments = false,
         deleteLensNamespace = false,
+        deleteGatewayNamespace = false,
         deleteCrds = false,
     } = {},
 ) {
     const query = new URLSearchParams();
     if (cleanDeployments) query.set('cleanDeployments', 'true');
     if (deleteLensNamespace) query.set('deleteLensNamespace', 'true');
+    if (deleteGatewayNamespace) query.set('deleteGatewayNamespace', 'true');
     if (deleteCrds) query.set('deleteCrds', 'true');
     const params = query.toString();
     const suffix = `/deletion-preview${params ? `?${params}` : ''}`;
@@ -284,7 +303,7 @@ export function previewClusterDeletion(
 }
 
 /**
- * DELETE /api/cluster/clusters/{id} — delete a cluster registration. The three
+ * DELETE /api/cluster/clusters/{id} — delete a cluster registration. The four
  * cleanup options are independent and default to false (unchecked in the UI).
  */
 export function deleteCluster(
@@ -293,6 +312,7 @@ export function deleteCluster(
         confirmAdminCleanup = false,
         cleanDeployments = false,
         deleteLensNamespace = false,
+        deleteGatewayNamespace = false,
         deleteCrds = false,
         discard = false,
     } = {},
@@ -301,6 +321,7 @@ export function deleteCluster(
     if (confirmAdminCleanup) query.set('confirmAdminCleanup', 'true');
     if (cleanDeployments) query.set('cleanDeployments', 'true');
     if (deleteLensNamespace) query.set('deleteLensNamespace', 'true');
+    if (deleteGatewayNamespace) query.set('deleteGatewayNamespace', 'true');
     if (deleteCrds) query.set('deleteCrds', 'true');
     if (discard) query.set('discard', 'true');
     const params = query.toString();

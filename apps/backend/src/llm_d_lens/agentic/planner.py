@@ -123,6 +123,35 @@ class PlannedCandidate(BaseModel):
     max_concurrent_requests: int | None = None
 
 
+CPU_CACHE_BUFFER_SHARE = 0.25
+
+
+def fits_cpu_cache_budget(
+    cache_gib: float,
+    replicas: int,
+    prefill_replicas: int | None,
+    cpu_buffer_gib: float,
+) -> bool:
+    """Return whether per-replica native CPU KV cache fits within 25% of free host memory."""
+    instances = replicas + (prefill_replicas or 0)
+    return cache_gib * instances <= CPU_CACHE_BUFFER_SHARE * cpu_buffer_gib
+
+
+def format_candidate_id(
+    base_id: str,
+    *,
+    native_cpu_cache_gib: float | None = None,
+    prefix_routing: bool | None = None,
+) -> str:
+    """Append canonical optimization suffixes to a topology candidate ID."""
+    suffix = ""
+    if native_cpu_cache_gib is not None or prefix_routing is not None:
+        suffix += f"-offload-{int(native_cpu_cache_gib is not None)}"
+        if prefix_routing is not None:
+            suffix += f"-router-{int(prefix_routing)}"
+    return base_id + suffix
+
+
 class PlannerDecision(BaseModel):
     action: Literal["select_candidate", "cannot_satisfy"]
     candidate_id: str | None = None

@@ -129,6 +129,7 @@ export function candidateConfigurationSummary(candidate) {
     ].filter(Boolean).join(' · ');
 }
 
+// Defensive UI cap for legacy or restored snapshots; new plans are already capped by the backend.
 export function displayedPlanCandidates(candidates = [], selectedId) {
     const selected = candidates.find(candidate => candidate.id === selectedId);
     const ordered = selected

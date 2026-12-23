@@ -7,6 +7,13 @@ import {
     candidateTopologySummary,
 } from '../api/agenticDeploymentBackend';
 
+const TARGET_LABELS = {
+    throughput_per_gpu: 'throughput per GPU',
+    e2e_latency: 'end-to-end latency',
+    throughput: 'throughput',
+    min_gpus: 'minimum GPUs',
+};
+
 function decisionExplanation(candidate, selected, decision, sourceRejection) {
     const isSelected = candidate.id === selected?.id;
     if (sourceRejection) {
@@ -14,7 +21,10 @@ function decisionExplanation(candidate, selected, decision, sourceRejection) {
     }
     if (isSelected) {
         const rationale = decision?.rationale
-            ?.replace('AISimulate ranked feasible joint candidates for throughput_per_gpu.', 'AISimulate ranked feasible joint-search candidates by throughput per GPU.')
+            ?.replace(
+                /AISimulate ranked feasible joint candidates for (throughput_per_gpu|e2e_latency|throughput|min_gpus)\./g,
+                (_, target) => `AISimulate ranked feasible joint-search candidates by ${TARGET_LABELS[target] || target}.`,
+            )
             ?.replace('llm-d deployment SLA is not verified.', 'The LLM-D deployment SLA has not been verified.');
         return `The planner selected this because ${rationale || 'it ranked highest among feasible candidates.'}`;
     }

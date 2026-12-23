@@ -51,9 +51,9 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
             parameters: optimizationParameters(id, candidate),
         };
         if (applied) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
-        if (forbidden.has(id)) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
         if (mode === 'agentic') return { ...row, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
-        if (choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
+        if (forbidden.has(id)) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
+        if (mode === 'manual' && choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
         if (!checked && (!decision || decision.status === 'unknown')) return { ...row, state: 'Checks pending', tone: 'info', reason: decision?.reason || choice?.reason || 'Resource checks have not run yet.' };
         return { ...row, state: 'Degraded', tone: 'warning', reason: decision?.reason || choice?.reason || 'Not established by the checked configuration.' };
     });

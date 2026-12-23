@@ -87,7 +87,7 @@ def _cluster(name: str = "plan-api-cluster") -> registry.Cluster:
 
 def _plan_data(**overrides) -> dict:
     data = {
-        "gateway": {"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        "gateway": {"provider": "gke", "name": "lens-gateway"},
         "accelerators": [],
         "storage": {"kind": "none"},
         "hfTokenSecret": {"tokenSource": "create-secret", "secretNamespace": "lens-gateway"},
@@ -134,6 +134,7 @@ def _operation_report(
     status: str = "admin_required",
     user_ids: tuple[str, ...] = (),
     admin_ids: tuple[str, ...] = ("gateway.namespace", "gateway.manifests"),
+    advisory_ids: tuple[str, ...] = (),
     blocked_ids: tuple[str, ...] = (),
     marker: dict | None = None,
 ) -> OperationReport:
@@ -146,6 +147,7 @@ def _operation_report(
         user_operations=[{"id": operation_id, "executor": "user"} for operation_id in user_ids],
         admin_operations=[{"id": operation_id, "executor": "admin"} for operation_id in admin_ids],
         lens_operations=[],
+        advisory_operations=[{"id": operation_id, "executor": "admin"} for operation_id in advisory_ids],
         blocked_operations=[{"id": operation_id, "executor": "user"} for operation_id in blocked_ids],
         missing=[],
         marker=marker or {"namespace": "default", "name": "marker", "status": "missing", "verified": False},
@@ -256,7 +258,6 @@ def test_put_plan_mirrors_legacy_columns():
     cluster = _cluster()
     gateway = {
         "provider": "gke",
-        "namespace": "lens-gateway",
         "name": "lens-gateway",
         "publicUrl": "https://gateway.example.test",
         "port": 30080,
@@ -303,12 +304,12 @@ def test_put_plan_stores_the_effective_gateway_namespace(monkeypatch):
         stored = _store_plan(
             client,
             cluster,
-            gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "gke", "name": "lens-gateway"},
         )
         _mock_operation_report(monkeypatch, _operation_report(stored))
         remediation = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
 
-    effective = registry.gateway_namespace_for(cluster.id, "lens-gateway")
+    effective = registry.gateway_namespace_for(cluster.id)
     assert effective == registry.get_cluster(cluster.id).lens_namespace
     assert stored["plan"]["gateway"]["namespace"] == effective
     state = guard.load_plan(cluster.id)
@@ -504,6 +505,7 @@ def test_permission_remediation_returns_the_admin_operation_script(monkeypatch):
     assert body["filename"] == f"lens-admin-operations-{cluster.id[:8]}.sh"
     assert body["planHash"] == stored["planHash"]
     assert body["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+    assert body["advisoryIncluded"] is True
     assert body["marker"] == {
         "namespace": stored["plan"]["lensNamespace"],
         "name": f"lens-admin-handoff-{stored['planHash'][:16]}",
@@ -519,6 +521,36 @@ def test_permission_remediation_returns_the_admin_operation_script(monkeypatch):
     assert events
     assert events[0].detail["planHash"] == stored["planHash"]
     assert events[0].detail["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+
+
+def test_permission_remediation_omits_advisory_operations_when_excluded(monkeypatch):
+    cluster = _cluster("remediation-opt-out-advisory")
+    audit = AuditLogDao()
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        _mock_operation_report(
+            monkeypatch,
+            _operation_report(stored, admin_ids=("gateway.namespace",), advisory_ids=("gateway.manifests",)),
+        )
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+            json={"includeAdvisory": False},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["adminOperations"] == ["gateway.namespace"]
+    assert body["advisoryIncluded"] is False
+    assert "append_done gateway.manifests" not in body["script"]
+    advisory_headers = [
+        line.rstrip() for line in body["script"].splitlines() if line.startswith("# advisoryOperations:")
+    ]
+    assert advisory_headers == ["# advisoryOperations:"]
+    events = audit.list(event_type="cluster_permission_remediation_rendered", cluster_id=cluster.id, limit=10)
+    assert events
+    assert events[0].detail["advisoryIncluded"] is False
+    assert events[0].detail["adminOperations"] == ["gateway.namespace"]
 
 
 def test_permission_remediation_registers_cluster_update_permission():
@@ -553,6 +585,19 @@ def test_permission_remediation_rejects_a_ready_plan(monkeypatch):
     assert response.status_code == 409, response.text
     assert response.json()["code"] == "admin_operations_not_required"
     assert response.json()["status"] == "ready"
+
+
+def test_permission_remediation_rejects_unknown_payload_fields():
+    cluster = _cluster()
+
+    with TestClient(app) as client:
+        _store_plan(client, cluster)
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+            json={"includeAdvisory": False, "skip": True},
+        )
+
+    assert response.status_code == 422, response.text
 
 
 def test_permission_remediation_maps_chart_source_failure_to_503(monkeypatch):
@@ -855,7 +900,6 @@ def test_put_plan_backfills_the_existing_gateway_service_type(monkeypatch):
             cluster,
             gateway={
                 "provider": "envoy-ai-gateway",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -994,7 +1038,6 @@ def test_put_plan_rejects_an_unknown_gateway_service_type():
             json=_plan_data(
                 gateway={
                     "provider": "envoy-ai-gateway",
-                    "namespace": "lens-gateway",
                     "name": "lens-gateway",
                     "serviceType": "ExternalName",
                 }
@@ -2465,7 +2508,7 @@ def test_admin_handoff_status_preview_filters_colliding_ports(monkeypatch):
         stored = _store_plan(
             client,
             cluster,
-            gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway", "port": 30900},
+            gateway={"provider": "gke", "name": "lens-gateway", "port": 30900},
             monitoring={"mode": "managed", "namespace": "obs-mon"},
         )
         marker = {
@@ -2956,7 +2999,7 @@ def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
             f"/api/cluster/clusters/{cluster_id}/plan",
             json=_plan_data(
                 lensNamespace="my-lens",
-                gateway={"provider": "gke", "namespace": "old-gateway", "name": "lens-gateway"},
+                gateway={"provider": "gke", "name": "lens-gateway"},
                 storage={
                     "kind": "local-disk",
                     "namespace": "old-storage",
@@ -2996,7 +3039,7 @@ def test_post_and_put_plan_keep_the_user_chosen_lens_namespace(monkeypatch):
         omitted = client.put(
             f"/api/cluster/clusters/{cluster_id}/plan",
             json=_plan_data(
-                gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+                gateway={"provider": "gke", "name": "lens-gateway"},
                 storage={
                     "kind": "local-disk",
                     "hostPath": "/data/models",
@@ -3373,7 +3416,7 @@ def test_non_admin_storage_rbac_remediation_verify_handoff_and_cluster_admin_zer
         _store_plan(
             client,
             admin_cluster,
-            gateway={"provider": "gke", "namespace": "team-inference", "namespaceMode": "existing", "name": "gw"},
+            gateway={"provider": "gke", "namespace": "team-gateway", "namespaceMode": "existing", "name": "gw"},
             storage={
                 "kind": "local-disk",
                 "hostPath": "/data/models",
@@ -3462,7 +3505,6 @@ def test_runtime_403_promotes_unfinished_upstream_dependencies_across_all_handof
             cluster,
             gateway={
                 "provider": "gke",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -3621,7 +3663,6 @@ def test_runtime_403_preserves_completed_upstream_user_done_and_passes_completed
             cluster,
             gateway={
                 "provider": "gke",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -4060,7 +4101,7 @@ async def test_lens_namespace_rbac_skips_revalidation_for_detection_only_reads(m
 
     plan = SimpleNamespace(
         lens_namespace="lens-system-a",
-        gateway=SimpleNamespace(namespace="other-gateway-ns"),
+        gateway=SimpleNamespace(namespace=""),
     )
     report = OperationReport(
         plan_hash="hash",
@@ -4147,6 +4188,316 @@ def test_permission_remediation_omits_lens_operator_rbac_when_already_allowed(mo
         denied_response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
         assert denied_response.status_code == 200, denied_response.text
         assert "lens-namespace-operator" in denied_response.json()["script"]
+
+
+def _store_full_subject_rbac_plan(client: TestClient, cluster: registry.Cluster) -> dict:
+    """A plan whose storage, lens, gateway and marker RBAC are all separate.
+
+    Every one of the five route branches that needs the detected kubeconfig
+    subject (storage, lens, gateway, monitoring, marker) is reachable, so a
+    per-branch detection is observable.
+    """
+    return _store_plan(
+        client,
+        cluster,
+        lensNamespace="lens-control",
+        gateway={
+            "provider": "gke",
+            "namespace": "gateway-data",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+        storage={
+            "kind": "local-disk",
+            "hostPath": "/data/models",
+            "capacity": "50Gi",
+            "namespaceMode": "existing",
+            "purposes": ["model-cache"],
+            "readOnly": False,
+        },
+        handoff={"namespace": "lens-edit"},
+    )
+
+
+def _stub_pool(monkeypatch) -> None:
+    from llm_d_lens.deploy import namespace_pool
+
+    async def _pending(_cluster_id: str) -> bool:
+        return False
+
+    async def _refresh(*_args, **_kwargs):
+        return []
+
+    async def _status(*_args, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(cluster_router, "_pool_admin_pending", _pending)
+    monkeypatch.setattr(namespace_pool, "refresh_pool", _refresh)
+    monkeypatch.setattr(namespace_pool, "pool_status", _status)
+
+
+def test_permission_remediation_shares_one_subject_detection_across_rbac_branches(monkeypatch):
+    """The five subject-consuming RBAC branches share one detection.
+
+    Storage, lens, gateway, monitoring and marker RBAC are all denied, so each
+    branch needs the detected kubeconfig subject. The single-flight helper must
+    call the detector exactly once, and every branch's rendered RoleBinding must
+    carry that ServiceAccount.
+
+    Scope: plan evaluation may detect the subject once more for blocked
+    user-owned Secret operations (``_reclassify_admin_granted_secret_operations``).
+    This plan has no such operation, so exactly one detection happens here; see
+    ``test_permission_remediation_plan_evaluation_detects_the_subject_for_blocked_user_secrets``
+    for the two-detection case.
+    """
+    cluster = registry.create_cluster(
+        "subject-detected-once",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    calls = {"count": 0}
+
+    async def subject(_cluster_id):
+        calls["count"] += 1
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "check_storage_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+
+    with TestClient(app) as client:
+        stored = _store_full_subject_rbac_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 1
+    script = response.json()["script"]
+    assert "lens-namespace-operator" in script
+    assert "lens-gateway-operator" in script
+    assert "lens-storage-operator" in script
+    assert "lens-marker-reader-" in script
+    # Role names alone survive a degraded subject: the renderer still emits each
+    # Role and only warns when there is no binding to build. Assert the bindings
+    # instead, so a subject that degrades to "unknown" for any awaiter after the
+    # first fails here rather than shipping Roles the user cannot use.
+    expected_subjects = [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+    documents = _decoded_script_documents(script)
+    for role_prefix in (
+        "lens-namespace-operator",
+        "lens-gateway-operator-",
+        "lens-storage-operator",
+        "lens-marker-reader-",
+    ):
+        bindings = [
+            document
+            for document in documents
+            if document.get("kind") == "RoleBinding" and document["metadata"]["name"].startswith(role_prefix)
+        ]
+        assert len(bindings) == 1, (role_prefix, bindings)
+        assert bindings[0]["subjects"] == expected_subjects, (role_prefix, bindings[0]["subjects"])
+
+
+def test_permission_remediation_plan_evaluation_detects_the_subject_for_blocked_user_secrets(monkeypatch):
+    """A blocked user-owned Secret adds one detection inside plan evaluation.
+
+    ``_reclassify_admin_granted_secret_operations`` reads the kubeconfig subject
+    to decide whether the administrator's lens role can cover the blocked Secret
+    (``evaluator.user_secret_awaiting_admin``); that read happens before the
+    route's single-flight helper exists, so such a request detects the subject
+    twice: once in plan evaluation and once for the five RBAC branches. Pinning
+    the total keeps both reads honest instead of claiming a single detection the
+    route cannot deliver.
+    """
+    cluster = registry.create_cluster(
+        "subject-blocked-user-secret",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    calls = {"count": 0}
+
+    async def subject(_cluster_id):
+        calls["count"] += 1
+        return {
+            "kind": "ServiceAccount",
+            "name": "lens-edit",
+            "namespace": "lens-edit",
+            "subject": "system:serviceaccount:lens-edit:lens-edit",
+            "source": "self_subject_review",
+            "overrideRequired": False,
+        }
+
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "check_storage_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+
+    with TestClient(app) as client:
+        stored = _store_full_subject_rbac_plan(client, cluster)
+        lens_namespace = stored["plan"]["lensNamespace"]
+        report = _operation_report(stored, admin_ids=("gateway.manifests",))
+        blocked_secret = {
+            "id": "cache.hf-secret",
+            "executor": "user",
+            "userOwnedSecrets": [{"name": "hf-token", "namespace": lens_namespace}],
+            "missing": [
+                {
+                    "verb": "get",
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "scope": "namespace",
+                    "namespace": lens_namespace,
+                }
+            ],
+        }
+        _mock_operation_report(
+            monkeypatch,
+            report.model_copy(update={"blocked_operations": [blocked_secret]}),
+        )
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 2
+    documents = _decoded_script_documents(response.json()["script"])
+    lens_binding = next(
+        document
+        for document in documents
+        if document.get("kind") == "RoleBinding" and document["metadata"]["name"].startswith("lens-namespace-operator")
+    )
+    assert lens_binding["subjects"] == [{"kind": "ServiceAccount", "name": "lens-edit", "namespace": "lens-edit"}]
+
+
+def test_permission_remediation_subject_failure_keeps_each_site_fallback(monkeypatch):
+    """A failed shared detection still degrades every branch identically.
+
+    Pins two things: the failed task is awaited once (single-flight even on
+    failure) and every later awaiter receives the re-raised exception, so it
+    reaches its own literal unknown-subject fallback. The resulting script is
+    byte-identical to one built from an explicitly unknown subject.
+    """
+    cluster = registry.create_cluster(
+        "subject-failure-fallback",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    calls = {"count": 0}
+
+    async def raising(_cluster_id):
+        calls["count"] += 1
+        raise RuntimeError("whoami unavailable")
+
+    async def explicit_unknown(_cluster_id):
+        return {
+            "kind": "unknown",
+            "name": None,
+            "namespace": None,
+            "subject": None,
+            "source": "none",
+            "overrideRequired": True,
+        }
+
+    async def denied(*_args, **_kwargs):
+        return False
+
+    async def no_record(*_args, **_kwargs):
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "check_storage_operator_permissions", denied)
+    monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", raising)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", no_record)
+
+    with TestClient(app) as client:
+        stored = _store_full_subject_rbac_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
+        failing = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert failing.status_code == 200, failing.text
+
+        monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", explicit_unknown)
+        explicit = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+        assert explicit.status_code == 200, explicit.text
+
+    assert calls["count"] == 1
+    assert failing.json()["script"] == explicit.json()["script"]
+
+
+def test_permission_remediation_reads_the_admin_record_once(monkeypatch):
+    """The route reuses the record states ``_plan_evaluation`` already loaded.
+
+    Before this optimisation the endpoint read the live record a second time.
+    Counting the loader pins one read per request and the response is unchanged.
+    """
+    cluster = _cluster("record-single-read")
+    calls = {"count": 0}
+
+    async def counting_record(*_args, **_kwargs):
+        calls["count"] += 1
+        return {}
+
+    _stub_pool(monkeypatch)
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", counting_record)
+
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+        _mock_operation_report(monkeypatch, _operation_report(stored))
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+
+    assert response.status_code == 200, response.text
+    assert calls["count"] == 1
+    body = response.json()
+    assert body["adminOperations"] == ["gateway.namespace", "gateway.manifests"]
+    assert "write_marker complete" in body["script"]
+
+
+@pytest.mark.asyncio
+async def test_plan_evaluation_returns_the_record_states_it_loaded(monkeypatch):
+    """Pins the five-value contract every caller unpacks.
+
+    Callers unpack ``record_states`` instead of reading the record again; a
+    four-value return (or a non-dict fifth value) must fail here loudly rather
+    than silently re-reading or degrading.
+    """
+    cluster = _cluster("plan-evaluation-shape")
+    with TestClient(app) as client:
+        stored = _store_plan(client, cluster)
+    state = guard.load_plan(cluster.id)
+    assert state is not None
+    _mock_operation_report(monkeypatch, _operation_report(stored))
+
+    async def record(*_args, **_kwargs):
+        return {"gateway.manifests": "done"}
+
+    monkeypatch.setattr(cluster_router, "_load_admin_record_operation_states", record)
+
+    result = await cluster_router._plan_evaluation(cluster, state, force=True)
+    assert len(result) == 5
+    assert result[-1] == {"gateway.manifests": "done"}
 
 
 def test_monitoring_rbac_reclassifies_denied_lens_ops_and_renders_namespaced_roles(monkeypatch):
@@ -4309,7 +4660,7 @@ def test_permission_remediation_grants_read_on_the_handoff_marker_in_the_lens_na
         stored = _store_plan(client, cluster)
         lens_namespace = stored["plan"]["lensNamespace"]
         marker_name = f"lens-admin-handoff-{stored['planHash'][:16]}"
-        _mock_operation_report(monkeypatch, _operation_report(stored))
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
 
         async def denied(*_args, **_kwargs):
             return False
@@ -4920,7 +5271,7 @@ def test_component_detection_reports_outdated_upgrade_and_unverified_skip(monkey
         _store_plan(
             client,
             cluster,
-            gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "istio", "name": "lens-gateway"},
             stack={"lwsEnabled": False, "crdsEnabled": True, "imagePrepullEnabled": False},
         )
         response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
@@ -5150,6 +5501,9 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert body["suggestions"]["gateway"]["provider"] == "istio"
     assert body["suggestions"]["gateway"]["name"] == "lens-inference-gateway"
     assert body["suggestions"]["storage"]["adoptExisting"]["pvcName"] == "prism-storage-storage-07754e68"
+    # The suggestion reports only the claim's own 50Gi; a claim that reports no
+    # size now leaves this key null instead of asserting the nominal 100Gi.
+    assert body["suggestions"]["storage"]["adoptExisting"]["capacity"] == "50Gi"
     assert body["suggestions"]["hfTokenSecret"]["tokenSource"] == "existing-secret:hf-token-2651f5a3"
     assert body["suggestions"]["accelerators"] == [{"vendor": "intel", "mode": "dra"}]
     # Monitoring is suggested only because detection proved the stack exists.
@@ -5175,6 +5529,70 @@ def test_inspect_lens_namespace_suggests_reuse_defaults(monkeypatch):
     assert gateway_crds_component["metadata"]["versionVerified"] is False
     assert gateway_crds_component["metadata"]["versionSource"] == "api-discovery"
     assert gateway_crds_component["metadata"]["bundles"]["gateway_api"]["status"] == "unverified"
+
+
+def test_inspect_suggestion_keeps_an_unreported_capacity_out_of_the_adopt_block(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    namespace = "lens-system-no-capacity"
+    cluster = _cluster("inspect-no-capacity")
+    pvc_name = "prism-storage-storage-07754e68"
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            if argv[:3] == ["kubectl", "get", "persistentvolumeclaims"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": pvc_name,
+                                        "labels": {"prism.ai/storage-volume-id": "storage-07754e68"},
+                                        "annotations": {
+                                            "prism.ai/storage-source-kind": "local-disk",
+                                            "prism.ai/storage-source-host-path": "/mnt/data/huggingface-cache",
+                                        },
+                                    },
+                                    "spec": {
+                                        "volumeName": pvc_name,
+                                        "accessModes": ["ReadWriteMany"],
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return ({}, None)
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: Runner())
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["storage"]["capacity"] is None
+    adopt = body["suggestions"]["storage"]["adoptExisting"]
+    # The claim reports no size, so the adopt block reports none. The probe
+    # plan still carries the nominal 100Gi as its applied ``storage.capacity``
+    # because normalization requires a size for every non-``none`` kind, so
+    # the endpoint keeps returning 200.
+    assert adopt["capacity"] is None
 
 
 def test_inspect_without_monitoring_evidence_suggests_no_existing_stack(monkeypatch):
@@ -5441,7 +5859,9 @@ def test_inspect_reads_storage_source_from_the_admin_record(monkeypatch):
     pvc_name = "prism-storage-storage-record"
     record = {
         "status": "complete",
+        "clusterId": cluster.id,
         f"storage.{pvc_name}.pvcName": pvc_name,
+        f"storage.{pvc_name}.ownerId": "storage-record",
         f"storage.{pvc_name}.sourceKind": "nfs",
         f"storage.{pvc_name}.nfsServer": "nfs.example.test",
         f"storage.{pvc_name}.nfsPath": "/exports/models",
@@ -5516,7 +5936,9 @@ def test_inspect_prefers_the_admin_record_over_a_conflicting_pvc_annotation(monk
     pvc_name = "prism-storage-storage-precedence"
     record = {
         "status": "complete",
+        "clusterId": cluster.id,
         f"storage.{pvc_name}.pvcName": pvc_name,
+        f"storage.{pvc_name}.ownerId": "storage-precedence",
         f"storage.{pvc_name}.sourceKind": "nfs",
         f"storage.{pvc_name}.nfsServer": "nfs.example.test",
         f"storage.{pvc_name}.nfsPath": "/exports/models",
@@ -5583,6 +6005,91 @@ def test_inspect_prefers_the_admin_record_over_a_conflicting_pvc_annotation(monk
     assert body["suggestions"]["storage"]["adoptExisting"]["sourceVerified"] is True
 
 
+@pytest.mark.parametrize(
+    ("cluster_id_override", "storage_owner"),
+    [
+        ("other-cluster-id", "storage-precedence"),
+        (None, "storage-someone-else"),
+    ],
+)
+def test_inspect_rejects_admin_storage_source_without_matching_identity(
+    monkeypatch,
+    cluster_id_override,
+    storage_owner,
+):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    namespace = "lens-system-record-identity"
+    cluster = _cluster("inspect-record-identity")
+    pvc_name = "prism-storage-storage-precedence"
+    record = {
+        "status": "complete",
+        "clusterId": cluster_id_override or cluster.id,
+        f"storage.{pvc_name}.pvcName": pvc_name,
+        f"storage.{pvc_name}.ownerId": storage_owner,
+        f"storage.{pvc_name}.sourceKind": "nfs",
+        f"storage.{pvc_name}.nfsServer": "nfs.example.test",
+        f"storage.{pvc_name}.nfsPath": "/exports/models",
+    }
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "namespace"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"metadata": {"name": namespace}}), "")
+            if argv[:3] == ["kubectl", "get", "persistentvolumeclaims"]:
+                return CommandResult(
+                    tuple(argv),
+                    0,
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {
+                                        "name": pvc_name,
+                                        "labels": {"prism.ai/storage-volume-id": "storage-precedence"},
+                                        "annotations": {
+                                            "prism.ai/storage-source-kind": "local-disk",
+                                            "prism.ai/storage-source-host-path": "/fallback",
+                                        },
+                                    },
+                                    "spec": {"volumeName": "prism-storage-storage-precedence"},
+                                    "status": {"capacity": {"storage": "50Gi"}},
+                                }
+                            ]
+                        }
+                    ),
+                    "",
+                )
+            if argv[:4] == ["kubectl", "get", "configmap", "lens-admin-verification"]:
+                return CommandResult(tuple(argv), 0, json.dumps({"data": record}), "")
+            if argv[:3] == ["kubectl", "get", "pv"]:
+                return CommandResult(tuple(argv), 1, "", "Forbidden")
+            if argv[:3] == ["kubectl", "get", "secrets"]:
+                return CommandResult(tuple(argv), 1, "", "Forbidden")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return ({}, record)
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: Runner())
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": namespace},
+        )
+
+    assert response.status_code == 200, response.text
+    storage = response.json()["storage"]
+    assert storage["source"] == "pvc-annotation"
+    assert storage["sourceVerified"] is False
+    assert storage["kind"] == "local-disk"
+    assert "nfs.example.test" not in json.dumps(storage)
+
+
 def test_inspect_hf_secret_uses_the_recorded_cluster_name_when_listing_is_forbidden(monkeypatch):
     import asyncio
 
@@ -5600,6 +6107,36 @@ def test_inspect_hf_secret_uses_the_recorded_cluster_name_when_listing_is_forbid
 
     secret = asyncio.run(_inspect_hf_secret(Runner(), "lens-system-hf", "cluster-hf", recorded_name="previous-name"))
     assert secret == {"name": "previous-name", "namespace": "lens-system-hf", "candidates": ["previous-name"]}
+
+
+def test_inspect_hf_secret_checks_reused_recorded_names_when_listing_is_forbidden():
+    import asyncio
+
+    from llm_d_lens.cluster.router import _inspect_hf_secret
+    from llm_d_lens.infrastructure.process import CommandResult
+
+    class Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            argv = [str(item) for item in argv]
+            if argv[:3] == ["kubectl", "get", "secrets"]:
+                return CommandResult(tuple(argv), 1, "", "Forbidden")
+            if argv[:3] == ["kubectl", "get", "secret"] and argv[3] == "old-cluster-token":
+                return CommandResult(tuple(argv), 0, json.dumps({"data": {"HF_TOKEN": "aGVsbG8="}}), "")
+            return CommandResult(tuple(argv), 1, "", "NotFound")
+
+    secret = asyncio.run(
+        _inspect_hf_secret(
+            Runner(),
+            "lens-system-hf",
+            "new-cluster",
+            recorded_names=["old-cluster-token"],
+        )
+    )
+    assert secret == {
+        "name": "old-cluster-token",
+        "namespace": "lens-system-hf",
+        "candidates": ["old-cluster-token"],
+    }
 
 
 def test_reused_complete_namespace_plan_needs_no_admin_operations(monkeypatch):
@@ -5731,7 +6268,7 @@ def test_outdated_component_is_not_satisfied_by_an_old_admin_record():
 
     cluster_router = importlib.import_module("llm_d_lens.cluster.router")
     plan = normalize_plan(
-        _plan_data(gateway={"provider": "istio", "namespace": "lens-gateway", "name": "lens-gateway"}),
+        _plan_data(gateway={"provider": "istio", "name": "lens-gateway"}),
         cluster_id=CLUSTER_ID,
     )
     requirement = component_detection.versioned_component_requirements(plan)["gateway.crds"]
@@ -5959,7 +6496,6 @@ def test_permission_check_allows_admin_downstream_of_a_version_mismatched_compon
             cluster,
             gateway={
                 "provider": "istio",
-                "namespace": "lens-gateway",
                 "namespaceMode": "create",
                 "name": "lens-gateway",
             },
@@ -5999,7 +6535,6 @@ def test_permission_check_allows_outdated_crds_upgrade_instead_of_blocking(monke
             cluster,
             gateway={
                 "provider": "istio",
-                "namespace": "lens-gateway",
                 "namespaceMode": "existing",
                 "name": "lens-gateway",
             },
@@ -6037,7 +6572,7 @@ def test_permission_check_allows_admin_downstream_of_unhealthy_monitoring(monkey
         _store_plan(
             client,
             cluster,
-            gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": "gke", "name": "lens-gateway"},
             monitoring={"mode": "existing", "prometheusUrl": "http://10.0.0.5:9090"},
         )
         response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-check")
@@ -6056,7 +6591,7 @@ def _versioned_plan(provider: str = "istio", *, lws_enabled: bool = False, crds_
 
     return normalize_plan(
         _plan_data(
-            gateway={"provider": provider, "namespace": "lens-gateway", "name": "lens-gateway"},
+            gateway={"provider": provider, "name": "lens-gateway"},
             stack={"lwsEnabled": lws_enabled, "crdsEnabled": crds_enabled, "imagePrepullEnabled": False},
         ),
         cluster_id=CLUSTER_ID,
@@ -6382,7 +6917,6 @@ def test_permission_check_reports_unverified_versioned_component_as_advisory(mon
             cluster,
             gateway={
                 "provider": "istio",
-                "namespace": "lens-gateway",
                 "namespaceMode": "existing",
                 "name": "lens-gateway",
             },
@@ -6419,6 +6953,74 @@ def test_permission_check_reports_unverified_versioned_component_as_advisory(mon
     assert "# adminOperations: " in body["script"]
     assert f"MARKER_NAME=lens-admin-handoff-{stored['planHash'][:16]}" in body["script"]
     assert "append_done gateway.crds" in body["script"]
+
+
+def test_permission_remediation_excludes_advisory_only_plan_and_returns_409(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    def states(spec):
+        return {"state": component_detection.COMPONENT_STATE_SKIPPED}
+
+    async def allowed(*_args, **_kwargs):
+        return True
+
+    class _AdvisoryRunner:
+        async def run(self, argv, *, input=None, timeout=None, env=None, **_kwargs):  # noqa: A002
+            command = tuple(argv[:3])
+            if command == ("kubectl", "get", "--raw"):
+                return CommandResult(tuple(argv), 0, json.dumps({"groups": []}), "")
+            if command == ("kubectl", "get", "configmap"):
+                return CommandResult(tuple(argv), 1, "", "Error from server (NotFound)")
+            if command in {("kubectl", "create", "-f"), ("kubectl", "create", "-o")}:
+                body = json.loads(input)
+                items = []
+                for item in body["items"]:
+                    attrs = item["spec"]["resourceAttributes"]
+                    denied = attrs.get("group") == "apiextensions.k8s.io" and attrs.get("resource") == (
+                        "customresourcedefinitions"
+                    )
+                    items.append(
+                        {
+                            "apiVersion": "authorization.k8s.io/v1",
+                            "kind": "SelfSubjectAccessReview",
+                            "spec": item["spec"],
+                            "status": {"allowed": not denied},
+                        }
+                    )
+                return CommandResult(
+                    tuple(argv), 0, json.dumps({"apiVersion": "v1", "kind": "List", "items": items}), ""
+                )
+            return CommandResult(tuple(argv), 1, "", "Error from server (Forbidden)")
+
+    from llm_d_lens.cluster import evaluator
+
+    _mock_denied_permission_evaluation(monkeypatch, states)
+    monkeypatch.setattr(evaluator, "_default_runner", lambda _cluster_id: _AdvisoryRunner())
+    monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", allowed)
+    cluster = _cluster("advisory-unverified-crds-opt-out")
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            cluster,
+            gateway={
+                "provider": "istio",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+            hfTokenSecret={
+                "tokenSource": "existing-secret:hf-token",
+                "secretName": "hf-token",
+                "secretNamespace": "lens-gateway",
+                "secretNamespaceMode": "existing",
+            },
+        )
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/permission-remediation",
+            json={"includeAdvisory": False},
+        )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "admin_operations_not_required"
 
 
 def test_operation_satisfaction_requires_current_pin_proof_for_versioned_operations():
@@ -6886,3 +7488,554 @@ def test_old_lws_in_lws_system_admin_remediation_uses_dynamic_lws_target(monkeyp
     lws_upgrade = next(line for line in script.splitlines() if line.startswith("helm upgrade --install lws "))
     assert re.search(r'--namespace "\$\{LENS_TARGET_NS_[0-9A-F]{12}\}"', lws_upgrade)
     assert f"--namespace {stored['plan']['lensNamespace']}" not in lws_upgrade
+
+
+def test_put_plan_and_patch_round_trip_a_distinct_gateway_namespace_and_validate_it():
+    cluster = registry.create_cluster(
+        "distinct-gateway-plan",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            lensNamespace="lens-control",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-data",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        assert stored["plan"]["lensNamespace"] == "lens-control"
+        assert stored["plan"]["gateway"]["namespace"] == "gateway-data"
+        detail = client.get(f"/api/cluster/clusters/{cluster.id}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["cluster"]["lensNamespace"] == "lens-control"
+        assert detail.json()["cluster"]["gatewayNamespace"] == "gateway-data"
+
+        patched = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-data-2"},
+        )
+        assert patched.status_code == 200, patched.text
+        assert patched.json()["cluster"]["lensNamespace"] == "lens-control"
+        assert patched.json()["cluster"]["gatewayNamespace"] == "gateway-data-2"
+        assert patched.json()["plan"]["gateway"]["namespace"] == "gateway-data-2"
+
+        invalid = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "Bad_NS"},
+        )
+        assert invalid.status_code == 422, invalid.text
+        assert invalid.json()["code"] == "invalid_gateway_namespace"
+
+        reserved = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "lens-deploy-01"},
+        )
+        assert reserved.status_code == 422, reserved.text
+        assert reserved.json()["code"] == "invalid_gateway_namespace"
+
+
+def test_gateway_namespace_is_unique_per_live_cluster_on_the_same_api_server():
+    kubeconfig = _kubeconfig_with_namespace("lens-edit")
+    with TestClient(app) as client:
+        owner = registry.create_cluster("gateway-owner", "", kubeconfig, draft=True)
+        _store_plan(
+            client,
+            owner,
+            lensNamespace="lens-owner",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-shared",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        claimant = registry.create_cluster("gateway-claimant", "", kubeconfig, draft=True)
+        _store_plan(client, claimant, lensNamespace="lens-claimant")
+
+        patch_conflict = client.patch(
+            f"/api/cluster/clusters/{claimant.id}",
+            json={"gatewayNamespace": "gateway-shared"},
+        )
+        assert patch_conflict.status_code == 409, patch_conflict.text
+        assert patch_conflict.json()["code"] == "gateway_namespace_in_use"
+
+        plan_conflict = client.put(
+            f"/api/cluster/clusters/{claimant.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-claimant",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-shared",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+        )
+        assert plan_conflict.status_code == 409, plan_conflict.text
+        assert plan_conflict.json()["code"] == "gateway_namespace_in_use"
+
+
+def test_gateway_namespace_is_immutable_after_execution_starts():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "immutable-gateway-ns",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            lensNamespace="lens-control",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-one",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        ClusterDao().set_execution_operations(cluster.id, {"gateway.namespace": "admin_done"})
+
+        patch = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-two"},
+        )
+        assert patch.status_code == 409, patch.text
+        assert patch.json()["code"] == "gateway_namespace_immutable"
+
+        put = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-control",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-two",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+            headers={"If-Match": stored["planHash"]},
+        )
+        assert put.status_code == 409, put.text
+        assert put.json()["code"] == "gateway_namespace_immutable"
+
+        same = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-one"},
+        )
+        assert same.status_code == 200, same.text
+
+
+@pytest.mark.asyncio
+async def test_inspect_lens_namespace_uses_separate_gateway_namespace(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = registry.create_cluster(
+        "inspect-separated-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    existing = {"lens-control", "gateway-data"}
+    commands: list[list[str]] = []
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = [str(item) for item in argv]
+            commands.append(command)
+            if command[:3] == ["kubectl", "get", "namespace"]:
+                name = command[3]
+                if name in existing:
+                    return CommandResult(tuple(command), 0, json.dumps({"metadata": {"name": name}}), "")
+                return CommandResult(tuple(command), 1, "", "Error from server (NotFound): namespaces not found")
+            if command[:3] == ["kubectl", "get", "gateways.gateway.networking.k8s.io"]:
+                namespace = command[command.index("-n") + 1]
+                if namespace == "gateway-data":
+                    return CommandResult(
+                        tuple(command),
+                        0,
+                        json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "metadata": {
+                                            "name": "lens-inference-gateway",
+                                            "namespace": namespace,
+                                            "uid": "uid-1",
+                                        },
+                                        "spec": {"gatewayClassName": "istio"},
+                                        "status": {"conditions": [{"type": "Programmed", "status": "True"}]},
+                                    }
+                                ]
+                            }
+                        ),
+                        "",
+                    )
+                return CommandResult(tuple(command), 0, json.dumps({"items": []}), "")
+            if command[:3] == ["kubectl", "get", "gatewayclass"]:
+                return CommandResult(
+                    tuple(command),
+                    0,
+                    json.dumps({"spec": {"controllerName": "istio.io/gateway-controller"}}),
+                    "",
+                )
+            if command[:3] == ["kubectl", "get", "service"] and command[3] == "lens-authz":
+                namespace = command[command.index("-n") + 1]
+                if namespace == "gateway-data":
+                    return CommandResult(tuple(command), 0, json.dumps({"metadata": {"name": "lens-authz"}}), "")
+                return CommandResult(tuple(command), 1, "", "Error from server (NotFound): services not found")
+            return CommandResult(tuple(command), 1, "", "Error from server (NotFound): not found")
+
+    runner = _Runner()
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: runner)
+
+    async def read_admin_evidence(*_args, **_kwargs):
+        return None, component_detection.LIVE_SOURCE
+
+    monkeypatch.setattr(component_detection, "read_admin_evidence", read_admin_evidence)
+
+    captured_plan = {}
+
+    async def fake_detect(_runner, plan, **_kwargs):
+        captured_plan["plan"] = plan
+        return {}, None
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    scoped_calls: list[tuple[str, str]] = []
+
+    async def fake_storage(_runner, namespace, **_kwargs):
+        scoped_calls.append(("storage", namespace))
+        return []
+
+    async def fake_hf(_runner, namespace, *_args, **_kwargs):
+        scoped_calls.append(("hf", namespace))
+
+    async def fake_image_prepull(_runner, namespace):
+        scoped_calls.append(("image_prepull", namespace))
+        return False
+
+    async def fake_monitoring_candidates(_runner):
+        return []
+
+    async def fake_live_components(_runner):
+        return {}
+
+    monkeypatch.setattr(cluster_router, "_inspect_storage", fake_storage)
+    monkeypatch.setattr(cluster_router, "_inspect_hf_secret", fake_hf)
+    monkeypatch.setattr(cluster_router, "_inspect_image_prepull", fake_image_prepull)
+    monkeypatch.setattr(cluster_router, "_inspect_monitoring_candidates", fake_monitoring_candidates)
+    monkeypatch.setattr(cluster_router, "_inspect_live_components", fake_live_components)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": "lens-control", "gatewayNamespace": "gateway-data"},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["lensNamespace"] == "lens-control"
+    assert body["gatewayNamespace"] == "gateway-data"
+    assert body["exists"] is True
+    assert body["gatewayExists"] is True
+    assert body["gateway"]["namespace"] == "gateway-data"
+    assert body["suggestions"]["gateway"]["namespace"] == "gateway-data"
+    assert body["suggestions"]["gateway"]["authzPresent"] is True
+    assert ("storage", "lens-control") in scoped_calls
+    assert ("hf", "lens-control") in scoped_calls
+    assert ("image_prepull", "lens-control") in scoped_calls
+    plan = captured_plan["plan"]
+    assert plan.lens_namespace == "lens-control"
+    assert plan.gateway.namespace == "gateway-data"
+    assert "gateway-data" in [command[command.index("-n") + 1] for command in commands if "-n" in command]
+
+
+@pytest.mark.asyncio
+async def test_inspect_lens_namespace_keeps_authz_null_when_gateway_namespace_is_absent(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+
+    cluster = registry.create_cluster(
+        "inspect-absent-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+
+    class _Runner:
+        async def run(self, argv, *, input=None, timeout=None, **_kwargs):  # noqa: A002
+            command = [str(item) for item in argv]
+            return CommandResult(tuple(command), 1, "", "Error from server (NotFound): not found")
+
+    monkeypatch.setattr("llm_d_lens.infrastructure.kubernetes.scoped_runner", lambda _cid: _Runner())
+
+    async def read_admin_evidence(*_args, **_kwargs):
+        return None, component_detection.LIVE_SOURCE
+
+    monkeypatch.setattr(component_detection, "read_admin_evidence", read_admin_evidence)
+
+    async def fake_detect(_runner, plan, **_kwargs):
+        return {}, None
+
+    monkeypatch.setattr(component_detection, "detect_components_with_admin_record_and_record", fake_detect)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/cluster/clusters/{cluster.id}/inspect-lens-namespace",
+            json={"lensNamespace": "lens-absent"},
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["gatewayNamespace"] == "lens-absent"
+    assert body["exists"] is False
+    assert body["gatewayExists"] is False
+    assert body["suggestions"]["gateway"]["authzPresent"] is None
+
+
+def test_permission_remediation_renders_a_separate_gateway_operator_role(monkeypatch):
+    cluster = registry.create_cluster(
+        "separated-remediation",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        stored = _store_plan(
+            client,
+            cluster,
+            lensNamespace="lens-control",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-data",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        _mock_operation_report(monkeypatch, _operation_report(stored, admin_ids=("gateway.manifests",)))
+
+        async def denied(*_args, **_kwargs):
+            return False
+
+        async def subject(_cluster_id):
+            return {
+                "kind": "ServiceAccount",
+                "name": "lens-edit",
+                "namespace": "lens-edit",
+                "subject": "system:serviceaccount:lens-edit:lens-edit",
+                "source": "self_subject_review",
+                "overrideRequired": False,
+            }
+
+        monkeypatch.setattr(cluster_router, "check_namespace_operator_permissions", denied)
+        monkeypatch.setattr(cluster_router, "detect_kubeconfig_subject", subject)
+
+        response = client.post(f"/api/cluster/clusters/{cluster.id}/permission-remediation")
+    assert response.status_code == 200, response.text
+    script = response.json()["script"]
+    documents = _decoded_script_documents(script)
+    gateway_role = next(
+        doc
+        for doc in documents
+        if doc.get("kind") == "Role"
+        and doc["metadata"]["name"].startswith("lens-gateway-operator-")
+        and doc["metadata"]["namespace"] == "gateway-data"
+    )
+    assert gateway_role["metadata"]["name"] == f"lens-gateway-operator-{cluster.id[:8]}"
+    assert not any("lens-admin-verification" in (rule.get("resourceNames") or []) for rule in gateway_role["rules"])
+    assert "append_done gateway-namespace.rbac" in script
+    assert "lens-gateway-operator" in script
+
+    # The equal-namespace layout keeps a single Lens operator Role.
+    equal_cluster = registry.create_cluster(
+        "equal-remediation",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        equal_stored = _store_plan(client, equal_cluster, lensNamespace="lens-same")
+        _mock_operation_report(monkeypatch, _operation_report(equal_stored, admin_ids=("gateway.manifests",)))
+        equal_response = client.post(f"/api/cluster/clusters/{equal_cluster.id}/permission-remediation")
+    assert equal_response.status_code == 200, equal_response.text
+    equal_script = equal_response.json()["script"]
+    equal_documents = _decoded_script_documents(equal_script)
+    assert any(
+        doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-namespace-operator")
+        for doc in equal_documents
+    )
+    assert not any(
+        doc.get("kind") == "Role" and doc["metadata"]["name"].startswith("lens-gateway-operator-")
+        for doc in equal_documents
+    )
+    assert "gateway-namespace.rbac" not in equal_script
+
+
+def test_changing_lens_namespace_preserves_a_distinct_gateway_namespace_and_moves_a_shared_one():
+    distinct = registry.create_cluster(
+        "lens-change-distinct-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    shared = registry.create_cluster(
+        "lens-change-shared-gateway",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+    )
+    with TestClient(app) as client:
+        _store_plan(
+            client,
+            distinct,
+            lensNamespace="lens-distinct-old",
+            gateway={
+                "provider": "gke",
+                "namespace": "gateway-distinct",
+                "namespaceMode": "existing",
+                "name": "lens-gateway",
+            },
+        )
+        patched = client.patch(
+            f"/api/cluster/clusters/{distinct.id}",
+            json={"lensNamespace": "lens-distinct-new"},
+        )
+        assert patched.status_code == 200, patched.text
+        body = patched.json()
+        assert body["cluster"]["lensNamespace"] == "lens-distinct-new"
+        assert body["cluster"]["gatewayNamespace"] == "gateway-distinct"
+        assert body["plan"]["lensNamespace"] == "lens-distinct-new"
+        assert body["plan"]["gateway"]["namespace"] == "gateway-distinct"
+
+        _store_plan(client, shared, lensNamespace="lens-shared-old")
+        moved = client.patch(
+            f"/api/cluster/clusters/{shared.id}",
+            json={"lensNamespace": "lens-shared-new"},
+        )
+        assert moved.status_code == 200, moved.text
+        moved_body = moved.json()
+        assert moved_body["cluster"]["lensNamespace"] == "lens-shared-new"
+        assert moved_body["cluster"]["gatewayNamespace"] == "lens-shared-new"
+        assert moved_body["plan"]["gateway"]["namespace"] == "lens-shared-new"
+
+
+def test_patch_gateway_namespace_from_legacy_equal_existing_plan_preserves_lens_namespace_ownership():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "legacy-equal-gateway-patch",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+        lens_namespace="lens-control",
+        gateway_namespace="lens-control",
+    )
+    raw = _plan_data(
+        lensNamespace="lens-control",
+        gateway={
+            "provider": "gke",
+            "namespace": "lens-control",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert "lensNamespaceMode" not in raw
+    assert ClusterDao().set_provisioning_plan(cluster.id, raw) is True
+
+    with TestClient(app) as client:
+        patched = client.patch(
+            f"/api/cluster/clusters/{cluster.id}",
+            json={"gatewayNamespace": "gateway-data"},
+        )
+        assert patched.status_code == 200, patched.text
+        body = patched.json()
+        assert body["cluster"]["lensNamespace"] == "lens-control"
+        assert body["cluster"]["gatewayNamespace"] == "gateway-data"
+        assert body["plan"]["gateway"]["namespace"] == "gateway-data"
+        assert service._namespace_created_by_lens(cluster.id, "lens-control") is False
+
+
+def test_put_plan_splitting_legacy_equal_existing_plan_preserves_lens_namespace_ownership():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "legacy-equal-gateway-put",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+        lens_namespace="lens-control",
+        gateway_namespace="lens-control",
+    )
+    raw = _plan_data(
+        lensNamespace="lens-control",
+        gateway={
+            "provider": "gke",
+            "namespace": "lens-control",
+            "namespaceMode": "existing",
+            "name": "lens-gateway",
+        },
+    )
+    assert "lensNamespaceMode" not in raw
+    assert ClusterDao().set_provisioning_plan(cluster.id, raw) is True
+
+    with TestClient(app) as client:
+        saved = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-control",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-data",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["plan"]["gateway"]["namespace"] == "gateway-data"
+        assert service._namespace_created_by_lens(cluster.id, "lens-control") is False
+
+
+def test_put_plan_rejects_gateway_namespace_change_with_malformed_stored_plan_after_execution_started():
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.create_cluster(
+        "malformed-gateway-immutable",
+        "",
+        _kubeconfig_with_namespace("lens-edit"),
+        draft=True,
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-one",
+    )
+    assert (
+        ClusterDao().set_provisioning_plan(
+            cluster.id,
+            {"gateway": {"provider": "istio", "namespace": "g", "name": "g"}, "unexpected": True},
+        )
+        is True
+    )
+    ClusterDao().set_execution_operations(cluster.id, {"gateway.namespace": "admin_done"})
+
+    with TestClient(app) as client:
+        put = client.put(
+            f"/api/cluster/clusters/{cluster.id}/plan",
+            json=_plan_data(
+                lensNamespace="lens-control",
+                gateway={
+                    "provider": "gke",
+                    "namespace": "gateway-two",
+                    "namespaceMode": "existing",
+                    "name": "lens-gateway",
+                },
+            ),
+        )
+        assert put.status_code == 409, put.text
+        assert put.json()["code"] == "gateway_namespace_immutable"

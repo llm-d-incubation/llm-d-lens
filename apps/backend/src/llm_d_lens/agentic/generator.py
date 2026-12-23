@@ -46,6 +46,8 @@ from .planner import (
     OpenAIPlannerSettings,
     PlannedCandidate,
     PlanningFacts,
+    fits_cpu_cache_budget,
+    format_candidate_id,
     normalize_planning_facts,
     planning_reference_map,
     public_rag_context,
@@ -356,6 +358,78 @@ class AICandidateGenerator:
     ) -> None:
         self.settings = settings
         self.tools = tools or AgenticMcpClient(principal_id=principal_id)
+
+    async def request_joint_search(
+        self,
+        facts: PlanningFacts,
+        requirements: DeploymentRequirements,
+        operator_prompt: str | None,
+        search: Callable[[], Awaitable[None]],
+    ) -> None:
+        """Dispatch a single request-scoped MCP tool against server-bound inputs."""
+        mcp = FastMCP("Agentic joint planning")
+        failure: ValueError | None = None
+
+        @mcp.tool()
+        async def search_joint_deployment() -> str:
+            """Run AISimulate joint CPU KV offload and prefix routing search using the submitted requirements."""
+            nonlocal failure
+            try:
+                await search()
+            except ValueError as error:
+                failure = error
+                return "Joint search failed."
+            return "Joint search evidence collected."
+
+        [tool] = await mcp.list_tools()
+        definition = {"name": tool.name, "description": tool.description, "input_schema": tool.inputSchema}
+        tools = self._provider_tools([definition])[:1]
+        system_prompt = (
+            "Generate a combined llm-d deployment recommendation. User preference has highest priority among "
+            "discretionary choices, after platform validity and explicit requirements. Never override the submitted "
+            "optimization target, workload, SLA, resource limits or required/forbidden mechanisms. "
+            "Prefer as many compatible optimizations together as possible; do not generate separate Guide recipes. "
+            "Use historical benchmarks as context, not as measurements of this deployment. "
+            "You must invoke search_joint_deployment exactly once with no arguments. "
+            "The server binds the validated requirements; do not invent candidates or simulation results."
+        )
+        try:
+            _, request = select_request_evidence(
+                self.settings,
+                facts,
+                lambda selected: {
+                    "system_prompt": system_prompt,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                {
+                                    "user_preference": operator_prompt,
+                                    "requirements": requirements.model_dump(mode="json"),
+                                    **public_rag_context(selected),
+                                }
+                            ),
+                        }
+                    ],
+                    "tools": tools,
+                },
+                completion_tokens=_GENERATOR_MAX_TOKENS,
+            )
+            client = client_for(
+                base_url=str(self.settings.base_url),
+                model=self.settings.model,
+                api_key=self.settings.api_key,
+                timeout_seconds=max(self.settings.timeout_seconds, 60),
+                provider_type=self.settings.provider_type,
+            )
+            turn = await client.complete_tool_turn(**request, max_tokens=_GENERATOR_MAX_TOKENS)
+        except (AIProviderClientError, ValueError) as error:
+            raise CandidateGenerationError(f"Unable to request joint search: {error}") from error
+        if len(turn.tool_calls) != 1 or turn.tool_calls[0].name != tool.name or turn.tool_calls[0].arguments:
+            raise CandidateGenerationError("AI generator must call search_joint_deployment once without arguments")
+        await mcp.call_tool(tool.name, {})
+        if failure is not None:
+            raise failure
 
     async def generate(
         self,
@@ -1199,10 +1273,17 @@ class CandidateValidator:
             reasons.append("insufficient free accelerator cards")
         if proposal.provider_ref == "tiered-prefix-cache" and facts.cpu_buffer_gib < facts.required_cpu_buffer_gib:
             reasons.append("insufficient CPU buffer for tiered prefix cache")
-        if isinstance(proposal, _StructuredProposal) and proposal.native_cpu_cache_gib is not None:
-            instances = proposal.replicas + (proposal.prefill_replicas or 0)
-            if proposal.native_cpu_cache_gib * instances > facts.cpu_buffer_gib:
-                reasons.append("insufficient CPU buffer for native KV offload")
+        if (
+            isinstance(proposal, _StructuredProposal)
+            and proposal.native_cpu_cache_gib is not None
+            and not fits_cpu_cache_budget(
+                proposal.native_cpu_cache_gib,
+                proposal.replicas,
+                proposal.prefill_replicas,
+                facts.cpu_buffer_gib,
+            )
+        ):
+            reasons.append("insufficient CPU buffer for native KV offload")
         return reasons
 
     @staticmethod
@@ -1215,10 +1296,11 @@ class CandidateValidator:
         else:
             topology_id = f"{proposal.provider_ref}-tp{proposal.tensor_parallel_size}-r{proposal.replicas}"
         if isinstance(proposal, _StructuredProposal):
-            if proposal.native_cpu_cache_gib is not None:
-                topology_id += f"-offload-{proposal.native_cpu_cache_gib}"
-            if proposal.prefix_routing is not None:
-                topology_id += f"-router-{int(proposal.prefix_routing)}"
+            return format_candidate_id(
+                topology_id,
+                native_cpu_cache_gib=proposal.native_cpu_cache_gib,
+                prefix_routing=proposal.prefix_routing,
+            )
         return topology_id
 
     @staticmethod

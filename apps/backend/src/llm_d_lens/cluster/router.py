@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -84,6 +85,7 @@ from llm_d_lens.cluster.models import (
     OperationExecuteRequest,
     OperationExecuteResponse,
     OverviewResponse,
+    PermissionRemediationRequest,
     PlacementProbeRequest,
     PlacementProbeResponse,
     PlanResponse,
@@ -106,10 +108,12 @@ from llm_d_lens.cluster.plan import (
     normalize_plan,
     plan_hash,
     plan_hash16,
+    validate_gateway_namespace,
 )
 from llm_d_lens.cluster.remediation import (
     AdminScriptSourceUnavailableError,
     AdminScriptValidationError,
+    gateway_operator_role_name,
     lens_namespace_operator_role_name,
     marker_reader_role_name,
     render_admin_operations_script,
@@ -130,6 +134,8 @@ router.include_router(planning_discovery_router)
 legacy_router = APIRouter(prefix="/api/cluster-overview", tags=["cluster-overview"])
 
 logger = logging.getLogger(__name__)
+# Uvicorn's handler is the only INFO sink configured for this service.
+timing_logger = logging.getLogger("uvicorn.error").getChild("cluster_remediation")
 
 #: Synthetic admin operation for a handoff that only needs the Lens namespace
 #: RBAC (and marker read). Mirrors ``namespace-pool.admin`` so permission-check
@@ -137,10 +143,19 @@ logger = logging.getLogger(__name__)
 #: execution ledger records it.
 LENS_NAMESPACE_RBAC_OPERATION_ID = "lens-namespace.rbac"
 #: Synthetic admin operation granting the edit identity the namespaced checks
+#: Lens needs in a separate Gateway/data-plane namespace.
+GATEWAY_NAMESPACE_RBAC_OPERATION_ID = "gateway-namespace.rbac"
+#: Synthetic admin operation granting the edit identity the namespaced checks
 #: Lens needs in a reused monitoring (or Grafana) namespace. The monitoring stack
 #: itself is never modified: only the per-cluster operator Role is created.
 MONITORING_RBAC_OPERATION_ID = "monitoring.rbac"
-_SYNTHETIC_RBAC_OPERATION_IDS = frozenset({LENS_NAMESPACE_RBAC_OPERATION_ID, MONITORING_RBAC_OPERATION_ID})
+_SYNTHETIC_RBAC_OPERATION_IDS = frozenset(
+    {
+        LENS_NAMESPACE_RBAC_OPERATION_ID,
+        GATEWAY_NAMESPACE_RBAC_OPERATION_ID,
+        MONITORING_RBAC_OPERATION_ID,
+    }
+)
 _OPERATIONS_THAT_MAY_BECOME_UNNECESSARY = frozenset(
     {
         "gateway.namespace",
@@ -161,6 +176,7 @@ _OPERATIONS_THAT_MAY_BECOME_UNNECESSARY = frozenset(
 )
 _SYNTHETIC_RBAC_TITLES = {
     LENS_NAMESPACE_RBAC_OPERATION_ID: "Grant Lens namespace permissions",
+    GATEWAY_NAMESPACE_RBAC_OPERATION_ID: "Grant Gateway namespace permissions",
     MONITORING_RBAC_OPERATION_ID: "Grant Lens access to the reused monitoring namespace",
 }
 
@@ -816,21 +832,41 @@ def _reject_shared_lens_namespace(
     cluster_id: str | None,
     lens_namespace: str,
     kubeconfig_text: str | None,
+    *,
+    gateway_namespace: str | None = None,
 ) -> None:
-    """Reject a Lens namespace already owned by another cluster on the same API server."""
+    """Reject Lens/Gateway namespaces already owned by another cluster on the same API server."""
     identity = registry.kubeconfig_server_identity(kubeconfig_text)
-    if not lens_namespace or not identity:
+    if (not lens_namespace and not gateway_namespace) or not identity:
         return
     for other in registry.list_clusters(include_drafts=True):
-        if other.id == cluster_id or (other.lens_namespace or "") != lens_namespace:
+        if other.id == cluster_id:
+            continue
+        other_lens = other.lens_namespace or ""
+        other_gateway = getattr(other, "gateway_namespace", None) or other_lens
+        lens_conflict = bool(lens_namespace) and lens_namespace in {other_lens, other_gateway}
+        gateway_conflict = bool(gateway_namespace) and gateway_namespace in {other_lens, other_gateway}
+        if not lens_conflict and not gateway_conflict:
             continue
         other_identity = registry.kubeconfig_server_identity(registry.read_kubeconfig(other.id))
         if other_identity != identity:
             continue
         other_draft = bool(getattr(other, "draft", False))
         other_created = str(getattr(other, "created_at", "") or "")
+        if lens_conflict:
+            namespace = lens_namespace
+            label = "Lens"
+            code = "lens_namespace_in_use"
+            title = "Lens namespace already in use"
+            extra_key = "lensNamespace"
+        else:
+            namespace = gateway_namespace or ""
+            label = "Gateway"
+            code = "gateway_namespace_in_use"
+            title = "Gateway namespace already in use"
+            extra_key = "gatewayNamespace"
         message = (
-            f"Lens namespace '{lens_namespace}' is already used by cluster '{other.name}' ({other.id}) "
+            f"{label} namespace '{namespace}' is already used by cluster '{other.name}' ({other.id}) "
             "on this Kubernetes API server."
         )
         if other_draft:
@@ -844,10 +880,10 @@ def _reject_shared_lens_namespace(
         raise ClusterOverviewError(
             message,
             status_code=409,
-            code="lens_namespace_in_use",
-            title="Lens namespace already in use",
+            code=code,
+            title=title,
             extra={
-                "lensNamespace": lens_namespace,
+                extra_key: namespace,
                 "clusterId": other.id,
                 "clusterName": other.name,
                 "draft": other_draft,
@@ -983,12 +1019,12 @@ def _cluster_gateway_uid(cluster_id: str) -> str | None:
         return None
 
 
-def _lens_namespace_route_write_checks(plan: Any | None, lens_namespace: str) -> tuple[Any, ...]:
-    """Model-service route writes when the shared Gateway lives in the Lens namespace."""
-    if plan is None or not lens_namespace:
+def _gateway_route_write_checks(plan: Any | None, namespace: str) -> tuple[Any, ...]:
+    """Model-service route writes when the shared Gateway lives in ``namespace``."""
+    if plan is None or not namespace:
         return ()
     gateway = getattr(plan, "gateway", None)
-    if str(getattr(gateway, "namespace", "") or "") != lens_namespace:
+    if str(getattr(gateway, "namespace", "") or "") != namespace:
         return ()
     from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
     from llm_d_lens.model_service.gateway_ops import gateway_route_ssar_checks  # noqa: PLC0415
@@ -1000,39 +1036,43 @@ def _lens_namespace_route_write_checks(plan: Any | None, lens_namespace: str) ->
             resource=resource,
             scope="namespace",
             subresource=subresource or None,
-            namespace=lens_namespace,
+            namespace=namespace,
         )
-        for verb, api_group, resource, subresource, _namespace in gateway_route_ssar_checks(lens_namespace)
+        for verb, api_group, resource, subresource, _namespace in gateway_route_ssar_checks(namespace)
     )
 
 
-def _lens_namespace_operator_checks(
+def _lens_namespace_route_write_checks(plan: Any | None, lens_namespace: str) -> tuple[Any, ...]:
+    """Model-service route writes when the shared Gateway lives in the Lens namespace."""
+    return _gateway_route_write_checks(plan, lens_namespace)
+
+
+def _namespace_operator_checks(
     operations: Sequence[Any],
-    lens_namespace: str,
+    namespace: str,
     admin_ids: Sequence[str],
     *,
     record_name: str | None = None,
     plan: Any | None = None,
 ) -> tuple[Any, ...]:
-    """Namespaced checks the non-admin operations need in the lens namespace.
+    """Namespaced checks the non-admin operations need in one plan namespace.
 
-    The namespace-level Role includes a name-scoped ``get`` on the stable
-    administrator verification record so the edit identity can reuse verified
-    cluster-wide components. It deliberately does not depend on the per-plan
-    handoff marker name (that would make the Role cluster-specific).
-    Component detection specs whose namespace is the lens namespace contribute
-    namespace-scoped reads, so Lens-owned components are detected without a
-    cluster-wide list the edit identity cannot make.
+    Component detection specs whose namespace matches contribute namespace-
+    scoped reads, so Lens-owned components are detected without a cluster-wide
+    list the edit identity cannot make. The shared Gateway's route writes are
+    included when the Gateway lives in this namespace.
     """
     from llm_d_lens.cluster.capabilities import CheckRule  # noqa: PLC0415
     from llm_d_lens.cluster.component_detection import (  # noqa: PLC0415
-        lens_namespace_read_resources,
+        namespace_read_resources,
     )
 
+    if not namespace:
+        return ()
     admin_set = set(admin_ids)
     checks = set()
     if plan is not None:
-        for api_group, resource in lens_namespace_read_resources(plan, lens_namespace):
+        for api_group, resource in namespace_read_resources(plan, namespace):
             for verb in ("get", "list"):
                 checks.add(
                     CheckRule(
@@ -1040,13 +1080,13 @@ def _lens_namespace_operator_checks(
                         api_group=api_group,
                         resource=resource,
                         scope="namespace",
-                        namespace=lens_namespace,
+                        namespace=namespace,
                     )
                 )
     # The shared Gateway's model-service routes and model maps are written by
     # the edit identity, so the namespace Role must cover them even when the
     # cluster plan itself has no operation for those objects.
-    checks.update(_lens_namespace_route_write_checks(plan, lens_namespace))
+    checks.update(_gateway_route_write_checks(plan, namespace))
     for operation in operations:
         operation_id = str(getattr(operation, "id", ""))
         if operation_id in admin_set or bool(getattr(operation, "admin_only", False)):
@@ -1054,12 +1094,12 @@ def _lens_namespace_operator_checks(
         operation_namespace = str(getattr(operation, "namespace", "") or "")
         requirement = getattr(operation, "requirement", None)
         for check in getattr(requirement, "checks", ()) or ():
-            namespace = str(getattr(check, "namespace", "") or operation_namespace)
-            if getattr(check, "scope", None) == "namespace" and namespace == lens_namespace:
+            check_namespace = str(getattr(check, "namespace", "") or operation_namespace)
+            if getattr(check, "scope", None) == "namespace" and check_namespace == namespace:
                 # Normalize inherited namespace: CheckRule equality includes
                 # ``namespace``, so a rule with namespace=None would otherwise
                 # add the same review key twice.
-                checks.add(replace(check, namespace=namespace))
+                checks.add(replace(check, namespace=check_namespace))
     # The verification record is an optimisation, never a required grant: an
     # identity that can read live components must not need an administrator just
     # to read it. The admin script still adds the name-scoped get to the Role so
@@ -1076,6 +1116,24 @@ def _lens_namespace_operator_checks(
                 check.name or "",
             ),
         )
+    )
+
+
+def _lens_namespace_operator_checks(
+    operations: Sequence[Any],
+    lens_namespace: str,
+    admin_ids: Sequence[str],
+    *,
+    record_name: str | None = None,
+    plan: Any | None = None,
+) -> tuple[Any, ...]:
+    """Backward-compatible wrapper for the Lens namespace checks."""
+    return _namespace_operator_checks(
+        operations,
+        lens_namespace,
+        admin_ids,
+        record_name=record_name,
+        plan=plan,
     )
 
 
@@ -1219,9 +1277,18 @@ async def _reclassify_lens_namespace_rbac(
     lens_namespace = state.plan.lens_namespace
     if not lens_namespace:
         return report
-    route_checks = _lens_namespace_route_write_checks(state.plan, lens_namespace)
+    gateway_namespace = str(getattr(state.plan.gateway, "namespace", "") or "") or lens_namespace
+    separated_gateway = gateway_namespace != lens_namespace
+    lens_route_checks = _gateway_route_write_checks(state.plan, lens_namespace)
+    gateway_route_checks = _gateway_route_write_checks(state.plan, gateway_namespace) if separated_gateway else ()
     awaiting_admin = any(entry.get("awaitingAdmin") for entry in report.user_operations)
-    if not route_checks and not report.admin_operations and not report.blocked_operations and not awaiting_admin:
+    if (
+        not lens_route_checks
+        and not gateway_route_checks
+        and not report.admin_operations
+        and not report.blocked_operations
+        and not awaiting_admin
+    ):
         # Nothing else needs an administrator. Detection-only reads can stay
         # unvalidated here: they never make an operation fail at runtime.
         return report
@@ -1230,42 +1297,63 @@ async def _reclassify_lens_namespace_rbac(
         for entry in report.admin_operations
         if str(entry.get("id") or "") not in _SYNTHETIC_RBAC_OPERATION_IDS
     ]
-    checks = _lens_namespace_operator_checks(
+    lens_checks = _namespace_operator_checks(
         operations,
         lens_namespace,
         admin_ids,
         plan=state.plan,
     )
-    if not checks:
-        return report
-    try:
-        allowed = await check_namespace_operator_permissions(
-            cluster.id,
-            lens_namespace,
-            checks,
-            timeout_seconds=10.0,
+    gateway_checks = (
+        _namespace_operator_checks(
+            operations,
+            gateway_namespace,
+            admin_ids,
+            plan=state.plan,
         )
-    except Exception:  # noqa: BLE001 - an unreadable SSAR must keep the admin step
-        allowed = False
-    if allowed:
+        if separated_gateway
+        else ()
+    )
+    failures: list[tuple[str, list[dict[str, Any]]]] = []
+
+    async def _record_if_denied(namespace: str, checks: Sequence[Any], operation_id: str) -> None:
+        if not checks:
+            return
+        try:
+            allowed = await check_namespace_operator_permissions(
+                cluster.id,
+                namespace,
+                checks,
+                timeout_seconds=10.0,
+            )
+        except Exception:  # noqa: BLE001 - an unreadable SSAR must keep the admin step
+            allowed = False
+        if allowed:
+            return
+        try:
+            missing = await namespace_operator_missing_permissions(
+                cluster.id,
+                namespace,
+                checks,
+                timeout_seconds=10.0,
+            )
+        except Exception as error:  # noqa: BLE001 - an unreadable SSAR must keep the admin step
+            missing = [{"reason": f"permission check unavailable: {error}"}]
+        if not missing:
+            missing = [{"reason": "namespace operator permission check failed"}]
+        failures.append((operation_id, missing))
+
+    await _record_if_denied(lens_namespace, lens_checks, LENS_NAMESPACE_RBAC_OPERATION_ID)
+    if separated_gateway:
+        await _record_if_denied(gateway_namespace, gateway_checks, GATEWAY_NAMESPACE_RBAC_OPERATION_ID)
+    if not failures:
         return report
-    try:
-        missing = await namespace_operator_missing_permissions(
-            cluster.id,
-            lens_namespace,
-            checks,
-            timeout_seconds=10.0,
-        )
-    except Exception as error:  # noqa: BLE001 - an unreadable SSAR must keep the admin step
-        missing = [{"reason": f"permission check unavailable: {error}"}]
-    if not missing:
-        missing = [{"reason": "namespace operator permission check failed"}]
-    updated = _with_rbac_admin_required(report, (LENS_NAMESPACE_RBAC_OPERATION_ID,))
+    updated = _with_rbac_admin_required(report, tuple(operation_id for operation_id, _ in failures))
+    missing_by_id = dict(failures)
     return updated.model_copy(
         update={
             "admin_operations": [
-                {**entry, "missing": missing}
-                if str(entry.get("id") or "") == LENS_NAMESPACE_RBAC_OPERATION_ID
+                {**entry, "missing": missing_by_id[str(entry.get("id") or "")]}
+                if str(entry.get("id") or "") in missing_by_id
                 else entry
                 for entry in updated.admin_operations
             ]
@@ -1553,6 +1641,19 @@ async def put_cluster_plan(
     # was registered; a plan save must never reset it to the cluster-id default.
     if "lens_namespace" not in payload.model_fields_set and cluster.lens_namespace:
         payload = payload.model_copy(update={"lens_namespace": cluster.lens_namespace})
+    if (
+        "lens_namespace_mode" not in payload.model_fields_set
+        and current is not None
+        and current.plan.lens_namespace
+        and current.plan.lens_namespace == current.plan.gateway.namespace
+        and payload.lens_namespace == current.plan.lens_namespace
+    ):
+        # Splitting a legacy equal-namespace plan must not turn a reused Lens
+        # namespace into a Lens-created one just because lensNamespaceMode was
+        # omitted from the payload.
+        prior_lens_mode = current.plan.lens_namespace_mode or current.plan.gateway.namespace_mode
+        if prior_lens_mode:
+            payload = payload.model_copy(update={"lens_namespace_mode": prior_lens_mode})
     try:
         normalized = normalize_plan(
             payload,
@@ -1576,6 +1677,20 @@ async def put_cluster_plan(
             status_code=409,
             code="lens_namespace_immutable",
             title="Lens namespace is immutable",
+        )
+    prior_gateway_namespace = (
+        current.plan.gateway.namespace if current is not None else (cluster.gateway_namespace or cluster.lens_namespace)
+    )
+    if (
+        prior_gateway_namespace
+        and normalized.gateway.namespace != prior_gateway_namespace
+        and service.lens_namespace_is_immutable(cluster)
+    ):
+        raise ClusterOverviewError(
+            "The Gateway namespace is fixed once the cluster is finalized or its plan starts executing",
+            status_code=409,
+            code="gateway_namespace_immutable",
+            title="Gateway namespace is immutable",
         )
     if (
         current is not None
@@ -1605,6 +1720,7 @@ async def put_cluster_plan(
         cluster.id,
         normalized.lens_namespace,
         registry.read_kubeconfig(cluster.id),
+        gateway_namespace=normalized.gateway.namespace,
     )
     # The unified lens namespace is user-chosen and cluster-global; it is never
     # suffixed or scoped per registration. Plan hash, unit_namespaces, preflight,
@@ -2298,8 +2414,13 @@ async def _evaluate_plan_operations(
     use_cache: bool = True,
     operations: Sequence[Any] | None = None,
     states: Mapping[str, Mapping[str, Any]] | None = None,
+    record_states: Mapping[str, str] | None = None,
 ) -> tuple[list[Any], OperationReport]:
-    """Build and evaluate a stored plan, mapping every catalog/check failure."""
+    """Build and evaluate a stored plan, mapping every catalog/check failure.
+
+    ``record_states`` lets a caller that already read the administrator
+    verification record reuse that read; ``None`` reads it here as before.
+    """
     try:
         plan_operations = (
             list(operations)
@@ -2318,7 +2439,8 @@ async def _evaluate_plan_operations(
             component_states,
             plan=state.plan,
         )
-        record_states = await _load_admin_record_operation_states(cluster, state)
+        if record_states is None:
+            record_states = await _load_admin_record_operation_states(cluster, state)
         plan_operations = _filter_record_satisfied_operations(
             plan_operations,
             record_states,
@@ -2385,8 +2507,8 @@ async def _plan_evaluation(
     state: Any,
     *,
     force: bool,
-) -> tuple[list[Any], list[Any], OperationReport, dict[str, dict[str, Any]]]:
-    """All plan operations, the detection-filtered operations, report and states."""
+) -> tuple[list[Any], list[Any], OperationReport, dict[str, dict[str, Any]], dict[str, str]]:
+    """All plan operations, the detection-filtered operations, report, states and record states."""
     # Detection runs before the catalog so operations that depend on persisted
     # detection metadata (monitoring dashboard placement) declare checks in the
     # namespace they actually write to.
@@ -2411,14 +2533,20 @@ async def _plan_evaluation(
             code="operation_invalid",
             title="Operation catalog is invalid",
         ) from error
+    # Read the administrator verification record once per evaluation. Reading it
+    # here (rather than only inside ``_evaluate_plan_operations``) keeps the
+    # idempotent cache clear in ``_load_admin_record_operation_states`` and lets
+    # callers reuse the states for satisfaction instead of issuing a second read.
+    record_states = await _load_admin_record_operation_states(cluster, state)
     filtered, report = await _evaluate_plan_operations(
         cluster,
         state,
         use_cache=not force,
         operations=operations,
         states=states,
+        record_states=record_states,
     )
-    return list(operations), filtered, report, states
+    return list(operations), filtered, report, states, record_states
 
 
 _COMPLETED_OPERATION_STATUSES = frozenset(
@@ -3187,7 +3315,9 @@ async def _admin_handoff_state(
     cluster: registry.Cluster,
     state: Any,
 ) -> tuple[list[Any], OperationReport, list[str], dict[str, Any], list[str], list[str], dict[str, str]]:
-    all_operations, filtered_operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    all_operations, filtered_operations, report, states, record_states = await _plan_evaluation(
+        cluster, state, force=True
+    )
     report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     excluded_ids = _excluded_admin_operation_ids(report)
     # Split with the evaluation's own admin/blocked sets so a marker-proven or
@@ -3222,7 +3352,7 @@ async def _admin_handoff_state(
         marker=marker,
         report=report,
         trust_marker=True,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
@@ -3764,7 +3894,7 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
     if state.requires_resave:
         raise _plan_resave_required()
 
-    all_operations, operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    all_operations, operations, report, states, record_states = await _plan_evaluation(cluster, state, force=True)
 
     report = _report_with_reclassified_operations(cluster.id, list(operations), report)
     reconciled_marker = await _reconcile_marker_live_prometheus(
@@ -3797,7 +3927,7 @@ async def check_cluster_permissions(cluster_id: str, request: Request) -> Operat
         ledger=ledger,
         marker=report.marker,
         report=report,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
@@ -4010,9 +4140,9 @@ async def _inspect_storage(
     from llm_d_lens.storage.service import default_store  # noqa: PLC0415
 
     try:
-        retained_records = [
-            record for record in default_store().list() if cluster_id is None or record.cluster_id == cluster_id
-        ]
+        # Keep records from other clusters too: a new record reusing a kept
+        # Lens namespace may adopt the previous cluster's retained volume.
+        retained_records = list(default_store().list())
     except Exception:  # noqa: BLE001 - the Lens record is an optional naming source
         retained_records = []
     for item in items:
@@ -4024,6 +4154,7 @@ async def _inspect_storage(
         if not pvc_name:
             continue
         pv_name = str(spec.get("volumeName") or "") or None
+        owner_id = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "").strip() or None
         capacity = ((item.get("status") or {}).get("capacity") or {}).get("storage") or (
             (spec.get("resources") or {}).get("requests") or {}
         ).get("storage")
@@ -4050,16 +4181,41 @@ async def _inspect_storage(
         if not kind and admin_sources:
             recorded = admin_sources.get(pvc_name)
             if isinstance(recorded, Mapping):
-                kind = str(recorded.get("kind") or "") or None
-                host_path = str(recorded.get("hostPath") or "") or None
-                nfs_server = str(recorded.get("nfsServer") or "") or None
-                nfs_path = str(recorded.get("nfsPath") or "") or None
-                if kind:
-                    source = "admin-record"
-        matched_record = next(
-            (stored for stored in retained_records if stored.pv_name == pv_name or stored.pvc_name == pvc_name),
-            None,
-        )
+                recorded_owner = str(recorded.get("ownerId") or "").strip()
+                if owner_id and recorded_owner == owner_id:
+                    kind = str(recorded.get("kind") or "") or None
+                    host_path = str(recorded.get("hostPath") or "") or None
+                    nfs_server = str(recorded.get("nfsServer") or "") or None
+                    nfs_path = str(recorded.get("nfsPath") or "") or None
+                    if kind:
+                        source = "admin-record"
+        # A retained record may name the source only when its identity is
+        # proven for this live PVC: the record is the labelled volume, it
+        # belongs to this cluster with the same claim name, or its recorded
+        # namespace is the inspected namespace.
+        matched_index: int | None = None
+        matched_rank = 3
+        for index, stored in enumerate(retained_records):
+            name_matches = bool((pv_name and stored.pv_name == pv_name) or (pvc_name and stored.pvc_name == pvc_name))
+            if owner_id and stored.id == owner_id:
+                rank = 0
+            elif name_matches and cluster_id is not None and stored.cluster_id == cluster_id:
+                rank = 1
+            elif name_matches:
+                stored_namespace = ""
+                for stored_spec in (stored.dynamic_pvc, stored.local_disk, stored.nfs):
+                    stored_namespace = str(getattr(stored_spec, "namespace", None) or "").strip()
+                    if stored_namespace:
+                        break
+                if not stored_namespace or stored_namespace != namespace:
+                    continue
+                rank = 2
+            else:
+                continue
+            if rank < matched_rank:
+                matched_rank = rank
+                matched_index = index
+        matched_record = retained_records[matched_index] if matched_index is not None else None
         if not kind and matched_record is not None:
             # A retained Lens storage record may still hold the source.
             if matched_record.local_disk is not None and matched_record.local_disk.host_path:
@@ -4079,7 +4235,6 @@ async def _inspect_storage(
             if annotated is not None:
                 kind, host_path, nfs_server, nfs_path = annotated
                 source = "pvc-annotation"
-        owner_id = str((metadata.get("labels") or {}).get("prism.ai/storage-volume-id") or "") or None
         storage_name = (matched_record.name if matched_record is not None else None) or pvc_name
         phase = str((item.get("status") or {}).get("phase") or "") or None
         access_mode = (access_modes or [None])[0]
@@ -4219,12 +4374,20 @@ async def _inspect_monitoring_candidates(runner: Any) -> list[dict[str, Any]]:
 
 
 async def _inspect_hf_secret(
-    runner: Any, namespace: str, cluster_id: str, *, recorded_name: str | None = None
+    runner: Any,
+    namespace: str,
+    cluster_id: str,
+    *,
+    recorded_name: str | None = None,
+    recorded_names: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """A readable namespace Secret containing ``HF_TOKEN`` (names only, never values)."""
     candidates: list[str] = ["lens-hf-token", "hf-token", "huggingface-token"]
     if recorded_name:
         candidates.append(str(recorded_name))
+    for name in recorded_names or ():
+        if str(name or "").strip():
+            candidates.append(str(name).strip())
     listing = await _inspect_kubectl_json(runner, ["kubectl", "get", "secrets", "-n", namespace, "-o", "json"])
     items = listing.get("items") if isinstance(listing, Mapping) else None
     for item in items or []:
@@ -4263,9 +4426,12 @@ def _inspect_synthetic_plan(
     authz_present: bool | None,
     authz_host: str | None,
     image_prepull: bool | None,
+    gateway_namespace: str | None = None,
+    lens_namespace_exists: bool = True,
 ) -> tuple[ProvisioningPlan, dict[str, Any]]:
     from llm_d_lens.cluster.plan import normalize_plan  # noqa: PLC0415
 
+    effective_gateway_namespace = gateway_namespace or namespace
     provider_known = str((gateway or {}).get("provider") or "") or None
     provider = provider_known or "istio"
     gateway_name = str((gateway or {}).get("name") or "lens-inference-gateway")
@@ -4289,12 +4455,15 @@ def _inspect_synthetic_plan(
     storage_raw: dict[str, Any]
     storage_adopt: dict[str, Any] | None = None
     if storage is not None:
+        # Only a size the claim/PV actually reported goes into the adopt block;
+        # the suggestion must not assert a measurement that never happened.
+        reported_capacity = storage.get("capacity")
         storage_adopt = {
             "pvcName": storage.get("pvcName"),
             "pvName": storage.get("pvName"),
             "ownerId": storage.get("ownerId"),
             "storageName": storage.get("storageName"),
-            "capacity": storage.get("capacity") or "100Gi",
+            "capacity": reported_capacity,
             "accessMode": storage.get("accessMode") or "ReadWriteMany",
             "sourceOrigin": storage.get("source"),
             "sourceVerified": bool(storage.get("sourceVerified")),
@@ -4303,7 +4472,12 @@ def _inspect_synthetic_plan(
             storage_raw = {
                 "kind": storage.get("kind"),
                 "namespaceMode": "existing",
-                "capacity": storage.get("capacity") or "100Gi",
+                # ``_normalize_storage`` requires ``storage.capacity`` for
+                # every non-``none`` kind, so the probe plan carries the
+                # applied size: the nominal when the claim reports none. The
+                # adopted evidence stays on ``adoptExisting`` and the nominal
+                # is never mirrored into it.
+                "capacity": reported_capacity or "100Gi",
                 "accessMode": storage.get("accessMode") or "ReadWriteMany",
                 "readOnly": False,
                 "purposes": ["model-cache"],
@@ -4332,9 +4506,14 @@ def _inspect_synthetic_plan(
     plan = normalize_plan(
         {
             "lensNamespace": namespace,
+            **(
+                {"lensNamespaceMode": "existing" if lens_namespace_exists else "create"}
+                if effective_gateway_namespace != namespace
+                else {}
+            ),
             "gateway": {
                 "provider": provider,
-                "namespace": namespace,
+                "namespace": effective_gateway_namespace,
                 "namespaceMode": "existing",
                 "name": gateway_name,
                 **({"gatewayClassName": gateway_class_name} if gateway_class_name else {}),
@@ -4374,7 +4553,7 @@ def _inspect_synthetic_plan(
             "provider": provider_known,
             "providerKnown": provider_known is not None,
             "name": gateway_name,
-            "namespace": namespace,
+            "namespace": effective_gateway_namespace,
             **({"gatewayClassName": gateway_class_name} if gateway_class_name else {}),
             # Explicit for the wizard: absent authz means the reuse plan must
             # clear any cluster-default authz host; present authz keeps one so
@@ -4426,6 +4605,23 @@ async def inspect_lens_namespace(
             code="invalid_lens_namespace",
             title="Invalid Lens namespace",
         )
+    requested_gateway_namespace = (payload.gateway_namespace or "").strip()
+    if requested_gateway_namespace:
+        try:
+            gateway_namespace = validate_gateway_namespace(
+                requested_gateway_namespace,
+                mode="existing",
+                lens_namespace=namespace,
+            )
+        except PlanValidationError as error:
+            raise ClusterOverviewError(
+                str(error),
+                status_code=422,
+                code="invalid_gateway_namespace",
+                title="Invalid Gateway namespace",
+            ) from error
+    else:
+        gateway_namespace = namespace
     from llm_d_lens.cluster import component_detection  # noqa: PLC0415
     from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
 
@@ -4442,20 +4638,19 @@ async def inspect_lens_namespace(
             runner, ["kubectl", "get", "serviceaccount", "default", "-n", namespace, "-o", "json"]
         )
         exists = isinstance(listing, Mapping)
-    gateway = await _inspect_gateway(runner, namespace) if exists else None
-    if gateway is not None and gateway.get("uid"):
-        if cluster.draft:
-            # Drafts are disposable scratch state; execution records the UID
-            # once the record is real, so a cancelled wizard never blocks
-            # another record from owning the same live Gateway.
-            pass
-        else:
-            try:
-                registry.record_gateway_uid(cluster.id, str(gateway["uid"]))
-            except ClusterOverviewError as error:
-                # Inspection is read-only guidance; a UID owned by another
-                # record must not make the wizard fail.
-                warnings.append(f"The Gateway UID could not be recorded: {error.message}")
+    if gateway_namespace == namespace:
+        gateway_exists = exists
+    else:
+        gateway_namespace_payload = await _inspect_kubectl_json(
+            runner, ["kubectl", "get", "namespace", gateway_namespace, "-o", "json"]
+        )
+        gateway_exists = isinstance(gateway_namespace_payload, Mapping)
+        if not gateway_exists:
+            gateway_listing = await _inspect_kubectl_json(
+                runner, ["kubectl", "get", "serviceaccount", "default", "-n", gateway_namespace, "-o", "json"]
+            )
+            gateway_exists = isinstance(gateway_listing, Mapping)
+    gateway = await _inspect_gateway(runner, gateway_namespace) if gateway_exists else None
     if gateway is not None and not gateway.get("provider"):
         warnings.append("The shared Gateway provider could not be determined; pick it manually.")
     gateway_candidates = list((gateway or {}).get("candidates") or [])
@@ -4464,12 +4659,12 @@ async def inspect_lens_namespace(
             "Multiple Gateways exist in the namespace; confirm the one the wizard will use "
             "(the suggestion prefers a Lens/inference-gateway name)."
         )
-    elif exists and gateway is None:
+    elif gateway_exists and gateway is None:
         warnings.append(
             "No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. "
             "Choose the Gateway name and provider manually."
         )
-    authz_live = await _inspect_authz_present(runner, namespace) if exists else False
+    authz_live = await _inspect_authz_present(runner, gateway_namespace) if gateway_exists else None
     image_prepull_live = await _inspect_image_prepull(runner, namespace) if exists else False
     authz_host = _default_lens_host()
     evidence, evidence_source = await component_detection.read_admin_evidence(
@@ -4478,8 +4673,11 @@ async def inspect_lens_namespace(
         handoff_namespaces=(kubeconfig_namespace, namespace),
     )
     admin_record = evidence_source == component_detection.ADMIN_VERIFICATION_SOURCE
+    record_cluster_id = str((evidence or {}).get("clusterId") or "").strip()
     admin_storage_sources = (
-        component_detection.read_storage_sources(evidence or {}) if admin_record and evidence else None
+        component_detection.read_storage_sources(evidence or {})
+        if admin_record and evidence and record_cluster_id == cluster.id
+        else None
     )
     storage_candidates = (
         await _inspect_storage(runner, namespace, admin_sources=admin_storage_sources, cluster_id=cluster.id)
@@ -4510,8 +4708,30 @@ async def inspect_lens_namespace(
             "The retained PersistentVolume source is not readable and no PVC annotation or administrator "
             "record supplies it; its source kind stays unknown."
         )
+    # A new record reusing a kept Lens namespace may find the previous
+    # cluster's recorded Secret name even when listing Secrets is forbidden.
+    reused_hf_names: list[str] = []
+    try:
+        for other in registry.list_clusters(include_drafts=True):
+            if other.id == cluster.id:
+                continue
+            if (other.lens_namespace or "") != namespace:
+                continue
+            if other.hf_token_secret_namespace and other.hf_token_secret_namespace != namespace:
+                continue
+            if other.hf_token_secret_name:
+                reused_hf_names.append(other.hf_token_secret_name)
+            reused_hf_names.append(f"hf-token-{other.id}")
+    except Exception:  # noqa: BLE001 - prior-record hints are optional
+        reused_hf_names = []
     hf_secret = (
-        await _inspect_hf_secret(runner, namespace, cluster.id, recorded_name=cluster.hf_token_secret_name)
+        await _inspect_hf_secret(
+            runner,
+            namespace,
+            cluster.id,
+            recorded_name=cluster.hf_token_secret_name,
+            recorded_names=reused_hf_names,
+        )
         if exists
         else None
     )
@@ -4519,7 +4739,7 @@ async def inspect_lens_namespace(
     # Build the probe plan from the evidence-derived accelerators/monitoring so
     # live detection covers the components a legacy namespace may contain.
     evidence_components = component_detection.read_marker_components(evidence or {}) if evidence else {}
-    if exists:
+    if exists or gateway_exists:
         live_components = await _inspect_live_components(runner)
         # Administrator evidence wins; live signals only fill gaps.
         evidence_components = {**live_components, **evidence_components}
@@ -4534,12 +4754,12 @@ async def inspect_lens_namespace(
     # Live reads are authoritative. Only the administrator verification record
     # (never the edit-writable legacy marker) may fill an unreadable answer.
     authz_present = authz_live
-    if exists and authz_present is None:
+    if gateway_exists and authz_present is None:
         authz_present = _inspect_presence_from_record(evidence_components, "gateway.authz", admin_record=admin_record)
     image_prepull = image_prepull_live
     if exists and image_prepull is None:
         image_prepull = _inspect_presence_from_record(evidence_components, "images.prepull", admin_record=admin_record)
-    if exists and authz_present is None:
+    if gateway_exists and authz_present is None:
         warnings.append(
             "The kubeconfig cannot verify whether Gateway ext_authz is installed; "
             "the current Lens address choice is kept."
@@ -4560,12 +4780,15 @@ async def inspect_lens_namespace(
         authz_present=authz_present,
         authz_host=authz_host,
         image_prepull=image_prepull,
+        gateway_namespace=gateway_namespace,
+        lens_namespace_exists=exists,
     )
     results, _used = await component_detection.detect_components_with_admin_record_and_record(
         runner,
         plan,
         cluster_id=cluster.id,
         persist_record=False,
+        persist_state=False,
         handoff_namespaces=(kubeconfig_namespace, namespace),
     )
     # Only suggest reusing an existing monitoring stack when live detection or
@@ -4591,7 +4814,9 @@ async def inspect_lens_namespace(
         components.append(entry)
     return InspectLensNamespaceResponse(
         lensNamespace=namespace,
+        gatewayNamespace=gateway_namespace,
         exists=exists,
+        gatewayExists=gateway_exists,
         gateway=gateway,
         gatewayCandidates=gateway_candidates,
         accelerators=suggestions.get("accelerators", []),
@@ -4713,12 +4938,16 @@ while IFS=/ read -r ns name; do kubectl rollout status deployment/"$name" -n "$n
 async def generate_cluster_permission_remediation(
     cluster_id: str,
     request: Request,
+    payload: PermissionRemediationRequest | None = None,
 ) -> RemediationResponse:
     """Render the current plan's Orchestration administrator operations; never execute them.
 
     The route is UI-only. It requires ``cluster:cluster:update`` and records an
     audit entry. A plan with no admin operations returns 409; a chart source
     that cannot be resolved returns 503 ``admin_script_source_unavailable``.
+    With ``includeAdvisory`` false the script omits advisory operations, and an
+    advisory-only plan then returns the existing 409
+    ``admin_operations_not_required``.
     """
     cluster = registry.require_cluster(cluster_id)
     principal = current_principal(request)
@@ -4729,7 +4958,32 @@ async def generate_cluster_permission_remediation(
     if state.requires_resave:
         raise _plan_resave_required()
 
-    all_operations, operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    started = last = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    def lap(stage: str) -> None:
+        nonlocal last
+        now = time.perf_counter()
+        timings[stage] = round(timings.get(stage, 0) + now - last, 2)
+        last = now
+
+    _subject_task: asyncio.Task | None = None
+
+    async def _subject() -> dict[str, Any]:
+        # The kubeconfig identity cannot legitimately change mid-request, so the
+        # five RBAC branches (storage, lens, gateway, monitoring, marker) share
+        # one detection. A failed task re-raises on every await, which keeps each
+        # branch's own fallback unchanged. Plan evaluation may detect the subject
+        # once more for blocked user-owned Secret operations
+        # (``_reclassify_admin_granted_secret_operations``); that independent
+        # detection runs first and is not shared with these branches.
+        nonlocal _subject_task
+        if _subject_task is None:
+            _subject_task = asyncio.ensure_future(detect_kubeconfig_subject(cluster.id))
+        return await _subject_task
+
+    all_operations, operations, report, states, record_states = await _plan_evaluation(cluster, state, force=True)
+    lap("plan_evaluation")
     report = _with_pool_admin_required(report, await _pool_admin_pending(cluster.id))
     ledger = _execution().operations(cluster.id) or {}
     statuses = _operation_satisfaction(
@@ -4738,7 +4992,7 @@ async def generate_cluster_permission_remediation(
         ledger=ledger,
         marker=report.marker,
         report=report,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     report = _prune_satisfied_report(report, statuses)
@@ -4768,14 +5022,18 @@ async def generate_cluster_permission_remediation(
         *completed_ids,
         *(operation_id for operation_id, status in statuses.items() if status in _DONE_OPERATION_STATUSES),
     }
-    admin_ids, advisory_ids = _plan_advisory_remediation(
-        operations,
-        admin_ids,
-        report.advisory_operations,
-        statuses,
-        completed_ids,
-        blocked_ids,
-    )
+    include_advisory = True if payload is None else payload.include_advisory
+    advisory_ids: list[str] = []
+    if include_advisory:
+        admin_ids, advisory_ids = _plan_advisory_remediation(
+            operations,
+            admin_ids,
+            report.advisory_operations,
+            statuses,
+            completed_ids,
+            blocked_ids,
+        )
+    lap("plan")
     params = inspect.signature(render_admin_operations_script).parameters
     accepts_var_kw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
     pool_script: str | None = None
@@ -4790,6 +5048,7 @@ async def generate_cluster_permission_remediation(
             pool_script = (pool_status.get("adminScript") or {}).get("script")
         except Exception as error:  # noqa: BLE001 - pool state must not block the rest of the script
             logger.warning("Could not render the deployment pool script for %s: %s", cluster.id, error)
+    lap("pool")
     warnings = []
     if report.blocked_operations:
         warnings.append(
@@ -4831,7 +5090,7 @@ async def generate_cluster_permission_remediation(
                 needs_storage_rbac = "storage.namespace" in admin_ids
         if needs_storage_rbac:
             try:
-                subject = await detect_kubeconfig_subject(cluster.id)
+                subject = await _subject()
             except Exception:  # noqa: BLE001 - egress was already validated; degrade to unknown in synthetic mocks
                 subject = {
                     "kind": "unknown",
@@ -4845,6 +5104,7 @@ async def generate_cluster_permission_remediation(
                 remediation_kwargs["storage_rbac_namespace"] = storage_ns
             if "storage_rbac_subject" in params or accepts_var_kw:
                 remediation_kwargs["storage_rbac_subject"] = subject
+    lap("storage_rbac")
     lens_namespace = state.plan.lens_namespace
     marker_namespace = state.plan.handoff.namespace
     marker_name = f"lens-admin-handoff-{plan_hash16(state.plan)}"
@@ -4872,7 +5132,7 @@ async def generate_cluster_permission_remediation(
             # cluster and carry that cluster's hf-token-<id>/marker resourceNames.
             synthetic_rbac_ids.add(LENS_NAMESPACE_RBAC_OPERATION_ID)
             try:
-                lens_subject = await detect_kubeconfig_subject(cluster.id)
+                lens_subject = await _subject()
             except Exception:  # noqa: BLE001 - keep the Role, warn about binding
                 lens_subject = {
                     "kind": "unknown",
@@ -4893,6 +5153,46 @@ async def generate_cluster_permission_remediation(
                 from llm_d_lens.cluster.component_detection import ADMIN_VERIFICATION_CONFIGMAP  # noqa: PLC0415
 
                 remediation_kwargs["lens_rbac_marker_name"] = ADMIN_VERIFICATION_CONFIGMAP
+    lap("lens_rbac")
+    gateway_namespace = str(getattr(state.plan.gateway, "namespace", "") or "") or lens_namespace
+    if gateway_namespace != lens_namespace and ("gateway_rbac_namespace" in params or accepts_var_kw):
+        gateway_operator_checks = _namespace_operator_checks(
+            operations,
+            gateway_namespace,
+            admin_ids,
+            plan=state.plan,
+        )
+        if gateway_operator_checks:
+            try:
+                gateway_allowed = await check_namespace_operator_permissions(
+                    cluster.id,
+                    gateway_namespace,
+                    gateway_operator_checks,
+                    timeout_seconds=10.0,
+                )
+            except Exception:  # noqa: BLE001 - an unreadable SSAR must not omit needed grants
+                gateway_allowed = False
+            if not gateway_allowed:
+                synthetic_rbac_ids.add(GATEWAY_NAMESPACE_RBAC_OPERATION_ID)
+                try:
+                    gateway_subject = await _subject()
+                except Exception:  # noqa: BLE001 - keep the Role, warn about binding
+                    gateway_subject = {
+                        "kind": "unknown",
+                        "name": None,
+                        "namespace": None,
+                        "subject": None,
+                        "source": "none",
+                        "overrideRequired": True,
+                    }
+                remediation_kwargs["gateway_rbac_namespace"] = gateway_namespace
+                if "gateway_rbac_subject" in params or accepts_var_kw:
+                    remediation_kwargs["gateway_rbac_subject"] = gateway_subject
+                if "gateway_rbac_checks" in params or accepts_var_kw:
+                    remediation_kwargs["gateway_rbac_checks"] = gateway_operator_checks
+                if "gateway_rbac_role_name" in params or accepts_var_kw:
+                    remediation_kwargs["gateway_rbac_role_name"] = gateway_operator_role_name(cluster.id)
+    lap("gateway_rbac")
     monitoring_operator_checks = _monitoring_operator_checks(operations, lens_namespace, admin_ids)
     if monitoring_operator_checks and grant_work_required and ("monitoring_rbac_grants" in params or accepts_var_kw):
         from llm_d_lens.cluster.remediation import monitoring_operator_role_name  # noqa: PLC0415
@@ -4920,7 +5220,7 @@ async def generate_cluster_permission_remediation(
         if monitoring_grants:
             synthetic_rbac_ids.add(MONITORING_RBAC_OPERATION_ID)
             try:
-                monitoring_subject = await detect_kubeconfig_subject(cluster.id)
+                monitoring_subject = await _subject()
             except Exception:  # noqa: BLE001 - keep the Role, warn about binding
                 monitoring_subject = {
                     "kind": "unknown",
@@ -4933,6 +5233,7 @@ async def generate_cluster_permission_remediation(
             for grant in monitoring_grants:
                 grant["subject"] = monitoring_subject
             remediation_kwargs["monitoring_rbac_grants"] = monitoring_grants
+    lap("monitoring_rbac")
     if synthetic_rbac_ids and ("synthetic_done_operation_ids" in params or accepts_var_kw):
         remediation_kwargs["synthetic_done_operation_ids"] = tuple(sorted(synthetic_rbac_ids))
     if not admin_ids and not pool_script and not synthetic_rbac_ids and not advisory_ids:
@@ -4968,7 +5269,7 @@ async def generate_cluster_permission_remediation(
             marker_allowed = False
         if not marker_allowed:
             try:
-                marker_subject = await detect_kubeconfig_subject(cluster.id)
+                marker_subject = await _subject()
             except Exception:  # noqa: BLE001 - keep the Role, warn about binding
                 marker_subject = {
                     "kind": "unknown",
@@ -4988,6 +5289,7 @@ async def generate_cluster_permission_remediation(
                 remediation_kwargs["marker_rbac_marker_name"] = marker_name
             if "marker_rbac_role_name" in params or accepts_var_kw:
                 remediation_kwargs["marker_rbac_role_name"] = marker_reader_role_name(cluster.id)
+    lap("marker_rbac")
     try:
         generated = await asyncio.to_thread(
             render_admin_operations_script,
@@ -5007,6 +5309,7 @@ async def generate_cluster_permission_remediation(
             code="operation_invalid",
             title="Operation catalog is invalid",
         ) from error
+    lap("render")
 
     from llm_d_lens.auth.service import default_service  # noqa: PLC0415 - keeps the router import light
 
@@ -5035,11 +5338,20 @@ async def generate_cluster_permission_remediation(
         target_id=cluster.id,
         detail={
             "adminOperations": [*admin_ids, *advisory_ids],
+            "advisoryIncluded": include_advisory,
             "marker": generated.marker,
             "planHash": generated.plan_hash,
             "sourceDigests": dict(generated.source_digests),
         },
         source="api",
+    )
+    lap("finalize")
+    timing_logger.info(
+        "Administrator script cluster=%s plan=%s stage_seconds=%s total=%.2fs",
+        cluster.id,
+        state.plan_hash,
+        timings,
+        time.perf_counter() - started,
     )
     return RemediationResponse(
         filename=generated.filename,
@@ -5049,6 +5361,7 @@ async def generate_cluster_permission_remediation(
         admin_operations=list(generated.admin_operations),
         marker=generated.marker,
         warnings=list(generated.warnings),
+        advisory_included=include_advisory,
     )
 
 
@@ -5633,7 +5946,9 @@ async def execute_cluster_operation(
             code="operation_not_found",
             title="Operation not found",
         )
-    all_operations, evaluated_operations, report, states = await _plan_evaluation(cluster, state, force=True)
+    all_operations, evaluated_operations, report, states, record_states = await _plan_evaluation(
+        cluster, state, force=True
+    )
     reconciled_marker = await _reconcile_marker_live_prometheus(
         cluster,
         state.plan,
@@ -5655,7 +5970,7 @@ async def execute_cluster_operation(
         ledger=ledger,
         marker=report.marker,
         report=report,
-        record_states=await _load_admin_record_operation_states(cluster, state),
+        record_states=record_states,
         plan=state.plan,
     )
     # A completed or unnecessary operation is a no-op replay even when live
@@ -5873,7 +6188,7 @@ async def execute_cluster_operation(
                 execution.mark_operation(cluster.id, token, operation_id, "failed_permission")
                 clear_capability_cache()
                 try:
-                    all_fresh, fresh_operations, fresh, fresh_states = await _plan_evaluation(
+                    all_fresh, fresh_operations, fresh, fresh_states, fresh_record_states = await _plan_evaluation(
                         cluster, state, force=True
                     )
                     fresh_ledger = execution.operations(cluster.id) or {}
@@ -5883,7 +6198,7 @@ async def execute_cluster_operation(
                         ledger=fresh_ledger,
                         marker=fresh.marker,
                         report=fresh,
-                        record_states=await _load_admin_record_operation_states(cluster, state),
+                        record_states=fresh_record_states,
                         plan=state.plan,
                     )
                     fresh = _prune_satisfied_report(fresh, fresh_statuses)
@@ -5892,6 +6207,7 @@ async def execute_cluster_operation(
                     fresh_excluded_ids = tuple(sorted(_excluded_admin_operation_ids(fresh)))
                 except Exception:  # noqa: BLE001 - the permission error is still the primary response
                     fresh_operations = []
+                    fresh_statuses = {}
                     fresh_admin_ids = ()
                     fresh_blocked_ids = ()
                     fresh_excluded_ids = ()
@@ -6433,18 +6749,12 @@ async def _complete_execution_run(
     # checks guarantees a 409 leaves no storage record; it still runs before
     # the detection refresh and Lens operations. Pool self-heal also treats
     # satellite PVCs as baseline independently of this record.
-    pre_synced_new_volume = False
     if state.plan.storage.kind != "none":
-        from llm_d_lens.storage.service import default_store as storage_store  # noqa: PLC0415
         from llm_d_lens.storage.service import sync_planned_storage_for_cluster  # noqa: PLC0415
 
         report("storage", "Registering the planned storage volume")
-        existing_volume_ids = {item.id for item in storage_store().list() if item.cluster_id == cluster.id}
         async with _execution_heartbeat(cluster.id, execution_token):
-            pre_synced = await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=False)
-        pre_synced_new_volume = (
-            pre_synced is not None and pre_synced.cluster_id == cluster.id and pre_synced.id not in existing_volume_ids
-        )
+            await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=False)
     pending_lens_operations = [
         operation
         for operation in operations
@@ -6650,22 +6960,9 @@ async def _complete_execution_run(
     registry.delete_draft_hf_token(cluster.id)
     report("storage-scan", "Synchronizing storage and scanning for existing models")
     try:
-        from llm_d_lens.storage.service import (  # noqa: PLC0415
-            StorageUnauthorizedError,
-            can_run_storage_scan_jobs,
-            import_existing_models_for_volume,
-            pvc_namespace,
-            sync_planned_storage_for_cluster,
-        )
+        from llm_d_lens.storage.service import sync_planned_storage_for_cluster  # noqa: PLC0415
 
-        synced_volume = await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=True)
-        if pre_synced_new_volume and synced_volume is not None and synced_volume.cluster_id == cluster.id:
-            try:
-                can_scan = await can_run_storage_scan_jobs(cluster.id, pvc_namespace(synced_volume))
-            except StorageUnauthorizedError:
-                can_scan = False
-            if can_scan:
-                asyncio.create_task(import_existing_models_for_volume(synced_volume))
+        await sync_planned_storage_for_cluster(cluster.id, state.plan, run_model_scan=True)
     except Exception:
         logger.exception("event=cluster_execution_storage_sync_failed cluster_id=%s", cluster.id)
     return Response(status_code=204)
@@ -6889,6 +7186,11 @@ async def update_cluster(
         and payload.lens_namespace is not None
         and payload.lens_namespace.strip() != (prior.lens_namespace or "")
     )
+    gateway_namespace_changing = bool(
+        prior is not None
+        and payload.gateway_namespace is not None
+        and payload.gateway_namespace.strip() != (prior.gateway_namespace or prior.lens_namespace or "")
+    )
     monitoring_namespace_changing = bool(
         prior is not None
         and monitoring_updates is not None
@@ -6918,6 +7220,7 @@ async def update_cluster(
             monitoring_updates is not None
             or vllm_image_supplied
             or lens_namespace_changing
+            or gateway_namespace_changing
             or monitoring_namespace_changing
         )
     )
@@ -6936,6 +7239,13 @@ async def update_cluster(
             code="lens_namespace_immutable",
             title="Lens namespace is immutable",
         )
+    if gateway_namespace_changing and service.lens_namespace_is_immutable(prior):
+        raise ClusterOverviewError(
+            "The Gateway namespace is fixed once the cluster is finalized or its plan starts executing",
+            status_code=409,
+            code="gateway_namespace_immutable",
+            title="Gateway namespace is immutable",
+        )
     if monitoring_namespace_changing and service.lens_namespace_is_immutable(prior):
         raise ClusterOverviewError(
             "The monitoring namespace is fixed once the cluster is finalized or its plan starts executing",
@@ -6950,11 +7260,21 @@ async def update_cluster(
             code="grafana_namespace_immutable",
             title="Grafana namespace is immutable",
         )
-    if lens_namespace_changing and prior is not None:
+    if prior is not None and (lens_namespace_changing or gateway_namespace_changing):
+        candidate_lens_namespace = (payload.lens_namespace or "").strip() if lens_namespace_changing else ""
+        if payload.gateway_namespace is not None:
+            candidate_gateway_namespace = payload.gateway_namespace.strip()
+        elif lens_namespace_changing and (
+            not prior.gateway_namespace or prior.gateway_namespace == prior.lens_namespace
+        ):
+            candidate_gateway_namespace = (payload.lens_namespace or "").strip()
+        else:
+            candidate_gateway_namespace = prior.gateway_namespace or (prior.lens_namespace or "")
         _reject_shared_lens_namespace(
             prior.id,
-            (payload.lens_namespace or "").strip(),
+            candidate_lens_namespace,
             registry.read_kubeconfig(prior.id),
+            gateway_namespace=candidate_gateway_namespace,
         )
     # An explicitly empty Lens address means "auto": fill in this host's
     # reachable IP. The authz port is added later from Lens' own serving port.
@@ -7266,10 +7586,13 @@ def _require_cluster_delete_access(principal: Principal | None, cluster: registr
     summary="Preview the resources a cluster deletion would clean up.",
     description=(
         "Preview the resources a cluster deletion would clean up. Returns the deployments that option 1 would "
-        "clean, the lens namespace option 2 would delete, the CRDs Lens can prove it installed for option 3 with "
-        "candidates it leaves undeleted and why, the model services that lose this cluster's providers, and the "
-        "warnings for risky option combinations. CRD ownership uses persisted proofs plus a best-effort read of "
-        "Helm release metadata. All options default to false, matching the unchecked confirmation checkboxes."
+        "clean, the Lens namespace option 2 would delete, the Gateway namespace option 4 would clean and delete "
+        "when Lens created it, the CRDs Lens can prove it installed for option 3 with candidates it leaves "
+        "undeleted and why, the model services that lose this cluster's providers, and the warnings for risky "
+        "option combinations. deleteGatewayNamespace cleans Lens-owned resources in the Gateway namespace and "
+        "deletes a Lens-created Gateway namespace; it is a no-op when it equals the Lens namespace. CRD ownership "
+        "uses persisted proofs plus a best-effort read of Helm release metadata. All options default to false, "
+        "matching the unchecked confirmation checkboxes."
     ),
     operation_id="preview_cluster_deletion",
 )
@@ -7278,6 +7601,7 @@ async def preview_cluster_deletion(
     request: Request = None,
     clean_deployments: Annotated[bool, Query(alias="cleanDeployments")] = False,
     delete_lens_namespace: Annotated[bool, Query(alias="deleteLensNamespace")] = False,
+    delete_gateway_namespace: Annotated[bool, Query(alias="deleteGatewayNamespace")] = False,
     delete_crds: Annotated[bool, Query(alias="deleteCrds")] = False,
 ) -> ClusterDeletionPreviewResponse:
     cluster = registry.require_cluster(cluster_id)
@@ -7287,6 +7611,7 @@ async def preview_cluster_deletion(
             cluster,
             clean_deployments=clean_deployments,
             delete_lens_namespace=delete_lens_namespace,
+            delete_gateway_namespace=delete_gateway_namespace,
             delete_crds=delete_crds,
         )
     )
@@ -7359,9 +7684,11 @@ async def _run_cluster_cleanup(cluster_id: str, runner: ScopedCommandRunner | No
     status_code=204,
     summary="Delete a Lens-managed cluster record and clean up related state.",
     description=(
-        "Delete a Lens-managed cluster record and clean up only the three independent options: "
+        "Delete a Lens-managed cluster record and clean up only the four independent options: "
         "cleanDeployments cleans deployment resources in deployment pool namespaces (the namespaces, their RBAC and "
-        "markers are kept), deleteLensNamespace deletes the lens namespace and all components inside it, and "
+        "markers are kept), deleteLensNamespace deletes the lens namespace and all components inside it, "
+        "deleteGatewayNamespace cleans Lens-owned resources in a separate Gateway namespace and deletes a "
+        "Lens-created Gateway namespace (no-op when it equals the Lens namespace), and "
         "deleteCrds deletes only CRDs Lens can prove it installed. All options default to false. Deployment pool "
         "namespaces lens-deploy-* are never deleted. If Orchestration administrator-only resources cannot be deleted "
         "by the stored kubeconfig, returns 409 cluster_admin_cleanup_required with one idempotent administrator "
@@ -7405,6 +7732,16 @@ async def delete_cluster(
             description="Delete the lens namespace and every component inside it.",
         ),
     ] = False,
+    delete_gateway_namespace: Annotated[
+        bool,
+        Query(
+            alias="deleteGatewayNamespace",
+            description=(
+                "Clean Lens-owned resources in the separate Gateway namespace and delete it when Lens created "
+                "it. No-op when the Gateway namespace equals the Lens namespace."
+            ),
+        ),
+    ] = False,
     delete_crds: Annotated[
         bool,
         Query(
@@ -7436,6 +7773,7 @@ async def delete_cluster(
             confirm_admin_cleanup=confirm_admin_cleanup,
             clean_deployments=clean_deployments,
             delete_lens_namespace=delete_lens_namespace,
+            delete_gateway_namespace=delete_gateway_namespace,
             delete_crds=delete_crds,
             discard=discard,
             actor_user_id=principal.user_id if principal is not None and principal.user_id != "system" else None,

@@ -255,12 +255,23 @@ versions step:
 #### 5.1 Gateway and Deployment semantics
 
 - **Start the shared Gateway at cluster creation:** install Gateway API/GAIE
-  CRDs, provider, Gateway, and IPP (§5), one Gateway per cluster. The provider,
-  Gateway, `ext_authz`, and IPP are namespaced into the cluster's unified lens
-  namespace (`lens_namespace`, default `lens-system-<short id>`). HTTPRoutes and
-  the IPP model-map ConfigMaps also live in that namespace; only
-  InferencePool/EPP/model servers and the cross-namespace ReferenceGrants live in
-  the deployment pool namespaces.
+  CRDs, provider, Gateway, and IPP (§5), one Gateway per cluster. The Gateway
+  namespace is configurable in the cluster wizard and defaults to the Lens
+  namespace (`plan.gateway.namespace`; effective value mirrored to the cluster
+  record's `gatewayNamespace`). The shared Gateway, provider companion objects,
+  `ext_authz` Service/Endpoints and policies, exposure discovery targets, IPP
+  Helm release, HTTPRoutes, and the IPP model-map ConfigMaps live in the Gateway
+  namespace; only InferencePool/EPP/model servers and the cross-namespace
+  ReferenceGrants live in the deployment pool namespaces. When the Gateway
+  namespace differs from the Lens namespace, provider control-plane releases,
+  monitoring, the `lens-admin-verification` administrator record (read and
+  written in the Lens namespace), storage, HF token Secret, and handoff markers
+  stay in the Lens namespace. Provider Helm/istioctl releases target the Lens
+  namespace on both the wizard and Model Service `install_inference_gateway`
+  paths; only the Gateway, provider companion objects, ext_authz, IPP, routes,
+  and model maps use the Gateway namespace. Route RBAC uses the per-cluster
+  gateway Role in the Gateway namespace and NodePort discovery follows the
+  Gateway namespace.
 - **New deployments retain a standalone proxy:** direct deployment testing and
   independent access do not require a shared Gateway or publication.
 - **Deployments retain their EPP + InferencePool:** EPP:pool is 1:1. Pool
@@ -1054,9 +1065,10 @@ One Gateway per cluster; **one HTTPRoute per model service**, whose
   Envoy Gateway:
 
   ```bash
-  # Lens installs the provider into the cluster's unified lens namespace. A
-  # provider that already existed before registration may instead live in
-  # envoy-gateway-system and is reused in place.
+  # Lens installs the provider control-plane release into the cluster's Lens
+  # namespace (the Gateway namespace defaults to it). A provider that already
+  # existed before registration may instead live in envoy-gateway-system and is
+  # reused in place.
   base=https://raw.githubusercontent.com/envoyproxy/ai-gateway/v0.7.0
   helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
     --version v1.8.1 -n lens-system-1234abcd --create-namespace \
@@ -1134,17 +1146,33 @@ New cluster fields (migration `c1f7a2b9d4e6`):
   `agentgateway` / `envoy-ai-gateway`
 
 - **Field:** `gateway_namespace` / `gateway_name`; **Description:** The Gateway
-  lives in the cluster's unified lens namespace (`lens_namespace`, default
-  `lens-system-<short id>`); `gateway_name` defaults to
-  `lens-inference-gateway`. The provider, shared Gateway, `ext_authz`, and IPP
-  all install there; deployment namespaces come from the deployment pool and
+  namespace is configurable (`plan.gateway.namespace`) and defaults to the Lens
+  namespace (`lens_namespace`, default `lens-system-<short id>`);
+  `gateway_name` defaults to `lens-inference-gateway`. When the namespaces
+  differ, the shared Gateway, provider companion objects, `ext_authz`, IPP
+  Helm release, and model-service routes/model maps install in the Gateway
+  namespace, while provider control-plane releases, monitoring, storage, HF
+  token Secret, handoff markers, and the `lens-admin-verification` record stay
+  in the Lens namespace; when equal, every namespaced component installs in the
+  one Lens namespace. Deployment namespaces come from the deployment pool and
   keep their own names
 
 - **Field:** `router_version` / `gie_version` / `ipp_version`; **Description:**
   Pinned versions
 
-- **Wizard:** choose provider and optional IPP version in **Model gateway**.
+- **Wizard:** choose provider and optional IPP version in **Gateway**.
   After saving, the backend calls `install_inference_gateway` in the background.
+  `install_inference_gateway` installs provider Helm/istioctl releases in the
+  cluster's Lens namespace on both the wizard and Model Service paths, while the
+  Gateway resource and IPP stay in the Gateway namespace. Capability probing
+  checks only the Gateway namespace; when the Lens namespace is separate,
+  provider-install permissions there are enforced when the install commands run.
+  A `403` from a provider install command invalidates the capability cache and
+  returns a `gateway_repair` handoff instead of failing immediately. The repair
+  script re-renders the Gateway, authz, IPP, and route resources but does not
+  re-run provider Helm/istioctl installation, so installing the provider into a
+  separate Lens namespace still requires provider-install permissions there (or
+  an already-installed or reused provider).
 
 - **API:** `POST /api/v1/model-service/admin/gateway/install` with `cluster_id`
   and optional `provider`, or PATCH cluster `gatewayProvider`.
@@ -1154,11 +1182,26 @@ New cluster fields (migration `c1f7a2b9d4e6`):
   additionally renders ClientTrafficPolicy with a default `50Mi` connection
   buffer.
 
-- Deleting the cluster registration deletes its isolated Gateway namespace
-  before removing the record and kubeconfig. Failed namespace cleanup keeps the
-  registration for retry. Deletion, reconciliation and auto-healing share an
-  in-process cluster lock; this is not cross-process database isolation. Legacy
-  unsuffixed namespaces and shared controllers are not removed by this cleanup.
+- Deleting the cluster registration uses the separate `deleteGatewayNamespace`
+  option (default `false`) for a Gateway namespace that differs from the Lens
+  namespace: it removes Lens-owned resources in the Gateway namespace (the
+  Gateway only when Lens-managed via its
+  `app.kubernetes.io/part-of=lens-inference-gateway` label, authz companions
+  only when Lens installed them, and the IPP Helm release) and deletes the
+  Gateway namespace only when Lens created it and it is not protected; a reused
+  or administrator-owned namespace is kept. When the namespaces are equal the
+  option is a no-op and forced `false`, and the Lens namespace option controls
+  cleanup. Deleting the Lens namespace while keeping a separate Gateway
+  namespace returns the `provider_controller_removed` warning only when the
+  selected operations include a Lens-owned `gateway.release.*` provider
+  controller Helm release installed there (Istio, Envoy AI Gateway, or
+  Agentgateway); deleting that release leaves the remaining Gateway without its
+  controller. A reused provider release (not a Lens-owned selected operation) or
+  GKE (no Lens-namespace provider-controller release) does not emit the warning.
+  Failed namespace cleanup keeps the registration for retry. Deletion,
+  reconciliation and auto-healing share an in-process cluster lock; this is not
+  cross-process database isolation. Legacy unsuffixed namespaces and shared
+  controllers are not removed by this cleanup.
 
 Gateway endpoint discovery runs in the administrator script even when the
 Gateway is reused. It finds the data-plane Service through the provider's
@@ -1249,7 +1292,10 @@ await GatewayOpsService().reconcile_cluster("cluster-a")
   `adapters`.
 - **Non-admin handoff RBAC:** when the shared Gateway namespace is the Lens
   namespace, the administrator script additively reconciles
-  `lens-namespace-operator` with HTTPRoute and ConfigMap writes. Member-namespace
+  `lens-namespace-operator` with HTTPRoute and ConfigMap writes; when it is
+  separate, it reconciles the per-cluster `lens-gateway-operator-<cluster8>`
+  Role in the Gateway namespace instead (route writes and HTTPRoute/authz/IPP
+  reads and writes there; the gateway Role has no marker rule). Member-namespace
   `ReferenceGrant`/`InferenceModelRewrite` objects applied online stay in the
   manifest hash but are not pending operations. Ext_authz is keyed by the live
   Gateway UID (`/authorize/gateway/<uid>`); the legacy cluster path still
@@ -1314,8 +1360,8 @@ kubectl get gateway lens-inference-gateway -n lens-system-1234abcd
 # lens-inference-gateway   envoy-ai-gateway   10.x.x.x      True
 
 # Route references resolved; HTTPRoutes and the IPP model-map ConfigMap live in
-# the cluster's unified lens namespace. InferencePools/EPPs remain in the
-# deployment pool namespaces.
+# the cluster's Gateway namespace (defaults to the Lens namespace).
+# InferencePools/EPPs remain in the deployment pool namespaces.
 # Expect ResolvedRefs=True.
 kubectl get httproute -n lens-system-1234abcd -o yaml | grep -A3 ResolvedRefs
 
@@ -1333,7 +1379,7 @@ curl -s localhost:8899/v1/completions -H 'Content-Type: application/json' \
 ### 6. Troubleshooting
 
 - **Symptom:** `Programmed=False` (`AddressNotAssigned`); **Cause/check:** No LB
-  address; inspect `EXTERNAL-IP` with `kubectl get svc -n <lens namespace>`
+  address; inspect `EXTERNAL-IP` with `kubectl get svc -n <gateway namespace>`
   (a reused pre-existing provider may still be in `envoy-gateway-system`); install
   cloud-provider-kind/MetalLB for kind
 - **Symptom:** HTTPRoute `ResolvedRefs=False` (`InvalidKind`); **Cause/check:**

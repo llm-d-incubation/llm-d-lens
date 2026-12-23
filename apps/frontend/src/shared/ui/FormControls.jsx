@@ -20,7 +20,7 @@ import { cn } from '../lib/cn';
 const fieldBase =
     'w-full rounded-lg border bg-white dark:bg-slate-900 border-[#cbd5e1] dark:border-slate-700 hover:border-[#94a3b8] dark:hover:border-slate-600 ' +
     'px-3 py-2 text-sm text-theme-text placeholder:text-theme-muted transition-colors focus:bg-white dark:focus:bg-slate-900 ' +
-    'focus:outline-none focus:ring-2 focus:ring-[#037ffc]/30 focus:border-[#037ffc] dark:focus:ring-emerald-500/40 dark:focus:border-emerald-500 ' +
+    'focus:outline-none focus:ring-2 focus:ring-[#037ffc]/30 focus:border-[#037ffc] dark:focus:ring-sky-400/40 dark:focus:border-sky-400 ' +
     'disabled:opacity-50 disabled:cursor-not-allowed';
 
 const fieldVariants = {
@@ -90,7 +90,7 @@ function isStructuredHelp(value) {
     );
 }
 
-export function Label({ className, children, help, helpFormula, ...props }) {
+export function Label({ className, children, help, helpFormula, required = false, ...props }) {
     const hasHelp = Boolean(help || helpFormula);
     const label = (
         <label
@@ -98,6 +98,9 @@ export function Label({ className, children, help, helpFormula, ...props }) {
             {...props}
         >
             {children}
+            {required && (
+                <span className="ml-0.5 text-rose-500" aria-hidden="true">*</span>
+            )}
         </label>
     );
     if (!hasHelp) return label;
@@ -176,12 +179,57 @@ export const Textarea = React.forwardRef(function Textarea({ className, error, r
 });
 
 export const Checkbox = React.forwardRef(function Checkbox(
-    { className, label, variant = 'default', description, icon: Icon, badge, ...props },
+    { className, label, variant = 'default', description, icon: Icon, iconClassName, badge, ...props },
     ref,
 ) {
+    if (variant === 'tile') {
+        const checked = Boolean(props.checked);
+        const disabled = Boolean(props.disabled);
+        const iconTone = disabled
+            ? 'text-theme-muted'
+            : iconClassName || (checked ? 'text-[var(--brand-accent)]' : 'text-theme-muted');
+        return (
+            <label
+                className={cn(
+                    'group block cursor-pointer select-none',
+                    disabled && 'cursor-not-allowed opacity-60',
+                    className,
+                )}
+            >
+                <input
+                    ref={ref}
+                    type="checkbox"
+                    className="peer sr-only"
+                    {...props}
+                />
+                <span
+                    className={cn(
+                        'flex min-h-28 flex-col items-center justify-center gap-2.5 rounded-xl border p-5 text-center transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--brand-accent)]/40',
+                        checked
+                            ? 'border-[var(--brand-accent)] bg-[color-mix(in_srgb,var(--brand-accent)_8%,var(--bg-card))] shadow-sm ring-1 ring-[color-mix(in_srgb,var(--brand-accent)_30%,transparent)]'
+                            : disabled
+                                ? 'border-theme-border bg-theme-bg/40'
+                                : 'border-theme-border bg-theme-bg/40 hover:border-[color-mix(in_srgb,var(--brand-accent)_45%,var(--border-color))] hover:bg-theme-bg/70',
+                    )}
+                >
+                    {Icon && (
+                        <Icon
+                            size={40}
+                            className={cn('shrink-0', iconTone)}
+                        />
+                    )}
+                    <span className="text-sm font-medium text-theme-text">{label}</span>
+                    {badge}
+                </span>
+            </label>
+        );
+    }
     if (variant === 'card') {
         const checked = Boolean(props.checked);
         const disabled = Boolean(props.disabled);
+        const iconTone = disabled
+            ? 'text-theme-muted'
+            : iconClassName || (checked ? 'text-[var(--brand-accent)]' : 'text-theme-muted');
         return (
             <label
                 className={cn(
@@ -216,8 +264,9 @@ export const Checkbox = React.forwardRef(function Checkbox(
                         className={cn(
                             'mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-lg border transition-colors',
                             checked
-                                ? 'border-[color-mix(in_srgb,var(--brand-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--brand-accent)_14%,transparent)] text-[var(--brand-accent)]'
-                                : 'border-theme-border bg-theme-card text-theme-muted',
+                                ? 'border-[color-mix(in_srgb,var(--brand-accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--brand-accent)_14%,transparent)]'
+                                : 'border-theme-border bg-theme-card',
+                            iconTone,
                         )}
                     >
                         <Icon size={15} />
@@ -241,7 +290,7 @@ export const Checkbox = React.forwardRef(function Checkbox(
             type="checkbox"
             className={cn(
                 'h-4 w-4 shrink-0 rounded border-slate-300 dark:border-slate-600 accent-emerald-600',
-                'focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40',
+                'focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40',
                 className
             )}
             {...props}
@@ -251,6 +300,65 @@ export const Checkbox = React.forwardRef(function Checkbox(
     return (
         <label className="inline-flex items-center gap-2 text-sm text-theme-text cursor-pointer select-none">
             {box}
+            <span>{label}</span>
+        </label>
+    );
+});
+
+export const Radio = React.forwardRef(function Radio(
+    { className, label, variant = 'default', icon: Icon, iconClassName, badge, ...props },
+    ref,
+) {
+    if (variant === 'card') {
+        const checked = Boolean(props.checked);
+        const disabled = Boolean(props.disabled);
+        return (
+            <label
+                onClick={(event) => { if (disabled) event.preventDefault(); }}
+                className={cn('block select-none', disabled ? 'cursor-not-allowed' : 'cursor-pointer', className)}
+            >
+                <input ref={ref} type="radio" className="peer sr-only" {...props} />
+                <span className={cn(
+                    'flex items-center gap-3 rounded-lg border px-4 py-3 transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--brand-accent)]/40',
+                    checked
+                        ? 'border-[var(--brand-accent)] bg-[color-mix(in_srgb,var(--brand-accent)_8%,var(--bg-card))] ring-1 ring-[color-mix(in_srgb,var(--brand-accent)_30%,transparent)]'
+                        : disabled
+                            ? 'border-theme-border bg-theme-bg/40 opacity-60'
+                            : 'border-theme-border bg-theme-bg/40 hover:border-[color-mix(in_srgb,var(--brand-accent)_45%,var(--border-color))] hover:bg-theme-bg/70',
+                )}>
+                    {Icon && (
+                        <Icon className={cn(
+                            'h-6 w-6 shrink-0',
+                            disabled ? 'text-theme-muted grayscale' : (iconClassName || 'text-theme-text'),
+                        )} />
+                    )}
+                    <span className={cn(
+                        'min-w-0 flex-1 text-sm font-medium',
+                        disabled && !checked ? 'text-theme-muted' : 'text-theme-text',
+                    )}>
+                        {label}
+                    </span>
+                    {badge}
+                </span>
+            </label>
+        );
+    }
+    const input = (
+        <input
+            ref={ref}
+            type="radio"
+            className={cn(
+                'h-4 w-4 shrink-0 border-slate-300 accent-emerald-600 dark:border-slate-600',
+                'focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40',
+                className,
+            )}
+            {...props}
+        />
+    );
+    if (!label) return input;
+    return (
+        <label className={cn('inline-flex items-center gap-2 text-sm text-theme-text select-none', props.disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer')}>
+            {input}
             <span>{label}</span>
         </label>
     );
@@ -294,7 +402,7 @@ export function HelpTooltip({
                     aria-describedby={helpId}
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') e.stopPropagation(); }}
-                    className="inline-flex cursor-help rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                    className="inline-flex cursor-help rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40"
                 >
                     <CircleHelp size={iconSize} aria-hidden="true" />
                 </span>
@@ -303,7 +411,7 @@ export function HelpTooltip({
                     type="button"
                     aria-label={label}
                     aria-describedby={helpId}
-                    className="inline-flex rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40"
+                    className="inline-flex rounded-full p-0.5 text-theme-muted hover:text-theme-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/40 dark:focus-visible:ring-[var(--brand-accent)]/40"
                 >
                     <CircleHelp size={iconSize} aria-hidden="true" />
                 </button>

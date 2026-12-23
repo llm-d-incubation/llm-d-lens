@@ -114,11 +114,53 @@ def test_component_specs_use_the_lens_namespace_and_catalog_versions():
     specs = {spec.key: spec for spec in detection.component_specs(_plan())}
     assert specs["gateway:istio"].namespace == "lens-system-abc12345"
     assert specs["gateway:istio"].controller_name == "istio.io/gateway-controller"
+    assert specs["gateway.manifests"].namespace == "lens-system-abc12345"
     assert specs["lws"].required_version == "v1.0.0"
     assert specs["ipp"].required_version == "0.3.0"
+    assert specs["ipp"].namespace == "lens-system-abc12345"
     assert specs["monitoring"].managed_namespace is True
     assert specs["monitoring"].namespace == "lens-system-abc12345"
     assert specs["monitoring.grafana"].namespace == "lens-system-abc12345"
+
+
+def test_separated_gateway_namespace_moves_gateway_data_plane_specs(monkeypatch):
+    _set_authz_serving(monkeypatch, 8084)
+    plan = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        },
+    )
+    specs = {spec.key: spec for spec in detection.component_specs(plan)}
+
+    assert specs["gateway.manifests"].namespace == "gw-ops"
+    assert specs["gateway.authz"].namespace == "gw-ops"
+    assert specs["ipp"].namespace == "gw-ops"
+    for key in ("gateway:istio", "inotify", "lws", "monitoring"):
+        assert specs[key].namespace == "lens-ops"
+    assert "namespace:gw-ops" in specs
+    assert "namespace:lens-ops" in specs
+
+    lens_existing = _plan(
+        lensNamespace="lens-ops",
+        lensNamespaceMode="existing",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "existing",
+            "name": "lens-inference-gateway",
+        },
+        stack={"lwsEnabled": False, "lwsVersion": "v1.0.0", "ippVersion": "0.3.0"},
+        hfTokenSecret={"tokenSource": "existing-secret:shared-hf-token", "secretNamespace": "lens-ops"},
+    )
+    assert {spec.key for spec in detection.component_specs(lens_existing)} & {
+        "namespace:gw-ops",
+        "namespace:lens-ops",
+    } == set()
 
 
 @pytest.mark.asyncio
@@ -636,6 +678,46 @@ def test_marker_components_round_trip_through_configmap_keys():
     assert parsed["gateway:istio"]["version"] == "1.29.10"
 
 
+def test_marker_components_round_trip_gateway_lens_ownership_fail_closed():
+    owned = detection.ComponentDetection(
+        key="gateway.manifests",
+        title="Shared inference Gateway",
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace="lens-system-abc12345",
+        metadata={"lensOwned": True},
+    )
+    data = detection.marker_component_data({"gateway.manifests": owned})
+    assert data["component.gateway.manifests.lensOwned"] == "true"
+    parsed = detection.read_marker_components(data)["gateway.manifests"]
+    assert parsed["metadata"]["lensOwned"] is True
+
+    unowned = detection.ComponentDetection(
+        key="gateway.manifests",
+        title="Shared inference Gateway",
+        state=detection.COMPONENT_STATE_SKIPPED,
+        namespace="lens-system-abc12345",
+        metadata={"lensOwned": False},
+    )
+    data = detection.marker_component_data({"gateway.manifests": unowned})
+    assert data["component.gateway.manifests.lensOwned"] == "false"
+    parsed = detection.read_marker_components(data)["gateway.manifests"]
+    assert parsed["metadata"]["lensOwned"] is False
+
+    record = detection.admin_verification_data({"gateway.manifests": owned}, plan_hash="hash", cluster_id="c")
+    assert record["component.gateway.manifests.lensOwned"] == "True"
+    assert detection.read_marker_components(record)["gateway.manifests"]["metadata"]["lensOwned"] is True
+
+    raw = {
+        "component.gateway.manifests.key": "gateway.manifests",
+        "component.gateway.manifests.state": "skipped-existing",
+    }
+    assert "lensOwned" not in detection.read_marker_components(raw)["gateway.manifests"].get("metadata", {})
+    for value in ("false", "yes", ""):
+        with_value = {**raw, "component.gateway.manifests.lensOwned": value}
+        parsed = detection.read_marker_components(with_value)["gateway.manifests"]
+        assert parsed["metadata"]["lensOwned"] is False
+
+
 def test_admin_detection_bash_is_syntactically_valid():
     specs = detection.component_specs(_plan())
     lines = detection.render_admin_detection_lines(specs)
@@ -1051,7 +1133,7 @@ def test_helm_release_version_avoids_ambiguous_same_name_releases():
 
 
 @pytest.mark.asyncio
-async def test_ipp_is_only_reused_from_the_lens_namespace():
+async def test_ipp_is_only_reused_from_the_effective_gateway_namespace():
     lens_namespace = "lens-system-abc12345"
     plan = _plan()
     runner = FakeRunner(
@@ -1089,6 +1171,28 @@ async def test_ipp_is_only_reused_from_the_lens_namespace():
     )
     result = (await detection.detect_components(FakeRunner(runner.objects, helm=runner.helm), plan))["ipp"]
     assert result.state == detection.COMPONENT_STATE_ABSENT
+
+
+@pytest.mark.asyncio
+async def test_ipp_reuses_only_the_separated_gateway_namespace():
+    plan = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-inference-gateway",
+        },
+    )
+    objects = _empty_objects(deployments={"items": [_deploy("lens-ipp", "lens-ops", version="0.3.0")]})
+    result = (await detection.detect_components(FakeRunner(objects), plan))["ipp"]
+    assert result.state == detection.COMPONENT_STATE_ABSENT
+    assert result.namespace == "gw-ops"
+
+    objects["deployments"]["items"].append(_deploy("lens-ipp", "gw-ops", version="0.3.0"))
+    result = (await detection.detect_components(FakeRunner(objects), plan))["ipp"]
+    assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.namespace == "gw-ops"
 
 
 @pytest.mark.asyncio
@@ -1438,6 +1542,17 @@ case "${SCENARIO:-}" in
         printf 'gateway.envoyproxy.io/gatewayclass-controller' ;;
       *"get gatewayclass envoy-ai-gateway -o jsonpath="*Accepted*)
         printf 'True' ;;
+      *"get gateway "*"-o name"*)
+        if [[ "${GW_EXISTS:-1}" == "1" ]]; then printf 'gateway/%s\n' "${GW_NAME:-lens-gateway}"; fi ;;
+      *"get gateway "*"spec.gatewayClassName"*)
+        printf '%s' "${GW_CLASS:-envoy-ai-gateway}" ;;
+      *"get gateway "*"Accepted"*)
+        printf '%s' "${GW_ACCEPTED:-True}" ;;
+      *"get gateway "*"Programmed"*)
+        printf '%s' "${GW_PROGRAMMED:-True}" ;;
+      *"get gateway "*"metadata.labels."*)
+        if [[ "${GW_LABEL_READ_FAIL:-0}" == "1" ]]; then exit 1; fi
+        printf '%s' "${GW_PART_OF:-}" ;;
       *"get deployments,statefulsets,daemonsets --all-namespaces -o jsonpath="*)
         printf 'Deployment|envoy-gateway-system/eg-controller\nDeployment|envoy-ai-gateway-system/ai-gateway-controller\n' ;;
       *"get services --all-namespaces -o jsonpath="*) printf '' ;;
@@ -2217,6 +2332,45 @@ def test_namespace_ownership_merge_keeps_created_true_sticky():
     )
 
 
+def test_detected_existing_namespace_is_recorded_not_lens_created(monkeypatch):
+    stored: dict = {}
+
+    class FakeDao:
+        def mutate_component_detections(self, cluster_id, mutate):
+            nonlocal stored
+            assert cluster_id == "abc12345"
+            stored = mutate(stored)
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: FakeDao())
+    results = {
+        "namespace:lens-system-a": detection.ComponentDetection(
+            key="namespace:lens-system-a",
+            title="Lens namespace",
+            state=detection.COMPONENT_STATE_SKIPPED,
+            namespace="lens-system-a",
+        ),
+        "namespace:lens-system-b": detection.ComponentDetection(
+            key="namespace:lens-system-b",
+            title="Lens namespace",
+            state=detection.COMPONENT_STATE_ABSENT,
+            namespace="lens-system-b",
+        ),
+    }
+
+    detection.persist_detected_namespace_ownership("abc12345", results)
+
+    assert detection.namespace_ownership(stored, "lens-system-a")["createdByLens"] is False
+    assert detection.namespace_ownership(stored, "lens-system-b") is None
+
+    # Earlier creation proof stays sticky when a later detection sees reuse.
+    stored = detection.merge_namespace_ownership(
+        stored,
+        {"lens-system-a": {"createdByLens": True, "source": "lens"}},
+    )
+    detection.persist_detected_namespace_ownership("abc12345", results)
+    assert detection.namespace_ownership(stored, "lens-system-a")["createdByLens"] is True
+
+
 def test_image_prepull_has_detection_specs_and_operation_keys():
     from llm_d_lens.cluster.operations import build_operations
 
@@ -2342,6 +2496,63 @@ async def test_admin_record_persists_namespace_creation_proof(monkeypatch):
     await detection.detect_components_with_admin_record_and_record(None, _plan(), cluster_id="abc12345")
 
     assert detection.namespace_ownership(stored, "record-ns")["createdByLens"] is True
+
+
+@pytest.mark.asyncio
+async def test_detection_with_persist_state_disabled_writes_no_state(monkeypatch):
+    from llm_d_lens.cluster import registry
+
+    def fail_write(*_args, **_kwargs):
+        raise AssertionError("read-only detection must not write state")
+
+    class FakeDao:
+        def mutate_component_detections(self, *_args, **_kwargs):
+            fail_write()
+
+    monkeypatch.setattr("llm_d_lens.db.dao.cluster.ClusterDao", lambda: FakeDao())
+    monkeypatch.setattr(registry, "record_legacy_authz_cluster_id", fail_write)
+
+    authz = detection.ComponentDetection(
+        key="gateway.authz",
+        title="Gateway ext_authz",
+        state=detection.COMPONENT_STATE_SKIPPED,
+        metadata={"legacyAuthzClusterIds": ["old-cluster"]},
+    )
+
+    async def fake_component(_inventory, _spec, **_kwargs):
+        return authz
+
+    plan = _plan(
+        gateway={
+            "provider": "istio",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        }
+    )
+
+    monkeypatch.setattr(detection, "detect_component", fake_component)
+    results = await detection.detect_components(None, plan, cluster_id="abc12345", persist_state=False)
+    assert results["gateway.authz"] is authz
+
+    async def fake_detect(_runner, _plan, **_kwargs):
+        return {"gateway.authz": authz}
+
+    async def fake_evidence(_runner, _plan, **_kwargs):
+        return (
+            {"namespace.record-ns.name": "record-ns", "namespace.record-ns.createdByLens": "true"},
+            detection.ADMIN_VERIFICATION_SOURCE,
+        )
+
+    monkeypatch.setattr(detection, "detect_components", fake_detect)
+    monkeypatch.setattr(detection, "read_admin_evidence", fake_evidence)
+    merged, _evidence = await detection.detect_components_with_admin_record_and_record(
+        None,
+        plan,
+        cluster_id="abc12345",
+        persist_record=False,
+        persist_state=False,
+    )
+    assert merged["gateway.authz"] is authz
 
 
 def test_model_cache_storage_has_no_satellite_detection_spec():
@@ -3032,7 +3243,8 @@ def test_unknown_detail_explains_what_lens_could_not_verify():
 
 
 def test_lens_namespace_read_resources_are_derived_and_exclude_secrets():
-    resources = detection.lens_namespace_read_resources(_plan(), "lens-system-abc12345")
+    plan = _plan()
+    resources = detection.namespace_read_resources(plan, "lens-system-abc12345")
 
     assert ("apps", "deployments") in resources
     assert ("apps", "statefulsets") in resources
@@ -3045,6 +3257,34 @@ def test_lens_namespace_read_resources_are_derived_and_exclude_secrets():
     assert ("gateway.networking.k8s.io", "gateways") in resources
     assert ("gateway.networking.k8s.io", "httproutes") in resources
     assert not any(resource == "secrets" for _group, resource in resources)
+    assert detection.lens_namespace_read_resources(plan, "lens-system-abc12345") == resources
+
+
+def test_namespace_read_resources_are_derived_per_separated_namespace(monkeypatch):
+    _set_authz_serving(monkeypatch, 8084)
+    plan = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-inference-gateway",
+            "authzHost": "10.0.0.9",
+        },
+    )
+
+    gateway_reads = detection.namespace_read_resources(plan, "gw-ops")
+    assert ("apps", "deployments") in gateway_reads
+    assert ("gateway.networking.k8s.io", "gateways") in gateway_reads
+    assert ("networking.istio.io", "envoyfilters") in gateway_reads
+    assert ("networking.istio.io", "destinationrules") in gateway_reads
+    assert not any(resource == "secrets" for _group, resource in gateway_reads)
+
+    lens_reads = detection.namespace_read_resources(plan, "lens-ops")
+    assert ("apps", "deployments") in lens_reads
+    assert ("monitoring.coreos.com", "prometheuses") in lens_reads
+    assert ("networking.istio.io", "envoyfilters") not in lens_reads
+    assert detection.namespace_read_resources(plan, "unrelated") == ()
 
 
 def test_lens_namespace_reads_add_monitoring_only_when_stack_is_there():
@@ -3334,6 +3574,7 @@ async def test_gateway_detection_requires_expected_class_accepted_and_programmed
     result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
 
     assert result.state == expected
+    assert result.metadata["lensOwned"] is True
 
 
 @pytest.mark.asyncio
@@ -3361,6 +3602,7 @@ async def test_gateway_detection_never_rewrites_an_administrator_owned_gateway()
     result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
 
     assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.metadata["lensOwned"] is False
     assert "not created by Lens" in (result.detail or "")
 
 
@@ -3411,6 +3653,7 @@ async def test_gateway_detection_accepts_a_custom_class_with_the_same_controller
     result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
 
     assert result.state == detection.COMPONENT_STATE_SKIPPED
+    assert result.metadata["lensOwned"] is True
 
 
 @pytest.mark.asyncio
@@ -3456,7 +3699,51 @@ async def test_foreign_gateway_with_a_different_proven_controller_is_flagged_not
     result = await detection.detect_component(detection._Inventory(runner=_Runner()), spec)
 
     assert result.state == detection.COMPONENT_STATE_VERSION_MISMATCH
+    assert result.metadata["lensOwned"] is False
     assert "leaves it untouched" in (result.detail or "")
+
+
+def test_admin_gateway_detection_records_lens_ownership_from_the_gateway_label(tmp_path):
+    plan = _plan(gateway={"provider": "envoy-ai-gateway", "name": "lens-gateway"})
+    spec = detection._gateway_instance_spec(plan)
+    assert spec is not None
+    script = "\n".join(detection.render_admin_detection_lines([spec]))
+    assert "-o jsonpath='{.metadata.labels.app\\.kubernetes\\.io/part-of}'" in script
+    assert 'LENS_DETECT_META="lensOwned=${lens_owned};"' in script
+
+    owned = _bash_detect_record(tmp_path, spec, "gateway", {"GW_PART_OF": "lens-inference-gateway"})
+    assert owned["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert owned["meta"] == "lensOwned=true;"
+
+    foreign = _bash_detect_record(tmp_path, spec, "gateway", {"GW_PART_OF": "administrator-gateway"})
+    assert foreign["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert foreign["meta"] == "lensOwned=false;"
+
+    unlabelled = _bash_detect_record(tmp_path, spec, "gateway")
+    assert unlabelled["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert unlabelled["meta"] == "lensOwned=false;"
+
+    unreadable = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway",
+        {"GW_PART_OF": "lens-inference-gateway", "GW_LABEL_READ_FAIL": "1"},
+    )
+    assert unreadable["state"] == detection.COMPONENT_STATE_SKIPPED
+    assert unreadable["meta"] == "lensOwned=false;"
+
+    not_ready = _bash_detect_record(
+        tmp_path,
+        spec,
+        "gateway",
+        {"GW_PART_OF": "lens-inference-gateway", "GW_PROGRAMMED": "False"},
+    )
+    assert not_ready["state"] == detection.COMPONENT_STATE_ABSENT
+    assert not_ready["meta"] == "lensOwned=true;"
+
+    absent = _bash_detect_record(tmp_path, spec, "gateway", {"GW_EXISTS": "0"})
+    assert absent["state"] == detection.COMPONENT_STATE_ABSENT
+    assert absent["meta"] is None
 
 
 @pytest.mark.asyncio
@@ -3931,7 +4218,7 @@ async def test_accelerator_monitor_is_detected_when_readable():
 async def test_persist_admin_record_writes_when_detection_is_fully_visible(monkeypatch):
     plan = _plan()
 
-    async def fake_detect(_runner, _plan, *, cluster_id=None):
+    async def fake_detect(_runner, _plan, **_kwargs):
         return {
             "gateway.crds": detection.ComponentDetection(
                 key="gateway.crds", title="Pinned Gateway API CRDs", state=detection.COMPONENT_STATE_SKIPPED
@@ -3952,7 +4239,7 @@ async def test_persist_admin_record_writes_when_detection_is_fully_visible(monke
 async def test_persist_admin_record_skips_an_unknown_detection(monkeypatch):
     plan = _plan()
 
-    async def fake_detect(_runner, _plan, *, cluster_id=None):
+    async def fake_detect(_runner, _plan, **_kwargs):
         return {
             "gateway.crds": detection.ComponentDetection(
                 key="gateway.crds", title="Pinned Gateway API CRDs", state=detection.COMPONENT_STATE_UNKNOWN
@@ -4069,9 +4356,47 @@ def test_gateway_authz_spec_is_detected_live_for_a_configured_authz(monkeypatch)
     assert authz.authz_host == "10.0.0.9"
     assert authz.authz_port == 8084
     assert authz.authz_tls_insecure is False
-    reads = detection.lens_namespace_read_resources(plan, plan.lens_namespace)
+    reads = detection.namespace_read_resources(plan, plan.lens_namespace)
     assert ("networking.istio.io", "envoyfilters") in reads
     assert ("networking.istio.io", "destinationrules") in reads
+
+
+@pytest.mark.asyncio
+async def test_plan_live_gateway_uid_reads_the_gateway_namespace():
+    class _GatewayUidRunner:
+        def __init__(self):
+            self.calls: list[list[str]] = []
+
+        async def run(self, argv, *, timeout=30):  # noqa: A002
+            self.calls.append(list(argv))
+            return CommandResult(tuple(argv), 0, "uid-123", "")
+
+    plan = _plan(
+        lensNamespace="lens-ops",
+        gateway={
+            "provider": "istio",
+            "namespace": "gw-ops",
+            "namespaceMode": "create",
+            "name": "lens-inference-gateway",
+        },
+    )
+    runner = _GatewayUidRunner()
+
+    uid = await detection._plan_live_gateway_uid(runner, plan, None)
+
+    assert uid == "uid-123"
+    assert runner.calls == [
+        [
+            "kubectl",
+            "get",
+            "gateway",
+            "lens-inference-gateway",
+            "-n",
+            "gw-ops",
+            "-o",
+            "jsonpath={.metadata.uid}",
+        ]
+    ]
 
 
 @pytest.mark.asyncio
@@ -6783,7 +7108,7 @@ async def test_write_capable_unverified_crd_skip_preserves_verified_record_and_m
         ),
     )
 
-    async def fake_detect(_runner, _plan, *, cluster_id=None):
+    async def fake_detect(_runner, _plan, **_kwargs):
         return {spec.key: unverified_skip}
 
     monkeypatch.setattr(detection, "detect_components", fake_detect)
@@ -6889,7 +7214,7 @@ async def test_incomplete_detection_prunes_stale_crd_record_without_overwriting_
         namespace=spec.namespace,
     )
 
-    async def fake_detect(_runner, _plan, *, cluster_id=None):
+    async def fake_detect(_runner, _plan, **_kwargs):
         return {
             spec.key: outdated,
             "lws": unknown_lws,
@@ -8163,7 +8488,7 @@ def test_lws_matching_controller_with_unready_webhook_service_and_missing_api_gr
 def test_lws_owned_preference_when_plan_namespace_is_lws_system_matches_bash(tmp_path):
     plan = _plan(
         lensNamespace="lws-system",
-        gateway={"provider": "gke", "namespace": "lens-gateway", "name": "lens-gateway"},
+        gateway={"provider": "gke", "name": "lens-gateway"},
         stack={"lwsEnabled": True, "lwsVersion": "v1.1.0", "ippVersion": "0.3.0", "crdsEnabled": False},
     )
     spec = _lws_spec(plan)

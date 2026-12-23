@@ -44,17 +44,45 @@ The clearest setup uses an edit kubeconfig that can run normal namespaced
 operations. Some cluster-scoped operations may need an orchestration administrator. Lens shows
 those as a separate handoff instead of asking for broader credentials.
 
-All namespaced Lens components install in one namespace per cluster, chosen in
-the wizard (**Lens namespace**, default `lens-system-<short cluster id>`, for
-example `lens-system-283db094`). That includes the Gateway provider, the shared
-Gateway and authentication resources, IPP, LWS, accelerator drivers and
-exporters, the monitoring stack, the HF token Secret, model-cache home PVCs and
-Jobs, and the image pre-pull DaemonSet. New storage volumes without
-an explicit namespace default to this namespace. For Non-Admin users, the
-Orchestration administrator bootstrap script creates per-cluster
-`Role` and `RoleBinding` objects (`lens-storage-operator` for storage,
-plus the `lens-namespace-operator` permissions) so the kubeconfig can
-manage them without manual RBAC setup.
+Lens uses two logical namespaces per cluster, both chosen in the wizard:
+
+- **Lens namespace** (required; for example `lens-system-283db094`) is the
+  control-plane namespace. It holds the provider control-plane releases Lens
+  installs, the node inotify DaemonSet, KEDA/LWS, accelerator drivers and
+  exporters, storage PV/PVCs and model-cache Jobs, the HF token Secret, the
+  monitoring stack, the `lens-admin-verification` administrator record, and the
+  handoff markers. New storage volumes without an explicit namespace default to
+  this namespace.
+- **Gateway namespace** (optional; defaults to the Lens namespace) is the
+  data-plane namespace. When it differs from the Lens namespace, it holds the
+  shared Gateway custom resource and provider companion objects, the ext_authz
+  Service/Endpoints and policies, exposure discovery targets, the IPP Helm
+  release, and model-service routes, model maps, and ConfigMaps. When both
+  namespaces are equal, behavior is unchanged: every namespaced component
+  installs in the one Lens namespace.
+
+In the plan, `gateway.namespace` is optional: omitted or empty means “follow
+the Lens namespace”, and the effective value is stored in
+`plan.gateway.namespace` and mirrored to the cluster record as
+`gatewayNamespace`. When the namespaces differ, `plan.lensNamespaceMode`
+(`create` | `existing`) distinguishes a Lens namespace Lens creates from a
+reused one; when they are equal it follows `gateway.namespaceMode` and is
+excluded from the canonical plan JSON/hash (`PLAN_VERSION` is unchanged).
+
+The Gateway namespace must be a DNS-1123 label of at most 63 characters, must
+not start with the reserved `lens-deploy-` pool prefix, and is rejected when it
+is a protected cluster namespace (`default`, `kube-system`, `kube-public`,
+`kube-node-lease`, `istio-system`, `envoy-gateway-system`,
+`envoy-ai-gateway-system`, or `agentgateway-system`) in `create` mode — except
+for the kubeconfig's own namespace. In `existing` (reuse) mode those protected
+namespaces are accepted because Lens reuses them instead of installing a stack
+there.
+
+For Non-Admin users, the Orchestration administrator bootstrap script creates
+per-cluster `Role` and `RoleBinding` objects (`lens-storage-operator` for
+storage, `lens-namespace-operator` in the Lens namespace, and — when the Gateway
+namespace differs — `lens-gateway-operator-<cluster8>` in the Gateway namespace)
+so the kubeconfig can manage them without manual RBAC setup.
 
 The Lens namespace must be a DNS-1123 label of at most 63 characters. It cannot
 be a protected cluster namespace (`default`, `kube-system`, `kube-public`,
@@ -62,17 +90,25 @@ be a protected cluster namespace (`default`, `kube-system`, `kube-public`,
 `envoy-ai-gateway-system`, or `agentgateway-system`) unless it is the
 kubeconfig's own namespace, and it cannot use the reserved `lens-deploy-` pool
 prefix. Once the cluster is finalized, its execution has started, or its
-operation ledger is non-empty, the namespace is immutable: **Edit cluster** and
+operation ledger is non-empty, the Lens namespace is immutable: `PATCH /clusters/{id}` and
 saving a plan return `409 lens_namespace_immutable`, and the API reports
-`lensNamespaceImmutable`. In the wizard, the Step 1 field is disabled with an
-explanation once immutable; later steps show the namespace read-only, except the
-HF token step, which shows an existing external Secret's explicit namespace.
+`lensNamespaceImmutable`. The Gateway namespace becomes immutable at the same
+point; changing it then returns `409 gateway_namespace_immutable`. In the wizard, the Lens namespace field in General Settings
+is disabled with an explanation once immutable; later steps show the namespace
+read-only, except the HF token step, which shows an existing external Secret's
+explicit namespace.
 Two live clusters registered against the same Kubernetes API server cannot share
-a Lens namespace: Lens returns `409 lens_namespace_in_use` and names the other
-cluster, its `createdAt`, and, for an unfinished draft,
+a namespace as their Lens namespace or Gateway namespace: Lens returns
+`409 lens_namespace_in_use` for a Lens namespace conflict and
+`409 gateway_namespace_in_use` for a Gateway namespace conflict, naming the
+other cluster, its `createdAt`, and, for an unfinished draft,
 `action: "discard-draft"`; the wizard offers **Discard that draft**. Deleting
-that cluster releases the namespace for reuse; different API servers may use the
+that cluster releases the namespaces for reuse; different API servers may use the
 same namespace name.
+
+When `PATCH /clusters/{id}` changes the Lens namespace, a
+Gateway namespace that was defaulted or equal to the old Lens namespace follows
+it; an explicitly distinct Gateway namespace is preserved.
 
 Deployments do not create their own namespaces. Lens locks one namespace from
 the cluster's deployment namespace pool (`lens-deploy-01` … `lens-deploy-NN`)
@@ -84,18 +120,19 @@ A namespace-scoped Kubernetes `edit` identity is enough for Lens; it does not ne
 
 | Namespace | Lens uses it for |
 | --- | --- |
-| Lens namespace (`<lens-namespace>`) | Gateway, ext_authz, IPP, image pre-pull, HF Secret, model-cache home PVCs and Jobs, dashboards, fresh LeaderWorkerSet controller installs, and the administrator verification record. |
+| Lens namespace (`<lens-namespace>`) | Provider control-plane releases, node inotify DaemonSet, KEDA/LWS, accelerator drivers and exporters, storage PV/PVCs and model-cache Jobs, HF Secret, image pre-pull, dashboards, monitoring stack, fresh LeaderWorkerSet controller installs, the `lens-admin-verification` administrator record, and handoff markers. |
+| Gateway namespace (`<gateway-namespace>`, defaults to the Lens namespace) | Shared Gateway custom resource and provider companion objects, ext_authz Service/Endpoints and policies, exposure discovery targets, IPP Helm release, and model-service HTTPRoutes, model maps, and ConfigMaps. |
 | Deployment pool (`lens-deploy-01` … `lens-deploy-NN`) | Deployment workloads, claim Leases, and Simulation/Evaluation pods. Legacy satellite PVCs from older releases may remain as tolerated baseline. |
 | Reused monitoring namespace | `services`/`pods` reads and `pods/portforward` for a ClusterIP Prometheus. |
 | Your kubeconfig's `namespace:` | Administrator handoff and cleanup markers. |
 
-Provider system namespaces (`istio-system`, `envoy-gateway-system`, `envoy-ai-gateway-system`, `agentgateway-system`), NFD/DRA driver namespaces, `kube-system`, and `default` are not required. Lens reads them only for detection and falls back to API discovery, the administrator verification record, or `unknown`; installing or repairing anything there is administrator-script work. Lens-owned LeaderWorkerSet controller namespaces are the plan's unified Lens namespace (`plan.lens_namespace`) and the legacy fixed `lws-system` namespace. A controller already present in either is upgraded in place in its own namespace (no migration and no duplicate release or controller), while a controller in any other, truly external namespace stays a fail-closed **version-mismatch** and is never auto-upgraded. Fresh installs always target the plan Lens namespace.
+Provider system namespaces (`istio-system`, `envoy-gateway-system`, `envoy-ai-gateway-system`, `agentgateway-system`), NFD/DRA driver namespaces, `kube-system`, and `default` are not required. Lens reads them only for detection and falls back to API discovery, the administrator verification record, or `unknown`; installing or repairing anything there is administrator-script work. Lens-owned LeaderWorkerSet controller namespaces are the plan's Lens namespace (`plan.lens_namespace`) and the legacy fixed `lws-system` namespace. A controller already present in either is upgraded in place in its own namespace (no migration and no duplicate release or controller), while a controller in any other, truly external namespace stays a fail-closed **version-mismatch** and is never auto-upgraded. Fresh installs always target the plan Lens namespace.
 
 Because cluster-wide Secret listing is normally forbidden for this identity, `GET /api/cluster/model-secrets` scans only the Lens namespace, the HF Secret namespace, and the kubeconfig's own namespace, and returns `partial: true` with a warning; this affects only the model-secret picker.
 
-Kubernetes `edit` does not include Gateway API, Gateway API Inference Extension, `llm-d.ai`, Istio/Envoy policies, `monitoring.coreos.com`, or RBAC. Lens therefore generates `lens-namespace-operator` in the Lens namespace, `lens-deployment-operator` in each pool namespace, and `lens-monitoring-operator-<hash>` in a reused monitoring namespace through the administrator script.
+Kubernetes `edit` does not include Gateway API, Gateway API Inference Extension, `llm-d.ai`, Istio/Envoy policies, `monitoring.coreos.com`, or RBAC. Lens therefore generates `lens-namespace-operator` in the Lens namespace, `lens-gateway-operator-<cluster8>` in a separate Gateway namespace (covering route writes/HTTPRoute/authz/IPP reads and writes there; it has no marker rule), `lens-deployment-operator` in each pool namespace, and `lens-monitoring-operator-<hash>` in a reused monitoring namespace through the administrator script.
 
-**Optional read-only discovery Role.** Granting this small Role in the Lens namespace lets the wizard discover and reuse an existing Gateway, policies, and monitors. Drop rules for API groups or resources your cluster does not serve (`kubectl api-resources --api-group=<group>`); for example, `agentgateway.dev` is often absent. Add an `agentgateway.dev` `agentgatewaypolicies` rule only when that group is served.
+**Optional read-only discovery Role.** Granting this small Role in the Lens namespace — and, when a separate Gateway namespace is configured, in that namespace too — lets the wizard discover and reuse an existing Gateway, policies, and monitors. Drop rules for API groups or resources your cluster does not serve (`kubectl api-resources --api-group=<group>`); for example, `agentgateway.dev` is often absent. Add an `agentgateway.dev` `agentgatewaypolicies` rule only when that group is served.
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -138,7 +175,7 @@ roleRef:
   name: lens-discovery-reader
 ```
 
-Without this Role the wizard says: *“No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. Choose the Gateway name and provider manually.”* Enter the Gateway name and provider, run the generated administrator script once (`lens-namespace.rbac`), and click **Re-check**; Lens then manages the Gateway through the granted Role.
+Without this Role the wizard says: *“No readable Gateway was found in the namespace; if one exists, the kubeconfig cannot list it. Choose the Gateway name and provider manually.”* Enter the Gateway name and provider, run the generated administrator script once (`lens-namespace.rbac`, or `gateway-namespace.rbac` when the Gateway namespace is separate), and click **Re-check**; Lens then manages the Gateway through the granted Role.
 
 **Long-lived token.** A `kubernetes.io/service-account-token` Secret does not expire automatically; `kubectl create token <sa-name> -n <sa-namespace>` creates a short-lived token instead. If the ServiceAccount or its namespace is deleted, the token stops working and Lens reports that the kubeconfig credentials are invalid or expired.
 
@@ -184,7 +221,7 @@ EOF
 Grant the built-in `edit` ClusterRole only inside the listed namespaces. If your token's subject differs from the kubeconfig subject Lens detected, also bind Lens's own Roles to it. No ClusterRoleBinding is needed; new pool or Lens namespaces are authorized by the Lens administrator script.
 
 ```bash
-for ns in <lens-namespace> lens-deploy-01 lens-deploy-02 <monitoring-namespace>; do
+for ns in <lens-namespace> <gateway-namespace> lens-deploy-01 lens-deploy-02 <monitoring-namespace>; do
   kubectl create rolebinding lens-edit \
     --clusterrole=edit \
     --serviceaccount=<sa-namespace>:<sa-name> \
@@ -196,6 +233,11 @@ kubectl create rolebinding lens-operator \
   --role=lens-namespace-operator \
   --serviceaccount=<sa-namespace>:<sa-name> \
   --namespace=<lens-namespace>
+# Only when the Gateway namespace differs from the Lens namespace:
+kubectl create rolebinding lens-gateway-operator \
+  --role=lens-gateway-operator-<cluster8> \
+  --serviceaccount=<sa-namespace>:<sa-name> \
+  --namespace=<gateway-namespace>
 kubectl create rolebinding lens-deployment-operator \
   --role=lens-deployment-operator \
   --serviceaccount=<sa-namespace>:<sa-name> \
@@ -210,30 +252,86 @@ Cluster-scoped reads are optional. When denied, Lens falls back to: Prometheus-s
 
 ### Configure the plan
 
-The 9-step Create Cluster wizard saves a provisioning plan without installing
-anything on the target cluster. **Review** shows the saved plan preview
-(including the Monitoring summary) and does not run a permission check.
+The 8-step Create Cluster wizard saves a provisioning plan without installing
+anything on the target cluster. **Review** splits into two tabs: **Plan** shows
+the saved plan preview (including the Monitoring summary and the **Namespaces**
+row, which lists the effective Lens, Gateway, Prometheus, and Grafana namespaces,
+with Grafana sharing the Prometheus namespace unless configured separately, and
+the **llm-d stack** row, whose detail icon lists the pinned version of every
+component Lens installs), and **Existing components** lists what already exists
+on the cluster with a **Re-detect** button that refreshes the report — the tab
+carries a warning marker when a listed component blocks execution. Neither tab
+runs a permission check.
 
-After **Basic Info**, Lens inspects the chosen Lens namespace before asking for
-the rest of the plan. Reusable settings are prefilled only when proven: Gateway,
-accelerators, monitoring/Grafana, an existing HF Secret (name and namespace
-only, never the value), retained storage, and the authz/pre-pull choices. Each
-component reports whether it came from live detection, an administrator
+In **General Settings**, the **General** tab sets the cluster name, Lens namespace, and
+optional description; the **Proxy** tab chooses auto-detect (Lens backend proxy
+environment variables) or a custom `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`
+for this cluster; the **Advanced** tab sets the **Node inotify limit**
+(`fs.inotify.max_user_instances`), a cluster-wide setting applied to every node.
+Then **Onboard cluster** lets you select a provider — Kubernetes
+is available today and OpenShift is coming soon — and upload a kubeconfig or
+bootstrap a new cluster via Kubespray. Lens inspects the chosen Lens namespace
+before asking for the rest of the plan. On **Gateway**, choose the provider under
+**Select provider**. The **Gateway namespace** field sets the Gateway namespace:
+leave it empty to follow the Lens namespace (its placeholder is `Same as Lens
+namespace (<lens namespace>)`), or enter another DNS-1123 label to separate the
+data plane. The field is disabled once the namespace is immutable, and invalid or
+protected namespaces show a validation error in `create` mode. Changing the
+namespace re-runs reuse inspection for gateway/authz (the inspection cache key
+includes the Gateway namespace); resuming a draft restores the Gateway namespace
+and modes, and **Review** shows the effective Gateway namespace. The remaining
+gateway settings (existing Gateway, name,
+exposed port, host/IP, and Lens address) stay collapsed under
+**Customize gateway** until you expand it. On **Accelerator**, choose the
+accelerators the cluster hosts under **Select accelerator** (the first supported
+accelerator is selected by default), then choose the access mode for each
+selected accelerator under **Select device plugin** (the first supported mode is
+selected by default); a reused accelerator is shown as a summary instead. At least one accelerator is required. Reusable settings are prefilled only
+when proven: Gateway, accelerators, monitoring/Grafana, an existing HF Secret
+(name and namespace only, never the value), retained storage, and the
+authz/pre-pull choices. Each component reports whether it came from live
+detection, an administrator
 verification, an earlier admin handoff, or is unknown. Later reused steps appear
-as compact **Reused from** `<namespace>` cards with **Change**, and Stack rows read
-**Reused (verified by administrator on …)** or **Reused (earlier admin handoff
-on …)**. Version-aware prerequisites (the Gateway API, Gateway API Inference Extension
-and llm-d Router CRD bundles, the LeaderWorkerSet CRDs, and the LeaderWorkerSet
+as compact **Reused from** `<namespace>` cards with **Clear reuse defaults**, and
+Stack rows read **Reused (verified by administrator on …)** or **Reused (earlier
+admin handoff on …)**. Clearing restores the inputs on **Gateway**,
+**Accelerator**, **Monitoring**, the HF token and **Model Storage** while the
+namespaces stay recorded as already present (`lensNamespaceMode` and
+`gateway.namespaceMode` stay `existing`); the choice is remembered per cluster,
+Lens namespace and Gateway namespace in browser storage
+(`lens.createCluster.reuseOptOut`), and the cleared plan is saved immediately so a
+refresh does not restore the reused values. The same slot then shows a cleared
+notice with **Use reuse again**. Changing the Lens or Gateway namespace inspects
+the new pair instead, so a cleared choice never carries over to another
+namespace; Lens-scoped and Gateway-scoped reuse are tracked separately, so after
+clearing, changing only the Gateway namespace leaves the Gateway scope reused
+while the Lens-scoped steps stay cleared, and the reused notice names only the
+scopes whose defaults are still applied. Because the choice lives in the browser, a
+resumed draft opened in a different browser re-applies reuse defaults. Version-aware prerequisites (the
+Gateway API, Gateway API Inference Extension and llm-d Router CRD bundles, the LeaderWorkerSet CRDs, and the LeaderWorkerSet
 controller) are reused only when the installed version matches the pinned
 release; an older bundle shows **Will upgrade**, and an unverifiable version
-shows a neutral **Version unverified** state and never **Reused**. Unverifiable
+shows a neutral **Cannot verify version** state and never **Reused**. Unverifiable
 versioned prerequisites are optional advisory entries, not blockers: you can
-continue and execute the plan without upgrading them. A retained storage volume is offered as an adopted volume; Lens asks for
-hostPath/NFS only when the retained PersistentVolume's source cannot be read, and
-records whether you supplied it.
+continue and execute the plan without upgrading them. A retained storage volume
+is offered as an adopted volume; **Configure storage** then shows that volume — kind, name, capacity, access mode,
+and namespace — instead of the creation fields, and asks only for a fact the
+claim cannot supply: hostPath/NFS when the retained PersistentVolume's source
+cannot be read. The size shown is the size the claim or its PersistentVolume
+reported, in `Gi`/`Mi`/`Ti` form; when no usable size is reported — because
+neither reports one, or the reported quantity is not in that form — the summary
+shows the size as unknown and the note names the nominal Lens records, so it is
+never presented as measured. It records whether you supplied the source.
 
 An administrator-prepared plain llm-d namespace is reused by default rather than
-re-prompted for installation. Lens accepts a Gateway of any class whose
+re-prompted for installation. Reuse inspection is read-only and writes no
+database state (no component-detection records, namespace ownership proof,
+legacy authz IDs, or Gateway UID). Reuse inspection (`POST /clusters/{id}/inspect-lens-namespace`)
+accepts an optional `gatewayNamespace`; `exists` reports Lens namespace
+existence while `gatewayExists` reports Gateway namespace existence (the
+response returns the effective `gatewayNamespace`). Gateway candidates, Gateway
+components, and authz come from the Gateway namespace; accelerators, monitoring,
+the HF Secret, storage, and inotify stay in the Lens namespace. Lens accepts a Gateway of any class whose
 controller matches the planned provider, records its `gatewayClassName`, and
 never applies or rewrites a foreign Gateway; it only adds Lens IPP, authz, and
 route resources around it. Unlabelled bound PVCs are offered as default-adopted
@@ -263,7 +361,13 @@ cluster, and a draft never claims one. The administrator detector applies the
 same rule at runtime. When the shared Gateway is in the Lens namespace, the
 `lens-namespace-operator` Role also grants HTTPRoute and ConfigMap writes;
 reusing a namespace without them adds the `lens-namespace.rbac` administrator
-step.
+step. When the Gateway namespace is separate, the per-cluster
+`lens-namespace-operator` in the Lens namespace and
+`lens-gateway-operator-<cluster8>` in the Gateway namespace split the grants:
+the gateway Role covers route writes, HTTPRoute/authz/IPP reads and writes there
+and has no marker rule, and reusing namespaces without the required grants adds
+`lens-namespace.rbac` and/or `gateway-namespace.rbac`. The administrator script
+generates both Role blocks when needed.
 
 An adopted administrator-owned PVC/PV is read-only to Lens: it is never
 relabelled, annotated, or replaced, and deleting the volume keeps the PVC/PV and
@@ -276,13 +380,13 @@ When your identity cannot list cluster-scoped CRDs, Lens falls back to API
 discovery: a served resource is ready, a definitive not-served answer is missing,
 and anything else is unknown. Discovery proves presence only, so a versioned
 CRD prerequisite's pinned version stays unverifiable and is shown as a neutral
-**Version unverified** state (never **Reused**, no warning tone) that does not
+**Cannot verify version** state (never **Reused**, no warning tone) that does not
 block execution. The llm-d router also needs discovery to serve
 `InferenceModelRewrite`; model-service rewrite availability uses discovery first,
 then the administrator record. A denied LeaderWorkerSet controller read falls
 back to a namespace-scoped read in the plan namespace and otherwise reports
 unknown, never missing; a healthy copy whose version cannot be read is also
-neutral **Version unverified**. LWS controller version signals are read in this
+neutral **Cannot verify version**. LWS controller version signals are read in this
 order: Deployment label `app.kubernetes.io/version`, then the Helm release
 `appVersion` in the detected controller namespace, then the container image tag.
 An existing controller in either Lens-owned namespace (the plan Lens namespace or
@@ -295,9 +399,13 @@ exist in both Lens-owned namespaces, detection fails closed as **unhealthy**
 naming both namespaces; remove the duplicate before upgrading. Fresh installs
 still target the plan Lens namespace.
 
-Inside the **llm-d stack** step, you can optionally override the **vLLM image** (`vllmImage`) with a custom OCI container image reference (requiring a `:tag` or `@sha256:` digest). When left empty, the default comes from the selected hardware profile (`runtime_image`). Image pre-pull (both direct admin execution and Orchestration administrator scripts) and model deployments use this cluster image, with per-deployment explicit overrides taking highest precedence, followed by the cluster `vllmImage`, and then the hardware profile default.
+The **llm-d stack** step has three substeps: **1 Select model server**, **2 Confirm llm-d stack**, and **3 Configure observability**. **Select model server** shows **vLLM**, **vLLM-omni**, and **SGLang** as logo tiles; only **vLLM** is supported for cluster installation today, so vLLM-omni and SGLang are disabled and greyed out (hover them to see **Not supported yet**), and the plan always installs vLLM.
 
-Also inside the **llm-d stack** step, **Monitoring** is mandatory:
+In **2 Confirm llm-d stack**, the **Model server images (hardware profile defaults)** group shows the cluster's **vLLM runtime image** once: the hardware profile default for the selected accelerator (one line per distinct default when several accelerators with different defaults are selected), or the custom image after you click **Edit**. Click **Edit** next to the vLLM runtime image to set a custom OCI container image reference (requiring a `:tag` or `@sha256:` digest), or **Reset to default** to clear it; when empty, the default comes from the selected hardware profile (`runtime_image`). Image pre-pull (both direct admin execution and Orchestration administrator scripts) and model deployments use this cluster image, with per-deployment explicit overrides taking highest precedence, followed by the cluster `vllmImage`, and then the hardware profile default.
+
+In the same substep, completed source downloads show **Installed**, **Inference Payload Processor** shows **Reused**, **To be installed**, **Will upgrade**, **Version mismatch**, **Failed**, or **Cannot verify version** from component detection, and **llm-d-router (chart / EPP / P/D sidecar)** shows **Per deployment** because its chart, EPP and P/D sidecar deploy with each model service while cluster setup installs the Router CRDs and pre-pulls the router images.
+
+In **3 Configure observability**, **Monitoring** is mandatory:
 
 - **Monitoring namespace** (`monitoring.namespace`) is the Prometheus stack
   namespace and defaults to the Lens namespace. **Grafana namespace**
@@ -350,21 +458,25 @@ Also inside the **llm-d stack** step, **Monitoring** is mandatory:
 - Accelerator exporters (profile-driven, such as NVIDIA DCGM Exporter or Intel
   XPU Manager) install in the Lens namespace and are labelled for the selected
   Prometheus.
-- You can configure optional Prometheus and Grafana NodePorts (`30000`–`32767`)
-  and an optional Monitoring host/IP. Lens discovers and persists the endpoints
-  after the administrator setup.
+- Optional Prometheus and Grafana NodePorts (`30000`–`32767`), an optional
+  Monitoring host/IP, and co-installing accelerator exporters are grouped under
+  **Custom (optional)** in the observability card and collapsed by default;
+  expand it to set them. The collapsed header summarizes the values you set and
+  flags an invalid one, and validation errors stay visible at the bottom of the
+  card. Lens discovers and persists the endpoints after the administrator setup.
 - **Component detection** runs before install: a healthy component at the
   required version is skipped and recorded with its namespace and version; an
   older versioned prerequisite bundle or LWS controller shows **Will upgrade**
   and Lens applies the pinned manifests during Execute, while a newer or
   mismatch version, a different non-bundle version or an unhealthy component
   blocks registration with an actionable error; unverifiable versioned
-  prerequisites are neutral **Version unverified** optional advisory entries
+  prerequisites are neutral **Cannot verify version** optional advisory entries
   that never block or show **Reused**; a component Lens cannot inspect is
   detected again by the administrator script.
 
-Choose **Preflight** to open the **Execute** step
-and evaluate the plan against the edit kubeconfig, splitting it into:
+The **Model Storage** step has three substeps: **1 Configure storage**, **2 Configure HF token**, and **3 Pre-download a model (optional)**. **Configure storage** sets the volume that becomes the cluster's Model Cache storage. **Configure HF token** sets the HF_TOKEN Secret required for downloading models. **Pre-download a model (optional)** starts a Model Cache download into that storage during Execute when enabled, or keeps the storage empty.
+
+Choose **Preflight** to open the **Execute** step and evaluate the plan against edit kubeconfig, splitting it into:
 
 - **User operations**: Lens runs these with your kubeconfig.
 - **Orchestration administrator operations**: Lens does not run these; you send the generated
@@ -394,50 +506,75 @@ can never be satisfied by the administrator marker: only the ledger proves you
 wrote it, so the marker can at most leave it waiting for the administrator until
 the grant exists and you run the operation.
 
-When you save the **Model Cache** step with a new Hugging Face token, Lens
+When you save the **Model Storage** step with a new Hugging Face token, Lens
 encrypts and stores the token temporarily for the draft. It is never placed in
 the provisioning plan or orchestration administrator handoff script, and is never displayed
 back in plaintext. When you resume a draft later (even after closing the browser
 or switching tabs), the wizard preserves the saved state (`Saved for this
 draft`), lets you continue **Preflight** and **Execute** without re-entering the
 token, allows replacing it if needed, and automatically deletes the temporary
-draft copy once the cluster is finalized or discarded.
+draft copy once the cluster is finalized or discarded. When you resume a draft
+that still plans to create its HF Secret and has no saved draft token, Lens
+reuses an existing `HF_TOKEN` Secret found in the Lens namespace and shows the
+same read-only summary instead of the token form; a saved draft token keeps the
+create-secret plan.
 
 ### Run Preflight
 
+**Execute** lists two numbered substeps on one page: **1 Orchestration permissions**, which
+shows the permission preflight results; while a next step remains, it also shows
+the orchestration administrator handoff script and **Re-check**, and once the
+check passes it reports the result and keeps only the optional-upgrade script
+and its checkbox where applicable; and **2 Lens setup**, which shows setup
+progress, user operation execution, and completion status. Both substeps are
+always visible, so setup progress stays on screen while you read the permission results above it.
+Before the first run, **2 Lens setup** only explains what will happen there; starting
+execution replaces that guidance with **Lens setup progress** in place. Opening
+**Execute** with an active or failed run scrolls the page to **2 Lens setup**
+(resuming a draft itself lands on **Review**), and the wizard's
+**Back** button on **Execute** still returns to **Review**.
+
 **Review** is a clean plan preview without permission checks. Preflight
 needs the saved plan and the Hugging Face token; clicking **Preflight**
-immediately opens the **Execute** step and runs the permission check there first,
-loading or generating the orchestration administrator script when needed. It does not auto-start
-any user operation. Resuming a draft to Review also waits for this explicit action.
+opens the **Execute** step and runs the permission check in **1 Orchestration permissions**
+first, loading or generating the orchestration administrator script
+when needed; when an existing active, resumable, or failed execution run is
+present, the page is shown at **2 Lens setup** instead. It does not auto-start any user operation.
+Resuming a draft to Review also waits for this explicit action.
 
 - **Ready**: Once the permission check passes, click **Execute** to start running
-  user operations. A kubeconfig with full cluster permissions (equivalent to
+  user operations, which report their progress under **2 Lens setup**. A kubeconfig with full cluster permissions (equivalent to
   `cluster-admin`) passes preflight directly as **Ready** with zero
   Orchestration administrator handoff script and no **Waiting for marker** step —
   Lens executes all setup operations automatically on **Execute** (including
   namespace creation, chart-sourced CRDs such as `lws.crds`, and profile-driven
   remote Kustomize overlays such as NFD or non-DRA device plugins once the
   cluster-wide wildcard SSAR check succeeds).
-- **Orchestration administrator operations**: Execute shows the script and
-  **Re-check**. User operations stay disabled until re-checking verifies the
-  marker, supplies a token, and leaves no blocking admin operations remaining,
-  after which you click **Execute**.
+- **Orchestration administrator operations**: **Orchestration permissions** starts with the one
+  action you need — download or copy the script and send it to an orchestration
+  administrator, then choose **Re-check**. User operations stay disabled until
+  re-checking verifies the marker, supplies a token, and leaves no blocking admin
+  operations remaining, after which you click **Execute**.
 - **Optional prerequisite upgrades**: when only advisory operations exist
-  (`status: ready`, `sufficient: true`), Lens shows an **Optional prerequisite
-  upgrades** section with a neutral **Optional** badge and an optional script
-  for an orchestration administrator. You can skip it and click **Execute**;
-  advisory entries never block execution or completion.
-- **Blocked**: Execute shows the user-owned access to fix and keeps user
-  execution disabled.
+  (`status: ready`, `sufficient: true`), **Orchestration permissions** shows an **Optional
+  prerequisite upgrades** section with a neutral **Optional** badge and an
+  optional script for an orchestration administrator. You can skip it and click
+  **Execute**; advisory entries never block execution or completion. An **Include
+  these upgrades in the administrator script** checkbox, on by default, decides
+  whether the administrator script upgrades them; changing it regenerates the
+  script automatically.
+- **Blocked**: **Orchestration permissions** names the blocked access and its fix first, keeps
+  the operation list under **View operation details**, and keeps user execution
+  disabled.
 
 ### Orchestration administrator handoff
 
-When the split contains orchestration administrator operations, Lens shows:
+When the split contains orchestration administrator operations, the
+**Orchestration permissions** substep shows:
 
-1. The orchestration administrator operation list and readiness checks (under **View operation details**).
-2. A downloadable, idempotent orchestration administrator script.
-3. A **Re-check** action that re-checks permissions and verifies orchestration administrator completion.
+1. The next action: download or copy the idempotent orchestration administrator
+   script, and **Re-check** after the administrator runs it.
+2. The orchestration administrator operation list and readiness checks, under **View operation details**.
 
 Send the script to an orchestration administrator. They run it once with their own
 orchestration administrator credentials. The script contains only the plan's orchestration administrator
@@ -446,7 +583,7 @@ value. It writes a completion marker when every orchestration administrator oper
 readiness check passes, including any assigned `prometheusNodePort`,
 `grafanaNodePort`, and `monitoringHost` discovered for `managed` monitoring.
 
-After the orchestration administrator finishes, choose **Re-check** in Lens. Lens re-checks
+After the orchestration administrator finishes, choose **Re-check** on **Orchestration permissions**. Lens re-checks
 permissions, reads the marker, records the orchestration administrator operations as done,
 auto-discovers and persists the Monitoring endpoints and probes Prometheus
 health without manual port entry, and acquires the execution token once
@@ -471,9 +608,13 @@ re-run the latest script. Namespace checks are de-duplicated before SSAR, so a
 cluster-admin wildcard does not produce a false `lens-namespace.rbac` step.
 
 The same step also covers model-service HTTPRoute and ConfigMap writes when the
-shared Gateway lives in the Lens namespace. The model-service handoff script
-extends the Role additively with `kubectl auth reconcile`, so it never drops an
-existing grant; member-namespace `ReferenceGrant` and `InferenceModelRewrite`
+shared Gateway lives in the Lens namespace. When the Gateway namespace is
+separate, the synthetic **Grant Gateway namespace permissions**
+(`gateway-namespace.rbac`) step creates `lens-gateway-operator-<cluster8>` in the
+Gateway namespace for those route/authz/IPP writes and reads. The model-service
+handoff script extends the Role for the Gateway namespace additively with
+`kubectl auth reconcile`, so it never drops an existing grant; member-namespace
+`ReferenceGrant` and `InferenceModelRewrite`
 objects that Lens applies online are not listed as pending administrator work.
 
 The marker is read with your edit identity. A name-scoped
@@ -493,7 +634,10 @@ Optional advisory maintenance follows the same script path. When only actionable
 `advisoryOperations` exist, `POST /permission-remediation` returns the optional
 prerequisite upgrade script (`200`) instead of `409 admin_operations_not_required`;
 the script's header separates `# adminOperations:` and `# advisoryOperations:`,
-and its `adminOperations` response list includes the advisory ids. If only
+and its `adminOperations` response list includes the advisory ids. Send
+`includeAdvisory: false` to render the script without advisory ids; the response
+reports `advisoryIncluded`, and an advisory-only plan then returns
+`409 admin_operations_not_required`. If only
 non-actionable advisory entries exist, remediation still returns
 `409 admin_operations_not_required`. Running this script is optional; skipping
 it does not block **Execute** or **Complete**. For a versioned prerequisite in
@@ -513,9 +657,10 @@ the single downloaded Orchestration administrator script.
 
 ### Execute user operations
 
-After Preflight opens **Execute** and the permission check passes (or orchestration administrator
-handoff is verified), clicking **Execute** runs the user operations in dependency
-order, and **Setup progress** appears once execution starts. Each operation may ask for a
+After Preflight opens **Execute** and the permission check in **1 Orchestration permissions**
+passes (or orchestration administrator handoff is verified), clicking **Execute**
+runs the user operations in dependency order, and **Lens setup progress** replaces
+the **2 Lens setup** guidance once execution starts. Each operation may ask for a
 readiness wait; a failed wait stops the run without marking the operation done.
 Operations already recorded as done are skipped when you resume.
 
@@ -541,7 +686,8 @@ operation is user-done, administrator-done, or Lens-done, and finalizes the
 cluster in one step. The cluster then leaves draft state. If a Lens operation
 fails—including a **403** permission denial, which also refreshes the
 permission check—the execution token is kept so you can fix access and retry
-Complete. Completion can run in the background while the wizard shows each Lens
+Complete. Completion status and progress appear in the **Lens setup** substep;
+completion can run in the background while the wizard shows each Lens
 step's progress; a dashboard apply failure is shown as a warning and does not
 fail the whole completion. A fully reusable plan (every non-Lens operation
 already satisfied by detection, the administrator record, or the marker) can
@@ -563,8 +709,8 @@ does not rerun the permission check or change the provisioning plan.
 
 ## Bootstrap a new cluster via Kubespray
 
-1. Open **Clusters → Add** and enter the cluster name.
-2. Choose **Bootstrap a new cluster via Kubespray**.
+1. Open **Clusters → Add** and enter the **Lens cluster name** and **Lens namespace** on **General Settings**. **Description** is optional.
+2. On **Onboard cluster**, keep **Kubernetes** selected and choose **Bootstrap a new cluster via Kubespray**.
 3. For each machine, enter **Host(s)**, **Port**, **Role(s)**, **Username**, and an **SSH private key** or **SSH password**. Use **Add node** for more machines.
 4. Under **Network proxy for target nodes**, keep **Auto** to reuse each machine's settings, or choose **Custom for these nodes** and enter the proxy.
 5. Click **Run preflight**. Fix failed checks and run preflight again until every host passes.
@@ -576,7 +722,7 @@ Bootstrap changes the target machines. Check their addresses and roles before st
 ## Edit a cluster
 
 1. Select the cluster, then click **Edit cluster**.
-2. Change its name, description, proxy, **HF_TOKEN secret**, **vLLM image** (`vllmImage`, or reset it to empty to use the selected hardware profile's `runtime_image` default), model-gateway settings, or monitoring settings. Managed monitoring endpoints and NodePorts are discovered automatically and displayed read-only; the Lens namespace itself is fixed for the registration.
+2. Change its name, description, proxy, **HF_TOKEN secret**, **vLLM image** (`vllmImage`, or reset it to empty to use the selected hardware profile's `runtime_image` default), model-gateway settings, or monitoring settings. Managed monitoring endpoints and NodePorts are discovered automatically and displayed read-only. **Edit cluster** does not change the Lens or Gateway namespaces: they are chosen in the create wizard (or via `PATCH /clusters/{id}` before immutability) and are fixed for finalized clusters (`PATCH /clusters/{id}` returns `409 lens_namespace_immutable` / `409 gateway_namespace_immutable` if changed after finalization, execution start, or a non-empty operation ledger).
 3. Click **Save changes** and check that the updated values appear.
 
 Component versions are supplied by the Lens release and are not editable here.
@@ -718,7 +864,7 @@ component detection panel, and Lens applies the pinned manifests during Execute
 `version-mismatch` error, and Lens never downgrades. The LWS controller version
 signal precedence is Deployment label `app.kubernetes.io/version`, then the Helm
 release `appVersion` in the detected controller namespace, then the container
-image tag. Lens-owned controller namespaces are the plan's unified Lens
+image tag. Lens-owned controller namespaces are the plan's Lens
 namespace (`plan.lens_namespace`) and the legacy fixed `lws-system` namespace:
 an existing controller in either is reused when healthy at the pinned version
 and upgraded in place in that same namespace when older (no migration and no
@@ -817,16 +963,33 @@ uses the normal delete flow.
 ## Delete a cluster registration
 
 1. Open the cluster's **Actions → Delete cluster**.
-2. Choose any of the three independent cleanup options (all unchecked by
+2. Choose any of the independent cleanup options (all unchecked by
    default): clean deployment resources in pool namespaces, delete the lens
-   namespace and its components, and delete the cluster-scoped CRDs Lens can
-   prove it created. Keeping deployments while deleting the lens namespace or
-   the CRDs is warned about because those deployments stop working.
-3. Review the preview: the deployments and namespaces option 1 would clean, the
-   lens namespace option 2 would delete, the CRDs Lens would delete and the CRDs
-   it keeps (with reasons), and the model services that lose this cluster's
-   providers. A never-started draft says only its record will be removed; a
-   draft that has started follows normal cleanup.
+   namespace and its components, delete the Gateway namespace resources (shown
+   only when the Gateway namespace differs from the Lens namespace), and delete
+   the cluster-scoped CRDs Lens can prove it created. The **Delete Gateway
+   namespace resources** option defaults to unchecked, so the Gateway namespace
+   and Lens-owned resources in it are kept unless you select it. Keeping
+   deployments while deleting the lens namespace, the Gateway namespace, or the
+   CRDs is warned about because those deployments stop working. These warnings
+   appear as an amber warning icon with a count beside the dialog's opening
+   sentence; focusing or selecting it shows each message. When the
+   namespaces are separate, the Lens namespace option's help icon notes that
+   Gateway-namespace resources are controlled by the Gateway namespace option.
+   When the namespaces are separate, deleting the Lens namespace while keeping
+   the Gateway namespace warns with `provider_controller_removed` only when the
+   selected cleanup contains a Lens-owned provider-controller Helm release in
+   the Lens namespace (Istio, Envoy AI Gateway, or Agentgateway); reused releases
+   and GKE's managed controller do not emit it.
+3. The counts appear next to the options — each option's status line, plus a
+   group header reading `none selected` or `N of 4 selected` — and the collapsed
+   **Preview** disclosure opens the detail under a summary count such as
+   `3 to delete · 4 kept`: the deployments the first option would clean, the
+   namespaces the Lens and Gateway namespace options would delete (the Gateway
+   namespace only when Lens created it), every resource Lens would remove, what
+   it keeps (including CRDs, with reasons), and the model services that lose
+   this cluster's providers. A never-started draft says only its record will be
+   removed; a draft that has started follows normal cleanup.
 4. Click **Delete**.
    - If your kubeconfig has permission to delete all selected resources, Lens removes them and deletes the registration immediately.
    - If your namespace-scoped `edit` kubeconfig cannot delete cluster-scoped or cross-namespace resources (or the cluster is unreachable), the modal switches to **Orchestration administrator cleanup required** (or **Cluster unreachable** when offline).
@@ -837,12 +1000,32 @@ uses the normal delete flow.
    - A `partial` marker still proves namespace-scoped cleanup when it records that the namespace itself was deleted: every namespace-scoped object in that namespace is treated as removed even if your kubeconfig can no longer probe it.
 
 A `lens_namespace_preexisting` warning means Lens cannot prove it created the
-lens namespace, so selecting option 2 deletes it anyway; a
-`lens_namespace_protected` warning means the namespace is protected and option 2
-will not delete it. Lens deletes only components it installed; components that
+lens namespace, so option 2 removes only Lens-owned resources and keeps the
+namespace; a `lens_namespace_protected` warning means the namespace is protected
+and option 2 will not delete it. A `gateway_namespace_preexisting` warning means
+Lens cannot prove it created the Gateway namespace, so option 4 removes only
+Lens-owned resources inside it and keeps the namespace; a
+`gateway_namespace_protected` warning means the Gateway namespace is protected
+and is kept even when option 4 is selected. When the namespaces differ and
+option 4 is not selected, `gateway_namespace_kept` warns that the Gateway
+namespace and Lens-owned resources in it are kept, and the preview lists the
+Gateway namespace under `notDeleted`. When the namespaces are equal,
+`deleteGatewayNamespace` is a no-op and forced to `false`. Selecting option 4
+removes Lens-owned resources in the Gateway namespace: the shared Gateway only
+when it is Lens-managed, authz companion objects only when Lens installed them,
+and the IPP Helm release; it deletes the Gateway namespace only when Lens
+created it and it is not protected, keeping reused or administrator-owned
+namespaces. Selecting it while keeping deployments returns
+`deployments_kept_gateway_namespace` because routing and IPP for those
+deployments stop. Option 2 controls the Lens namespace group and HF/monitoring,
+and excludes Gateway-namespace-targeted operations when option 4 is not
+selected. `POST /cleanup` selects both groups. Lens deletes only components it installed; components that
 already existed at detection time are kept. Deployment pool namespaces are never
 deleted, model-service member rows for this cluster are removed, and the Envoy
-AI Gateway filter-config Secret is deleted only when it is unowned. For a cluster
+AI Gateway filter-config Secret is deleted only when the associated shared
+Gateway is Lens-managed (installed by Lens or proven by its
+`app.kubernetes.io/part-of=lens-inference-gateway` label) and the Secret is
+unowned; a reused administrator-owned Gateway's Secret is never touched. For a cluster
 you are still registering, any storage volume created during the wizard is
 removed together with its PVC and PV, while model files on NFS or hostPath are
 kept. A fully registered cluster that still has storage volumes cannot be deleted
@@ -855,7 +1038,10 @@ it installed there (they carry `lens.llm-d.ai/managed-by=lens`) and only
 releases it can prove Lens installed; a reused release without that label is
 left alone. CRD-only charts are never uninstalled by this step — CRDs are removed
 only by option 3. The namespace-level `lens-namespace-operator` and
-`lens-storage-operator` stay with the Lens namespace and disappear with it. Lens
+`lens-storage-operator` stay with the Lens namespace and disappear with it.
+`lens-gateway-operator-<cluster8>` stays with the Gateway namespace: it is
+removed when option 4 deletes a Lens-created Gateway namespace and kept
+otherwise. Lens
 also removes its per-cluster RBAC and cluster-scoped residue:
 `lens-monitoring-operator-<sha256(lens namespace)[:8]>`,
 `lens-marker-reader-<cluster8>`, `lens-cleanup-marker-reader-<cluster8>`,

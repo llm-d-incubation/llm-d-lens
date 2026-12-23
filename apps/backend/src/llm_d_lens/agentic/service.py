@@ -98,6 +98,8 @@ from .planner import (
     PlannerDecision,
     PlanningFacts,
     WorkloadProfile,
+    fits_cpu_cache_budget,
+    format_candidate_id,
     normalize_planning_facts,
     validate_workload_profile,
 )
@@ -110,6 +112,32 @@ RetrievalContext = tuple[PlanningFacts, PlanningEvidence, InternalCaseOutcome, C
 MAX_DISPLAYED_PLAN_CANDIDATES = 3
 
 
+def _structured_performance_gaps(
+    request: AgenticDeploymentCreateRequest,
+    recommendation_source: str | None,
+    generation: dict[str, Any],
+    selected: PlannedCandidate,
+) -> list[str]:
+    """List unmet or unverified performance targets for structured fallback recommendations."""
+    requirements = request.requirements
+    if requirements is None:
+        return []
+    gaps: list[str] = []
+    has_performance_targets = bool(
+        requirements.workload.get("requestRate")
+        or requirements.workload.get("concurrency")
+        or any(requirements.performance_targets.values())
+    )
+    if recommendation_source in {"historical", "default_draft"} and has_performance_targets:
+        if generation.get("search_failure"):
+            gaps.append(str(generation["search_failure"]))
+        gaps.append(
+            "The selected recommendation has not been verified by simulation for the requested load and latency "
+            "targets."
+        )
+    if selected.slo_status == "not_satisfied":
+        gaps.append("The selected topology is predicted to miss at least one requested latency target.")
+    return list(dict.fromkeys(gaps))
 def _limit_displayed_plan_candidates(
     candidates: list[PlannedCandidate],
     selected_id: str | None,
@@ -204,7 +232,12 @@ def _joint_feature_description(cpu_offload: bool, prefix_routing: bool) -> str:
 
 def _joint_search_features(request: AgenticDeploymentCreateRequest) -> tuple[bool, bool]:
     requirements = request.requirements
-    if requirements is None:
+    if requirements is None or request.planning_facts.streaming_admission is not None:
+        return False, False
+    provider_ref = requirements.hard_constraints.get("providerRef")
+    if provider_ref is not None and provider_ref not in {"optimized-baseline", "pd-disaggregation"}:
+        return False, False
+    if set(requirements.required_features) & {"predicted_latency_routing", "latency"}:
         return False, False
     forbidden = set(requirements.forbidden_features)
     if _MANUAL_JOINT_PREFIX_CACHE_FEATURES.intersection(forbidden):
@@ -213,19 +246,6 @@ def _joint_search_features(request: AgenticDeploymentCreateRequest) -> tuple[boo
         not _MANUAL_JOINT_OFFLOAD_FEATURES.intersection(forbidden),
         not _MANUAL_JOINT_ROUTING_FEATURES.intersection(forbidden),
     )
-
-
-def _manual_joint_search_features(request: AgenticDeploymentCreateRequest) -> tuple[bool, bool]:
-    requirements = request.requirements
-    if request.planning_mode != "manual" or requirements is None:
-        return False, False
-    if request.planning_facts.streaming_admission is not None:
-        return False, False
-    if requirements.hard_constraints.get("providerRef") not in {None, "optimized-baseline", "pd-disaggregation"}:
-        return False, False
-    if set(requirements.required_features) & {"predicted_latency_routing", "latency"}:
-        return False, False
-    return _joint_search_features(request)
 
 
 def _recommendation_identity(candidate: PlannedCandidate) -> tuple:
@@ -248,8 +268,6 @@ class _StructuredSearchResult:
     details: dict[str, Any]
     returned_count: int
     failure: str | None
-
-
 class AgenticDeploymentService:
     """Retain Agentic orchestration state while delegating infrastructure work."""
 
@@ -523,6 +541,8 @@ class AgenticDeploymentService:
                 operator_preference,
                 on_progress,
             )
+        if not scored_candidates:
+            raise ValueError("No candidate was returned after recommendation scoring.")
         scoring_source = "aisimulate" if recommendation_source.endswith("_search") else recommendation_source
         if provider is not None and scored_candidates[0].score_source == "openai-compatible":
             planner_name = scoring_source = "openai-compatible"
@@ -581,6 +601,7 @@ class AgenticDeploymentService:
                     }[recommendation_source],
                 }
             )
+        performance_gaps = _structured_performance_gaps(request, recommendation_source, generation, selected)
         run = AgenticDeploymentRun(
             id=run_id,
             status=AgenticDeploymentStatus.AWAITING_APPROVAL,
@@ -591,6 +612,7 @@ class AgenticDeploymentService:
             candidates=scored_candidates,
             candidate_evidence=candidate_evidence_results(scored_candidates, cases, decision_facts),
             decision=decision,
+            performance_gaps=performance_gaps,
             planning_evidence=resolved.evidence,
             decision_evidence_ids=self._decision_evidence_ids(decision_facts, selected, decision),
             decision_metadata=metadata,
@@ -908,11 +930,7 @@ class AgenticDeploymentService:
         principal_id,
         run_id,
     ):
-        cpu_offload, prefix_routing = (
-            _manual_joint_search_features(request)
-            if request.planning_mode == "manual"
-            else _joint_search_features(request)
-        )
+        cpu_offload, prefix_routing = _joint_search_features(request)
         joint = cpu_offload or prefix_routing
         requirements = request.requirements
         if requirements is None:
@@ -1292,7 +1310,7 @@ class AgenticDeploymentService:
                 item.model_copy(update={"score": 1 - index / len(ranked), "score_source": "aisimulate"})
                 for index, item in enumerate(ranked)
             ]
-        if provider is not None and preference:
+        if source != "default_draft" and provider is not None and preference:
             try:
                 return await provider.recommend(
                     facts,
@@ -1334,11 +1352,6 @@ class AgenticDeploymentService:
             if provider_ref and provider_ref != "pd-disaggregation":
                 raise ValueError("Joint recommendation requires P/D, but the selected provider does not use it.")
             provider_ref = "pd-disaggregation"
-        gpu_budget = requirement.hard_constraints.get("maxAccelerators")
-        if gpu_budget is not None:
-            resolved = resolved.model_copy(
-                update={"facts": replace(resolved.facts, free_gpu_count=min(gpu_budget, resolved.facts.free_gpu_count))}
-            )
         evidence = await manual_joint_search(
             resolved,
             request.model,
@@ -1348,7 +1361,6 @@ class AgenticDeploymentService:
             allow_cpu_offload=allow_cpu_offload,
             allow_prefix_routing=allow_prefix_routing,
             require_cpu_offload=bool(set(requirement.required_features) & _MANUAL_JOINT_OFFLOAD_FEATURES),
-            require_prefix_routing=bool(set(requirement.required_features) & _MANUAL_JOINT_ROUTING_FEATURES),
         )
         optimization_target = evidence.details["optimization_target"]
         facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))
@@ -1392,7 +1404,11 @@ class AgenticDeploymentService:
             candidates.append(
                 item.model_copy(
                     update={
-                        "id": f"{item.id}-offload-{int(cache_gib is not None)}-router-{int(prefix_routing)}",
+                        "id": format_candidate_id(
+                            item.id,
+                            native_cpu_cache_gib=cache_gib,
+                            prefix_routing=prefix_routing,
+                        ),
                         "native_cpu_cache_gib": cache_gib,
                         "prefix_routing": prefix_routing,
                     }
@@ -2119,8 +2135,9 @@ class AgenticDeploymentService:
         if request.native_cpu_cache_gib is not None and selected.native_cpu_cache_gib is None:
             raise ValueError("Enable CPU KV cache before editing its capacity.")
         if cache_gib is not None:
-            total_cache = cache_gib * (updated.replicas + (updated.prefill_replicas or 0))
-            if total_cache > refreshed.facts.cpu_buffer_gib * 0.25:
+            if not fits_cpu_cache_budget(
+                cache_gib, updated.replicas, updated.prefill_replicas, refreshed.facts.cpu_buffer_gib
+            ):
                 raise ValueError("The revised CPU cache exceeds 25% of current free host memory; regenerate the plan.")
             updated = updated.model_copy(
                 update={
@@ -2231,6 +2248,18 @@ class AgenticDeploymentService:
         self._approving.add(run_id)
         try:
             run = self.get(run_id)
+            if run is not None and run.performance_gaps:
+                plan = run.configuration_plan
+                if plan is None or plan.source_bundle is None or plan.validation.get("status") != "resources_checked":
+                    raise ValueError("Review and validate the source configuration before accepting performance gaps.")
+                if (
+                    approval is None
+                    or approval.configuration_checksum != plan.configuration["checksum"]
+                    or not approval.acknowledge_performance_gap
+                ):
+                    raise ValueError(
+                        "Explicitly acknowledge the performance gaps for the current reviewed configuration."
+                    )
             if (
                 run is not None
                 and run.configuration_plan is not None
@@ -2334,12 +2363,15 @@ class AgenticDeploymentService:
         )
         if selected.required_gpus > refreshed.facts.free_gpu_count:
             raise ValueError("selected Agentic candidate no longer has sufficient free accelerator cards")
-        if selected.native_cpu_cache_gib is not None:
-            total_cache = selected.native_cpu_cache_gib * (selected.replicas + (selected.prefill_replicas or 0))
-            if total_cache > refreshed.facts.cpu_buffer_gib * 0.25:
-                raise ValueError(
-                    "The selected CPU cache no longer fits 25% of current free host memory; regenerate the plan."
-                )
+        if selected.native_cpu_cache_gib is not None and not fits_cpu_cache_budget(
+            selected.native_cpu_cache_gib,
+            selected.replicas,
+            selected.prefill_replicas,
+            refreshed.facts.cpu_buffer_gib,
+        ):
+            raise ValueError(
+                "The selected CPU cache no longer fits 25% of current free host memory; regenerate the plan."
+            )
         proposal = CandidateProposal(
             provider_ref=selected.provider_ref,
             replicas=selected.replicas,
