@@ -7,7 +7,7 @@ import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
 import { SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../model/simulationWorkloadDefaults';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from './AgenticPlanningControls';
-import SimulationLoadField, { simulationLoadError } from './SimulationLoadField';
+import SimulationLoadField, { handleSimulationLoadTargetChange, simulationLoadError } from './SimulationLoadField';
 
 export function AutoscalingControl({ checked = false, onChange, disabled = false, className }) {
     return (
@@ -93,7 +93,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         <div className="grid items-start gap-4 md:grid-cols-2">
                             {number('maxAccelerators', 'Accelerator limit', 'Use available capacity')}
                             <SimulationLoadField loadTarget={loadTarget} value={value[loadTarget]}
-                                onTargetChange={target => { setLoadError(''); setLoadTarget(target); setValue(current => ({ ...current, concurrency: '', requestRate: '' })); }}
+                                onTargetChange={target => handleSimulationLoadTargetChange(target, { setLoadTarget, setValues: setValue, setError: setLoadError })}
                                 onChange={event => { setLoadError(''); patch(loadTarget)(event); }} />
                         </div>
                         <FormError message={loadError} />

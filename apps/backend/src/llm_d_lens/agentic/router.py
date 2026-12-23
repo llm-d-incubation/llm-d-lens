@@ -153,7 +153,7 @@ async def estimate_agentic_configuration(
         "requires a resolvable provider (ai_provider_id or the server environment provider). The AI generator "
         "invokes the shared joint search through a request-scoped MCP tool, and the AI planner scores validated "
         "combinations using planner_prompt as its highest discretionary preference. Explicit structured inputs "
-        "remain binding. Requests without structured requirements retain legacy behavior. Shared requirements enforce "
+        "remain binding. Requests without structured requirements use non-joint search. Shared requirements enforce "
         "model/cluster identity, accelerator limits and required/forbidden mechanisms. A configuration_plan reports "
         "planning checks separately from pending manifest, admission, readiness and performance checks, and lists "
         "optimization_choices: the selectable optimizations, unchecked when forbidden, with their planning intent. "

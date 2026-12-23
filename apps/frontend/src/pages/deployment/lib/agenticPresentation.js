@@ -125,11 +125,6 @@ export function aicCandidates(run) {
     return Array.isArray(candidates) ? candidates : [];
 }
 
-export function relaxedAicCandidates(run) {
-    const trace = run?.generator_tool_trace?.find((entry) => entry.tool === 'search_aic_with_relaxation' && entry.status === 'success');
-    return Array.isArray(trace?.result?.candidates) ? trace.result.candidates : [];
-}
-
 export function historicalBenchmarkLabel(sample) {
     const observedAt = formatTimestamp(sample.observed_at, { invalid: () => 'unknown date' });
     const relevance = Number.isFinite(sample.match_confidence)

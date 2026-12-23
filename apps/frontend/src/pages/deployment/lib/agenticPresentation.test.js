@@ -3,7 +3,7 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RetrievalEvidenceSources } from '../ui/AgenticDeploymentWorkspace.jsx';
-import { aicCandidates, candidateAnalysis, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, jointSearchSummary, planningEvidenceLabel, publicRagMatchSummary, relaxedAicCandidates, retrievalBranchSummaries } from './agenticPresentation.js';
+import { aicCandidates, candidateAnalysis, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, jointSearchSummary, planningEvidenceLabel, publicRagMatchSummary, retrievalBranchSummaries } from './agenticPresentation.js';
 
 test('joint search describes only the dimensions reported by the simulator', () => {
     const summary = feature_search => jointSearchSummary({
@@ -260,17 +260,6 @@ test('AIC candidates preserve legacy records and handle absent predictions', () 
     ] }]) {
         assert.deepEqual(aicCandidates(run), []);
     }
-});
-
-test('relaxed AIC candidates remain visible even when no prediction survives planning evidence filtering', () => {
-    const candidates = [{topologyMode: 'agg', decodeTp: 1, decodeReplicas: 1, predicted: {ttftMs: 44.872, tpotMs: 6.454}}];
-    assert.deepEqual(relaxedAicCandidates({planning_evidence: [], generator_tool_trace: [
-        {tool: 'search_candidates', status: 'success', result: {candidates: []}},
-        {tool: 'search_aic_with_relaxation', status: 'success', result: {candidates}},
-    ]}), candidates);
-    assert.deepEqual(relaxedAicCandidates({generator_tool_trace: [
-        {tool: 'search_aic_with_relaxation', status: 'error', result: {candidates}},
-    ]}), []);
 });
 
 test('candidate analysis displays a fixed-topology AIC estimate when search returned no candidates', () => {

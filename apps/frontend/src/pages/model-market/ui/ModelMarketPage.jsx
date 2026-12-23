@@ -13,7 +13,7 @@ import { listStorageVolumes } from '../../storage';
 import { listModelCacheEntries } from '../../model-cache';
 import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from '../../deployment/ui/AgenticPlanningControls';
-import SimulationLoadField, { simulationLoadError } from '../../deployment/ui/SimulationLoadField';
+import SimulationLoadField, { handleSimulationLoadTargetChange, simulationLoadError } from '../../deployment/ui/SimulationLoadField';
 import { SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../../deployment/model/simulationWorkloadDefaults';
 import { useAuth } from '../../auth';
 import { consumePendingModelMarketCluster } from '../model/transfer';
@@ -349,7 +349,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('contextLength', 'Context length (tokens)', `${(selected.contextLength ?? 4096).toLocaleString()} (model max)`)}
                                     {workloadField('maxAccelerators', 'Accelerator limit', hardware?.usableGpuCount != null ? `All ${hardware.usableGpuCount} free` : 'All free')}
                                     <SimulationLoadField loadTarget={loadTarget} value={workload[loadTarget]}
-                                        onTargetChange={target => { setError(''); setLoadTarget(target); setWorkload(current => ({ ...current, concurrency: '', requestRate: '' })); }}
+                                        onTargetChange={target => handleSimulationLoadTargetChange(target, { setLoadTarget, setValues: setWorkload, setError })}
                                         onChange={event => setWorkload(current => ({ ...current, [loadTarget]: event.target.value }))} />
                                 </div>
                             </WorkloadGroup>

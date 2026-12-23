@@ -66,7 +66,6 @@ _ALLOWED_MCP_TOOLS = frozenset(
     {
         "get_cluster_overview",
         "search_candidates",
-        "search_aic_with_relaxation",
         "estimate_vllm_capacity",
         "get_configuration_capabilities",
         "get_evaluate_run",
