@@ -128,7 +128,7 @@ def _require_plan_evidence_access(run: AgenticDeploymentRun, principal: Principa
         "Evaluate an accessible saved configuration using its saved tool selection and explicit workload. "
         "Return tool-attributed evidence, unknown constraints and conflicting assessments without averaging, "
         "ranking, candidate generation, recommendation calls or deployment. This request-response operation "
-        "does not create an Agentic plan; existing AIC recommendation behavior is unchanged."
+        "does not create or modify an Agentic plan; existing AIC recommendation behavior is unchanged."
     ),
     operation_id="estimate_agentic_configuration",
 )

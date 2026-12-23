@@ -129,6 +129,7 @@ export function candidateConfigurationSummary(candidate) {
     ].filter(Boolean).join(' · ');
 }
 
+// Defensive UI cap for legacy or restored snapshots; new plans are already capped by the backend.
 export function displayedPlanCandidates(candidates = [], selectedId) {
     const selected = candidates.find(candidate => candidate.id === selectedId);
     const ordered = selected
@@ -166,7 +167,7 @@ export function requirementsFromRun(run) {
         concurrency: text(workload.concurrency), requestRate: text(workload.requestRate),
         ...(workload.sharedPrefixPercent == null ? {} : { sharedPrefixPercent: text(workload.sharedPrefixPercent) }),
         prefixReuse: workload.prefixReuse == null ? DEFAULT_REQUIREMENTS.prefixReuse : workload.prefixReuse ? 'yes' : 'no',
-        useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : workload.prefillHeavy ? 'long-inputs' : 'general-chat',
+        useCase: workload.prefillHeavy == null ? DEFAULT_REQUIREMENTS.useCase : request.planning_facts?.use_case || DEFAULT_REQUIREMENTS.useCase,
         requiredFeatures: required,
         forbiddenFeatures: (requirements.forbidden_features || []).filter(item => !scaling || item !== 'pd_disaggregation' || prior?.feature === 'forbidden'),
         maxCandidates: text(request.planning_facts?.max_candidates || DEFAULT_REQUIREMENTS.maxCandidates),
@@ -205,34 +206,31 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
     if (sharedPrefixPercent != null && sharedPrefixPercent >= 100) {
         throw new Error('Shared prefix must be between 1% and 99%.');
     }
-    const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
-    const scaling = autoscalingRequested(values);
-    const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
-    if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');
-    const required = values.requiredFeatures || [], forbidden = values.forbiddenFeatures || [];
-    const pinned = values.providerRef === 'pd-disaggregation';
-    const providerRef = scaling && ['pd-disaggregation', 'predicted-latency-routing', 'precise-prefix-cache-routing'].includes(values.providerRef) ? '' : values.providerRef;
-    const forbiddenFeatures = new Set(forbidden);
+    const forbiddenFeatures = new Set(values.forbiddenFeatures || []);
     const jointRequested = mode === 'manual'
-        && !streamingAdmission
-        && (!providerRef || ['optimized-baseline', 'pd-disaggregation'].includes(providerRef))
-        && !['predicted_latency_routing', 'latency'].some(feature => required.includes(feature))
         && !['prefix_cache', 'prefix'].some(feature => forbiddenFeatures.has(feature))
         && (
             !['external_kv_cache', 'cache'].some(feature => forbiddenFeatures.has(feature))
             || !['prefix_routing', 'affinity', 'index'].some(feature => forbiddenFeatures.has(feature))
         );
+    const ttft = number('ttftMs', true), tpot = number('tpotMs', true);
     if (jointRequested && ['cost', 'reliability'].includes(values.objective) && !ttft && !tpot) {
         throw new Error('Joint recommendation needs a TTFT or TPOT target to minimize accelerators.');
     }
+    const scaling = autoscalingRequested(values);
+    const streamingAdmission = !scaling && values.allowStreamingAdmission ? { ttft_ms: number('requestTtftMs'), tpot_ms: number('requestTpotMs') } : null;
+    if (streamingAdmission && Object.values(streamingAdmission).some(value => !Number.isInteger(value) || value < 1 || value > 2147483647)) throw new Error('Streaming admission requires positive integer TTFT and TPOT request budgets.');
     const plannerPrompt = mode === 'agentic' ? (values.plannerPrompt || '').trim() : '';
     if (plannerPrompt.length > 1800) throw new Error('Deployment preference must be at most 1800 characters.');
     if (plannerPrompt && !aiProviderId) throw new Error('Select an AI provider to interpret your goal, or use the structured traffic and limits.');
     if (mode === 'agentic' && !aiProviderId) throw new Error('Agentic planning requires an AI provider. Add one under AI Providers, or use Manual.');
-    const prefillHeavy = values.useCase === 'long-inputs';
+    const prefillHeavy = ['long-inputs', 'summarization'].includes(values.useCase);
     const prefixReuse = values.prefixReuse === 'unknown' ? null : values.prefixReuse === 'yes';
     // Unspecified prefill-heaviness is derived from mean input/output tokens on the server.
     const workload = { inputTokens, outputTokens, concurrency, requestRate, prefixReuse, prefillHeavy: values.useCase === 'unknown' ? null : prefillHeavy, ...(sharedPrefixPercent == null ? {} : { sharedPrefixPercent }) };
+    const required = values.requiredFeatures || [], forbidden = values.forbiddenFeatures || [];
+    const pinned = values.providerRef === 'pd-disaggregation';
+    const providerRef = scaling && ['pd-disaggregation', 'predicted-latency-routing', 'precise-prefix-cache-routing'].includes(values.providerRef) ? '' : values.providerRef;
     return {
         model: draft.model, deployment_name: draft.deploymentName, description: draft.description || '',
         cluster_session_id: clusterSessionId, storage_type: 'model-cache', storage_volume_id: draft.storageVolumeId,
@@ -254,6 +252,12 @@ export function deploymentPlanningRequest(draft, values, clusterSessionId, mode,
             operator_preference: values.objective, max_candidates: mode === 'manual' ? 10 : maxCandidates,
             ttft_slo_ms: ttft, tpot_slo_ms: tpot,
             ...(streamingAdmission ? { streaming_admission: streamingAdmission } : {}),
+            use_case: values.useCase === 'unknown' ? 'general-chat' : values.useCase,
+            workload_profile: {
+                mean_input_tokens: inputTokens,
+                mean_output_tokens: outputTokens, concurrency, request_rate: requestRate,
+                shared_prefix_ratio: prefixReuse === null ? null : prefixReuse ? 1 : 0,
+            },
         },
         requirements: {
             model: draft.model, cluster_id: draft.clusterId, objective: values.objective,

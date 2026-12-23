@@ -123,6 +123,35 @@ class PlannedCandidate(BaseModel):
     max_concurrent_requests: int | None = None
 
 
+CPU_CACHE_BUFFER_SHARE = 0.25
+
+
+def fits_cpu_cache_budget(
+    cache_gib: float,
+    replicas: int,
+    prefill_replicas: int | None,
+    cpu_buffer_gib: float,
+) -> bool:
+    """Return whether per-replica native CPU KV cache fits within 25% of free host memory."""
+    instances = replicas + (prefill_replicas or 0)
+    return cache_gib * instances <= CPU_CACHE_BUFFER_SHARE * cpu_buffer_gib
+
+
+def format_candidate_id(
+    base_id: str,
+    *,
+    native_cpu_cache_gib: float | None = None,
+    prefix_routing: bool | None = None,
+) -> str:
+    """Append canonical optimization suffixes to a topology candidate ID."""
+    suffix = ""
+    if native_cpu_cache_gib is not None or prefix_routing is not None:
+        suffix += f"-offload-{int(native_cpu_cache_gib is not None)}"
+        if prefix_routing is not None:
+            suffix += f"-router-{int(prefix_routing)}"
+    return base_id + suffix
+
+
 class PlannerDecision(BaseModel):
     action: Literal["select_candidate", "cannot_satisfy"]
     candidate_id: str | None = None
@@ -223,7 +252,6 @@ class WorkloadProfile:
     concurrency: float | None = None
     request_rate: float | None = None
     shared_prefix_ratio: float | None = None
-    prefill_heavy: bool | None = None
     prefill_p95_ms: float | None = None
     decode_p95_ms: float | None = None
 
@@ -293,6 +321,9 @@ class PlanningFacts:
     cpu_buffer_gib: float = 0
     required_cpu_buffer_gib: float = 0
     context_length: int = 4096
+    shared_prefix_ratio: float = 0
+    prefill_heavy: bool = False
+    use_case: str = "general-chat"
     streaming_admission: StreamingAdmissionBudgets | None = None
     ttft_slo_ms: float | None = None
     tpot_slo_ms: float | None = None
@@ -492,7 +523,7 @@ def public_rag_workload(facts: PlanningFacts) -> dict[str, JsonValue]:
         return {}
     if isinstance(profile, dict):
         profile = WorkloadProfile(**profile)
-    return {name: value for name, value in asdict(profile).items() if value is not None and name != "prefill_heavy"}
+    return {name: value for name, value in asdict(profile).items() if value is not None}
 
 
 def public_rag_context(facts: PlanningFacts) -> dict[str, Any]:
@@ -558,10 +589,21 @@ def validate_configuration_case_references(references: list[str], facts: Plannin
         raise ValueError("Unknown configuration case or measurement evidence reference")
 
 
-def validate_workload_profile(facts: PlanningFacts) -> None:
+def resolve_workload_signals(facts: PlanningFacts, *, prefill_heavy_threshold: float = 0.6) -> PlanningFacts:
+    """Prefer measured workload signals while retaining old request fields as a compatibility fallback."""
     profile = facts.workload_profile
+    use_case_defaults = {
+        "code-generation": (0.6, False),
+        "long-inputs": (0.0, True),
+        "summarization": (0.0, True),
+    }
+    default_shared_prefix_ratio, default_prefill_heavy = use_case_defaults.get(facts.use_case, (0.0, False))
     if profile is None:
-        return
+        return replace(
+            facts,
+            shared_prefix_ratio=facts.shared_prefix_ratio or default_shared_prefix_ratio,
+            prefill_heavy=facts.prefill_heavy or default_prefill_heavy,
+        )
     positive_fields = (
         profile.mean_input_tokens,
         profile.p95_input_tokens,
@@ -575,19 +617,31 @@ def validate_workload_profile(facts: PlanningFacts) -> None:
         raise ValueError("workload profile shared prefix ratio must be between zero and one")
     if (profile.prefill_p95_ms is None) != (profile.decode_p95_ms is None):
         raise ValueError("workload profile prefill and decode P95 values must be provided together")
-    if profile.prefill_p95_ms is not None and (
-        profile.prefill_p95_ms <= 0 or profile.decode_p95_ms is None or profile.decode_p95_ms <= 0
-    ):
-        raise ValueError("workload profile prefill and decode P95 values must be positive")
-
-
-def _prefill_heavy(profile: WorkloadProfile | None) -> bool | None:
-    if profile is None:
-        return None
-    prefill, decode = profile.prefill_p95_ms, profile.decode_p95_ms
-    if prefill is not None and decode is not None:
-        return prefill / (prefill + decode) >= 0.6
-    return profile.prefill_heavy
+    has_measured_shape = profile.shared_prefix_ratio is not None or profile.prefill_p95_ms is not None
+    has_legacy_shape = facts.shared_prefix_ratio > 0 or facts.prefill_heavy
+    if profile.prefill_p95_ms is not None:
+        if profile.prefill_p95_ms <= 0 or profile.decode_p95_ms is None or profile.decode_p95_ms <= 0:
+            raise ValueError("workload profile prefill and decode P95 values must be positive")
+        prefill_heavy = (
+            profile.prefill_p95_ms / (profile.prefill_p95_ms + profile.decode_p95_ms) >= prefill_heavy_threshold
+        )
+    else:
+        prefill_heavy = (
+            default_prefill_heavy if not has_measured_shape and not has_legacy_shape else facts.prefill_heavy
+        )
+    return replace(
+        facts,
+        shared_prefix_ratio=(
+            profile.shared_prefix_ratio
+            if profile.shared_prefix_ratio is not None
+            else (
+                default_shared_prefix_ratio
+                if not has_measured_shape and not has_legacy_shape
+                else facts.shared_prefix_ratio
+            )
+        ),
+        prefill_heavy=prefill_heavy,
+    )
 
 
 class DeterministicPlanner:
@@ -597,11 +651,13 @@ class DeterministicPlanner:
     replica_options = (1, 2, 4)
 
     def candidates(self, facts: PlanningFacts) -> list[PlannedCandidate]:
-        validate_workload_profile(facts)
+        facts = resolve_workload_signals(facts)
         if facts.model_weight_gib <= 0 or facts.vram_per_gpu_gib <= 0:
             raise ValueError("model weight and per-GPU VRAM must be positive")
         if facts.free_gpu_count < 0 or facts.cpu_buffer_gib < 0:
             raise ValueError("available resource quantities cannot be negative")
+        if not 0 <= facts.shared_prefix_ratio <= 1:
+            raise ValueError("shared prefix ratio must be between zero and one")
 
         # A conservative lower bound: 20% runtime headroom plus a context-sized KV floor.
         model_config = None
@@ -837,7 +893,7 @@ class DeterministicPlanner:
         )
 
     def decide(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> PlannerDecision:
-        validate_workload_profile(facts)
+        facts = resolve_workload_signals(facts)
         ranked = [candidate for candidate, _ in self._rank(facts, candidates)]
         return self._decision(facts, candidates, ranked)
 
@@ -885,14 +941,14 @@ class DeterministicPlanner:
         )
 
     def score(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> list[PlannedCandidate]:
-        validate_workload_profile(facts)
+        facts = resolve_workload_signals(facts)
         return self._score_ranked(facts, [candidate for candidate, _ in self._rank(facts, candidates)])
 
     def evaluate(
         self, facts: PlanningFacts, candidates: list[PlannedCandidate]
     ) -> tuple[PlannerDecision, list[PlannedCandidate], list[dict[str, Any]]]:
         """Build the decision, scores, and audit trace from a single ranking."""
-        validate_workload_profile(facts)
+        facts = resolve_workload_signals(facts)
         ranked = self._rank(facts, candidates)
         ordered = [candidate for candidate, _ in ranked]
         scored = self._score_ranked(facts, ordered)
@@ -972,7 +1028,7 @@ class DeterministicPlanner:
         return ranked
 
     def ranking_trace(self, facts: PlanningFacts, candidates: list[PlannedCandidate]) -> list[dict[str, Any]]:
-        validate_workload_profile(facts)
+        facts = resolve_workload_signals(facts)
         ranked = self._rank(facts, candidates)
         scored = self._score_ranked(facts, [candidate for candidate, _ in ranked])
         return self._ranking_trace(facts, ranked, scored)
@@ -1270,22 +1326,18 @@ class DeterministicPlanner:
 
     @staticmethod
     def _guide_priority(facts: PlanningFacts, candidate: PlannedCandidate) -> int:
-        profile = facts.workload_profile
-        prefix_ratio = profile.shared_prefix_ratio if profile is not None else None
-        high_prefix_reuse = prefix_ratio is not None and prefix_ratio >= 0.5
-        prefill_heavy = _prefill_heavy(profile) is True
         if candidate.provider_ref == "predicted-latency-routing":
             return 0 if candidate.streaming_admission else 5
         if candidate.prefix_routing is not None:
             return (
-                int(prefill_heavy and not candidate.prefill_replicas) * 4
-                + int(high_prefix_reuse and not candidate.prefix_routing) * 2
-                + int(high_prefix_reuse and not candidate.native_cpu_cache_gib)
+                int(facts.prefill_heavy and not candidate.prefill_replicas) * 4
+                + int(facts.shared_prefix_ratio >= 0.5 and not candidate.prefix_routing) * 2
+                + int(facts.shared_prefix_ratio >= 0.5 and not candidate.native_cpu_cache_gib)
             )
         preferred_provider = _preferred_provider(facts.operator_preference)
         if preferred_provider is not None:
             return 0 if candidate.provider_ref == preferred_provider else 1
-        if high_prefix_reuse or _preference_requests_prefix_cache(facts.operator_preference):
+        if facts.shared_prefix_ratio >= 0.5 or _preference_requests_prefix_cache(facts.operator_preference):
             return {
                 "tiered-prefix-cache": 0,
                 "precise-prefix-cache-routing": 1,
@@ -1293,7 +1345,7 @@ class DeterministicPlanner:
                 "baseline-vllm": 3,
                 "pd-disaggregation": 4,
             }[candidate.provider_ref]
-        if prefill_heavy:
+        if facts.prefill_heavy:
             return {
                 "pd-disaggregation": 0,
                 "optimized-baseline": 1,
@@ -1543,8 +1595,8 @@ class OpenAICompatiblePlanner:
             "it contains "
             "only operator-supplied fields, including an explicitly supplied zero. Missing fields are unconstrained, "
             "not mismatches. Never reject or downrank public evidence because workload, request rate, or autoscaling "
-            "signals were not supplied. A missing or null shared_prefix_ratio is unknown, not zero. "
-            "Inferred planning heuristics and synthetic simulation inputs are not observed traffic. "
+            "signals were not supplied, because use_case is general-chat, or because resolved shared_prefix_ratio "
+            "is a default zero. Use-case defaults and inferred planning heuristics are not observed traffic. "
             "When explicit_workload is empty, do not use workload as an applicability gate. "
             "Use published TTFT/TPOT and their associated configurations to compare valid candidates against "
             "the requested latency targets. Published topology is configuration evidence, not a requirement that "
@@ -1556,7 +1608,7 @@ class OpenAICompatiblePlanner:
             "Explain applicability and any conflict with AIC in the affected candidate's reason. "
             "A public-evidence-informed ranking may differ from AIC-only latency ordering, but must not change "
             "server-computed SLO status or override hard resource constraints.\n"
-            "4. Treat the planning_facts workload signals as "
+            "4. Treat the separately supplied deployment use case and planning_facts workload signals as "
             "scenario-specific ranking guidance when comparing feasible candidates, not as grounds to exclude "
             "published benchmark evidence when explicit workload is absent.\n"
             "5. resource_policy is advisory. Resource use includes GPU count, GPU memory pressure, and CPU capacity. "
@@ -1620,8 +1672,11 @@ class OpenAICompatiblePlanner:
             "configuration_cases",
             "configuration_case_status",
             "evidence_ids",
+            "use_case",
+            "shared_prefix_ratio",
+            "prefill_heavy",
         ):
-            planning_facts.pop(field)
+            planning_facts.pop(field, None)
         context = {
             "operator_preference": facts.operator_preference,
             **public_rag_context(facts),
@@ -1633,7 +1688,8 @@ class OpenAICompatiblePlanner:
             "Operator preference (primary scoring criterion after hard constraints; "
             "explicit requirements constrain eligibility; it cannot create configurations):\n"
             f"{facts.operator_preference or '(not provided)'}\n\nPlanning context (JSON):\n"
-            f"{json.dumps(context)}"
+            f"{json.dumps(context)}\n\nDeployment use case (important scenario-specific planning input):\n"
+            f"{facts.use_case}"
         )
 
     async def recommend(
@@ -1931,7 +1987,7 @@ class OpenAICompatiblePlanner:
     ) -> list[PlannedCandidate]:
         """Reserve the strongest deployable candidate from each provider before filling the catalog."""
         planner = DeterministicPlanner()
-        validate_workload_profile(facts)
+        facts = resolve_workload_signals(facts)
         ranked = planner._rank(facts, candidates)
         selected: list[PlannedCandidate] = []
         selected_providers: set[str] = set()

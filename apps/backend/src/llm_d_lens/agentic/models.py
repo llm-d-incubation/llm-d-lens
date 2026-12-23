@@ -67,7 +67,7 @@ class AgenticDeploymentCreateRequest(StandardKubernetesServiceRequest):
         default="agentic",
         description=(
             "Structured requests use joint search by default or non-joint search when both search features are off. "
-            "Agentic uses an external AI provider; Manual does not. Requests without requirements use non-joint search."
+            "Agentic uses an external AI provider; Manual does not. Unstructured requests retain legacy behavior."
         ),
     )
     requirements: DeploymentRequirements | None = Field(

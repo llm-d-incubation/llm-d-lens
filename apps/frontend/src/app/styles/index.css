@@ -225,6 +225,13 @@ main span:has(> :only-child) + p.text-slate-600 {
     --brand-accent: #037ffc;
     --brand-accent-hover: #6ccffc;
     --brand-accent-bg: rgba(75, 42, 245, 0.1);
+    --brand-kubernetes: #326ce5;
+    --brand-istio: #466bb0;
+    --brand-intel: #0071c5;
+    --brand-nvidia: #76b900;
+    --brand-vllm-yellow: #fdb515;
+    --brand-vllm-blue: #30a2ff;
+    --brand-sglang: #d55815;
 
     --chart-grid: #cfe9f7;
     --chart-axis: #475569;
@@ -278,6 +285,17 @@ main span:has(> :only-child) + p.text-slate-600 {
   .recharts-scatter-symbol {
     cursor: pointer !important;
   }
+}
+
+/* Dark mode: cluster creation wizard accents match its sky-400 step indicator. */
+.dark .cluster-create-wizard {
+  --brand-accent: var(--color-sky-400);
+  --brand-accent-hover: var(--color-sky-300);
+  --brand-accent-bg: color-mix(in srgb, var(--color-sky-400) 15%, transparent);
+}
+.dark .cluster-create-wizard input[type="checkbox"],
+.dark .cluster-create-wizard input[type="radio"] {
+  accent-color: var(--brand-accent);
 }
 
 /* Recharts hover cursor & default tooltip surfaces (override Recharts #ccc / #fff inline defaults). */

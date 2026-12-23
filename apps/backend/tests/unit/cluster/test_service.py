@@ -98,6 +98,64 @@ def test_gateway_namespace_is_stable_unique_and_visible_on_cluster_records():
         registry.gateway_namespace_for("")
 
 
+def test_gateway_and_lens_namespace_precedence_and_post_init_preservation(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_d_lens.cluster.plan import default_lens_namespace
+
+    separate = registry.Cluster(
+        id="abcd1234",
+        name="separate",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    assert separate.gateway_namespace == "gateway-data"
+    assert separate.lens_namespace == "lens-control"
+
+    equal = registry.Cluster(
+        id="abcd1234",
+        name="equal",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+    )
+    assert equal.gateway_namespace == "lens-control"
+
+    falsy_gateway = registry.Cluster(
+        id="abcd1234",
+        name="falsy-gateway",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="",
+    )
+    assert falsy_gateway.gateway_namespace == "lens-control"
+
+    stored_lens_only = SimpleNamespace(lens_namespace="lens-only", gateway_namespace=None)
+
+    def _get_cluster(cluster_id: str):
+        if cluster_id == separate.id:
+            return separate
+        if cluster_id == "legacy-id":
+            return stored_lens_only
+        return None
+
+    monkeypatch.setattr(registry, "get_cluster", _get_cluster)
+    # Explicit argument > stored gateway namespace > stored lens namespace > default.
+    assert registry.gateway_namespace_for(separate.id, "explicit-gw") == "explicit-gw"
+    assert registry.gateway_namespace_for(separate.id) == "gateway-data"
+    assert registry.gateway_namespace_for("legacy-id") == "lens-only"
+    assert registry.gateway_namespace_for("unknown-id") == default_lens_namespace("unknown-id")
+    # Lens namespace resolution ignores the stored Gateway namespace.
+    assert registry.lens_namespace_for(separate.id, "explicit-lens") == "explicit-lens"
+    assert registry.lens_namespace_for(separate.id) == "lens-control"
+    assert registry.lens_namespace_for("legacy-id") == "lens-only"
+    assert registry.lens_namespace_for("unknown-id") == default_lens_namespace("unknown-id")
+    assert registry.lens_namespace_for("") == default_lens_namespace("")
+
+
 def test_legacy_authz_alias_round_trip_conflicts_and_release():
     from llm_d_lens.cluster.errors import ClusterOverviewError
 
@@ -463,6 +521,7 @@ async def test_delete_cluster_rejects_when_storage_volumes_registered(monkeypatc
 async def test_delete_cluster_succeeds_when_no_storage_volumes(monkeypatch):
     cluster = registry.Cluster(id="cluster-1", name="c1", description="", created_at="2026-01-01T00:00:00Z")
     monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda cluster_id: False)
     monkeypatch.setattr(
         "llm_d_lens.storage.store.default_store",
@@ -541,6 +600,7 @@ async def test_delete_cluster_deletes_secret_without_dropping_a_shared_namespace
         hf_token_secret_name="llm-d-hf-token",  # noqa: S106 -- Kubernetes resource name, not a credential.
     )
     monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda cluster_id: False)
     monkeypatch.setattr(
         "llm_d_lens.storage.store.default_store",
@@ -621,6 +681,7 @@ def _cluster_with_external_secret():
 
 def _stub_delete_cluster_dependencies(monkeypatch, cluster, deleted_namespaces, deleted_secrets):
     monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda cluster_id: False)
     monkeypatch.setattr("llm_d_lens.storage.store.default_store", lambda: SimpleNamespace(list=lambda: []))
     monkeypatch.setattr(service.sessions, "close_session_for_server", lambda cluster_id: None)
@@ -770,6 +831,7 @@ async def test_namespace_without_lens_ownership_labels_is_not_owned(monkeypatch)
 async def test_gateway_namespace_delete_failure_keeps_cluster_and_session(monkeypatch, failure):
     cluster = registry.Cluster(id="1234abcd", name="c", description="", created_at="")
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
     delete_record, close_session, delete_hf = Mock(), Mock(), AsyncMock()
@@ -798,8 +860,9 @@ async def test_gateway_namespace_delete_failure_keeps_cluster_and_session(monkey
 
 @pytest.mark.asyncio
 async def test_cluster_deletion_waits_for_gateway_work_and_cleans_namespace_before_record(monkeypatch):
-    cluster = registry.Cluster(id="a1b2c3d4", name="c", description="", created_at="", gateway_namespace="custom")
+    cluster = registry.Cluster(id="a1b2c3d4", name="c", description="", created_at="")
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
     monkeypatch.setattr(service, "_delete_hf_token_resources", AsyncMock())
@@ -864,6 +927,7 @@ async def test_delete_draft_cluster_deletes_storage_pvc_and_pv_not_only_the_reco
     )
     volume = SimpleNamespace(id="storage-abc", cluster_id="cluster-draft")
     monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service.sessions, "close_session_for_server", lambda cluster_id: None)
     monkeypatch.setattr(registry, "delete_cluster", lambda cluster_id: None)
     removed_records: list[str] = []
@@ -905,6 +969,7 @@ async def test_delete_draft_cluster_still_removes_record_when_cluster_is_unreach
         id="cluster-draft", name="c", description="", created_at="2026-01-01T00:00:00Z", draft=True
     )
     monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service.sessions, "close_session_for_server", lambda cluster_id: None)
     monkeypatch.setattr(registry, "delete_cluster", lambda cluster_id: None)
     removed_records: list[str] = []
@@ -2343,6 +2408,7 @@ def test_node_summary_uses_dra_model_when_node_has_no_product_label():
 def _make_plan(
     *,
     cluster_id: str = "1234abcd",
+    lens_namespace: str | None = None,
     gateway_provider: str = "istio",
     gateway_ns: str = "lens-system-1234abcd",
     gateway_ns_mode: str = "create",
@@ -2362,6 +2428,7 @@ def _make_plan(
 
     return normalize_plan(
         {
+            **({"lensNamespace": lens_namespace} if lens_namespace else {}),
             "gateway": {
                 "provider": gateway_provider,
                 "namespace": gateway_ns,
@@ -2426,6 +2493,7 @@ async def test_delete_cluster_step_a_cleans_secret_and_handoff_marker_then_retur
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, p_hash))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
     monkeypatch.setattr(service.sessions, "close_session_for_server", Mock())
@@ -2516,7 +2584,6 @@ async def test_delete_cluster_protects_existing_secret_shared_gateway_rotated_se
         name="c",
         description="",
         created_at="",
-        gateway_namespace="shared-gw",
         gateway_name="custom-gw",
         gateway_provider="istio",
         gateway_authz_host="10.0.0.5",
@@ -2526,7 +2593,7 @@ async def test_delete_cluster_protects_existing_secret_shared_gateway_rotated_se
     plan = _make_plan(
         cluster_id=cluster.id,
         gateway_provider="istio",
-        gateway_ns="shared-gw",
+        gateway_ns="lens-system-1234abcd",
         gateway_ns_mode="existing",
         gateway_name="custom-gw",
         authz_host="10.0.0.5",
@@ -2657,6 +2724,7 @@ async def test_delete_cluster_step_c_verification_states(
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, p_hash))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
     close_session = Mock()
@@ -2740,6 +2808,7 @@ async def test_delete_cluster_unreadable_still_present_marker_still_grants_reade
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _: "lens-edit")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (plan, p_hash))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
     monkeypatch.setattr(service.sessions, "close_session_for_server", Mock())
@@ -2788,6 +2857,7 @@ async def test_delete_cluster_confirm_admin_cleanup_audits_and_enforces_storage_
     cluster = registry.Cluster(id="1234abcd", name="c", description="", created_at="", draft=False)
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (None, None))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     # Ready deployments are kept when the cleanup checkbox is unchecked; the
     # Storage volume guard remains a hard block.
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: True)
@@ -2867,13 +2937,12 @@ async def test_cleanup_cluster_post_omits_shared_ns_and_writes_marker_with_expli
         name="c",
         description="",
         created_at="",
-        gateway_namespace="shared-gw",
         gateway_name="gw-1",
         gateway_provider="istio",
     )
     plan = _make_plan(
         cluster_id=cluster.id,
-        gateway_ns="shared-gw",
+        gateway_ns="lens-system-1234abcd",
         gateway_ns_mode="existing",
         gateway_name="gw-1",
         hf_source="existing-secret:org-hf-token",
@@ -2917,7 +2986,6 @@ async def test_cleanup_cluster_post_partial_hf_failure_writes_partial_marker(mon
         name="c",
         description="",
         created_at="",
-        gateway_namespace="shared-gw",
         gateway_name="gw-1",
         gateway_provider="istio",
         hf_token_secret_namespace="lens-edit",  # noqa: S106
@@ -2925,7 +2993,7 @@ async def test_cleanup_cluster_post_partial_hf_failure_writes_partial_marker(mon
     )
     plan = _make_plan(
         cluster_id=cluster.id,
-        gateway_ns="shared-gw",
+        gateway_ns="lens-system-1234abcd",
         gateway_ns_mode="existing",
         gateway_name="gw-1",
         hf_source="create-secret",
@@ -2967,7 +3035,6 @@ async def test_delete_cluster_hf_mid_loop_failure_includes_remaining_ops_in_502_
         name="c",
         description="",
         created_at="",
-        gateway_namespace="shared-gw",
         gateway_name="gw-1",
         gateway_provider="istio",
         hf_token_secret_namespace="rotated-ns",  # noqa: S106
@@ -2975,7 +3042,7 @@ async def test_delete_cluster_hf_mid_loop_failure_includes_remaining_ops_in_502_
     )
     plan = _make_plan(
         cluster_id=cluster.id,
-        gateway_ns="shared-gw",
+        gateway_ns="lens-system-1234abcd",
         gateway_ns_mode="existing",
         gateway_name="gw-1",
         hf_source="create-secret",
@@ -3116,6 +3183,7 @@ async def test_confirm_admin_cleanup_audits_bounded_reason_without_raw_stderr(mo
     cluster = registry.Cluster(id="1234abcd", name="c", description="", created_at="", draft=False)
     monkeypatch.setattr(registry, "require_cluster", lambda _: cluster)
     monkeypatch.setattr(service, "_safe_load_plan", lambda _: (None, None))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(service, "_has_available_deployments", lambda _: False)
     monkeypatch.setattr(service, "_has_storage_volumes", lambda _: False)
     monkeypatch.setattr(service.sessions, "close_session_for_server", Mock())
@@ -3737,6 +3805,7 @@ async def test_deletion_preview_lists_kept_deployments_and_risk_warnings(monkeyp
     assert preview["options"] == {
         "cleanDeployments": False,
         "deleteLensNamespace": True,
+        "deleteGatewayNamespace": False,
         "deleteCrds": True,
     }
     assert {warning["code"] for warning in preview["warnings"]} == {
@@ -4648,6 +4717,7 @@ async def test_managed_vs_existing_monitoring_cleanup_inventory_and_helm_probe(m
         monitoring={"mode": "managed", "namespace": "obs-managed"},
     )
     monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (managed_plan, plan_hash(managed_plan)))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, ns: ns == cluster.lens_namespace)
     monkeypatch.setattr(registry, "list_clusters", lambda **_kw: (_ for _ in ()).throw(RuntimeError("no db")))
     monkeypatch.setattr(
         service,
@@ -6344,7 +6414,12 @@ def test_envoy_filter_secret_targets_the_controller_for_skipped_existing(monkeyp
                 "state": "skipped-existing",
                 "namespace": "envoy-ai-gateway-system",
                 "controllerNamespace": "envoy-gateway-system",
-            }
+            },
+            "gateway.manifests": {
+                "state": "skipped-existing",
+                "namespace": "lens-system-1234abcd",
+                "metadata": {"lensOwned": True},
+            },
         },
     )
 
@@ -6354,7 +6429,7 @@ def test_envoy_filter_secret_targets_the_controller_for_skipped_existing(monkeyp
     assert secret_op.namespace == "envoy-gateway-system"
 
 
-def test_envoy_filter_secret_is_skipped_for_a_lens_installed_provider(monkeypatch):
+def test_envoy_filter_secret_is_skipped_for_a_reused_gateway(monkeypatch):
     cluster = registry.Cluster(
         id="1234abcd",
         name="c",
@@ -6377,13 +6452,116 @@ def test_envoy_filter_secret_is_skipped_for_a_lens_installed_provider(monkeypatc
                 "state": "installed",
                 "namespace": "lens-system-1234abcd",
                 "controllerNamespace": "lens-system-1234abcd",
-            }
+            },
+            "gateway.manifests": {
+                "state": "skipped-existing",
+                "namespace": "lens-system-1234abcd",
+                "metadata": {"lensOwned": False},
+            },
+            "ipp": {"state": "installed", "namespace": "lens-system-1234abcd"},
         },
     )
 
     inventory = service._build_cleanup_inventory(cluster)
 
     assert not any(op.id == "gateway.envoy_ai_filter_secret" for op in inventory.gateway_ops)
+
+
+def test_envoy_filter_secret_inventory_op_exists_for_a_lens_installed_provider(monkeypatch):
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-system-1234abcd",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        gateway_provider="envoy-ai-gateway",
+        gateway_ns="lens-system-1234abcd",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "a" * 64))
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: None)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "gateway:envoy-ai-gateway": {
+                "state": "installed",
+                "namespace": "lens-system-1234abcd",
+                "controllerNamespace": "lens-system-1234abcd",
+            },
+            "gateway.manifests": {"state": "installed", "namespace": "lens-system-1234abcd"},
+        },
+    )
+
+    inventory = service._build_cleanup_inventory(cluster)
+
+    secret_op = next(op for op in inventory.gateway_ops if op.id == "gateway.envoy_ai_filter_secret")
+    assert secret_op.namespace == "lens-system-1234abcd"
+
+
+@pytest.mark.parametrize(
+    ("marker_metadata", "lens_owned"),
+    [
+        ({"component.gateway.manifests.lensOwned": "true"}, True),
+        ({"component.gateway.manifests.lensOwned": "false"}, False),
+        ({}, False),
+    ],
+)
+def test_admin_record_gateway_ownership_gates_the_envoy_filter_secret(monkeypatch, marker_metadata, lens_owned):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.db.dao.cluster import ClusterDao
+
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-system-1234abcd",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        gateway_provider="envoy-ai-gateway",
+        gateway_ns="lens-system-1234abcd",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "a" * 64))
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: None)
+    record = {
+        "status": "complete",
+        "component.gateway.manifests.key": "gateway.manifests",
+        "component.gateway.manifests.state": "skipped-existing",
+        "component.gateway.manifests.namespace": "lens-system-1234abcd",
+        **marker_metadata,
+    }
+    parsed = component_detection.read_marker_components(record)["gateway.manifests"]
+    authoritative = {
+        "gateway:envoy-ai-gateway": {
+            "state": "skipped-existing",
+            "namespace": "envoy-ai-gateway-system",
+            "controllerNamespace": "envoy-gateway-system",
+        },
+        "gateway.manifests": {
+            "state": parsed["state"],
+            "namespace": parsed["namespace"],
+            "source": "admin",
+            **({"metadata": parsed["metadata"]} if parsed.get("metadata") else {}),
+        },
+    }
+    monkeypatch.setattr(
+        ClusterDao,
+        "get_component_detections",
+        lambda _self, _cid: {"authoritative": authoritative},
+    )
+
+    inventory = service._build_cleanup_inventory(cluster)
+
+    secret_ops = [op for op in inventory.gateway_ops if op.id == "gateway.envoy_ai_filter_secret"]
+    if lens_owned:
+        assert len(secret_ops) == 1
+        assert secret_ops[0].namespace == "envoy-gateway-system"
+    else:
+        assert secret_ops == []
 
 
 @pytest.mark.asyncio
@@ -6468,6 +6646,7 @@ async def test_deletion_preview_never_started_draft_reports_record_only():
     assert preview["options"] == {
         "cleanDeployments": True,
         "deleteLensNamespace": True,
+        "deleteGatewayNamespace": False,
         "deleteCrds": True,
     }
 
@@ -6487,6 +6666,11 @@ def test_envoy_ai_gateway_filter_secret_cleanup_op(monkeypatch):
     )
     monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "a" * 64))
     monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: None)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {"gateway.manifests": {"state": "installed", "namespace": "lens-system-1234abcd"}},
+    )
 
     inventory = service._build_cleanup_inventory(cluster)
 
@@ -6530,7 +6714,7 @@ def test_protected_lens_namespace_never_gets_a_namespace_delete_op(monkeypatch):
         created_at="",
         lens_namespace="kube-system",
     )
-    plan = _make_plan(cluster_id=cluster.id, gateway_ns="kube-system", gateway_ns_mode="create")
+    plan = _make_plan(cluster_id=cluster.id, gateway_ns="kube-system", gateway_ns_mode="existing")
     monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "a" * 64))
     monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: None)
 
@@ -7347,6 +7531,7 @@ async def test_skipped_existing_exporter_and_shared_metrics_role_are_never_clean
         cluster_id=cluster.id,
     )
     monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
     monkeypatch.setattr(registry, "list_clusters", lambda **_kw: (_ for _ in ()).throw(RuntimeError("no db")))
     monkeypatch.setattr(
         service,
@@ -8611,3 +8796,806 @@ async def test_live_cleanup_record_supersedes_an_older_snapshot_and_absent_falls
     fallback, fallback_read = await service._recorded_cleanup_operation_states("1234abcd", plan)
     assert fallback_read is True
     assert fallback == states
+
+
+def test_cleanup_inventory_separates_lens_and_gateway_namespace_groups(monkeypatch):
+    from llm_d_lens.cluster.remediation import cleanup_digest
+
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        lens_namespace="lens-control",
+        gateway_ns="gateway-data",
+        gateway_ns_mode="create",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "gateway:istio": {"state": "installed", "namespace": "gateway-data"},
+            "gateway.authz": {"state": "installed", "namespace": "gateway-data"},
+            "ipp": {"state": "installed", "namespace": "gateway-data"},
+        },
+    )
+
+    inventory = service._build_cleanup_inventory(cluster)
+
+    assert inventory.gateway_namespace == "gateway-data"
+    lens_ids = [op.id for op in inventory.lens_namespace_ops]
+    gateway_ids = [op.id for op in inventory.gateway_ops]
+    assert "lens.namespace" in lens_ids
+    assert "gateway.release.istiod" in lens_ids
+    assert "ipp.release.lens-ipp" in gateway_ids
+    assert "gateway.namespace" in gateway_ids
+    assert "lens.namespace" not in gateway_ids
+    assert gateway_ids.index("ipp.release.lens-ipp") < gateway_ids.index("gateway.namespace")
+    identity = {op.id: op for op in inventory.identity_ops}
+    assert identity["gateway-namespace.rbac.role"].namespace == "gateway-data"
+    assert identity["gateway-namespace.rbac.binding"].namespace == "gateway-data"
+    assert inventory.expected_digest == cleanup_digest(cluster.id, inventory.all_required_ops)
+
+    # The equal namespace layout keeps the legacy single cleanup group.
+    equal_cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="lens-control",
+    )
+    equal_plan = _make_plan(
+        cluster_id=equal_cluster.id,
+        lens_namespace="lens-control",
+        gateway_ns="lens-control",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (equal_plan, "h" * 64))
+    equal_inventory = service._build_cleanup_inventory(equal_cluster)
+    assert equal_inventory.lens_namespace_ops == ()
+    assert {op.id for op in equal_inventory.gateway_ops} >= {
+        "ipp.release.lens-ipp",
+        "gateway.release.istiod",
+        "gateway.namespace",
+    }
+    assert not any(op.id.startswith("gateway-namespace.rbac.") for op in equal_inventory.identity_ops)
+
+
+def test_cleanup_inventory_reused_gateway_namespace_uses_gateway_if_owned(monkeypatch):
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        lens_namespace="lens-control",
+        gateway_ns="gateway-data",
+        gateway_ns_mode="existing",
+        authz_host="10.0.0.9",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, ns: ns == "lens-control")
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "gateway:istio": {"state": "installed", "namespace": "gateway-data"},
+            "gateway.manifests": {"state": "installed", "namespace": "gateway-data"},
+            "gateway.authz": {"state": "installed", "namespace": "gateway-data"},
+            "ipp": {"state": "installed", "namespace": "gateway-data"},
+        },
+    )
+
+    inventory = service._build_cleanup_inventory(cluster)
+    by_id = {op.id: op for op in inventory.gateway_ops}
+
+    assert "gateway.namespace" not in by_id
+    assert by_id["gateway.resource"].kind == "gateway-if-owned"
+    assert by_id["gateway.resource"].namespace == "gateway-data"
+    assert {"gateway.authz_policy", "gateway.authz_service"} <= set(by_id)
+    assert "ipp.release.lens-ipp" in by_id
+    assert "lens.namespace" not in {op.id for op in inventory.gateway_ops}
+    assert "lens.namespace" in {op.id for op in inventory.lens_namespace_ops}
+
+
+@pytest.mark.asyncio
+async def test_deletion_preview_separates_gateway_namespace_options_and_warnings(monkeypatch):
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        lens_namespace="lens-control",
+        gateway_ns="gateway-data",
+        gateway_ns_mode="create",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: [])
+    monkeypatch.setattr(service, "_crd_not_deleted_entries", lambda *_a, **_k: [])
+    locations = {
+        "gateway:istio": {"state": "installed", "namespace": "gateway-data"},
+        "gateway.authz": {"state": "installed", "namespace": "gateway-data"},
+        "ipp": {"state": "installed", "namespace": "gateway-data"},
+    }
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: locations)
+
+    async def keep_monitoring(_cluster_id, _plan, ops):
+        return ops, set()
+
+    monkeypatch.setattr(service, "_filter_uncreated_monitoring_ops", keep_monitoring)
+
+    gateway_only = await service.deletion_preview(
+        cluster,
+        clean_deployments=False,
+        delete_lens_namespace=False,
+        delete_gateway_namespace=True,
+        delete_crds=False,
+    )
+    assert gateway_only["gatewayNamespace"] == "gateway-data"
+    assert gateway_only["options"]["deleteGatewayNamespace"] is True
+    gateway_ids = {op["id"] for op in gateway_only["operations"]}
+    assert "gateway.namespace" in gateway_ids
+    assert "lens.namespace" not in gateway_ids
+    assert "provider_controller_removed" not in {warning["code"] for warning in gateway_only["warnings"]}
+
+    lens_only = await service.deletion_preview(
+        cluster,
+        clean_deployments=False,
+        delete_lens_namespace=True,
+        delete_gateway_namespace=False,
+        delete_crds=False,
+    )
+    assert lens_only["options"]["deleteGatewayNamespace"] is False
+    lens_ids = {op["id"] for op in lens_only["operations"]}
+    assert "lens.namespace" in lens_ids
+    assert "gateway.namespace" not in lens_ids
+    lens_only_warnings = {warning["code"]: warning["message"] for warning in lens_only["warnings"]}
+    assert "gateway_namespace_kept" in lens_only_warnings
+    assert "provider_controller_removed" in lens_only_warnings
+    assert "gateway-data" in lens_only_warnings["provider_controller_removed"]
+    assert any(entry.get("name") == "gateway-data" for entry in lens_only["notDeleted"])
+
+    both = await service.deletion_preview(
+        cluster,
+        clean_deployments=False,
+        delete_lens_namespace=True,
+        delete_gateway_namespace=True,
+        delete_crds=False,
+    )
+    assert "provider_controller_removed" not in {warning["code"] for warning in both["warnings"]}
+
+    # A reused (not Lens-owned) provider release is not reported as removed.
+    locations["gateway:istio"] = {"state": "skipped-existing", "namespace": "gateway-data"}
+    reused_only = await service.deletion_preview(
+        cluster,
+        clean_deployments=False,
+        delete_lens_namespace=True,
+        delete_gateway_namespace=False,
+        delete_crds=False,
+    )
+    assert "provider_controller_removed" not in {warning["code"] for warning in reused_only["warnings"]}
+
+    # A provider without a controller release in the Lens namespace (GKE) has no warning either.
+    locations.clear()
+    locations["gateway:gke"] = {"state": "installed", "namespace": "gateway-data"}
+    gke_plan = _make_plan(
+        cluster_id=cluster.id,
+        lens_namespace="lens-control",
+        gateway_provider="gke",
+        gateway_ns="gateway-data",
+        gateway_ns_mode="create",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (gke_plan, "h" * 64))
+    gke_only = await service.deletion_preview(
+        cluster,
+        clean_deployments=False,
+        delete_lens_namespace=True,
+        delete_gateway_namespace=False,
+        delete_crds=False,
+    )
+    assert "provider_controller_removed" not in {warning["code"] for warning in gke_only["warnings"]}
+    assert not any(op["id"].startswith("gateway.release.") for op in gke_only["operations"])
+
+    # The Gateway option is a no-op when both namespaces are equal.
+    equal_cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="lens-control",
+    )
+    equal_plan = _make_plan(cluster_id=equal_cluster.id, lens_namespace="lens-control", gateway_ns="lens-control")
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (equal_plan, "h" * 64))
+    equal = await service.deletion_preview(
+        equal_cluster,
+        delete_lens_namespace=False,
+        delete_gateway_namespace=True,
+    )
+    assert equal["options"]["deleteGatewayNamespace"] is False
+
+
+def test_deletion_warnings_require_a_selected_lens_owned_provider_release():
+    from llm_d_lens.cluster.remediation import CleanupOperation
+
+    def codes(operations):
+        warnings = service._deletion_warnings(
+            [],
+            clean_deployments=True,
+            delete_lens_namespace=True,
+            delete_crds=False,
+            crds=[],
+            delete_gateway_namespace=False,
+            gateway_namespace="gateway-data",
+            separated=True,
+            operations=operations,
+        )
+        return {warning["code"] for warning in warnings}
+
+    owned = CleanupOperation(
+        id="gateway.release.istiod",
+        title="Uninstall provider",
+        kind="helm_release",
+        name="istiod",
+        namespace="lens-control",
+        lens_owned=True,
+    )
+    reused = CleanupOperation(
+        id="gateway.release.istiod",
+        title="Uninstall provider",
+        kind="helm_release",
+        name="istiod",
+        namespace="lens-control",
+        lens_owned=False,
+    )
+
+    assert "provider_controller_removed" in codes([owned])
+    assert "provider_controller_removed" not in codes([reused])
+    assert "provider_controller_removed" not in codes([])
+
+
+@pytest.mark.asyncio
+async def test_cleanup_cluster_resources_selects_lens_and_gateway_groups_independently(monkeypatch):
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        lens_namespace="lens-control",
+        gateway_ns="gateway-data",
+        gateway_ns_mode="create",
+    )
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: [])
+    monkeypatch.setattr(
+        service,
+        "_cleanup_component_locations",
+        lambda _cid: {
+            "gateway:istio": {"state": "installed", "namespace": "gateway-data"},
+            "gateway.authz": {"state": "installed", "namespace": "gateway-data"},
+            "ipp": {"state": "installed", "namespace": "gateway-data"},
+        },
+    )
+
+    async def keep_monitoring(_cluster_id, _plan, ops):
+        return ops, set()
+
+    monkeypatch.setattr(service, "_filter_uncreated_monitoring_ops", keep_monitoring)
+
+    ran: list[tuple[str, str]] = []
+
+    async def fake_run(op, **_kwargs):
+        ran.append((op.id, op.kind))
+        return CommandResult((), 0, "", "")
+
+    monkeypatch.setattr(service, "_run_delete_operation", fake_run)
+
+    await service._cleanup_cluster_resources(
+        cluster,
+        runner=SimpleNamespace(),
+        delete_lens_namespace=True,
+        delete_gateway_namespace=False,
+    )
+    assert ("lens.namespace", "namespace") in ran
+    assert ("gateway.namespace", "namespace") not in ran
+
+    ran.clear()
+    await service._cleanup_cluster_resources(
+        cluster,
+        runner=SimpleNamespace(),
+        delete_lens_namespace=False,
+        delete_gateway_namespace=True,
+    )
+    assert ("gateway.namespace", "namespace") in ran
+    assert ("lens.namespace", "namespace") not in ran
+
+
+@pytest.mark.asyncio
+async def test_gateway_if_owned_cleanup_only_deletes_a_lens_managed_gateway(monkeypatch):
+    from llm_d_lens.cluster.remediation import CleanupOperation
+
+    op = CleanupOperation(
+        id="gateway.resource",
+        title="Delete Gateway gateway-data/gw",
+        kind="gateway-if-owned",
+        name="gw",
+        namespace="gateway-data",
+        required=True,
+    )
+
+    class _Runner:
+        def __init__(self, get_result: CommandResult):
+            self.get_result = get_result
+            self.commands: list[list[str]] = []
+
+        async def run(self, argv, **_kwargs):
+            command = [str(item) for item in argv]
+            self.commands.append(command)
+            if command[:3] == ["kubectl", "get", "gateway"]:
+                return self.get_result
+            return CommandResult(tuple(command), 0, "", "")
+
+    absent = _Runner(CommandResult((), 0, "", ""))
+    result = await service._run_delete_operation(op, cluster_id="1234abcd", runner=absent, kubeconfig_path=None)
+    assert result.returncode == 0
+    assert len(absent.commands) == 1 and absent.commands[0][:3] == ["kubectl", "get", "gateway"]
+
+    foreign = _Runner(
+        CommandResult(
+            (),
+            0,
+            json.dumps({"metadata": {"labels": {"app.kubernetes.io/part-of": "something-else"}}}),
+            "",
+        )
+    )
+    result = await service._run_delete_operation(op, cluster_id="1234abcd", runner=foreign, kubeconfig_path=None)
+    assert result.returncode == 0
+    assert "not Lens-managed" in result.stdout
+    assert all(command[:3] != ["kubectl", "delete", "gateway"] for command in foreign.commands)
+
+    managed = _Runner(
+        CommandResult(
+            (),
+            0,
+            json.dumps({"metadata": {"labels": {"app.kubernetes.io/part-of": "lens-inference-gateway"}}}),
+            "",
+        )
+    )
+    result = await service._run_delete_operation(op, cluster_id="1234abcd", runner=managed, kubeconfig_path=None)
+    assert result.returncode == 0
+    delete = managed.commands[-1]
+    assert delete[:4] == ["kubectl", "delete", "gateway.gateway.networking.k8s.io", "gw"]
+    assert "--namespace" in delete and delete[delete.index("--namespace") + 1] == "gateway-data"
+
+
+def test_update_cluster_settings_gateway_namespace_follows_preserves_validates_and_is_immutable(monkeypatch):
+    plan_holder = {}
+
+    def fake_lens_update(cluster, lens_namespace):
+        plan = plan_holder["plan"]
+        updated_gateway = (
+            plan.gateway.namespace if plan.gateway.namespace not in {"", cluster.lens_namespace} else lens_namespace
+        )
+        return plan.model_copy(
+            update={
+                "lens_namespace": lens_namespace,
+                "gateway": plan.gateway.model_copy(update={"namespace": updated_gateway}),
+            }
+        )
+
+    def fake_gateway_update(cluster, gateway_namespace, *, base_plan=None):
+        base = base_plan or plan_holder["plan"]
+        return base.model_copy(update={"gateway": base.gateway.model_copy(update={"namespace": gateway_namespace})})
+
+    monkeypatch.setattr(service, "_lens_namespace_plan_update", fake_lens_update)
+    monkeypatch.setattr(service, "_gateway_namespace_plan_update", fake_gateway_update)
+    monkeypatch.setattr(registry, "cluster_kubeconfig_namespace", lambda _cid: "lens-edit")
+
+    captured: dict = {}
+    monkeypatch.setattr(registry, "update_cluster", lambda _cid, **kwargs: captured.update(kwargs) or cluster)
+
+    # A Gateway following the defaulted Lens namespace follows a Lens change.
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="lens-control",
+    )
+    plan_holder["plan"] = _make_plan(cluster_id=cluster.id, lens_namespace="lens-control", gateway_ns="lens-control")
+    monkeypatch.setattr(registry, "require_cluster", lambda _cid: cluster)
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan_holder["plan"], "h" * 64))
+    monkeypatch.setattr(service, "lens_namespace_is_immutable", lambda _cluster: False)
+
+    service.update_cluster_settings(cluster.id, lens_namespace="lens-new")
+    assert captured["lens_namespace"] == "lens-new"
+    assert captured["gateway_namespace"] == "lens-new"
+
+    # A distinct Gateway namespace is preserved when Lens changes.
+    captured.clear()
+    distinct = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    plan_holder["plan"] = _make_plan(cluster_id=distinct.id, lens_namespace="lens-control", gateway_ns="gateway-data")
+    monkeypatch.setattr(registry, "require_cluster", lambda _cid: distinct)
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan_holder["plan"], "h" * 64))
+    service.update_cluster_settings(distinct.id, lens_namespace="lens-new")
+    assert captured["lens_namespace"] == "lens-new"
+    assert "gateway_namespace" not in captured or captured["gateway_namespace"] == "gateway-data"
+
+    # Invalid explicit Gateway namespaces are rejected with 422.
+    with pytest.raises(ClusterOverviewError) as invalid:
+        service.update_cluster_settings(distinct.id, gateway_namespace="Bad_NS")
+    assert invalid.value.status_code == 422
+    assert invalid.value.code == "invalid_gateway_namespace"
+
+    # Immutable clusters reject changing Gateway namespace but accept the same value.
+    monkeypatch.setattr(service, "lens_namespace_is_immutable", lambda _cluster: True)
+    with pytest.raises(ClusterOverviewError) as immutable:
+        service.update_cluster_settings(distinct.id, gateway_namespace="gateway-new")
+    assert immutable.value.status_code == 409
+    assert immutable.value.code == "gateway_namespace_immutable"
+    captured.clear()
+    service.update_cluster_settings(distinct.id, gateway_namespace="gateway-data")
+    assert captured["gateway_namespace"] == "gateway-data"
+
+
+def test_namespace_created_by_lens_raw_plan_fails_closed_without_mode_proof(monkeypatch):
+    from llm_d_lens.db.dao import cluster as cluster_dao_module
+
+    class _FakeDao:
+        def get_component_detections(self, _cluster_id):
+            return {}
+
+    monkeypatch.setattr(cluster_dao_module, "ClusterDao", _FakeDao)
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (None, None))
+    raw = {
+        "lensNamespace": "lens-control",
+        "gateway": {"namespace": "gateway-data", "namespaceMode": "create"},
+    }
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: raw)
+
+    # A raw plan requesting creation (or leaving the default) is not creation
+    # proof; only an explicit "existing" mode proves the namespace preexisted.
+    assert service._namespace_created_by_lens("1234abcd", "lens-control") is None
+    assert service._namespace_created_by_lens("1234abcd", "gateway-data") is None
+
+    raw["lensNamespaceMode"] = "create"
+    assert service._namespace_created_by_lens("1234abcd", "lens-control") is None
+    raw["lensNamespaceMode"] = "existing"
+    assert service._namespace_created_by_lens("1234abcd", "lens-control") is False
+
+    raw["gateway"] = {"namespace": "gateway-data", "namespaceMode": "existing"}
+    assert service._namespace_created_by_lens("1234abcd", "gateway-data") is False
+    raw["gateway"] = {"namespace": "gateway-data"}
+    assert service._namespace_created_by_lens("1234abcd", "gateway-data") is None
+
+    # A raw plan naming neither namespace is not evidence of Lens ownership.
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: {"gateway": {"namespace": "other"}})
+    assert service._namespace_created_by_lens("1234abcd", "lens-control") is None
+
+    # Without a plan, a deterministic default Lens namespace is not creation proof.
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    assert service._namespace_created_by_lens("1234abcd", "lens-system-1234abcd") is None
+
+
+@pytest.mark.asyncio
+async def test_deletion_preview_keeps_gateway_targeted_monitoring_and_hf_ops_when_gateway_kept(monkeypatch):
+    from llm_d_lens.cluster.remediation import CleanupOperation
+
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    hf_op = CleanupOperation(
+        id="hf-secret.namespace",
+        title="Delete HF namespace",
+        kind="namespace",
+        name="gateway-data",
+        namespace=None,
+        required=True,
+    )
+    monitoring_op = CleanupOperation(
+        id="monitoring.release.llmd",
+        title="Uninstall monitoring in gateway-data",
+        kind="helm_release",
+        name="llmd",
+        namespace="gateway-data",
+        required=True,
+    )
+    inventory = SimpleNamespace(
+        plan=None,
+        raw_plan=None,
+        plan_hash_val=None,
+        kubeconfig_ns="lens-edit",
+        marker_namespace=None,
+        non_deletable_namespaces=frozenset(),
+        gateway_namespace="gateway-data",
+        isolated_gateway_ns=False,
+        gateway_ops=(),
+        hf_ops=(hf_op,),
+        plan_secret_in_isolated_gateway=None,
+        plan_secret_in_deleted_ns=None,
+        all_required_ops=(),
+        expected_digest="",
+        monitoring_ops=(monitoring_op,),
+        handoff_ops=(),
+        lens_namespace_ops=(),
+        identity_ops=(),
+    )
+    monkeypatch.setattr(service, "_build_cleanup_inventory", lambda _cluster: inventory)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+
+    async def keep_monitoring(_cluster_id, _plan, ops):
+        return ops, set()
+
+    monkeypatch.setattr(service, "_filter_uncreated_monitoring_ops", keep_monitoring)
+
+    preview = await service.deletion_preview(
+        cluster,
+        delete_lens_namespace=True,
+        delete_gateway_namespace=False,
+    )
+
+    selected = {op["id"] for op in preview["operations"]}
+    assert "monitoring.release.llmd" not in selected
+    assert "hf-secret.namespace" not in selected
+    assert "gateway_namespace_kept" in {warning["code"] for warning in preview["warnings"]}
+
+    with_gateway = await service.deletion_preview(
+        cluster,
+        delete_lens_namespace=True,
+        delete_gateway_namespace=True,
+    )
+    selected_with_gateway = {op["id"] for op in with_gateway["operations"]}
+    assert "monitoring.release.llmd" in selected_with_gateway
+    assert "hf-secret.namespace" in selected_with_gateway
+
+
+@pytest.mark.asyncio
+async def test_deletion_preview_warns_for_protected_and_preexisting_gateway_namespace(monkeypatch):
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+
+    def make_inventory(*, non_deletable):
+        return SimpleNamespace(
+            plan=None,
+            raw_plan=None,
+            plan_hash_val=None,
+            kubeconfig_ns="lens-edit",
+            marker_namespace=None,
+            non_deletable_namespaces=frozenset(non_deletable),
+            gateway_namespace="gateway-data",
+            isolated_gateway_ns=False,
+            gateway_ops=(),
+            hf_ops=(),
+            plan_secret_in_isolated_gateway=None,
+            plan_secret_in_deleted_ns=None,
+            all_required_ops=(),
+            expected_digest="",
+            monitoring_ops=(),
+            handoff_ops=(),
+            lens_namespace_ops=(),
+            identity_ops=(),
+        )
+
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: {})
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+
+    async def keep_monitoring(_cluster_id, _plan, ops):
+        return ops, set()
+
+    monkeypatch.setattr(service, "_filter_uncreated_monitoring_ops", keep_monitoring)
+
+    monkeypatch.setattr(
+        service,
+        "_build_cleanup_inventory",
+        lambda _cluster: make_inventory(non_deletable={"gateway-data"}),
+    )
+    protected = await service.deletion_preview(cluster, delete_gateway_namespace=True)
+    assert "gateway_namespace_protected" in {warning["code"] for warning in protected["warnings"]}
+
+    monkeypatch.setattr(
+        service,
+        "_build_cleanup_inventory",
+        lambda _cluster: make_inventory(non_deletable=set()),
+    )
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: None)
+    preexisting = await service.deletion_preview(cluster, delete_gateway_namespace=True)
+    assert "gateway_namespace_preexisting" in {warning["code"] for warning in preexisting["warnings"]}
+
+
+def test_cleanup_inventory_kept_gateway_namespace_uses_gateway_manifests_ownership(monkeypatch):
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        lens_namespace="lens-control",
+        gateway_ns="gateway-data",
+        gateway_ns_mode="existing",
+        authz_host="10.0.0.9",
+    )
+    locations: dict[str, dict[str, object]] = {}
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, ns: ns == "lens-control")
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: locations)
+
+    # Provider was pre-existing, but Lens created the Gateway manifests.
+    locations.update(
+        {
+            "gateway:istio": {"state": "skipped-existing", "namespace": "gateway-data"},
+            "gateway.manifests": {"state": "installed", "namespace": "gateway-data"},
+        }
+    )
+    installed = service._build_cleanup_inventory(cluster)
+    installed_by_id = {op.id: op for op in installed.gateway_ops}
+    assert installed_by_id["gateway.resource"].kind == "gateway-if-owned"
+    assert "gateway.istio_config" in installed_by_id
+
+    # Lens installed the provider release, but the Gateway manifests were skipped
+    # because an administrator Gateway already existed; only Lens-owned authz
+    # objects may be removed.
+    locations.clear()
+    locations.update(
+        {
+            "gateway:istio": {"state": "installed", "namespace": "gateway-data"},
+            "gateway.manifests": {"state": "skipped-existing", "namespace": "gateway-data"},
+            "gateway.authz": {"state": "installed", "namespace": "gateway-data"},
+            "ipp": {"state": "installed", "namespace": "gateway-data"},
+        }
+    )
+    skipped = service._build_cleanup_inventory(cluster)
+    skipped_by_id = {op.id: op for op in skipped.gateway_ops}
+    assert "gateway.resource" not in skipped_by_id
+    assert "gateway.istio_config" not in skipped_by_id
+    assert "gateway.authz_policy" in skipped_by_id
+    assert "gateway.authz_service" in skipped_by_id
+    lens_by_id = {op.id: op for op in skipped.lens_namespace_ops}
+    assert lens_by_id["gateway.release.istiod"].lens_owned is True
+
+
+@pytest.mark.asyncio
+async def test_envoy_filter_secret_is_cleaned_when_only_gateway_namespace_is_deleted(monkeypatch):
+    cluster = registry.Cluster(
+        id="1234abcd",
+        name="c",
+        description="",
+        created_at="",
+        lens_namespace="lens-control",
+        gateway_namespace="gateway-data",
+    )
+    plan = _make_plan(
+        cluster_id=cluster.id,
+        lens_namespace="lens-control",
+        gateway_provider="envoy-ai-gateway",
+        gateway_ns="gateway-data",
+        gateway_ns_mode="create",
+        gateway_name="lens-inference-gateway",
+    )
+    locations = {
+        "gateway:envoy-ai-gateway": {
+            "state": "installed",
+            "namespace": "lens-control",
+            "controllerNamespace": "lens-control",
+        },
+        "gateway.manifests": {"state": "installed", "namespace": "gateway-data"},
+        "ipp": {"state": "installed", "namespace": "gateway-data"},
+    }
+    monkeypatch.setattr(service, "_safe_load_plan", lambda _cid: (plan, "h" * 64))
+    monkeypatch.setattr(service, "_safe_load_raw_plan", lambda _cid: None)
+    monkeypatch.setattr(service, "_safe_kubeconfig_namespace", lambda _cid: "lens-edit")
+    monkeypatch.setattr(service, "_namespace_created_by_lens", lambda _cid, _ns: True)
+    monkeypatch.setattr(service, "_has_storage_volumes", lambda _cid: False)
+    monkeypatch.setattr(service, "_cluster_deployment_entries", lambda _cid: [])
+    monkeypatch.setattr(service, "_model_service_deletion_preview", lambda _cid: [])
+    monkeypatch.setattr(service, "_lens_installed_crds", lambda _cluster: [])
+    monkeypatch.setattr(service, "_crd_not_deleted_entries", lambda *_a, **_k: [])
+    monkeypatch.setattr(service, "_cleanup_component_locations", lambda _cid: locations)
+
+    async def keep_monitoring(_cluster_id, _plan, ops):
+        return ops, set()
+
+    monkeypatch.setattr(service, "_filter_uncreated_monitoring_ops", keep_monitoring)
+
+    gateway_only = await service.deletion_preview(
+        cluster,
+        delete_gateway_namespace=True,
+        delete_lens_namespace=False,
+    )
+    gateway_only_by_id = {op["id"]: op for op in gateway_only["operations"]}
+    assert "gateway.namespace" in gateway_only_by_id
+    assert "lens.namespace" not in gateway_only_by_id
+    filter_secret = gateway_only_by_id["gateway.envoy_ai_filter_secret"]
+    assert filter_secret["namespace"] == "lens-control"
+    assert filter_secret["name"] == "lens-inference-gateway-gateway-data"
+
+    both = await service.deletion_preview(
+        cluster,
+        delete_gateway_namespace=True,
+        delete_lens_namespace=True,
+    )
+    both_by_id = {op["id"]: op for op in both["operations"]}
+    assert "lens.namespace" in both_by_id
+    assert "gateway.namespace" in both_by_id
+    assert "gateway.envoy_ai_filter_secret" not in both_by_id
+
+    ran: list[tuple[str, str]] = []
+
+    async def fake_run(op, **_kwargs):
+        ran.append((op.id, op.kind))
+        return CommandResult((), 0, "", "")
+
+    monkeypatch.setattr(service, "_run_delete_operation", fake_run)
+    await service._cleanup_cluster_resources(
+        cluster,
+        runner=SimpleNamespace(),
+        delete_gateway_namespace=True,
+        delete_lens_namespace=False,
+    )
+    assert ("gateway.envoy_ai_filter_secret", "secret-if-unowned") in ran
+    assert ("lens.namespace", "namespace") not in ran

@@ -55,11 +55,11 @@ from llm_d_lens.hardware.models import HardwareProfile
 from llm_d_lens.hardware.registry import all_profiles
 
 from .planner import (
+    CPU_CACHE_BUFFER_SHARE,
     AICCandidatePrediction,
-    PlannedCandidate,
     PlanningFacts,
     public_rag_workload,
-    validate_workload_profile,
+    resolve_workload_signals,
 )
 from .planning_requirements import NumericRequirement, enrich_planning_requirements
 
@@ -92,7 +92,7 @@ class ResolvedPlanningFacts(BaseModel):
 
 
 class PlanningHardwareSnapshot:
-    """One discovery attempt shared by a single plan creation."""
+    """One discovery attempt shared only by a single create/refine operation."""
 
     def __init__(self, cluster_id: str) -> None:
         self.cluster_id = cluster_id
@@ -582,7 +582,7 @@ async def resolve_planning_facts(
     hardware_snapshot: PlanningHardwareSnapshot | None = None,
 ) -> ResolvedPlanningFacts:
     """Use a live cluster overview for hard constraints and record other evidence."""
-    validate_workload_profile(requested)
+    requested = resolve_workload_signals(requested)
     cluster = registry.require_cluster(cluster_server_id)
     overview = (
         await hardware_snapshot.get(cluster_server_id)
@@ -646,33 +646,38 @@ async def resolve_planning_facts(
         if item.id == "aic:search" and item.status == "available"
         for prediction in _aic_predictions(item.details.get("configs", []))
     )
-    facts = PlanningFacts(
-        model_weight_gib=requested.model_weight_gib,
-        vram_per_gpu_gib=vram_per_gpu_gib,
-        free_gpu_count=selected_gpu_count,
-        cpu_buffer_gib=cpu_buffer_gib,
-        required_cpu_buffer_gib=requested.required_cpu_buffer_gib,
-        context_length=requested.context_length,
-        gpu_memory_utilization=requested.gpu_memory_utilization,
-        streaming_admission=requested.streaming_admission,
-        ttft_slo_ms=requested.ttft_slo_ms,
-        tpot_slo_ms=requested.tpot_slo_ms,
-        end_to_end_latency_slo_ms=requested.end_to_end_latency_slo_ms,
-        operator_preference=requested.operator_preference,
-        vllm_arguments=requested.vllm_arguments,
-        evidence_ids=tuple(item.id for item in evidence),
-        workload_profile=requested.workload_profile,
-        aic_predictions=aic_predictions,
-        hardware_capacity_mode=requested.hardware_capacity_mode,
-        custom_gpu_count=requested.custom_gpu_count,
-        model_name=model_name or requested.model_name,
-        model_config_dict=model_config_dict,
-        public_rag_evidence=requested.public_rag_evidence,
-        configuration_cases=requested.configuration_cases,
-        configuration_case_status=requested.configuration_case_status,
-        requirements=requested.requirements,
-        objective=requested.objective,
-        max_num_seqs=requested.max_num_seqs,
+    facts = resolve_workload_signals(
+        PlanningFacts(
+            model_weight_gib=requested.model_weight_gib,
+            vram_per_gpu_gib=vram_per_gpu_gib,
+            free_gpu_count=selected_gpu_count,
+            cpu_buffer_gib=cpu_buffer_gib,
+            required_cpu_buffer_gib=requested.required_cpu_buffer_gib,
+            context_length=requested.context_length,
+            gpu_memory_utilization=requested.gpu_memory_utilization,
+            shared_prefix_ratio=requested.shared_prefix_ratio,
+            prefill_heavy=requested.prefill_heavy,
+            use_case=requested.use_case,
+            streaming_admission=requested.streaming_admission,
+            ttft_slo_ms=requested.ttft_slo_ms,
+            tpot_slo_ms=requested.tpot_slo_ms,
+            end_to_end_latency_slo_ms=requested.end_to_end_latency_slo_ms,
+            operator_preference=requested.operator_preference,
+            vllm_arguments=requested.vllm_arguments,
+            evidence_ids=tuple(item.id for item in evidence),
+            workload_profile=requested.workload_profile,
+            aic_predictions=aic_predictions,
+            hardware_capacity_mode=requested.hardware_capacity_mode,
+            custom_gpu_count=requested.custom_gpu_count,
+            model_name=model_name or requested.model_name,
+            model_config_dict=model_config_dict,
+            public_rag_evidence=requested.public_rag_evidence,
+            configuration_cases=requested.configuration_cases,
+            configuration_case_status=requested.configuration_case_status,
+            requirements=requested.requirements,
+            objective=requested.objective,
+            max_num_seqs=requested.max_num_seqs,
+        )
     )
     discovered = _public_rag_hardware(overview)
     facts = enrich_planning_requirements(
@@ -786,10 +791,6 @@ def joint_candidate_rank_key(row: _JointCandidate) -> tuple[float, int, int]:
     )
 
 
-def _joint_offload_budget(facts: PlanningFacts) -> float:
-    return min(8.0, facts.cpu_buffer_gib * 0.25 / facts.free_gpu_count)
-
-
 def _joint_attempt_config(
     base: dict[str, Any],
     worker: dict[str, Any],
@@ -838,18 +839,6 @@ def _finite_number(value: Any) -> float | None:
     return float(value)
 
 
-def _joint_performance_failures(metrics: dict[str, Any], targets: dict[str, float], qps: float | None) -> list[str]:
-    failures = [
-        f"{key} must be at most {limit:g} (observed: {metrics.get(key)})"
-        for key, limit in targets.items()
-        if (value := _finite_number(metrics.get(key))) is None or value > limit
-    ]
-    rate_metric = "goodput_request_throughput_rps" if targets else "request_throughput_rps"
-    if qps is not None and ((rate := _finite_number(metrics.get(rate_metric))) is None or rate < qps):
-        failures.append(f"{rate_metric} must be at least {qps:g} (observed: {metrics.get(rate_metric)})")
-    return failures
-
-
 def _joint_report_candidates(
     report: dict[str, Any],
     config: dict[str, Any],
@@ -867,7 +856,9 @@ def _joint_report_candidates(
     host_blocks = kv_cache.get("host_offload", {}).get("num_host_blocks")
     router = config["router"]["policy"]
     allowed_routers = router["choices"] if isinstance(router, dict) else [router]
+    rate_metric = "goodput_request_throughput_rps" if targets else "request_throughput_rps"
     candidates: dict[tuple[int, ...], _JointCandidate] = {}
+    raw_scores: dict[tuple[int, ...], float] = {}
     for row in report["candidates"]:
         if row["status"] != "feasible":
             continue
@@ -904,19 +895,24 @@ def _joint_report_candidates(
         if any(count not in replicas_by_tp[tp] for count in replicas.values()):
             continue
         metrics = row["metrics"]
-        if _joint_performance_failures(metrics, targets, qps):
+        if any(
+            (actual := _finite_number(metrics.get(key))) is None or actual > value for key, value in targets.items()
+        ):
+            continue
+        if qps is not None and ((rate := _finite_number(metrics.get(rate_metric))) is None or rate < qps):
             continue
         used_gpus = _finite_number(row.get("used_gpus"))
         score = _finite_number(row.get("score"))
-        if used_gpus is None or used_gpus < 1 or not used_gpus.is_integer() or score is None:
+        if used_gpus is None or not used_gpus.is_integer() or used_gpus < 1 or score is None:
             continue
         aggregated = engine["mode"] == "aggregated"
         prefix_routing = router_policy == "kv_router"
-        candidate_key = (tp, *replicas.values(), prefix_routing)
-        existing = candidates.get(candidate_key)
-        if existing is not None and (score, -used_gpus) <= (existing["optimization_score"], -existing["used_gpus"]):
+        key = (tp, *replicas.values(), prefix_routing)
+        existing = candidates.get(key)
+        if existing is not None and (score, -used_gpus) <= (raw_scores[key], -existing["used_gpus"]):
             continue
-        candidates[candidate_key] = {
+        raw_scores[key] = score
+        candidates[key] = {
             "provider_ref": "optimized-baseline" if aggregated else "pd-disaggregation",
             "tensor_parallel_size": tp,
             "replicas": replicas["aggregated" if aggregated else "decode"],
@@ -925,7 +921,7 @@ def _joint_report_candidates(
             "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB if host_blocks is not None else None,
             "prefix_routing": prefix_routing,
             "used_gpus": int(used_gpus),
-            "optimization_score": score,
+            "optimization_score": round(score, 1),
             "metrics": {
                 key: _finite_number(metrics.get(key))
                 for key in (
@@ -940,129 +936,8 @@ def _joint_report_candidates(
     return list(candidates.values()), None
 
 
-async def simulate_joint_adaptation(
-    evidence: PlanningEvidence, facts: PlanningFacts, candidate: PlannedCandidate
-) -> tuple[dict[str, Any], _JointCandidate | None]:
-    """Evaluate one placeable variant with the original joint workload and objective."""
-    attempt: dict[str, Any] = {"candidate_id": candidate.id}
-    mode = {"optimized-baseline": "aggregated", "pd-disaggregation": "disaggregated"}.get(candidate.provider_ref)
-    tp = candidate.tensor_parallel_size
-    requested_cache = candidate.native_cpu_cache_gib
-    offload = requested_cache is not None
-    feature_search = evidence.details["feature_search"]
-    if (
-        mode is None
-        or tp not in (1, 2, 4, 8)
-        or (
-            mode == "disaggregated"
-            and (candidate.prefill_tensor_parallel_size != tp or candidate.prefill_replicas is None)
-        )
-        or (offload and not feature_search["cpu_kv_offload"])
-        or (candidate.prefix_routing and not feature_search["prefix_routing"])
-    ):
-        return {**attempt, "failure": "Configuration is outside the supported joint simulation space."}, None
-
-    template = next(
-        (run["input"] for run in evidence.details["runs"] if run["input"]["engine"]["mode"] == mode),
-        None,
-    )
-    if template is None:
-        return {**attempt, "failure": "No joint simulation input exists for this serving mode."}, None
-    config = deepcopy(template)
-    workers = config["engine"]["workers"]
-    # Merged search inputs can share one worker dict across both roles.
-    config["engine"]["workers"] = {role: deepcopy(worker) for role, worker in workers.items()}
-    block_size = next(iter(workers.values()))["kv_cache"]["block_size"]
-    kv_by_tp: dict[int, int] = {}
-    host_blocks = None
-    try:
-        if requested_cache is not None:
-            from aisim.capacity import estimate_kv_bytes_per_token
-
-            kv_bytes = await asyncio.to_thread(
-                estimate_kv_bytes_per_token, config["engine"]["model"], tp_size=tp, pp_size=1
-            )
-            kv_by_tp[tp] = kv_bytes
-            budget = min(requested_cache, _joint_offload_budget(facts))
-            host_blocks = int(budget * _GIB) // (block_size * kv_bytes * tp)
-            if not host_blocks:
-                return {**attempt, "failure": "CPU KV offload budget does not fit one cache block."}, None
-        role_replicas = {
-            role: candidate.prefill_replicas if role == "prefill" else candidate.replicas for role in workers
-        }
-        for role, worker in config["engine"]["workers"].items():
-            worker["parallelism"]["tensor"]["choices"] = [tp]
-            worker["parallelism"]["replicas"]["choices"] = [role_replicas[role]]
-            cache = worker["kv_cache"]
-            previous_offload = cache.pop("host_offload", None)
-            cache["bytes_per_token"] = kv_by_tp[tp] if host_blocks is not None else "auto"
-            if host_blocks is not None:
-                cache["host_offload"] = {
-                    **(previous_offload or {}),
-                    "scope": "dp_rank_local",
-                    "num_host_blocks": host_blocks,
-                    "d2h_bandwidth_gbps": 32,
-                    "h2d_bandwidth_gbps": 32,
-                }
-        policy = "kv_router" if candidate.prefix_routing else "round_robin"
-        config["router"]["policy"] = {"choices": [policy]}
-        config["optimizer"]["max_trials"] = 1
-        attempt["input"] = config
-        report = await dynamo_recommend(config)
-        attempt["counts"] = report.get("counts")
-        rows, fallback = _joint_report_candidates(
-            report,
-            config,
-            {tp: [count for count in role_replicas.values() if count is not None]},
-            kv_by_tp,
-            {},
-            None,
-        )
-    except (AICError, TimeoutError, ValueError, KeyError, TypeError) as error:
-        logger.info("Joint adaptation simulation failed for %s: %s", candidate.id, error)
-        return {**attempt, "failure": str(error) or type(error).__name__}, None
-
-    row = next(
-        (
-            row
-            for row in rows
-            if all(row[field] == getattr(candidate, field) for field in JOINT_TOPOLOGY_FIELDS)
-            and row["used_gpus"] == candidate.required_gpus
-            and row["prefix_routing"] == bool(candidate.prefix_routing)
-        ),
-        None,
-    )
-    if row is None:
-        return {**attempt, "failure": fallback or "No feasible simulation result matched the exact variant."}, None
-    attempt["result"] = row
-    failures = _joint_performance_failures(
-        row["metrics"],
-        evidence.details["simulated_p95_targets"],
-        facts.workload_profile.request_rate if facts.workload_profile else None,
-    )
-    if failures:
-        return {**attempt, "failure": "; ".join(failures)}, None
-    return attempt, row
-
-
-async def manual_joint_search(
-    resolved: ResolvedPlanningFacts,
-    model: str,
-    *,
-    max_num_seqs: int,
-    max_num_batched_tokens: int,
-    provider_ref: str | None,
-    allow_cpu_offload: bool = True,
-    allow_prefix_routing: bool = True,
-    require_cpu_offload: bool = False,
-    require_prefix_routing: bool = False,
-) -> PlanningEvidence:
-    from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
-
-    facts = resolved.facts
-    if not allow_cpu_offload and not allow_prefix_routing:
-        raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
+def _resolve_joint_workload(facts: PlanningFacts) -> tuple[SyntheticSessionSource, int, float | None]:
+    """Validate and resolve token counts, shared-prefix ratio, and load for joint search."""
     profile = facts.workload_profile
     traffic: dict[str, Any] = {"type": "synthetic-session", "session": {"turns": 2, "prefix_groups": 8}}
     if profile:
@@ -1085,39 +960,56 @@ async def manual_joint_search(
     ratio = source.session.shared_prefix_ratio
     if ratio > 0 and source.new_input_tokens_per_turn * ratio < _MIN_SHARED_PREFIX_TOKENS:
         raise ValueError("Joint recommendation needs at least one 16-token shared block.")
+    concurrency_value = profile.concurrency if profile else None
+    qps = profile.request_rate if profile else None
+    if concurrency_value is not None and qps is not None:
+        raise ValueError("Joint recommendation requires either concurrency or QPS, not both.")
+    if qps is not None and (_finite_number(qps) is None or qps <= 0):
+        raise ValueError("Joint recommendation requires a positive finite QPS.")
+    if concurrency_value is not None and (
+        _finite_number(concurrency_value) is None
+        or not 1 <= concurrency_value <= 1024
+        or int(concurrency_value) != concurrency_value
+    ):
+        raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
+    concurrency = int(concurrency_value) if concurrency_value is not None else 1
+    return source, concurrency, qps
+
+
+async def manual_joint_search(
+    resolved: ResolvedPlanningFacts,
+    model: str,
+    *,
+    max_num_seqs: int,
+    max_num_batched_tokens: int,
+    provider_ref: str | None,
+    allow_cpu_offload: bool = True,
+    allow_prefix_routing: bool = True,
+    require_cpu_offload: bool = False,
+) -> PlanningEvidence:
+    from aisim.capacity import estimate_kv_bytes_per_token
+    from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
+
+    facts = resolved.facts
+    if not allow_cpu_offload and not allow_prefix_routing:
+        raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
     if facts.free_gpu_count < 1:
         raise ValueError("Joint recommendation requires available accelerators.")
     if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
         raise ValueError("Joint recommendation supports aggregated vLLM or P/D serving.")
+    source, concurrency, qps = _resolve_joint_workload(facts)
     hardware = _aic_system(resolved.cluster_snapshot.get("hardware") or {})
     try:
         backend_version = resolve_backend_version(hardware, "vllm")
     except NoPerfDatabase as error:
         raise ValueError(f"No AISimulate vLLM performance database is available for {hardware}.") from error
     block_size = 16
-    concurrency_value = profile.concurrency if profile else None
-    qps = profile.request_rate if profile else None
-    if concurrency_value is not None and qps is not None:
-        raise ValueError("Joint recommendation requires either concurrency or QPS, not both.")
-    if qps is not None and (isinstance(qps, bool) or not isfinite(qps) or qps <= 0):
-        raise ValueError("Joint recommendation requires a positive finite QPS.")
-    if concurrency_value is not None and (
-        (finite_concurrency := _finite_number(concurrency_value)) is None
-        or not 1 <= finite_concurrency <= 1024
-        or not finite_concurrency.is_integer()
-    ):
-        raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
-    load: dict[str, str | int | float]
-    stop_sessions = 64
-    if qps is not None:
-        load = {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
-    elif concurrency_value is not None:
-        concurrency = int(concurrency_value)
-        load = {"type": "concurrency", "concurrency": concurrency}
-        stop_sessions = max(stop_sessions, 4 * concurrency)
-    else:
-        load = {"type": "concurrency"}
-    budget = _joint_offload_budget(facts) if allow_cpu_offload else 0
+    load = (
+        {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
+        if qps is not None
+        else {"type": "concurrency", "concurrency": concurrency}
+    )
+    budget = min(8.0, facts.cpu_buffer_gib * CPU_CACHE_BUFFER_SHARE / facts.free_gpu_count) if allow_cpu_offload else 0
     offload_search_enabled = allow_cpu_offload and budget >= 1
     if (require_cpu_offload or (allow_cpu_offload and not allow_prefix_routing)) and not offload_search_enabled:
         raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")
@@ -1175,7 +1067,7 @@ async def manual_joint_search(
         "traffic": {
             "source": source.model_dump(exclude_unset=True),
             "load": load,
-            "stop": {"sessions": stop_sessions},
+            "stop": {"sessions": max(64, 4 * concurrency)},
         },
         "engine": {
             "model": model,
@@ -1296,18 +1188,13 @@ async def manual_joint_search(
         if configs and all("unsupported" in config for config in configs):
             raise ValueError("AISimulate has no supported topology for this joint search on the selected hardware.")
         raise ValueError("No evaluated topology met the selected joint-search feature constraints.")
-    if require_prefix_routing and not any(candidate["prefix_routing"] for candidate in results):
-        raise ValueError("No evaluated topology supports the required prefix routing.")
     return PlanningEvidence(
         id=JOINT_SEARCH_ID,
         source="aic",
         status="available",
         details={
             "runs": configs,
-            "candidates": [
-                {**row, "optimization_score": round(row["optimization_score"], 1)}
-                for row in sorted(results, key=joint_candidate_rank_key)
-            ],
+            "candidates": sorted(results, key=joint_candidate_rank_key),
             "optimization_target": optimization_target,
             "simulated_p95_targets": targets,
             "deployment_router": "llm-d EPP",

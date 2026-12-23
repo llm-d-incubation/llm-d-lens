@@ -62,8 +62,8 @@ Use **Generate plan** or **Generate plan with AI**; there is no Guide selector.
 Optional **Workload & limits** fields include context length, an accelerator ceiling,
 one load target (**Concurrency** or **QPS**), mean input and output tokens, a shared
 input-prefix percentage, and P95 TTFT/TPOT targets. Blank values use labeled
-synthetic defaults; joint search uses the workload profile's shared-prefix ratio
-if available and otherwise assumes no shared prefix. Model context is
+synthetic defaults; an unspecified shared-prefix ratio uses the workload profile if
+available and otherwise defaults to 0%. Model context is
 not treated as observed input length, and estimates are not measurements. You can
 correct prefill and prefix assumptions after planning under **Deployment settings**.
 
@@ -118,7 +118,7 @@ admits from free KV cache and
 `--max-num-seqs`, then prefers topologies whose replicas admit the target. In both
 modes, when AIC supports the model and hardware, its load-target recommendations size
 the topologies instead; when it does not, planning continues with this KV-capacity
-sizing. A request rate (QPS) requires AIC or AISimulate support in Agentic and Manual joint search.
+sizing. A request rate (QPS) requires support from the active simulator (AIC or AISimulate).
 
 **Model parameters** shows the selected model's defaults: tool calling, tool parser,
 reasoning parser, runtime dtype, chat template and additional engine arguments.

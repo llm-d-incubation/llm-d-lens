@@ -358,9 +358,14 @@ are equal, the simulator order is preserved.
 The QPS search offers 5% extra
 load and requires at least the requested rate in simulated completed requests
 (or simulated goodput when latency targets are provided).
-No joint result does not trigger a plain-topology fallback. Source validation
-requires the planned topology and only the candidate's selected offload/routing features, and
-does not reuse simulated metrics as deployment SLA evidence.
+If the selected search returns no usable candidates, both Manual and Agentic
+planning look for compatible historical evidence. If none qualifies, both modes
+offer a deterministic, minimum-GPU aggregated draft that meets the hard constraints,
+or report an error if no such draft fits. The API labels this result `default_draft`:
+it is not AI-ranked and does not establish performance or SLA compliance. Source
+validation requires the planned topology and only the candidate's selected
+offload/routing features, and does not reuse simulated metrics as deployment SLA
+evidence.
 
 #### Full Guide source composition
 
@@ -527,10 +532,7 @@ set to its `digest`. Unknown preflight constraints require explicit `acknowledge
 The execution response contains `deployment_run_id`. Generation is not a guarantee of
 admission or readiness. Legacy approval remains compatible.
 
-The legacy `/refine` and `/refine/stream` operations are no longer available.
-Create a new plan with updated requirements or preferences instead.
-Creation requests without `requirements` use non-joint search, without CPU KV
-offload or prefix routing search dimensions.
+To change structured requirements, create another plan.
 Completed new runs/revisions are recoverable from snapshots through the existing
 `GET /api/agentic-deployments/{run_id}` endpoint.
 
@@ -901,11 +903,11 @@ Python deployment providers use `guide_overlays` (above) and
 `llm_d_lens.hardware.resolver.deployment_mode(profile, access_mode)` for the
 corresponding source and hardware contracts.
 
-Agentic creation streams use `llm_d_lens.agentic.streaming.planning_stream_response`. The route retains principal resolution and expected-error classification. Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels and awaits unfinished planning. Gateway operation/log streams remain separate.
+Agentic plan creation streams use `llm_d_lens.agentic.streaming.planning_stream_response`.
+Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels
+and awaits unfinished planning. Gateway operation/log streams remain separate.
 
-Agentic mode requires an AI proposal. If the submission fails after evidence
-collection, the generator retries once using the same evidence, without rerunning
-search. A second failure stops plan creation; it does not switch to Manual mode.
+If the plan changes while approval is in progress, reload it before retrying.
 Selecting an alternative updates the decision's SLO status and
 evidence to that candidate without rewriting the earlier audit snapshot.
 Approval leaves `awaiting_approval` before submitting to Deploy, so the same plan
@@ -976,7 +978,7 @@ claims of document retrieval capability. The existing private diagnostic adapter
 is unaffected.
 
 Creation validates the registered model-cache storage volume without requiring
-downloaded model files.
+downloaded model files. Refinement likewise skips download-readiness checks.
 Approval requires a ready cached model, resolves its current credential policy,
 refreshes resource validation and requires explicit user approval.
 

@@ -46,9 +46,9 @@ and [user guide](../site/i18n/en/docusaurus-plugin-content-docs/current/user-gui
 > `POST /prepare` / `POST /images/prepull` / `POST /crds` / `POST /lws`
 > mutations described in this subsection are pre-M5 design. The current flow is
 > draft registration, plan save, permission check/remediation, operation
-> execution and atomic completion. See
-> [cluster-permission-preflight-design.md](cluster-permission-preflight-design.md)
-> and the [Clusters API manual](../site/i18n/en/docusaurus-plugin-content-docs/current/api-reference/modules/clusters.mdx).
+> execution and atomic completion. See the permission handoff, component
+> detection and operation satisfaction sections below and the
+> [Clusters API manual](../site/i18n/en/docusaurus-plugin-content-docs/current/api-reference/modules/clusters.mdx).
 
 #### Goals
 
@@ -290,7 +290,7 @@ class Cluster:
     created_at: str
     proxy: ProxyConfig | None = None  # new; see below
     lens_namespace: str | None = (
-        None  # unified namespace for every namespaced Lens component
+        None  # Lens control-plane namespace; Gateway namespace defaults to it
     )
     llm_d_ref: str | None = None  # new: llm-d version or commit SHA
     llm_d_lensmark_ref: str | None = None  # new: llm-d-benchmark version or commit SHA
@@ -807,9 +807,10 @@ repo id      [meta-llama/Llama-3.1-8B-Instruct]
 revision     [main]
 
 ── Storage location (required) ────────────────────────────
-A new Storage volume is always created — the following is exactly the same as
-the Storage page's "New volume" form, with no default values; the user must fill
-out everything manually:
+A Storage volume is either reused as an adopted (`adoptExisting`) volume or
+created new — when created, the following is exactly the same as the Storage
+page's "New volume" form, with no default values; the user must fill out
+everything manually:
     kind          ( ) local-disk  ( ) nfs  ( ) ... (same as StorageVolumeCreateRequest)
     capacity      [__________]  (required, no default)
     hostPath      [__________]  (required when kind=local-disk, no default)
@@ -978,22 +979,54 @@ See the [database design](database-design.md) for relational boundaries.
 
 <!-- /design-part: wizard -->
 
-## Unified lens namespace and deployment namespace pool
+## Lens namespace, Gateway namespace and deployment namespace pool
 
 This section supersedes the earlier scattered per-component namespaces
 (`lens-gateway-<id8>`, `lens-monitoring-<id8>`, `lens-storage-<id8>`,
 `lens-images`, `lws-system`, provider namespaces, accelerator namespaces, and
 `llmd-*` deployment namespaces). It applies only to clusters registered with the
 current release. There is no migration: a cluster registered by an older release
-must be removed from Lens and registered again, and the permission preflight
-design describes the handoff.
+must be removed from Lens and registered again, and the permission handoff
+sections below describe the handoff.
 
-### Lens namespace
+### Lens namespace and Gateway namespace
 
-One namespace per cluster holds every namespaced Lens component. The wizard asks
-for it in the basics step; the default is `lens-system-<short cluster id>` (for
-example `lens-system-283db094`) and the user may choose another DNS-1123 label.
-The plan field is `lensNamespace` and is mirrored to `clusters.lens_namespace`.
+Each cluster has two logical namespaces. The **Lens namespace** holds the Lens
+control plane; the optional **Gateway namespace** holds the shared Gateway data
+plane. The two are equal by default: when no separate Gateway namespace is
+chosen, every namespaced component installs in the one Lens namespace and
+behavior is unchanged. When they differ, the shared Gateway and its companion
+objects move to the Gateway namespace:
+
+- **Lens namespace** (`plan.lensNamespace`, mirrored to
+  `clusters.lens_namespace`): provider control-plane releases Lens installs,
+  node inotify DaemonSet, KEDA/LWS, accelerator drivers and exporters, storage
+  PV/PVCs and model-cache Jobs, HF token Secret, image pre-pull, monitoring
+  stack and dashboards, the `lens-admin-verification` administrator record, and
+  handoff markers.
+- **Gateway namespace** (`plan.gateway.namespace`, mirrored to
+  `clusters.gateway_namespace`): the shared `Gateway` custom resource and
+  provider companion objects, ext_authz Service/Endpoints and policies,
+  exposure discovery targets, the IPP Helm release, and model-service routes,
+  model maps, and ConfigMaps.
+
+The wizard asks for the Lens namespace in the basics step; the default is
+`lens-system-<short cluster id>` (for example `lens-system-283db094`) and the
+user may choose another DNS-1123 label. The **Gateway** step has an optional
+`Gateway namespace` input whose placeholder is `Same as Lens namespace (<lens
+namespace>)`: an empty value follows the Lens namespace, and an explicit value
+separates the data plane. The field is disabled once immutable. The plan field
+`gateway.namespace` is therefore optional: omitted or empty means "follow the
+Lens namespace"; normalization stores the effective value in
+`plan.gateway.namespace`. When the namespaces differ, the plan adds
+`lensNamespaceMode` (`"create"` | `"existing"`) to distinguish a Lens-created
+Lens namespace from a reused one. When the namespaces are equal it follows
+`gateway.namespaceMode` and is excluded from the canonical plan JSON/hash, so
+existing plan hashes and `PLAN_VERSION` remain unchanged. A separated gateway
+also adds the `lens.namespace` create-if-absent operation in `prepare` when
+`lensNamespaceMode` is `"create"`; the node inotify DaemonSet targets the Lens
+namespace and depends on `lens.namespace` when separate (or on
+`gateway.namespace` in equal create mode).
 
 `validate_lens_namespace` runs on `POST /clusters`, `PATCH /clusters/{id}`, and
 `PUT /plan`:
@@ -1007,25 +1040,46 @@ The plan field is `lensNamespace` and is mirrored to `clusters.lens_namespace`.
   non-deletable;
 - it must not use the reserved deployment pool prefix `lens-deploy-`.
 
+`validate_gateway_namespace` runs when the Gateway namespace differs from the
+Lens namespace:
+
+- the value must be a DNS-1123 label of at most 63 characters;
+- it must not start with the reserved `lens-deploy-` pool prefix;
+- protected/system namespaces are rejected in `create` mode (except the
+  kubeconfig's own namespace) and allowed in `existing` (reuse) mode.
+
 The Lens namespace is immutable once the cluster is finalized (`draft=false`),
 once its execution has started (an execution token or start timestamp exists),
 or once the operation ledger is non-empty. `PATCH /clusters/{id}` and
 `PUT /plan` return `409 lens_namespace_immutable` when a request tries to change
-it after that point. `GET /clusters/{id}` exposes
-`lensNamespaceImmutable` so clients can disable the control before submitting.
+it after that point. The Gateway namespace is immutable at the same point;
+changing it returns `409 gateway_namespace_immutable`. `GET /clusters/{id}`
+exposes `lensNamespaceImmutable` so clients can disable both namespace controls
+before submitting.
 
 In the wizard, the Step 1 field is disabled with an explanation once the server
-reports the namespace immutable. The monitoring and Grafana namespaces are
+reports the namespace immutable, and the Gateway step's namespace input is
+disabled at the same point. The monitoring and Grafana namespaces are
 independent, editable fields (see below); storage and image pre-pull cannot
 diverge from the Lens namespace. The HF token step shows the Secret's explicit
-namespace instead when it references an existing external Secret.
+namespace instead when it references an existing external Secret. Changing the
+Gateway namespace re-runs reuse inspection for the gateway/authz scope (the
+inspection cache key includes the Gateway namespace); resume restores the Gateway
+namespace and modes, and Review shows the effective Gateway namespace.
 
-A Lens namespace is also unique among live registrations for one Kubernetes API
-server. `POST /clusters`, `PATCH /clusters/{id}`, and `PUT /plan` return
-`409 lens_namespace_in_use`, naming the other cluster, when another draft or
-active cluster whose kubeconfig points at the same server endpoint already owns
-the namespace. Deleting the other cluster releases the namespace for reuse.
-Different API servers may use the same Lens namespace.
+A Lens or Gateway namespace is unique among live registrations for one
+Kubernetes API server. `POST /clusters`, `PATCH /clusters/{id}`, and `PUT /plan`
+return `409 lens_namespace_in_use` (Lens namespace conflict) or
+`409 gateway_namespace_in_use` (Gateway namespace conflict), naming the other
+cluster, when another draft or active cluster whose kubeconfig points at the same
+server endpoint already uses the namespace as its Lens namespace or Gateway
+namespace. Deleting the other cluster releases the namespace for reuse.
+Different API servers may use the same namespace. On `PATCH /clusters/{id}`,
+changing `lensNamespace` makes a Gateway namespace that was defaulted or equal to
+the old Lens namespace follow it; an explicitly distinct Gateway namespace is
+preserved. Invalid Gateway namespaces return `422 invalid_gateway_namespace` on
+registry update or reuse inspection; plan validation returns `400 plan_invalid`
+from `PUT /plan` and `422 plan_invalid` when a PATCH rewrites the stored plan.
 
 ### Permission handoff artifacts for the Lens namespace
 
@@ -1050,7 +1104,16 @@ When the shared Gateway lives in the Lens namespace, the same Role must also
 grant the edit identity `httproutes` and `configmaps` get/list/create/update/
 patch/delete there: the identity publishes model-service routes and model maps
 itself. Reusing a kept namespace revalidates these route writes and surfaces the
-same `lens-namespace.rbac` administrator step when they are missing. The
+same `lens-namespace.rbac` administrator step when they are missing.
+
+When the Gateway namespace is separate, the grants split across two namespaces:
+the Lens namespace keeps `lens-namespace-operator`, and the Gateway namespace
+gets a second per-cluster Role `lens-gateway-operator-<cluster8>` through the
+synthetic `gateway-namespace.rbac` operation. The gateway Role covers route
+writes/HTTPRoute/authz/IPP reads and writes there and has no marker rule. The
+administrator script generates both Role blocks when needed. A silent reuse with
+both namespaces existing needs only those Roles/RoleBindings, and a protected or
+system Gateway namespace is allowed only in `existing` mode. The
 model-service administrator handoff reconciles the Role additively with `kubectl
 auth reconcile`, so an existing grant is extended rather than replaced. A
 member-namespace `ReferenceGrant` or `InferenceModelRewrite` that Lens applies
@@ -1074,6 +1137,8 @@ what the identity may do inside one namespace:
 
 - `lens-namespace-operator` in the Lens namespace (namespaced plan checks,
   marker read, and the admin-verification record read);
+- `lens-gateway-operator-<cluster8>` in a separate Gateway namespace (route
+  writes/HTTPRoute/authz/IPP reads and writes there; no marker rule);
 - `lens-storage-operator` in the storage/model-cache namespace;
 - `lens-monitoring-operator-<sha256(lens namespace)[:8]>` in a reused
   monitoring/Grafana namespace (`pods` get/list and `pods/portforward` create,
@@ -1088,7 +1153,9 @@ what the identity may do inside one namespace:
   namespace, and discovered by live detection.
 
 `lens-namespace-operator` and `lens-storage-operator` stay with the Lens
-namespace and are removed when that namespace is deleted. When an administrator
+namespace and are removed when that namespace is deleted.
+`lens-gateway-operator-<cluster8>` stays with the Gateway namespace and is
+removed when that namespace is deleted or kept for reuse otherwise. When an administrator
 script runs, applying the RoleBinding replaces its subject with the current
 kubeconfig identity, so re-registering with a different identity updates the
 grant instead of retaining the old subject. Cluster deletion removes the
@@ -1149,7 +1216,20 @@ Plan and cleanup manifests are serialized with a YAML dumper that keeps
 numeric-looking or id-like strings (for example `"001"`, `"1.0"`, `"true"`)
 quoted, so Kubernetes receives strings rather than numbers or booleans.
 
-Lens installs all of the following into that namespace:
+When the Gateway namespace is separate, the split is:
+
+- **Lens namespace:** provider control-plane releases, LeaderWorkerSet (LWS),
+  KEDA, Node Feature Discovery, DRA drivers, device plugins, hardware and
+  accelerator exporters, storage PV/PVCs and model-cache Jobs, the HF token
+  Secret, the image pre-pull and node inotify DaemonSets, monitoring, the
+  `lens-admin-verification` record, and handoff markers.
+- **Gateway namespace:** the shared `Gateway` custom resource, provider
+  companion objects, the ext_authz Service/Endpoints and policies, exposure
+  discovery targets, the Inference Payload Processor (IPP) Helm release, and
+  model-service HTTPRoutes, model maps, and ConfigMaps.
+
+When the namespaces are equal, Lens installs all of the following into the Lens
+namespace:
 
 - the Gateway provider (Envoy AI Gateway, Istio, or Agent Gateway), the shared
   `Gateway`, and the `ext_authz` resources;
@@ -1277,7 +1357,8 @@ To let Lens detect a reused Prometheus directly, the edit identity needs
 Kubernetes `edit` role does not include it.
 
 Cluster-scoped resources (CRDs, PVs, ClusterRoles, ClusterRoleBindings) are
-unaffected by the namespace choice. The IPP is Lens-owned in the Lens namespace.
+unaffected by the namespace choice. The IPP is Lens-owned in the Gateway
+namespace (which defaults to the Lens namespace).
 
 ### Component detection before install
 
@@ -1317,17 +1398,32 @@ Additional rules:
   them so a fixed cluster is not stuck with an old failure.
 - The administrator script snapshots the cluster-scoped CRDs before an install
   and records only CRDs it actually created. Cluster deletion uses that record as
-  ownership proof, together with the namespace creation proof recorded in the
-  handoff marker.
+  ownership proof.
+- Namespace-creation proof is stored evidence only. Lens records
+  `createdByLens: true` when it creates a namespace and `createdByLens: false`
+  when it observes a skipped existing namespace or skips a create-if-absent
+  operation. Deletion deletes a namespace only when stored proof says Lens
+  created it; a plan `create` mode, a default Lens-generated name, or a missing
+  record is a request rather than proof. An explicit `namespaceMode: existing`
+  on the plan, raw plan, or administrator record proves the namespace is
+  operator-supplied and prevents deletion.
 - When a reused GatewayClass already exists, Lens does not install a second
   provider copy; it records the namespace/controller location and reuses it.
+- Gateway detection records `metadata.lensOwned` in both live detection and
+  the administrator script/kubectl-marker path (`true` only when the Gateway
+  carries Lens's `app.kubernetes.io/part-of=lens-inference-gateway` label,
+  `false` for an administrator-owned or unlabelled Gateway) so cleanup can
+  gate per-Gateway resources on ownership.
 
-An edit identity is expected to read its own lens namespace, not the whole
-cluster. Detection reads Deployments, StatefulSets, DaemonSets, Services,
-Endpoints, Pods, ServiceAccounts, Gateways, and HTTPRoutes namespace-scoped
-(plus Prometheus/ServiceMonitor CRs when the monitoring stack lives there); it
-never reads Secrets. Namespace, IPP, Prometheus/Grafana, shared Gateway, and
-inotify DaemonSet are therefore detected and reused without an administrator.
+An edit identity is expected to read its own Lens namespace and Gateway
+namespace, not the whole cluster. Detection reads Deployments, StatefulSets,
+DaemonSets, Services, Endpoints, Pods, ServiceAccounts, Gateways, and HTTPRoutes
+namespace-scoped in those namespaces (plus Prometheus/ServiceMonitor CRs when the
+monitoring stack lives there); it never reads Secrets. Namespace, IPP,
+Prometheus/Grafana, shared Gateway, and inotify DaemonSet are therefore detected
+and reused without an administrator. Gateway candidates, Gateway components, and
+authz are read from the Gateway namespace; accelerators, monitoring, HF Secret,
+storage, and inotify stay in the Lens namespace.
 Cluster-wide components the edit identity cannot list are reported as unknown:
 the administrator script checks them first and installs only when missing, so an
 existing installation is reused rather than duplicated. A shared Gateway is
@@ -1363,8 +1459,9 @@ a real conflict is stale, never reused. Drafts never persist the UID; the
 completion path records it, after which request-time `/gateway/<uid>` resolution
 works. `gateway.authz` is a permission-driven `lens_fallback` operation: when the
 identity can write the provider policy and the `lens-authz` Service/Endpoints in
-the Lens namespace, Lens renders the UID path itself; otherwise the operation is
-promoted to an administrator task (fail closed).
+the Gateway namespace (which defaults to the Lens namespace), Lens renders the
+UID path itself; otherwise the operation is promoted to an administrator task
+(fail closed).
 
 When a restricted identity cannot list cluster-scoped CRDs, CRD presence falls
 back to API discovery (`kubectl api-resources`): every required resource served
@@ -1395,9 +1492,22 @@ unmodeled limitation.
 ### Reusing a kept Lens namespace
 
 `POST /clusters/{cluster_id}/inspect-lens-namespace` is read-only and
-plan-agnostic. Given `lensNamespace` it returns `exists`, `gateway`,
-`accelerators`, `monitoring`, `hfSecret`, `storage`/`storageCandidates`,
-`components`, `suggestions`, `evidenceSource`, `verifiedAt`, and `warnings`.
+plan-agnostic, performing no database writes: inspection does not persist
+component-detection state, namespace ownership proof, legacy authz IDs, or a
+Gateway UID; execution and finalized-registration paths record them. Given
+`lensNamespace` and an optional `gatewayNamespace` it
+returns `lensNamespace`, `gatewayNamespace`, `exists`, `gatewayExists`,
+`gateway`, `accelerators`, `monitoring`, `hfSecret`,
+`storage`/`storageCandidates`, `components`, `suggestions`, `evidenceSource`,
+`verifiedAt`, and `warnings`. `exists` still reports Lens namespace existence
+and `gatewayExists` reports Gateway namespace existence; an invalid
+`gatewayNamespace` returns `422 invalid_gateway_namespace`. Gateway candidates,
+Gateway components, and authz come from the Gateway namespace; accelerators,
+monitoring, HF Secret, storage, and inotify stay in the Lens namespace.
+A silent reuse with both namespaces existing needs only the namespace operator
+Roles/RoleBindings (`lens-namespace-operator` and
+`lens-gateway-operator-<cluster8>` when separate); a protected Gateway namespace
+is allowed only in `existing` mode.
 Suggestions cover the Gateway, accelerators, monitoring/Grafana, an existing HF
 Secret (name and namespace only, never values), storage `adoptExisting`, and the
 authz/pre-pull tri-state (`true`/`false` proven, `null` unverifiable so the
@@ -1420,16 +1530,46 @@ Evidence precedence is live detection, then `lens-admin-verification`, then the
 newest completed legacy `lens-admin-handoff-*` marker for the namespace. The
 legacy marker is a read-only fallback: it is never written back into the
 verification record and can never prove `createdByLens` because the edit identity
-can write it. Only `lens-admin-verification` may persist namespace-creation
-proof. A record or marker may prove only `record_component_allowed` keys
+can write it. Only `lens-admin-verification` or Lens's own execution record may
+persist positive namespace-creation proof. Live detection that finds a namespace
+already existing records `createdByLens: false`; a later plan `namespaceMode` or
+deterministic default name never upgrades that observation or a missing record
+to proof, while an explicit `existing` mode proves the namespace is not
+Lens-created. Deletion deletes a namespace only when the stored proof is
+`createdByLens: true`. A record or marker may prove only `record_component_allowed` keys
 (cluster-wide/namespace-stable installs plus `exporter:*`); per-cluster monitors,
 Gateway manifests/authz, IPP, storage, Secrets, cache Jobs and similar stay out.
 
 The wizard runs inspection after Basic Info. Later reused steps become compact
-**Reused from <namespace>** cards with a **Change** action; Stack rows read
-**Reused (verified by administrator on …)** or **Reused (earlier admin handoff
-on …)**. An adopted-storage card asks for hostPath/NFS only when the retained
-PV's source is unreadable, and records whether the operator supplied it.
+**Reused from <namespace>** cards with a **Clear reuse defaults** action; Stack
+rows read **Reused (verified by administrator on …)** or **Reused (earlier admin
+handoff on …)**. A reuse summary or notice state describes the reuse decision
+that produced the fields currently on screen, so Lens-scoped and Gateway-scoped
+reuse are tracked separately and a namespace-pair change cannot leave a notice
+asserting reuse whose fields were cleared. Clearing keeps the inspection facts —
+the namespaces exist, so the namespace modes stay `existing` — but stops adopting
+the namespace's contents. The opt-out is recorded in browser storage under
+`lens.createCluster.reuseOptOut`, keyed by cluster plus Lens and Gateway
+namespace; the cleared plan is saved immediately, and the banner is replaced by
+a cleared notice listing the affected field groups plus **Use reuse again**. An
+adopted-storage card asks for hostPath/NFS only when the retained PV's source is
+unreadable, and records whether the operator supplied it. Its
+`adopt_existing.capacity` is evidence: it holds only a size the claim or its
+PersistentVolume reported, and is `null` when neither reported one; the
+applied size lives on `storage.capacity` (measured or nominal) and is never
+mirrored into the adopt block, so existing stored plans reload to the same
+canonical JSON and plan hash.
+Normalization requires `storage.capacity` for every kind other than `none`
+(`cluster/plan.py::_normalize_storage`, validated before the adopt branch), so a
+reused claim whose size is unreported still records the nominal `100Gi` on the
+applied field, while the adopt block's `capacity` carries only the size the
+claim or its PersistentVolume reported and is `null` otherwise. That requirement
+is why the nominal belongs on `storage.capacity` and can never be kept only in
+the adopt block.
+A plan saved before this provenance rule keeps a mirrored size in its adopt block
+and displays it as a known size on resume, suppressing the nominal-size note,
+until **Clear reuse defaults** is applied; the rule applies to plans saved after
+the change.
 
 `storage.adoptExisting` reuses a named PVC/PV by reference. Static
 `local-disk`/`nfs` Model Cache volumes mount inline Pod volumes directly at
@@ -1440,10 +1580,14 @@ needs no storage binding or administrator. `dynamic-pvc` remains rejected for
 model-cache. Lens keeps one home PV/PVC per storage volume as the identity,
 reuse, cleanup, and Model Cache Job anchor; serving Pods do not mount it.
 
-Storage source discovery reads the live home PV first, then the same-cluster
-administrator record, then the retained Lens storage record. The home PVC's
-source annotation is prefill/UI metadata only and is never authoritative for a
-mount. Every render path shares one tri-state resolver returning
+Storage source discovery reads the live home PV first, then an administrator
+record only when the record's `clusterId` matches this cluster and the live home
+PVC's `prism.ai/storage-volume-id` label matches the recorded `ownerId`, then a
+retained Lens storage record only when its identity is proven for this PVC
+(matching stored volume id, matching cluster plus PV/PVC name, or matching
+recorded namespace with the same PV/PVC name). Unrelated records are never used
+as fallback. The home PVC's source annotation is prefill/UI metadata only and is
+never authoritative for a mount. Every render path shares one tri-state resolver returning
 `verified_match`, `verified_mismatch`, or `unverifiable` with the source origin
 (`persistent-volume` or `storage-record`). A live readable PV that differs from
 the recorded source fails closed; `401` propagates as an authentication error;
@@ -1644,7 +1788,7 @@ namespace/name, or Lens labels, and only when every ClusterRoleBinding subject i
 a ServiceAccount in that deployment namespace; shared or multi-namespace bindings
 are left alone, and a pool namespace keeps its EPP auth-delegator binding.
 
-Cluster deletion offers three independent options, all unchecked by default:
+Cluster deletion offers independent options, all unchecked by default:
 
 1. clean deployment resources in pool namespaces (namespaces, RBAC, and markers
    are kept);
@@ -1652,19 +1796,54 @@ Cluster deletion offers three independent options, all unchecked by default:
    create that namespace, only Lens-owned resources inside it are removed and
    the namespace is kept with a `lens_namespace_preexisting` notice;
 3. delete cluster-scoped CRDs only when Lens can prove it created them (a CRD
-   that already existed at detection time is never deleted).
+   that already existed at detection time is never deleted);
+4. `deleteGatewayNamespace` (separate deletion-time option, default `false`):
+   when the Gateway namespace differs from the Lens namespace, remove Lens-owned
+   resources there — the shared Gateway only when Lens-managed
+   (`gateway-if-owned`, matched by the
+   `app.kubernetes.io/part-of=lens-inference-gateway` label), authz
+   companion objects only when Lens installed them, and the IPP Helm release —
+   and delete the Gateway namespace only when Lens created it and it is not
+   protected. A reused or administrator-owned namespace is kept with
+   `gateway_namespace_preexisting`; a protected namespace is kept with
+   `gateway_namespace_protected`. When the namespaces are equal,
+   `deleteGatewayNamespace` is a no-op and forced `false`.
 
-`GET /clusters/{id}/deletion-preview` returns the operations, plus
-`directOperations` (what Lens can attempt directly), the administrator-script
+By default the Gateway namespace and Lens-owned resources in it are kept
+(`gateway_namespace_kept`); the preview lists the Gateway namespace under
+`notDeleted`. `deleteLensNamespace` controls the Lens namespace group (including
+HF and monitoring) and excludes Gateway-namespace-targeted operations when
+`deleteGatewayNamespace` is false. Deleting the Gateway while keeping deployments
+returns `deployments_kept_gateway_namespace` because routing and IPP for those
+deployments stop. The in-place `POST /cleanup` path selects both namespace
+groups.
+
+`GET /clusters/{id}/deletion-preview` accepts `deleteGatewayNamespace` and
+returns `gatewayNamespace`, `options.deleteGatewayNamespace`, the operations,
+plus `directOperations` (what Lens can attempt directly), the administrator-script
 operations, and `bestEffortOperations` (identity grants removed best-effort).
-It also returns `notDeleted` reasons, CRD candidates and `crdsNotDeleted`
+It also returns `notDeleted` reasons (including the kept Gateway namespace and
+Gateway namespace RBAC), CRD candidates and `crdsNotDeleted`
 reasons, the model services that lose this cluster's providers, and warnings for
-risky combinations (keeping
-deployments while deleting the lens namespace or the CRDs, and the
-`lens_namespace_preexisting` / `lens_namespace_protected` cases). Pool namespaces
-are never deleted by any option. Model-service membership rows for this cluster
-are removed, and the Envoy AI Gateway per-Gateway filter Secret is deleted only
-when it is unowned. Cleanup that the stored kubeconfig cannot perform produces one
+risky combinations: keeping
+deployments while deleting the lens namespace, the Gateway namespace, or the CRDs;
+`lens_namespace_preexisting` / `lens_namespace_protected`;
+`gateway_namespace_kept`; `gateway_namespace_preexisting` /
+`gateway_namespace_protected`; `deployments_kept_gateway_namespace`; and
+`provider_controller_removed` when `deleteLensNamespace` is selected while a
+separate Gateway namespace is kept and the selected operations contain a
+Lens-owned `gateway.release.*` provider-controller Helm release (Istio
+`istiod`, Envoy AI Gateway `aieg`/`eg`, or Agentgateway `agentgateway` installed
+by Lens), because deleting the Lens namespace then uninstalls that controller
+and leaves the remaining Gateway without it. A reused provider release (whose
+selected operation is not Lens-owned) or GKE, which has no Lens-namespace
+provider-controller release, does not emit this warning. Pool namespaces are never deleted by
+any option. Model-service membership rows for this cluster are removed. The
+Envoy AI Gateway per-Gateway filter-config Secret is deleted only when the
+associated shared Gateway is Lens-managed (`gateway.manifests` installed or
+stored detection metadata `lensOwned: true` from live detection or an
+administrator marker); a reused administrator-owned Gateway's filter Secret is
+never touched. Cleanup that the stored kubeconfig cannot perform produces one
 idempotent administrator script whose marker is verified before the record is
 removed. A `partial` cleanup marker covers invisible namespace-scoped operations
 when its digest matches and its completed operations include deleting their
@@ -1677,7 +1856,9 @@ Deleting the lens namespace first uninstalls releases in that namespace, before
 the namespace deletion would erase their release Secrets: a release that Lens
 installed is uninstalled directly, and a release the cluster only reused is
 uninstalled only when its Helm release Secret still carries the Lens ownership
-label (proven installed). CRD-only charts (for example `aieg-crd` and
+label (proven installed). `lens-gateway-operator-<cluster8>` stays with the
+Gateway namespace and is removed with it by `deleteGatewayNamespace`, or kept for
+reuse when the Gateway namespace is kept. CRD-only charts (for example `aieg-crd` and
 `agentgateway-crds`) are never uninstalled here; CRD removal remains gated by
 `deleteCrds` and the persisted creation proof. The same pass removes Lens's
 cluster-scoped residue such as the per-namespace metrics-reader ClusterRoleBinding.
