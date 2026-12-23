@@ -895,9 +895,7 @@ def _shown_command(raw_line: str) -> str:
     return text if len(text) <= 110 else text[:107] + "..."
 
 
-def _normalize_guide_overrides(
-    guide: Guide, selected_from: str, overrides: dict[str, str]
-) -> dict[str, str] | Finding:
+def _normalize_guide_overrides(guide: Guide, selected_from: str, overrides: dict[str, str]) -> dict[str, str] | Finding:
     """Resolve parent-guide topology selectors and combine CONNECTOR into INFRA_PROVIDER when needed."""
     normalized = overrides.copy()
     if selected_from:
