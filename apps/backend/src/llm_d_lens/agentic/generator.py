@@ -34,6 +34,7 @@ from llm_d_lens.capacity import (
     max_concurrent_requests,
     wrap_config,
 )
+from llm_d_lens.configuration.plan_models import DeploymentRequirements
 
 from .facts import (
     PlanningEvidence,

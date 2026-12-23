@@ -138,6 +138,8 @@ def _structured_performance_gaps(
     if selected.slo_status == "not_satisfied":
         gaps.append("The selected topology is predicted to miss at least one requested latency target.")
     return list(dict.fromkeys(gaps))
+
+
 def _limit_displayed_plan_candidates(
     candidates: list[PlannedCandidate],
     selected_id: str | None,
@@ -268,6 +270,8 @@ class _StructuredSearchResult:
     details: dict[str, Any]
     returned_count: int
     failure: str | None
+
+
 class AgenticDeploymentService:
     """Retain Agentic orchestration state while delegating infrastructure work."""
 
