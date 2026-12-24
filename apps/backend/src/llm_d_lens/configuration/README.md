@@ -71,7 +71,8 @@ Unrecognized or compound shell invocations are rejected rather than rewritten.
   offload. Native capacity updates `cpu_bytes_to_use`; LMCache uses
   `LMCACHE_MAX_LOCAL_CPU_SIZE`. File-based LMCache settings require a compatible
   Guide source because an environment override cannot be assumed to win.
-- `rdmaNicCount`: positive NIC count per pod for the P/D `vllm-rdma` variant.
+- `rdmaNicCount`: positive integer per pod for P/D and Wide-EP sources with a matching RDMA claim.
+- `rdmaNicMtu` selects an advertised NIC MTU for Wide-EP RDMA claims. Leave it unset for automatic selection on mixed-MTU clusters.
   GPU TP, NIC counts and device selectors are independent.
 - `routerValues`: YAML mapping merged over the Guide's Helm values. Precise
   routing binds tokenizer model identity and index block size to the model

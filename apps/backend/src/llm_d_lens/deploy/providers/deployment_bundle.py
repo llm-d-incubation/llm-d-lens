@@ -911,7 +911,7 @@ def validate_deployment_bundle(bundle: Any, guide: str, source_commit: str) -> d
             raise ValueError("Guide deployment bundle asset names must be unique")
         names.add(name)
         if item in values:
-            _yaml_mapping(content, f"Helm values asset {name}")
+            _yaml_mapping(content, f"Helm values asset {name}", allow_empty=name == "router-accelerator.yaml")
         elif item in resources:
             _namespace_neutral_resources(content, name)
     if values[-1].get("name") != "router-effective.yaml":
@@ -1347,18 +1347,20 @@ def _validate_asset(asset: Any) -> tuple[str, str]:
     name, content, checksum = asset.get("name"), asset.get("content"), asset.get("checksum")
     if not isinstance(name, str) or not _SAFE_ASSET_NAME.fullmatch(name) or name in {".", ".."}:
         raise ValueError("Guide deployment bundle asset requires a safe file name")
-    if not isinstance(content, str) or not content.strip():
+    if not isinstance(content, str) or (not content.strip() and name != "router-accelerator.yaml"):
         raise ValueError(f"Guide deployment bundle asset {name} requires text content")
     if checksum != text_checksum(content):
         raise ValueError(f"Guide deployment bundle asset {name} checksum does not match its content")
     return name, content
 
 
-def _yaml_mapping(content: str, label: str) -> dict[str, Any]:
+def _yaml_mapping(content: str, label: str, *, allow_empty: bool = False) -> dict[str, Any]:
     try:
         parsed = yaml.safe_load(content)
     except yaml.YAMLError as error:
         raise ValueError(f"{label} must be valid YAML: {error}") from error
+    if parsed is None and allow_empty:
+        return {}
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} must be a YAML mapping")
     return parsed

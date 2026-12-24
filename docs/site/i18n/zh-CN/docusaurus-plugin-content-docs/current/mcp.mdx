@@ -257,7 +257,7 @@ Prefill/decode（`DisaggregatedSet`）部署与 Web UI 一样，只能从用户�
 
 - `source: {"mode":"official"}`（默认）使用集群固定版本的 llm-d 来源与 catalog。
 - `source: {"mode":"local","path":"/allowed/guides/kustomization.yaml"}` 读取 **Lens 主机**上的路径，受 `PRISM_GUIDE_LOCAL_ROOTS` 限制。可选 `ref` 仅是来源标签，不会固定 working-tree 内容。
-- `source: {"mode":"remote","repository":"owner/repo","path":"guides/model.yaml","ref":"main"}` 由 Lens 将 GitHub ref 解析为 commit。local/remote 不要求属于固定版本的官方 catalog，但选定的 manifest 仍须通过 Lens 校验。
+- `source: {"mode":"remote","repository":"owner/repo","path":"guides/model.yaml","ref":"main"}` 由 Lens 将 GitHub ref 解析为 commit（目录路径会自动解析 `kustomization.yaml`；遇到 GitHub 403/429 限流时回退到 `git`，配置 `GITHUB_TOKEN` 可提高配额，两者均失败时返回 503）。local/remote 不要求属于固定版本的官方 catalog，但选定的 manifest 仍须通过 Lens 校验。
 - `customPatches` 最多接受 20 个对象，包含 `path`（展示标签）和 `content`（资源 YAML，每个文件最多 262144 UTF-8 bytes）。Lens 按 `kind` 和可选 `metadata.name` 匹配文档，按 name 合并数组，未匹配资源会追加并返回警告；歧义匹配报错。它与 RFC 7396 克隆补丁不同，也不是 JSON Patch 或通用 merge-patch 请求。
 
 规划返回解析后的 `source` 和 `applied_custom_patches`；Lens 配置保留渲染后的 manifest 及来源记录。本地 working tree 返回的 commit 或回退 hash 本身不能证明全部内容已固定。

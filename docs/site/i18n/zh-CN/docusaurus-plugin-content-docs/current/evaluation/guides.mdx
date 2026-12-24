@@ -16,6 +16,7 @@ displayed_sidebar: docsSidebar
 | 分开处理输入和生成输出 | **PD Disaggregation** | P/D 与加速器总量相同的聚合部署 |
 | 将重复请求路由到已有缓存的实例 | **Precise Prefix Cache Routing** | 精确路由与 **Optimized Baseline** |
 | 复用设备内存放不下的前缀缓存 | **Tiered Prefix Cache** | CPU 卸载与 **HBM-only baseline** |
+| 跨 worker 分布专家和 DP rank | **Wide Expert Parallelism** | Wide-EP 与加速器总量相同的聚合部署 |
 | 基于训练出的单请求延迟预测路由 | **Predicted Latency Routing** | 预测延迟路由与 **Kubernetes Service**、**Optimized Baseline** |
 
 ## 创建 Guide 配置
@@ -73,6 +74,43 @@ displayed_sidebar: docsSidebar
 
 配置编辑器支持 CPU 卸载，不支持文件系统卸载。
 重复前缀都能放入设备内存时，可增加前缀组数或共享前缀长度，再观察 CPU 缓存是否有帮助。
+
+## 测试宽专家并行（Wide-EP）
+
+1. 在 **Evaluation → New Task** 选择 **Design configurations**、目标集群和已缓存的混合专家模型。
+   在 **Guide** 中直接选择 **Wide-EP** 即可替换 **Optimized Baseline**，兼容的附加项会保留。
+   官方 vLLM 模板检查完成后，可组合项显示在菜单前部。
+   **Tiered Prefix Cache** 添加原生 CPU 卸载，在分离模板上保留内置 NIXL 传输。
+   **Precise Prefix Cache Routing** 要求每个 Pod 只有一个本地 DP rank。模板支持时可以同时勾选这两项。
+   单池源不能直接叠加 P/D，分别包含 prefill 和 decode 池的模板会自动勾选 P/D。
+   禁用项会显示具体原因。
+   如需单独对比，请使用 **Add another configuration**。
+   在 **Wide-EP topology** 中，**Guide defaults** 保留原始布局。选择
+   **Fewest accelerators** 或 **More KV cache headroom** 后，Lens 会根据模型显存估算和
+   所选卡数预算规划拓扑。可分别填写各角色的 DP/EP rank 数、每个 rank 的 TP、每个 Pod 的
+   rank 数和副本数。DP rank 总数必须能被每个 Pod 的 rank 数整除。例如，双角色模板有 8 个
+   本地 rank 端口时，将两个角色都设为 DP 2、TP 1、每个 Pod 2 个 rank、1 个副本，共申请
+   4 张卡。启动前请核对显存估算和每个节点的可用卡数。
+2. 核对源版本。有些版本将 Prefill 和 Decode 分开部署，有些版本使用跨节点的聚合工作组。
+   如果源配置已申请 RDMA 网卡，**Cache & network → RDMA NICs per pod** 留空会保留默认数量，
+   也可填写正整数。Lens 会保留源模板的传输设置。在 B60 上，Lens 按硬件配置补齐缺失的
+   oneCCL 集合通信参数。`direct` 算法可搭配 `verbs` 传输。申请 RDMA 网卡的 B60 工作节点还会
+   默认设置 `CCL_ENABLE_SYCL_KERNELS=0`。请在运行时监控各 DP rank 的生成吞吐量，检查是否出现停顿。
+   Guide 显式指定的值和用户自定义值优先。
+   **RDMA NIC MTU** 留空时，如果集群上报不同的 MTU，Lens 会尝试为多节点工作组选择共同的 MTU。
+   若匹配节点不足，请在启动前检查警告。也可填写具体的 MTU 来筛选网卡。Lens 不修改主机网络配置。
+   请检查所选网卡的跨节点连通性。点击 **Generate YAML**，
+   核对 TP、DP、加速器总数和网卡申请。显存估算使用配置的权重精度且假设专家均匀分片，启动后需核实实际用量。
+   单独验证部署时选择 **Full Guide**。需要对比时，添加加速器总量相同的聚合部署基线并选择 **Direct vLLM**。
+3. 并发发送不同且不共享前缀的提示词，避免前缀缓存亲和将请求固定到同一 DP rank。
+   在 **Benchmark** 中使用 **Manual stages**，例如先以并发 8 发送 32 个请求，再以并发 32 发送 64 个请求。
+   核对执行计划后点击 **Start Evaluation**。
+4. 核对各 DP rank 的负载、TTFT 和 ITL。分离部署时还要检查 P/D 路由和 KV 传输。
+   聚合部署验证 RDMA 时，需检查已分配的网卡、集合通信运行时实际选择的传输方式，以及评测期间对应网卡的流量计数。
+   仅凭 HTTP 请求成功无法确认通信路径。
+5. 要复测单一负载，请打开原任务的结果页并点击 **Clone**。已保存的配置可用时，
+   向导会复用该配置和原有的评测负载。启动前请在 **YAML** 中核对网卡选择条件，
+   并在 **Benchmark** 中核对数据集和并发数。
 
 ## 测试预测延迟路由
 

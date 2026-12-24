@@ -12,7 +12,6 @@ export function acceleratorLimitPlaceholder(available) {
         ? `${available} (available capacity)`
         : `${limit} (simulation default)`;
 }
-
 const { inputTokens, outputTokens, sharedPrefixPercent } = SIMULATION_WORKLOAD_DEFAULTS;
 export const SIMULATION_WORKLOAD_DEFAULTS_SUMMARY =
     `If blank, joint simulation starts with ${inputTokens} input / ${outputTokens} output tokens and ${sharedPrefixPercent} shared prefix`;

@@ -149,6 +149,23 @@ test('source-backed summary uses the reviewed bundle and still requires an infer
     assert.match(renderToStaticMarkup(<DeploymentSummary run={run} draft={summaryDraft} endpoint="inference:80" />), /Resource checks required/);
 });
 
+test('the YAML summary counts enabled KV implementations alongside their parents', () => {
+    for (const [parent, child, label] of [
+        ['pd_disaggregation', 'kv-transport', 'KV transport implementation'],
+        ['external_kv_cache', 'cache-implementation', 'KV offload implementation'],
+    ]) {
+        const run = summaryRun();
+        if (parent === 'external_kv_cache') run.selected_candidate = { replicas: 1, tensor_parallel_size: 2, native_cpu_cache_gib: 4 };
+        run.configuration_plan.decisions = [
+            { capability_id: parent, status: 'enabled' },
+            { capability_id: child, label, status: 'dependency' },
+        ];
+        const html = renderToStaticMarkup(<DeploymentSummary run={run} draft={summaryDraft} />);
+        assert.match(html, /Enabled in this YAML \(2\)/);
+        assert.ok(html.includes(label));
+    }
+});
+
 test('capacity summary distinguishes a recorded snapshot from missing history', () => {
     const run = summaryRun();
     run.configuration_plan.resource_estimate = { accelerators: 1, available_accelerators: 0, checked_at: '2026-11-16T08:00:00Z' };

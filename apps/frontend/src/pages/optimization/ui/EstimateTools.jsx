@@ -423,6 +423,11 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     const declaredSettings = parseEngineSettings(draft.engineSettings);
     if (!declaredSettings) throw new Error(`${mode === 'native_defaults' ? 'AISimulate' : 'BLIS'} engine settings must be a JSON object.`);
     const engineSettings = declaredSettings;
+    // The simulator uses this marker for unsupported overrides. The deployment
+    // validates those rows against the manifest separately as customParameters.
+    if (mode === 'deployment_snapshot' && effective.configuration.engine_settings?.explicit_overrides) {
+        delete engineSettings.explicit_overrides;
+    }
     for (const key of mode === 'native_defaults' ? [] : BATCH_SIZE_FIELDS) {
         const value = engineSettings[key];
         if (value != null && (!Number.isSafeInteger(value) || value < 1)) throw new Error(`${key} must be a positive whole number.`);
@@ -808,9 +813,10 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         let configurationError = '';
         try {
             if (cardError) throw new Error(cardError);
+            // BLIS manages its own simulated router. Only the Guide can declare deployment routing.
             const request = buildEstimateRequest({ ...requestContext, configuration: {
                 ...requestContext.configuration, engine_version: blisVersion,
-            } }, selection, draft);
+            } }, selection, draft, 'deployment_snapshot');
             configuration = { model: request.model, hardware: request.hardware, configuration: request.configuration };
         } catch (failure) { configurationError = failure.message; }
         onChange?.({ selection, configuration, error: configurationError });

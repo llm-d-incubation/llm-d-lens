@@ -229,3 +229,15 @@ test('matrix KV collection has a selectable point summary without leaking into s
     assert.match(full.scopeLabel,/Length point/);
     assert.deepEqual(full.observability,{});
 });
+
+test('resolveExplorerGuide selects wide-ep candidate instead of falling back to optimized-baseline', () => {
+    assert.equal(
+        resolveExplorerGuide({
+            cases: [
+                { case: { id: 'b', kind: 'baseline', configuration: { guide: 'optimized-baseline' } } },
+                { case: { id: 'c', kind: 'guide', deployment_configuration: { provider_ref: 'wide-ep' } } },
+            ],
+        }),
+        'wide-ep',
+    );
+});

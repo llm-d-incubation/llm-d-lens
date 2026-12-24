@@ -110,7 +110,48 @@ export function configurationTopologyErrors({ guide, topologies }) {
     }));
 }
 
+export function configurationTopologyRequest(guide, replicaCount, tpCount, prefillReplicaCount, prefillTpCount, wideEp = {}, splitRoles = false) {
+    // Only explicit Wide-EP controls may override the source. Ignore stale prefill inputs after a source switch.
+    if (guide === 'wide-ep') {
+        const fields = wideEp.wideEpObjective ? { wideEpObjective: wideEp.wideEpObjective } : {};
+        for (const role of splitRoles ? ['prefill', 'decode'] : ['decode']) {
+            for (const suffix of ['DataParallelSize', 'WideEpTensorParallelSize', 'WideEpRanksPerPod', 'WideEpReplicas']) {
+                const key = role + suffix;
+                if (wideEp[key] != null && wideEp[key] !== '') fields[key] = Number(wideEp[key]);
+            }
+        }
+        return fields;
+    }
+    return {
+        replicas: replicaCount,
+        tensorParallelSize: tpCount,
+        prefillReplicas: guide === 'pd-disaggregation' ? prefillReplicaCount : 0,
+        prefillTensorParallelSize: guide === 'pd-disaggregation' ? prefillTpCount : 0,
+        decodeReplicas: replicaCount,
+        decodeTensorParallelSize: tpCount,
+    };
+}
+
+export function plannedConfigurationTopology(guide, variant, summary) {
+    if (guide !== 'wide-ep') return variant;
+    const replicas = summary?.plannedReplicasByRole;
+    const tp = summary?.tensorParallelSizeByRole;
+    const role = replicas?.decode ? 'decode' : 'serving';
+    if (!replicas?.[role] || !tp?.[role] || (replicas.prefill && !tp.prefill)) {
+        throw new Error('The Wide-EP plan is missing role replicas or tensor parallel sizes.');
+    }
+    return {
+        ...variant,
+        replicaCount: replicas[role], tpCount: tp[role],
+        prefillReplicaCount: replicas.prefill || 0, prefillTpCount: tp.prefill || 0,
+        gpuCount: summary.requestedAccelerators,
+    };
+}
+
 export function expandConfigurationTopologies({ guide, replicaVariants, tensorParallelVariants, prefillReplicaVariants, prefillTensorParallelVariants, pdTopologyVariants = '', topologies, sweep, maxConfigurations = MAX_EVALUATION_CONFIGURATIONS }) {
+    if (guide === 'wide-ep' && sweep === undefined && topologies === undefined) {
+        return [{ prefillReplicaCount: 0, replicaCount: 1, prefillTpCount: 0, tpCount: 1, gpuCount: 0 }];
+    }
     if (sweep !== undefined) {
         const result = analyzeConfigurationSweep(sweep, maxConfigurations);
         if (result.errors.length) throw new Error(result.errors[0].message);

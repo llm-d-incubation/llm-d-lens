@@ -118,6 +118,12 @@ export function generatorLabel(generator) {
     return generator === 'ai-mcp' ? 'AI MCP generator' : 'Deterministic generator';
 }
 
+export function aicCandidates(run) {
+    const details = run?.planning_evidence?.find((item) => item.id === 'aic:search')?.details;
+    if (Array.isArray(details?.configs)) return details.configs;
+    const candidates = details?.candidates?.candidates;
+    return Array.isArray(candidates) ? candidates : [];
+}
 export function historicalBenchmarkLabel(sample) {
     const observedAt = formatTimestamp(sample.observed_at, { invalid: () => 'unknown date' });
     const relevance = Number.isFinite(sample.match_confidence)

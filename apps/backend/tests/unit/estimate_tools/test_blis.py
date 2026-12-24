@@ -42,6 +42,7 @@ from llm_d_lens.estimate_tools.blis.service import (
     baseline_profile,
     file_digest,
     support,
+    topology_objective,
     tree_digest,
 )
 from llm_d_lens.estimate_tools.models import (
@@ -1234,6 +1235,57 @@ def topology_executor(result_case, monkeypatch):
 
     monkeypatch.setattr("llm_d_lens.estimate_tools.blis.service._execute_bundle", execute)
     return calls, template
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("balanced", [(1, 2), (1, 1), (2, 2)]),
+        ("latency", [(2, 2), (1, 1), (1, 2)]),
+        ("throughput", [(2, 2), (1, 2), (1, 1)]),
+    ],
+)
+async def test_topology_search_named_objectives(
+    topology_request, bundle_profile, tmp_path, topology_executor, monkeypatch, target, expected
+):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    execute = blis._execute_bundle
+
+    async def with_native_metrics(request, profile, destination, cancel_event, **kwargs):
+        result = await execute(request, profile, destination, cancel_event, **kwargs)
+        path = destination / "stdout.log"
+        payload = json.loads(path.read_text())
+        role = request.configuration.roles[0]
+        topology = (role.tp, role.replicas)
+        payload["frame"]["metrics"].extend(("output_tok_s", "output_tok_s_per_gpu"))
+        if topology == (2, 1):
+            payload["metrics"].pop("e2e_mean_ms")
+        else:
+            outputs, e2e = {(1, 1): (20, 30), (1, 2): (60, 40), (2, 2): (80, 10)}[topology]
+            payload["metrics"]["e2e_mean_ms"]["value"] = e2e
+            for name, value in (
+                ("output_tok_s", outputs),
+                ("output_tok_s_per_gpu", outputs / role.device_count),
+            ):
+                payload["metrics"][name] = {"value": value, "samples": 8, "scope": "cluster"}
+        path.write_text(json.dumps(payload))
+        return result
+
+    monkeypatch.setattr(blis, "_execute_bundle", with_native_metrics)
+    topology_request.space.tensor_parallel = [1, 2]
+    topology_request.objective = topology_objective(target)
+
+    result = await _search_topologies(topology_request, bundle_profile, tmp_path, asyncio.Event())
+
+    assert result.search_complete
+    topologies = {}
+    for candidate in result.candidates:
+        assert candidate.evaluations[0].status == "succeeded"
+        role = candidate.effective_configuration.configuration.roles[0]
+        topologies[candidate.effective_configuration.fingerprint] = (role.tp, role.replicas)
+    assert [topologies[fingerprint] for fingerprint in result.ranked_fingerprints] == expected
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +27,8 @@ from llm_d_lens.deploy.runtime.composition import (
 )
 from llm_d_lens.deploy.worker import DeploymentRunWorker
 from llm_d_lens.infrastructure.hostos import current_host
+
+logger = logging.getLogger(__name__)
 
 
 def cluster_deployment_source(session, requested: dict | None = None) -> dict:
@@ -140,6 +143,65 @@ async def ensure_pool_capacity(cluster_id: str, run) -> None:
         if not (isinstance(policy, dict) and policy.get("exact")):
             unbound += 1
     await ensure_capacity(cluster_id, unbound)
+
+
+async def ensure_wide_ep_placement(cluster_id: str, configurations) -> None:
+    """Fail before persisting a run when Wide-EP pods no longer fit the cluster's free accelerators.
+
+    LeaderWorkerSet groups are all-or-nothing, so cards freed or taken since planning
+    are rechecked here. The check is skipped when live inventory cannot be read.
+    """
+    if cluster_registry.get_cluster(cluster_id) is None:
+        return
+    import yaml
+
+    from llm_d_lens.cluster.service import node_accelerator_inventory
+    from llm_d_lens.deploy.prepared_plans import inventory
+    from llm_d_lens.deploy.providers.wide_ep import pack_pods, wide_ep_pod_demands
+    from llm_d_lens.hardware.resolver import resolve_configuration_profile
+
+    pods, profiles = [], set()
+    for configuration in configurations:
+        content = configuration.content if isinstance(configuration.content, dict) else {}
+        manifest = (content.get("officialGuide") or {}).get("renderedManifest") or ""
+        documents = [document for document in yaml.safe_load_all(manifest) if isinstance(document, dict)]
+        demands = wide_ep_pod_demands(documents)
+        if demands and (profile := resolve_configuration_profile(content)):
+            profiles.add(profile.id)
+        pods += demands
+    if not pods:
+        return
+    try:
+        nodes = await inventory(cluster_id, "nodes")
+        running = await inventory(cluster_id, "pods")
+        slices = await inventory(cluster_id, "resourceslices.resource.k8s.io")
+        claims = await inventory(cluster_id, "resourceclaims.resource.k8s.io")
+    except Exception as exc:  # noqa: BLE001 - the deploy still reports scheduling failures
+        logger.info("Skipping Wide-EP placement recheck on %s: %s", cluster_id, exc)
+        return
+    from llm_d_lens.deploy.guide_planning import _prefer_non_control_plane_healthy_nodes
+
+    blocked = {
+        node["metadata"]["name"]
+        for node in nodes
+        if node.get("status", {}).get("conditions") and not _prefer_non_control_plane_healthy_nodes([node])
+    }
+    free = {}
+    for name, counts in node_accelerator_inventory(nodes, running, claims, slices, claims_available=True).items():
+        if name in blocked:
+            free[name] = 0
+            continue
+        values = [count for profile, count in counts["free"].items() if not profiles or profile in profiles]
+        if any(count is None for count in values):
+            return
+        free[name] = sum(values)
+    if pack_pods(pods, free) is None:
+        raise ValueError(
+            f"Wide-EP needs {len(pods)} pods of {', '.join(sorted({str(cards) for _, cards in pods}))} accelerators "
+            f"each, but free accelerators per node are now "
+            f"{', '.join(f'{name}: {count}' for name, count in sorted(free.items())) or 'none'}. "
+            "Free accelerators or re-plan the configuration before deploying."
+        )
 
 
 class DuplicateActiveDeploymentNameError(ValueError):
@@ -464,6 +526,7 @@ class DeploymentRunManager:
                 run_case.create_request.provenance["_owner_user_id"] = owner_user_id
         async with self.verified_namespace_binding(run, request, session.server_id, owner_user_id):
             await ensure_pool_capacity(session.server_id, run)
+            await ensure_wide_ep_placement(session.server_id, request.configurations)
             with self._create_run_lock:
                 ensure_unique_active_deployment_names(self.store, session.server_id, run)
                 run = self.store.create_run(run)

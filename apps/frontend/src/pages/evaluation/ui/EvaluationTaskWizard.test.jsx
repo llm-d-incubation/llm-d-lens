@@ -389,6 +389,41 @@ test('adding P/D retains both selected guide optimizations in one editor', async
     });
 });
 
+test('new configurations can switch directly from the default baseline to Wide-EP and select compatible add-ons', async (context) => {
+    const ids = ['optimized-baseline', 'pd-disaggregation', 'precise-prefix-cache-routing', 'tiered-prefix-cache', 'wide-ep'];
+    const editorResources = {
+        catalog: { guides: ids.map(id => ({ id, accelerators: [{ id: 'test-device', modelServers: [{ id: 'vllm', variants: ['base'] }] }] })) },
+        capabilities: { providers: ids.map(id => ({ id, accelerators: ['test-device'] })) },
+    };
+    const wideEpComposition = { splitRoles: true, blocked: { 'precise-prefix-cache-routing': 'Multiple local ranks' } };
+    await withWizardDom(context, null, async url => String(url).includes('/guide-planning/prepare')
+        ? wizardJson({ capabilities: { wideEpComposition } })
+        : baseWizardFetch(String(url)) || wizardJson({}), async ({ root, doc, clickButton }) => {
+        await act(async () => root.render(createElement(EvaluationConfigurationEditor, {
+            initialGuide: ids[0], editorResources, sharedContext: { cluster: { id: 'cluster-a' }, model: 'test/model', modelServer: 'vllm' },
+        })));
+        const control = label => domReactProps(findDomElements(doc.body, element => domReactProps(element)['aria-label'] === label)[0]);
+        await clickButton(/^optimized-baseline$/);
+        assert.equal(control('Wide-EP').disabled, false);
+        await act(async () => control('Wide-EP').onClick());
+        await act(async () => new Promise(resolve => setTimeout(resolve, 300)));
+        assert.equal(findDomElements(doc.body, element => domReactProps(element)['aria-label'] === 'optimized-baseline').length, 0);
+        assert.equal(control('pd-disaggregation')['aria-checked'], true);
+        assert.equal(control('precise-prefix-cache-routing').disabled, true);
+        assert.equal(control('tiered-prefix-cache').disabled, false);
+        await act(async () => control('tiered-prefix-cache').onClick());
+        assert.equal(control('Wide-EP')['aria-checked'], true);
+        assert.equal(control('tiered-prefix-cache')['aria-checked'], true);
+        assert.equal(control('Composed CPU cache per pod (GiB)').value, '16');
+        assert.equal(control('Wide-EP sizing objective').value, '');
+        await act(async () => control('Wide-EP sizing objective').onChange({ target: { value: 'min-accelerators' } }));
+        await act(async () => control('Prefill DP/EP ranks').onChange({ target: { value: '2' } }));
+        assert.equal(control('Prefill DP/EP ranks').value, '2');
+        assert.equal(control('Decode ranks per pod').value, '');
+        assert.equal(control('Wide-EP sizing objective').value, 'min-accelerators');
+    });
+});
+
 function baseWizardFetch(url) {
     if (url.startsWith('/api/cluster/clusters')) {
         return wizardJson({

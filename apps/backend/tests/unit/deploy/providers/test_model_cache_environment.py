@@ -11,6 +11,7 @@ from llm_d_lens.deploy.providers.model_cache_environment import (
 
 def test_auto_cache_points_hf_home_at_the_mount_and_goes_offline():
     assert model_cache_environment("auto-cache") == {
+        "HF_HUB_CACHE": "/model-cache/hub",
         "HF_HOME": "/model-cache",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
@@ -46,6 +47,7 @@ def test_huggingface_source_cannot_download():
 
 def test_legacy_online_override_cannot_enable_downloads():
     assert model_cache_environment("auto-cache", offline=False) == {
+        "HF_HUB_CACHE": "/model-cache/hub",
         "HF_HOME": "/model-cache",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",

@@ -20,10 +20,10 @@ test('common first screen keeps ITL and TPOT distinct and does not call capacity
   assert.match(html, /Not collected|Unavailable|unavailable|not recorded/i);
 });
 
-test('four Guides have their own mechanism question and missing evidence without fabricated values', () => {
-  const results = ['optimized-baseline', 'precise-prefix-cache-routing', 'tiered-prefix-cache', 'pd-disaggregation'].map(guide =>
+test('supported Guides have their own mechanism question and missing evidence without fabricated values', () => {
+  const results = ['optimized-baseline', 'precise-prefix-cache-routing', 'tiered-prefix-cache', 'pd-disaggregation', 'wide-ep'].map(guide =>
     renderToStaticMarkup(<GuideResultExplorer details={fixture(guide)} guideType={guide} />));
-  assert.equal(new Set(results).size, 4);
+  assert.equal(new Set(results).size, 5);
   for (const html of results) {
     assert.doesNotMatch(html.match(/<nav[\s\S]*?<\/nav>/)?.[0] || '', />Metric sources<|>Topology<|>Configuration<|>Diagnosis</);
     assert.doesNotMatch(html, /NaN|Infinity|STRONG.*BENEFIT|100%.*verified/);
@@ -69,6 +69,7 @@ test('guide priorities render measured values before general charts', () => {
     'pd-disaggregation': ['Prefill queue', 'Decode queue', 'KV transfer latency'],
     'precise-prefix-cache-routing': ['Actual engine prompt reuse', 'Engine local computation', 'Cached-token recomputation'],
     'tiered-prefix-cache': ['KV restore', 'HBM KV usage', 'Distinct reusable KV working set'],
+    'wide-ep': ['Token-load CV', 'Waiting requests', 'Prefill queue'],
   };
   for (const [guide, labels] of Object.entries(expected)) {
     const details = fixture(guide);

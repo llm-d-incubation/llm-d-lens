@@ -41,9 +41,20 @@ test path; it is not enough to establish production capacity.
 | Option | Use it to |
 | --- | --- |
 | **Fixed input / output lengths** | Compare known prompt sizes and concurrency levels |
+| **Real dataset → sharegpt** | Send real conversations to the chat completions endpoint |
 | **Prefix cache reuse** | Test repeated prefixes as request rate increases; shown for compatible Guide recommendations |
 | **Customize → Inline YAML** | Supply your own dataset and load definition |
 | **Customize → File in benchmark repository** | Use a workload file from the selected benchmark repository |
+
+### Run ShareGPT with inference-perf
+
+Set **Max input tokens** and **Max output tokens** within the smallest selected model context.
+The runner counts the complete conversation with the model's chat template, skips oversized
+conversations and caps generated tokens. For a 512-token context, try 256 input and 128 output
+tokens. The model can stop earlier when **Ignore EOS token** is off.
+
+Set **Dataset concurrency** to run a fixed number of **Dataset requests** per instance.
+Clear concurrency to run for the selected traffic duration instead.
 
 ## Test increasing concurrency
 
@@ -115,6 +126,11 @@ For example, a TTFT limit of `1000` at **P99** asks for 99% of measured
 first-token latencies to be at or below one second.
 Blank latency limits mean measure only. A completed task can still fail its SLO.
 
+If every measured request at a workload point fails, Evaluation marks that point, the run
+and its workflow **Failed**, even when the benchmark process exits successfully. The report
+remains available. ShareGPT runs using inference-perf also fail when the measured success rate
+is below **Minimum success rate (%)**. Check **Requests** for individual error messages.
+
 ## Adjust execution resources
 
 Expand **Advanced execution settings** only when needed.
@@ -143,7 +159,9 @@ resources serving it.
 | **Max sequences** | Engine concurrency limit |
 | **GPU/XPU memory utilization** | Fraction of device memory available to the engine |
 | **CPU cache capacity per pod (GiB)** | CPU offload capacity for supported tiered-cache variants |
-| **RDMA NICs per pod** | Network devices for the P/D RDMA variant |
+| **RDMA NICs per pod** | Positive integer for P/D or Wide-EP sources that request RDMA. Leave blank to keep the source count. Split requests require an evenly divisible count. |
+| **RDMA NIC MTU** | For supported Wide-EP RDMA sources, enter a positive integer to filter NICs by their existing MTU. Leave blank for automatic selection across nodes with different MTUs. |
+| **CPU cache per pod (GiB)** | When Wide-EP and Tiered Prefix Cache are selected together, reserve this much additional host memory on each model pod. The default is 16 GiB. |
 
 Keep advanced values at their Guide defaults unless you are testing a specific change.
 Save a new configuration and create a new evaluation to test the change.

@@ -1,3 +1,19 @@
+// Resolve the entire selection so either click order produces the same topology.
+export function wideEpSelection(ids, capabilities) {
+    const selected = new Set(ids);
+    const donors = ['pd-disaggregation', 'precise-prefix-cache-routing', 'tiered-prefix-cache'];
+    const unsupported = [...selected].some(id => id !== 'wide-ep' && !donors.includes(id));
+    let error = '';
+    if (unsupported) error = 'Use a separate configuration to compare this Guide with Wide-EP.';
+    else if (!capabilities) error = 'Wide-EP compatibility has not been verified for this source.';
+    else error = donors.filter(id => selected.has(id)).map(id => capabilities.blocked?.[id]).find(Boolean) || '';
+    return {
+        error,
+        precisePrefixRouting: selected.has('precise-prefix-cache-routing'),
+        nativeCpuCacheEnabled: selected.has('tiered-prefix-cache'),
+    };
+}
+
 export function evaluationCapability(provider) {
     return provider?.evaluation || {};
 }
@@ -43,17 +59,20 @@ export function configurationSummary(artifact, provider) {
     const content = configuration.content || {};
     const serving = content.decode || content.serving || {};
     const prefill = content.prefill || {};
+    const dpByRole = configuration.provenance?.data_parallel_size_by_role;
+    const dp = dpByRole?.decode ?? dpByRole?.serving;
     const variant = content.guideVariant || content.officialGuide?.source?.variant || "";
     return {
         guide: [provider?.label || configuration.provider_ref || configuration.type || "Configuration",
             content.guideSettings?.predictedLatencyMode === 'slo-aware' && 'SLO-aware',
+            configuration.provider_ref === 'wide-ep' && prefill.replicaCount != null && 'P/D disaggregation',
             content.guideComposition?.precisePrefixRouting && 'Precise prefix-cache routing',
-            content.guideComposition?.nativeCpuCacheGiB && `CPU KV cache (${content.guideComposition.nativeCpuCacheGiB} GiB/replica)`,
+            content.guideComposition?.nativeCpuCacheGiB && `CPU KV cache (${content.guideComposition.nativeCpuCacheGiB} GiB/${configuration.provider_ref === "wide-ep" ? "pod" : "replica"})`,
         ].filter(Boolean).join(' + '),
         model: content.model?.name || "Unknown model",
         topology: prefill.replicaCount != null
             ? `${prefill.replicaCount}P×TP${prefill.tensorParallelSize ?? "—"} / ${serving.replicaCount ?? "—"}D×TP${serving.tensorParallelSize ?? "—"}`
-            : `${serving.replicaCount ?? "—"} replica · TP${serving.tensorParallelSize ?? "—"}`,
+            : `${serving.replicaCount ?? "—"} replica · TP${serving.tensorParallelSize ?? "—"}${dp ? ` · DP${dp}` : ""}`,
         candidate: provider?.variant_labels?.[variant] || (variant === "." ? "Default Guide topology" : variant) || "Default Guide topology",
         experimentVariable: evaluationCapability(provider).experiment_variable || "deployment configuration",
     };

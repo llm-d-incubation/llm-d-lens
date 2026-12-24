@@ -97,3 +97,44 @@ test('sweep range and filter errors map to the editable source fields', async ()
     assert.deepEqual(invalid.map(error => error.field), ['sweep.prefillReplicaVariants', 'sweep.maxAccelerators']);
     assert.equal(validate({ guide: 'pd-disaggregation', sweep: { ...sweep, fixedAccelerators: '1' } })[0].field, 'topologies');
 });
+
+test('Wide-EP defers sizing to the Guide and saves the planned roles instead of sweep defaults', async () => {
+    const { configurationTopologyRequest, plannedConfigurationTopology } = await import('./configuration.js');
+    const placeholder = { replicaCount: 1, tpCount: 1, prefillReplicaCount: 0, prefillTpCount: 0, gpuCount: 0 };
+    assert.deepEqual(configurationTopologyRequest('wide-ep', 1, 1, 0, 0), {});
+    const inputs = { wideEpObjective: 'min-accelerators', decodeWideEpRanksPerPod: '2', decodeWideEpReplicas: '', prefillDataParallelSize: '4' };
+    const decodeOnly = { wideEpObjective: 'min-accelerators', decodeWideEpRanksPerPod: 2 };
+    assert.deepEqual(configurationTopologyRequest('wide-ep', 1, 1, 0, 0, inputs), decodeOnly);
+    assert.deepEqual(configurationTopologyRequest('wide-ep', 1, 1, 0, 0, inputs, true), { ...decodeOnly, prefillDataParallelSize: 4 });
+    assert.deepEqual(validate({ guide: 'wide-ep', guideSettings: { rdmaNicCount: '2' } }), []);
+    assert.deepEqual(validate({ guide: 'wide-ep', guideSettings: { rdmaNicMtu: '9000' } }), []);
+    assert.equal(validate({ guide: 'wide-ep', guideSettings: { rdmaNicMtu: '1.5' } })[0].field, 'rdmaNicMtu');
+    assert.equal(validate({ guide: 'wide-ep', guideSettings: { rdmaNicCount: '0' } })[0].field, 'rdmaNicCount');
+    assert.deepEqual(plannedConfigurationTopology('wide-ep', placeholder, {
+        plannedReplicasByRole: { decode: 1 },
+        tensorParallelSizeByRole: { decode: 8 },
+        dataParallelSizeByRole: { decode: 2 },
+        requestedAccelerators: 16,
+    }), { replicaCount: 1, tpCount: 8, prefillReplicaCount: 0, prefillTpCount: 0, gpuCount: 16 });
+    assert.deepEqual(plannedConfigurationTopology('wide-ep', placeholder, {
+        plannedReplicasByRole: { prefill: 1, decode: 2 },
+        tensorParallelSizeByRole: { prefill: 2, decode: 4 },
+        requestedAccelerators: 10,
+    }), { replicaCount: 2, tpCount: 4, prefillReplicaCount: 1, prefillTpCount: 2, gpuCount: 10 });
+    assert.throws(() => plannedConfigurationTopology('wide-ep', placeholder, {}), /missing role/);
+    assert.deepEqual(configurationTopologyRequest('pd-disaggregation', 2, 4, 1, 2), {
+        replicas: 2, tensorParallelSize: 4, prefillReplicas: 1, prefillTensorParallelSize: 2,
+        decodeReplicas: 2, decodeTensorParallelSize: 4,
+    });
+});
+
+test('wide-ep skips free-form replica/TP validation and allows prefill overrides when dual roles exist', async () => {
+    const { expandConfigurationTopologies } = await import('./configuration.js');
+    assert.deepEqual(validate({ guide: 'wide-ep', replicaVariants: '', tensorParallelVariants: '' }), []);
+    assert.deepEqual(expandConfigurationTopologies({ guide: 'wide-ep', replicaVariants: '', tensorParallelVariants: '' }), [
+        { prefillReplicaCount: 0, replicaCount: 1, prefillTpCount: 0, tpCount: 1, gpuCount: 0 },
+    ]);
+    const prefillRow = [{ target: 'prefill', kind: 'environment', name: 'VLLM_LOGGING_LEVEL', value: 'DEBUG' }];
+    assert.equal(validate({ guide: 'wide-ep', supportsDualRoles: false, customRows: prefillRow })[0].field, 'custom.0.target');
+    assert.deepEqual(validate({ guide: 'wide-ep', supportsDualRoles: true, customRows: prefillRow }), []);
+});

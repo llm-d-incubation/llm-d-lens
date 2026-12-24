@@ -143,7 +143,12 @@ Guide 默认角色估算，不是预留。
 合法多 Slice 不会被改写为 1；多 Slice 与 External 扩缩容组合被拒绝。`sliceRouting`
 为 `inherit` 或 `prefer`；后者要求受支持的 llm-d Router 1.0 单 EPP profile，添加 prefill
 软亲和评分器，不保证严格同 Slice 路由。官方和远程自定义源从固定 Git 快照渲染；外部
-Kustomize 依赖必须纳入源码。本地输入及引用文件先复制再渲染，来源标记
+Kustomize 依赖必须纳入源码（远程目录路径会自动解析 `kustomization.yaml`，GitHub 403/429 限流先回退到
+`git` 再返回 503；设置 `GITHUB_TOKEN` 可提高配额）。对于 `wide-ep`，`plan` 还接受
+`{role}DataParallelSize`、`{role}WideEpTensorParallelSize`、`{role}WideEpRanksPerPod`、
+`{role}WideEpReplicas`（`role` 为 `prefill` 或 `decode`）与 `wideEpObjective`（`"min-accelerators"` 或
+`"kv-headroom"`），在 `summary.wideEp` 中返回各角色的 `placement`、`crossNode`、`accelerators`、
+`tensorParallelSize` 与 `ranksPerPod`，且 `start_run` 会在 apply 前复查实时每节点空闲加速器。本地输入及引用文件先复制再渲染，来源标记
 `revisionKind="content-snapshot"`、`snapshotChecksum`（SHA-256），`commit` 为该哈希前 40 位，
 不是脏工作树的 Git HEAD。
 `POST /api/v1/configurations/render` 接收 `candidate_config.disaggregated_set`，
@@ -406,7 +411,8 @@ Manual 保留不同已支持方案 / 缓存能力族并调用
 预检结果未知时须显式提交 `acknowledge_unknown: true`；预检失败不可执行。启动成功后返回 `deployment_run_id`。
 生成成功不保证准入或就绪，旧审批行为保持兼容。
 
-如需修改结构化需求，请创建新计划。
+旧的 `/refine` 和 `/refine/stream` 接口已下线。要修改需求或偏好，请创建新计划。
+未提供 `requirements` 的创建请求使用非联合搜索，不搜索 CPU KV 卸载或前缀路由维度。
 已完成的新运行 / 修订可通过现有 `GET /api/agentic-deployments/{run_id}` 从快照恢复。
 
 **`POST /api/v1/configurations/plan`** 保留为只检查意图的兼容接口，
@@ -727,6 +733,32 @@ Guide 兼容端点保留 `{ "error": "..." }` 响应结构。
 源码加载位于 `llm_d_lens.deploy.guide_sources`。部署提供方复用 `guide_overlays`
 和 `llm_d_lens.hardware.resolver.deployment_mode(profile, access_mode)`。
 
+当源配置包含匹配的 RDMA 设备请求时，`pd-disaggregation` 和 `wide-ep` 的规划请求支持
+`guideSettings.rdmaNicCount`。省略该字段会保留原数量。填写正整数可覆盖每个 Pod 的网卡总数，
+保留 TP 和设备选择器。每个模板的网卡请求必须能均分该总数。Python 规划函数 `plan_documents`
+在 `summary.dataParallelSizeByRole` 中返回 Wide-EP 各角色的 DP 数量，
+在 `summary.requestedAccelerators` 中返回加速器总数。
+
+省略 Wide-EP 拓扑参数时保留源布局。将 `wideEpObjective` 设为 `min-accelerators`
+可选择估算所需卡数最少的布局，设为 `kv-headroom` 可在源布局和集群预算允许时使用更多卡。
+显式填写的角色 rank 数优先于规划目标。自动规划需要模型大小和单卡显存信息。
+多端口路由器使用各角色中最小的每 Pod rank 数。只有包含 `TP_SIZE` 且每个 Pod
+只有一个 rank 的模板允许修改 TP。Lens 会检查模型 Pod 和路由端点是否就绪。
+缩容或补丁操作失败时，停止请求会返回错误，允许重试。
+
+对于硬件配置支持网卡 MTU 属性的 Wide-EP，`guideSettings.rdmaNicMtu` 接受正整数，用于筛选 RDMA 网卡。
+省略时，`plan_documents` 保留源配置中的 MTU 选择器。若源配置未指定且集群网卡 MTU 不同，
+规划函数会尝试为工作组选择共同的 MTU，并在 `validation.warnings` 中说明结果。
+
+官方 Wide-EP vLLM 源的 `prepare` 返回 `capabilities.wideEpComposition.splitRoles`
+以及按 Guide ID 列出的 `blocked` 原因。调用 `plan` 时保持 `guide` 为 `wide-ep`，
+在 `guideComposition` 中传入例如 `{"precisePrefixRouting":true,"nativeCpuCacheGiB":16}`，
+两个字段均可单独使用。规划器保留源拓扑，核对组合模板的版本，并按模型 Pod 预留 CPU 缓存。
+使用原生 CPU 卸载时，应用集群或硬件配置指定的版本后，受管运行时镜像必须一致。
+分离模板的内置 NIXL 连接器可以使用 `--kv_transfer_config` 或 `--kv-transfer-config`。
+规划器为每个模型服务进程生成一份 `MultiConnector` 配置并保留原有的生产者与消费者角色。
+精确路由要求每个 Pod 只有一个本地 DP rank。
+
 当前单仓库启动和 Lens 存储根目录参见[安装](/installation)及
 [存储环境设置](/environment-variables)。旧 `.llm-d-bench/deploy` 和主机专属的
 `/root/.llm_d_lens/run_store` 不再是当前存储契约。
@@ -750,9 +782,13 @@ Python `ExecutionContext.api_payload()` 保持中立运行时投影；调用者�
 评测要求执行处于 ready、有端点且集群会话有效。下方 worker 示例在已配置的 Lens 后端内运行；
 外部客户端应使用已认证的 HTTP，以执行路由权限和资源范围校验。
 
-智能体计划的创建流使用 `llm_d_lens.agentic.streaming.planning_stream_response`。
+Agentic 创建流使用 `llm_d_lens.agentic.streaming.planning_stream_response`。
+此路由保留请求主体解析和预期错误分类。
 流会先发出 `progress`，然后是 `complete` 或 `error`；断开连接时的清理
 操作会取消并等待尚未完成的规划。网关操作/日志流是单独处理的。
+
+Agentic 模式必须获得 AI 提案。收集证据后若提交失败，生成器会使用同一份证据重试一次，
+不会重新搜索。再次失败将终止计划创建，不会切换到 Manual 模式。
 
 Agentic 的生成器和规划器用户消息均以完整用户偏好开头，随后才是 JSON 上下文。
 提示词的优先级为：平台和硬件有效性、明确用户要求、软偏好、证据与候选多样性。
@@ -809,11 +845,10 @@ REST 与流式调用均保留该身份。公开 Prism 观测按精确模型和�
 `benchmark-rag:query:read` 权限保留为历史兼容标识，不代表具备文档检索能力。
 原有私有诊断适配器不受影响。
 
-创建校验已注册模型缓存存储卷，但不要求模型文件已下载；细化同样跳过下载就绪检查。
+创建校验已注册模型缓存存储卷，但不要求模型文件已下载。
 批准时要求缓存模型已就绪、解析当前凭据策略、刷新资源校验，并获得用户明确批准。
 
-细化仅在重新核验了证据读取权限并保存新审计快照后，才会替换当前计划；
-细化失败保留上一份计划。重算或批准期间计划发生变化时，需要重新加载后再操作。
+修改需求或偏好会创建新计划，不会覆盖上一份计划。
 手动选择备选候选会同步更新决策的 SLO 状态与证据，但不会改写先前的审计快照。
 批准会在提交 Deploy 前离开 `awaiting_approval`，避免同一计划被重复提交。
 提交失败或中断时，Agentic 运行标记为 `failed`；创建替代计划前应先检查部署运行记录。
@@ -829,7 +864,7 @@ REST 与流式调用均保留该身份。公开 Prism 观测按精确模型和�
 
 Agentic 候选提交接受 `optimized-baseline`、`pd-disaggregation`、`tiered-prefix-cache`
 和 `precise-prefix-cache-routing`；生成器 schema 拒绝 `baseline-vllm`，规划器排序也会
-排除它。AIC 聚合推荐映射到 `optimized-baseline`，包括负载目标和宽松锚点路径。
+排除它。AIC 聚合推荐映射到 `optimized-baseline`，包括负载目标路径。
 
 智能体规划会针对每个经过校验的 optimized-baseline 和
 pd-disaggregation 候选方案，根据其工作负载和 GPU 拓扑结构，分别估算
@@ -837,12 +872,8 @@ pd-disaggregation 候选方案，根据其工作负载和 GPU 拓扑结构，分
 提供给 AI 评分；如果估算值不可用，则保持为未知状态，而不是一种
 性能或 SLO 保证。智能体估算不会沿用原始搜索的 TTFT/TPOT 目标；
 它们只是在没有 SLO 过滤的情况下，对固定的拓扑结构和工作负载进行校验。
-当失败的生成器没有留下任何工具调用轨迹时，生成器回退逻辑也会使用
-已解析的工作负载，对内置的前三个候选方案进行估算。不受支持或不可用的
-拓扑结构保持为未知状态。宽松 AIC 搜索会接受任何不超过可用 GPU
-预算的完整配置。它的预测结果并不能确立对原始 SLO 的符合性。
-即使生成器只建议了一个更小的拓扑结构，智能体仍会将宽松的锚点方案
-保留为一个经过校验的候选方案，然后估算其精确的拓扑结构和工作负载。
+生成器没有内置候选方案回退，也不再使用宽松 AIC 搜索或宽松锚点路径。
+不受支持或不可用的拓扑结构保持为未知状态。
 已知估算值未能达到原始延迟目标的候选方案会被标记为 `not_satisfied`；
 在同样未达标的候选方案中，相对目标偏差更小的方案排名会优先于
 GPU 节省量更大的方案。未知的估算值不会被视为失败。

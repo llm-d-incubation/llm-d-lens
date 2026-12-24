@@ -55,6 +55,7 @@ _ROUTER_PROVIDER_REFS = frozenset(
         "predicted-latency-routing",
         "predicted-latency-routing-slo",
         "tiered-prefix-cache",
+        "wide-ep",
     }
 )
 
@@ -479,6 +480,8 @@ def _readiness_is_transient(reasons: list[str], diagnostics: dict | None = None)
     ):
         return True
     markers = timeout_markers + connectivity_markers
+    if any(reason.startswith("wide-ep waiting for ") for reason in reasons):
+        return True
     if _resource_wait_reason(reasons) or any(any(marker in reason.lower() for marker in markers) for reason in reasons):
         return True
     # Kubernetes may acknowledge apply before a following read observes the
@@ -1088,13 +1091,16 @@ class GuideAdapterDeploymentService:
         else:
             adapter, artifact, provider_execution = provider_state
         diagnostics = await adapter.diagnostics(provider_execution)
-        self._archive_snapshot(execution.execution_id, "stopped", diagnostics)
         provider_execution.setdefault("_lens_execution_id", execution.execution_id)
         provider_execution.setdefault(
             "_lens_draft_id",
             (execution.provenance or {}).get("namespace_claim_id") or execution.request_id,
         )
         stopped = await adapter.stop(provider_execution, artifact)
+        if stopped.get("stopped") is False:
+            self._archive_snapshot(execution.execution_id, "stop_failed", {**diagnostics, "stop": stopped})
+            raise ValueError(stopped.get("error") or stopped.get("output") or "Failed to stop deployment")
+        self._archive_snapshot(execution.execution_id, "stopped", diagnostics)
         return self._store(
             execution.model_copy(
                 update={
@@ -1464,6 +1470,10 @@ class GuideAdapterDeploymentService:
                 status = DeploymentStatus.READY
         elif self._namespace_was_deleted(readiness.reasons):
             status = DeploymentStatus.CLEANED
+        elif any(reason.startswith("wide-ep waiting for ") for reason in readiness.reasons):
+            if status == DeploymentStatus.READY:
+                status = DeploymentStatus.DEPLOYING
+            endpoint = None
         elif _readiness_is_transient(readiness.reasons, diagnostics):
             # A transient blip (command timeout, or the control-plane being
             # briefly unreachable) says nothing about the workload itself --

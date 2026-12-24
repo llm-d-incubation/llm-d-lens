@@ -3,7 +3,7 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RetrievalEvidenceSources } from '../ui/AgenticDeploymentWorkspace.jsx';
-import { deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, jointSearchSummary, planningEvidenceLabel, publicRagMatchSummary, retrievalBranchSummaries } from './agenticPresentation.js';
+import { aicCandidates, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, jointSearchSummary, planningEvidenceLabel, publicRagMatchSummary, retrievalBranchSummaries } from './agenticPresentation.js';
 
 test('joint search describes only the dimensions reported by the simulator', () => {
     const summary = feature_search => jointSearchSummary({
@@ -229,6 +229,17 @@ test('generator presentation distinguishes AI MCP and deterministic candidate ge
     assert.equal(generatorLabel('unknown'), 'Deterministic generator');
 });
 
+test('AIC candidates preserve legacy records and handle absent predictions', () => {
+    const candidates = [{ topologyMode: 'agg', decodeTp: 1, decodeReplicas: 1, predicted: { ttftMs: 44.872 } }];
+    assert.deepEqual(aicCandidates({ planning_evidence: [
+        { id: 'aic:search', details: { candidates: { candidates } } },
+    ] }), candidates);
+    for (const run of [undefined, {}, { planning_evidence: [] }, { planning_evidence: [
+        { id: 'aic:search', details: { configs: [], candidates: { candidates } } },
+    ] }]) {
+        assert.deepEqual(aicCandidates(run), []);
+    }
+});
 test('deployment preflight heading distinguishes acknowledged constraints from a pending deployment', () => {
     assert.equal(deploymentPreflightHeading('unknown', false), 'Deployment not started: scheduling constraints need review');
     assert.equal(

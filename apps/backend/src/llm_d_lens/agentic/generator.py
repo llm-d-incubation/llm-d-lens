@@ -40,7 +40,6 @@ from .facts import (
     PlanningEvidence,
     PlanningHardwareSnapshot,
     ResolvedPlanningFacts,
-    _aic_predictions,
     _public_rag_hardware,
     _select_gpu_capacity,
 )
@@ -50,7 +49,6 @@ from .planner import (
     PlanningFacts,
     fits_cpu_cache_budget,
     format_candidate_id,
-    latency_target_passes,
     normalize_planning_facts,
     planning_reference_map,
     public_rag_context,
@@ -65,12 +63,10 @@ _MAX_TOOL_ROUNDS = 4
 _MAX_TOOL_CALLS = 8
 _MAX_CALLS_PER_ROUND = 4
 _MAX_TOOL_RESULT_BYTES = 200_000
-_RELAXED_AIC_TOOL = "search_aic_with_relaxation"
 _ALLOWED_MCP_TOOLS = frozenset(
     {
         "get_cluster_overview",
         "search_candidates",
-        "search_aic_with_relaxation",
         "estimate_vllm_capacity",
         "get_configuration_capabilities",
         "get_evaluate_run",
@@ -489,8 +485,6 @@ class AICandidateGenerator:
 
             def initial_message(selected: PlanningFacts) -> dict[str, Any]:
                 intent = asdict(selected)
-                if selected.requirements is not None:
-                    intent["requirements"] = selected.requirements.model_dump(mode="json")
                 for field in (
                     "public_rag_evidence",
                     "configuration_cases",
@@ -529,12 +523,16 @@ class AICandidateGenerator:
             total_calls = 0
             remaining_result_bytes = _MAX_TOOL_RESULT_BYTES
             empty_tool_retries = 0
-            invalid_submission_retries = 0
+            submission_attempts = 0
             initial_tool_retries = 0
             tool_trace: list[dict[str, Any]] = []
             evidence_results: dict[str, list[Any]] = {}
             attempted_tools: set[str] = set()
             for _round in range(_MAX_TOOL_ROUNDS + 1):
+                ready_to_submit = base_tools <= evidence_results.keys()
+                if ready_to_submit:
+                    submission_attempts += 1
+                can_retry_submission = ready_to_submit and submission_attempts == 1 and _round < _MAX_TOOL_ROUNDS
                 turn_tools = (
                     [tool for tool in provider_tools if self._provider_tool_name(tool) == "submit_candidate_proposals"]
                     if attempted_tools or _round == _MAX_TOOL_ROUNDS
@@ -574,13 +572,36 @@ class AICandidateGenerator:
                 except ValueError as error:
                     raise CandidateGenerationError(str(error)) from error
                 messages = request["messages"]
-                turn = await client.complete_tool_turn(
-                    system_prompt=request["system_prompt"],
-                    messages=messages,
-                    tools=request["tools"],
-                    max_tokens=_GENERATOR_MAX_TOKENS,
-                )
+                try:
+                    turn = await client.complete_tool_turn(
+                        system_prompt=request["system_prompt"],
+                        messages=messages,
+                        tools=request["tools"],
+                        max_tokens=_GENERATOR_MAX_TOKENS,
+                    )
+                except (AIProviderClientError, TimeoutError, ValueError):
+                    if not can_retry_submission:
+                        raise
+                    await _emit_progress(
+                        on_progress,
+                        {
+                            "phase": "ai",
+                            "status": "running",
+                            "message": "Retrying the AI submission with saved evidence.",
+                        },
+                    )
+                    continue
                 submission = next((call for call in turn.tool_calls if call.name == "submit_candidate_proposals"), None)
+                if ready_to_submit and (submission is None or len(turn.tool_calls) != 1):
+                    if not can_retry_submission:
+                        raise CandidateGenerationError("AI must submit exactly one proposal batch without MCP calls")
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Use the evidence already provided. Call only submit_candidate_proposals once.",
+                        }
+                    )
+                    continue
                 if submission is not None:
                     if len(turn.tool_calls) != 1:
                         raise CandidateGenerationError("AI candidate generation mixed submission with MCP calls")
@@ -602,10 +623,17 @@ class AICandidateGenerator:
                             raise CandidateGenerationError(
                                 "Non-joint proposals cannot enable offload or prefix routing"
                             )
-                    except ValidationError as error:
-                        if invalid_submission_retries >= 1:
+                    except (ValidationError, CandidateGenerationError) as error:
+                        if not can_retry_submission:
                             raise
-                        invalid_submission_retries += 1
+                        feedback = (
+                            {
+                                "error": "Submission schema invalid; submit a valid candidates array.",
+                                "validation_errors": [item["loc"] for item in error.errors()],
+                            }
+                            if isinstance(error, ValidationError)
+                            else {"error": str(error)}
+                        )
                         messages.append(
                             {
                                 "role": "assistant",
@@ -619,15 +647,7 @@ class AICandidateGenerator:
                                 "results": [
                                     {
                                         "tool_call_id": submission.id,
-                                        "content": json.dumps(
-                                            {
-                                                "error": (
-                                                    "submission schema invalid; call submit_candidate_proposals again "
-                                                    "with a candidates array"
-                                                ),
-                                                "validation_errors": [item["loc"] for item in error.errors()],
-                                            }
-                                        ),
+                                        "content": json.dumps(feedback),
                                     }
                                 ],
                             }
@@ -808,7 +828,7 @@ class AICandidateGenerator:
             raise
         except ValidationError as error:
             raise CandidateGenerationError(f"AI candidate generation returned an invalid response: {error}") from error
-        except (AIProviderClientError, TypeError, ValueError) as error:
+        except (AIProviderClientError, TimeoutError, TypeError, ValueError) as error:
             raise CandidateGenerationError(f"AI candidate generation failed: {error}") from error
 
     async def _execute_optional_tool(
@@ -940,13 +960,6 @@ class AICandidateGenerator:
         cpu_buffer_gib = requested.cpu_buffer_gib
         if memory_bytes and isinstance(memory_usage, (int, float)):
             cpu_buffer_gib = max(0.0, memory_bytes * (1 - memory_usage / 100) / (1024**3))
-        aic_results = results.get("search_candidates", [])
-        if aic_results and isinstance(aic_results[-1], dict) and aic_results[-1].get("candidates") == []:
-            aic_results = results.get(_RELAXED_AIC_TOOL, []) or aic_results
-        raw_predictions = _aic_predictions_from_mcp(aic_results[-1]) if aic_results else []
-        predictions = tuple(
-            prediction for prediction in raw_predictions if _aic_prediction_satisfies_slo(requested, prediction)
-        )
         evidence = [
             PlanningEvidence(
                 id=f"cluster-overview:{cluster_id}",
@@ -958,21 +971,12 @@ class AICandidateGenerator:
                 },
             )
         ]
-        if predictions:
-            evidence.append(
-                PlanningEvidence(
-                    id="aic:search",
-                    source="aic",
-                    status="available",
-                    details={"candidates": aic_results[-1]},
-                )
-            )
         resolved = replace(
             requested,
             vram_per_gpu_gib=vram_bytes / gpu_count / (1024**3),
             free_gpu_count=free_gpu_count,
             cpu_buffer_gib=cpu_buffer_gib,
-            aic_predictions=predictions,
+            aic_predictions=(),
             evidence_ids=tuple(item.id for item in evidence),
         )
         discovery_context = cluster if "hardware" in cluster else cluster.get("kubernetes", {})
@@ -1008,9 +1012,6 @@ class AICandidateGenerator:
                     "selected_gpu_count": free_gpu_count,
                     "vram_per_gpu_gib": resolved.vram_per_gpu_gib,
                     "cpu_buffer_gib": cpu_buffer_gib,
-                    "aic_prediction_count": len(raw_predictions),
-                    "aic_predictions_retained": len(predictions),
-                    "aic_predictions_filtered_by_slo": len(raw_predictions) - len(predictions),
                 },
             ],
         )
@@ -1075,48 +1076,6 @@ class AICandidateGenerator:
 async def _emit_progress(callback: ProgressCallback | None, event: dict[str, Any]) -> None:
     if callback is not None:
         await callback(event)
-
-
-def _aic_predictions_from_mcp(result: Any) -> list[Any]:
-    candidates = result.get("candidates", []) if isinstance(result, dict) else []
-    raw_configs: list[dict[str, Any]] = []
-    for candidate in candidates:
-        if not isinstance(candidate, dict) or candidate.get("source") != "aic":
-            continue
-        predicted = candidate.get("predicted") or {}
-        if candidate.get("topologyMode") == "agg":
-            raw_configs.append(
-                {
-                    "mode": "agg",
-                    "tp": candidate.get("decodeTp"),
-                    "replicas": candidate.get("decodeReplicas"),
-                    "ttft_ms": predicted.get("ttftMs"),
-                    "tpot_ms": predicted.get("tpotMs"),
-                    "throughput_tokens_per_sec": predicted.get("throughputTps"),
-                }
-            )
-        elif candidate.get("topologyMode") == "disagg":
-            raw_configs.append(
-                {
-                    "mode": "disagg",
-                    "prefill_tp": candidate.get("prefillTp"),
-                    "prefill_replicas": candidate.get("prefillReplicas"),
-                    "decode_tp": candidate.get("decodeTp"),
-                    "decode_replicas": candidate.get("decodeReplicas"),
-                    "ttft_ms": predicted.get("ttftMs"),
-                    "tpot_ms": predicted.get("tpotMs"),
-                    "throughput_tokens_per_sec": predicted.get("throughputTps"),
-                }
-            )
-    return _aic_predictions(raw_configs)
-
-
-def _aic_prediction_satisfies_slo(requested: PlanningFacts, prediction: Any) -> bool:
-    return (
-        any((prediction.ttft_ms, prediction.tpot_ms, prediction.throughput_tokens_per_sec))
-        and latency_target_passes(requested, "ttft", prediction.ttft_ms)
-        and latency_target_passes(requested, "tpot", prediction.tpot_ms)
-    )
 
 
 class CandidateValidator:

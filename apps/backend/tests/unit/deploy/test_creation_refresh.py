@@ -244,6 +244,29 @@ async def test_refresh_reconciles_resource_wait_without_masking_other_states(
 
 
 @pytest.mark.asyncio
+async def test_wide_ep_unready_refresh_clears_endpoint_and_failed_stop_does_not_roll_back(tmp_path):
+    from tests.unit.deploy.test_deployment_management import _execution
+
+    adapter = EvidenceAdapter()
+    adapter.readiness = AsyncMock(return_value=ValidationResult(False, ["wide-ep waiting for ready routing endpoints"]))
+    adapter.diagnostics = AsyncMock(return_value={"pods": ""})
+    adapter.stop = AsyncMock(return_value={"stopped": False, "error": "Forbidden"})
+    service = GuideAdapterDeploymentService(GuideCatalog([adapter]), lambda _: "ns", ExecutionLogArchive(tmp_path))
+    execution = _execution("execution-1", DeploymentStatus.READY, "ns")
+    service._provider_executions[execution.execution_id] = (
+        adapter,
+        GuideDeploymentArtifact("wide-ep", "hash"),
+        {"namespace": "ns"},
+    )
+    refreshed = await service.refresh_diagnostics(execution)
+    assert refreshed.status == DeploymentStatus.DEPLOYING
+    assert refreshed.endpoint is None
+    with pytest.raises(ValueError, match="Forbidden"):
+        await service.stop(refreshed)
+    assert (await service.get(execution.execution_id)).status == DeploymentStatus.DEPLOYING
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("starting", [False, True])
 async def test_resource_wait_recovery_clears_case_failure_and_marks_run_running(tmp_path, starting):
     from llm_d_lens.deploy.contracts import (
@@ -423,6 +446,21 @@ async def test_saved_bundle_router_version_skips_the_crd_preflight(tmp_path, cac
 
     assert execution.status == DeploymentStatus.READY
     ensure.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wide_ep_saved_configuration_without_data_plane_kind_installs_router_crds(
+    tmp_path, cached_model, monkeypatch
+):
+    ensure = AsyncMock(return_value={"ok": True, "applied": True, "message": ""})
+    monkeypatch.setattr("llm_d_lens.deploy.service.ensure_router_crds", ensure)
+    adapter = _ContractAdapter("wide-ep", {})
+    service = GuideAdapterDeploymentService(GuideCatalog([adapter]), lambda _: "ns", ExecutionLogArchive(tmp_path))
+
+    execution = await service.create(_router_request("wide-ep"))
+
+    assert execution.status == DeploymentStatus.READY
+    ensure.assert_awaited_once_with("cluster")
 
 
 @pytest.mark.asyncio

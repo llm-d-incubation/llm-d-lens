@@ -9123,6 +9123,39 @@ def _annotate_node_availability(
         }
 
 
+def node_accelerator_inventory(
+    nodes: list[dict[str, Any]],
+    pods: list[dict[str, Any]] | None,
+    claims: list[dict[str, Any]],
+    slices: list[dict[str, Any]],
+    *,
+    claims_available: bool,
+) -> dict[str, dict[str, dict[str, int | None]]]:
+    """Return worker node accelerator ``capacity`` and ``free`` counts keyed by node and profile.
+
+    ``free`` is ``None`` when pods are unknown or DRA claims could not be read.
+    """
+    counts = _resource_slice_gpu_counts(slices)
+    by_profile = _resource_slice_gpu_counts_by_profile(slices)
+    models = _resource_slice_gpu_models_by_profile(slices)
+    summaries = [
+        summary
+        for summary in (_node_summary(node, counts, by_profile, models) for node in nodes)
+        if summary["role"] == "worker"
+    ]
+    _annotate_node_availability(summaries, nodes, pods or [], claims, slices, claims_available=claims_available)
+    return {
+        summary["name"]: {
+            "capacity": summary["gpuByProfile"],
+            "free": {
+                profile_id: None if pods is None else count
+                for profile_id, count in summary["availableGpuByProfile"].items()
+            },
+        }
+        for summary in summaries
+    }
+
+
 def _active_gpu_allocations(pods: list[dict[str, Any]], resource_claims: list[dict[str, Any]]) -> int:
     """Count Intel GPUs reserved by active pods and exclusive DRA claims."""
     pod_allocations = 0

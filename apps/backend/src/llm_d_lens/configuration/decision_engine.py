@@ -162,6 +162,7 @@ PROVIDER_MECHANISMS = {
     "precise-prefix-cache-routing": {"prefix_routing"},
     "predicted-latency-routing": {"predicted_latency_routing"},
     "tiered-prefix-cache": {"external_kv_cache"},
+    "wide-ep": {"pd_disaggregation"},
 }
 RUNTIME_MECHANISMS = {"prefix_cache", "chunked_prefill"}
 # Checked by default; unchecking adds the capability to forbidden_features.

@@ -203,12 +203,15 @@ export function benchmarkSummary(benchmark, targets) {
     }
     if (benchmark.dataset_source) {
         const ds = benchmark.dataset_source;
+        const requests = ds.kind === 'sharegpt' && benchmark.harness !== 'aiperf'
+            ? (ds.concurrency ? ds.num_requests ?? Math.max(20, Number(ds.concurrency) * 8) : null)
+            : ds.num_requests;
         return {
             points: 1,
             stages: 1,
             measurements: targets,
-            durationSeconds: ds.num_requests ? null : targets * Number(ds.duration_seconds || 60),
-            requests: ds.num_requests ? targets * instances * Number(ds.num_requests) : null,
+            durationSeconds: requests ? null : targets * Number(ds.duration_seconds || 60),
+            requests: requests ? targets * instances * Number(requests) : null,
         };
     }
     return { points, stages: stages.length, measurements: targets * points * stages.length,
@@ -218,20 +221,54 @@ export function benchmarkSummary(benchmark, targets) {
             : benchmark.matrix?.length ? targets * instances * points * stages.reduce((sum,s) => sum + Number(s.num_requests || 0),0) : null };
 }
 
+// Wide-EP can set the context in the LeaderWorkerSet without an editor override.
+function leaderWorkerContextLimits(manifest) {
+    if (typeof manifest !== 'string' || !manifest.includes('leaderWorkerTemplate') || !manifest.includes('--max-model-len')) return {};
+    let documents;
+    try {
+        documents = YAML.loadAll(manifest);
+    } catch {
+        return {}; // Invalid YAML is reported by the configuration editor.
+    }
+    const limits = {};
+    for (const doc of documents) {
+        if (doc?.kind !== 'LeaderWorkerSet') continue;
+        const role = doc.metadata?.labels?.['llm-d.ai/role'];
+        if (!['prefill', 'decode'].includes(role)) continue;
+        const containers = doc.spec?.leaderWorkerTemplate?.workerTemplate?.spec?.containers;
+        if (!Array.isArray(containers)) continue;
+        for (const container of containers) {
+            const command = [container?.command, container?.args].flat().join(' ');
+            const value = command.match(/(?:^|\s)--max-model-len(?:=|\s+)(\d+|\$\{MAX_MODEL_LEN\})(?=\s|$)/)?.[1];
+            const limit = Number(value === '${MAX_MODEL_LEN}' ? container.env?.find?.(e => e?.name === 'MAX_MODEL_LEN')?.value : value);
+            if (Number.isSafeInteger(limit) && limit > 0) limits[role] = Math.min(limits[role] ?? limit, limit);
+        }
+    }
+    return limits;
+}
+
 export function configurationContextLimit(artifacts) {
     const limits = artifacts.map(a => {
         const c = a.deployable_configuration?.content || {};
+        const defaults = leaderWorkerContextLimits(c.officialGuide?.renderedManifest);
         const params = c.customParameters || c.custom_parameters || [];
         const roles = c.prefill ? ['prefill', 'decode'] : ['decode'];
         const roleLimits = roles.map(role => {
             const own = params.findLast(p => p.name === 'max-model-len' && p.target === role);
             const shared = params.findLast(p => p.name === 'max-model-len' && p.target === 'both');
             const config = c[role] || c.serving || {};
-            return Number(own?.value || shared?.value || config.maxModelLen || config.max_model_len || c.model?.maxModelLen || 0);
+            return Number(own?.value || shared?.value || config.maxModelLen || config.max_model_len || c.model?.maxModelLen || defaults[role] || 0);
         }).filter(v => v > 0);
         return roleLimits.length ? Math.min(...roleLimits) : 0;
     }).filter(v => v > 0);
     return limits.length ? Math.min(...limits) : 0;
+}
+
+export function fitRecommendedLengths(benchmark, limit) {
+    const point = benchmark.matrix?.[0];
+    if (!limit || benchmark.matrix?.length !== 1 || !point || Number(point.isl) + Number(point.osl) <= limit) return benchmark;
+    const { matrix } = applyBenchmarkPreset('quick');
+    return matrix[0].isl + matrix[0].osl <= limit ? { ...benchmark, matrix } : benchmark;
 }
 
 // Defaults applied when a Slice sweep is benchmarked: rising open-loop rates and a moderate interactive SLO.
@@ -301,6 +338,13 @@ export function benchmarkIssues(b, slo = {}, context = 0) {
         p.stages?.forEach(s=>{number(s.rate,0.001,10000,'Request rate',false);number(s.duration,1,86400,'Stage duration');});
     } else if (b.dataset_source) {
         const ds = b.dataset_source;
+        if (ds.kind === 'sharegpt' && b.harness !== 'aiperf') {
+            if (ds.max_input_tokens != null) number(ds.max_input_tokens, 1, 1000000, 'Max input tokens');
+            if (ds.max_output_tokens != null) number(ds.max_output_tokens, 1, 1000000, 'Max output tokens');
+            if (context && Number(ds.max_input_tokens || 0) + Number(ds.max_output_tokens || 0) > context) {
+                issues.push(`Input + output exceeds the smallest configured context limit (${context} tokens).`);
+            }
+        }
         if (ds.kind === 'registered_trace') {
             if (!ds.dataset_name) issues.push('Select a registered trace dataset.');
             if (b.harness !== 'aiperf') issues.push('Registered trace datasets require the AIPerf benchmark harness.');

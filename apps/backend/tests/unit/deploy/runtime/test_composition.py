@@ -400,6 +400,9 @@ def test_restricted_kubectl_allows_disaggregatedset_readiness_and_stop(tmp_path:
     runner = RestrictedKubectlRunner(tmp_path / "kubectl", "llm-d-bench-")
     namespace = "llm-d-bench-pd-test"
 
+    runner._validate(["kubectl", "get", "endpointslices", "--namespace", namespace, "-o", "json"])
+    with pytest.raises(RuntimeConfigurationError, match="outside the configured allowlist"):
+        runner._validate(["kubectl", "get", "endpointslices", "--namespace", "other", "-o", "json"])
     runner._validate(
         [
             "kubectl",
@@ -443,6 +446,31 @@ def test_restricted_kubectl_allows_only_prepared_namespace_commands(tmp_path: Pa
             runner._validate(["kubectl", "create", "--filename", str(path)])
     with pytest.raises(RuntimeConfigurationError, match="outside the configured allowlist"):
         runner._validate(["kubectl", "get", "namespace", "kube-system", "--ignore-not-found=true", "-o", "json"])
+
+
+@pytest.mark.asyncio
+async def test_wide_ep_startup_diagnostics_use_restricted_commands(tmp_path: Path):
+    from llm_d_lens.deploy.providers.wide_ep import WideEpAdapter
+
+    namespace = "llm-d-bench-wide-ep"
+    runner = RestrictedKubectlRunner(tmp_path / "kubectl", "llm-d-bench-")
+    commands = []
+
+    async def capture(command):
+        runner._validate(command)
+        commands.append(command)
+        return 0, "", ""
+
+    adapter = WideEpAdapter.__new__(WideEpAdapter)
+    adapter._runner = capture
+    await adapter.diagnostics({"namespace": namespace})
+    logs = [command for command in commands if command[1] == "logs"]
+    assert {command[5] for command in logs} == {"llm-d.ai/role=prefill", "llm-d.ai/role=decode"}
+    for index, value in ((3, "default"), (5, "other"), (7, "sidecar"), (8, "--tail=-1")):
+        command = logs[0].copy()
+        command[index] = value
+        with pytest.raises(RuntimeConfigurationError, match="outside the configured allowlist"):
+            runner._validate(command)
 
 
 def test_structured_startup_diagnostics_remain_namespace_scoped(tmp_path: Path):
