@@ -799,7 +799,7 @@ def replay_stub(monkeypatch, **changes):
     return captured
 
 
-@pytest.mark.parametrize("load", [{"target_concurrency": 4}, {"target_request_rate": 2.0}])
+@pytest.mark.parametrize("load", [{"target_concurrency": 4}, {"target_request_rate": 2.0}, {}])
 def test_replay_honors_explicit_load_and_request_count(monkeypatch, load):
     from aisim.runner import _materialize_requests
 
@@ -819,9 +819,11 @@ def test_replay_honors_explicit_load_and_request_count(monkeypatch, load):
     assert "source_type" not in spec.workload
     if "target_concurrency" in load:
         assert concurrency == 4
-    else:
+    elif "target_request_rate" in load:
         assert concurrency is None
         assert spec.workload["request_rate"] == 2.0
+    else:
+        assert concurrency == 10
 
 
 @pytest.mark.parametrize(

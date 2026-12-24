@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 DEFAULT_INPUT_TOKENS = 4096
 DEFAULT_OUTPUT_TOKENS = 256
 DEFAULT_REPLAY_REQUESTS = 32
+DEFAULT_CONCURRENCY = 10
 
 
 class AICRequest(BaseModel):
