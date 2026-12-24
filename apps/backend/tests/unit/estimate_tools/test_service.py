@@ -353,6 +353,49 @@ async def test_blis_recommendation_projects_shared_search_space(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+async def test_blis_recommendation_uses_joint_sweep_when_offload_or_prefix_routing_set(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["space"] = {
+        "mode": "find_configuration",
+        "tensor_parallel": [2],
+        "replicas": [1],
+        "offloads": [None, {"tiers": [{"tier": "cpu_dram", "bytes": 1024 * 1024 * 1024}]}],
+        "prefix_routing": [False, True],
+    }
+    request = RecommendationRequest.model_validate(data)
+    captured = {}
+
+    async def search_joint(joint_request, *_args):
+        captured["request"] = joint_request
+        candidate = tool_candidates(request, "blis", [2]).candidates[0]
+        return SimpleNamespace(
+            candidates=[candidate],
+            ranked_fingerprints=[candidate.effective_configuration.fingerprint],
+            search_complete=True,
+            termination_reason=None,
+        )
+
+    monkeypatch.setattr(blis, "_search_joint", search_joint)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "succeeded"
+    assert len(result.candidates) == 1
+    assert captured["request"].budget.cross_evaluations == 0
+    assert captured["request"].space.engine_settings == [
+        {"enable_prefix_caching": False},
+        {"enable_prefix_caching": True},
+    ]
+    assert len(captured["request"].space.offloads) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("num_requests", "expected_count"), [(10, 128), (200, 200)])
 async def test_capacity_recommendation_passes_synthetic_replay_controls(monkeypatch, num_requests, expected_count):
     from aisim.sweeper import Sweeper

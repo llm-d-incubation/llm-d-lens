@@ -35,6 +35,7 @@ from .models import (
     RecommendationRequest,
     RecommendationResult,
     RunControls,
+    SearchBudget,
     SearchOutcome,
     SLOAnnotation,
     ToolId,
