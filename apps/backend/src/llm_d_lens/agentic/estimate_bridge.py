@@ -180,6 +180,24 @@ def _build_objective(facts: PlanningFacts) -> Objective:
     )
 
 
+def _build_joint_offload_grid(
+    facts: PlanningFacts,
+    *,
+    allow_cpu_offload: bool,
+    require_cpu_offload: bool,
+) -> list[KVOffload | None]:
+    if not allow_cpu_offload:
+        return []
+    budget_gib = min(8.0, facts.cpu_buffer_gib * 0.5 / max(1, facts.free_gpu_count))
+    tiers_gib = [gib for gib in (2, 4, 8) if gib <= budget_gib]
+    if not tiers_gib and budget_gib >= 1.0:
+        tiers_gib = [int(budget_gib)]
+    variants: list[KVOffload | None] = [] if require_cpu_offload else [None]
+    for gib in tiers_gib:
+        variants.append(KVOffload(tiers=[KVOffloadTier(tier="cpu_dram", bytes=int(gib * (1024**3)))]))
+    return variants if len(variants) > 1 or (require_cpu_offload and variants) else []
+
+
 def build_recommendation_request(
     model: str,
     facts: PlanningFacts,
@@ -187,14 +205,22 @@ def build_recommendation_request(
     *,
     mode: str,
     cross_evaluations: int = 0,
+    offloads: list[KVOffload | None] | None = None,
+    prefix_routing: list[bool] | None = None,
 ) -> RecommendationRequest:
-    """Construct a RecommendationRequest for aggregated or disaggregated non-joint search."""
+    """Construct a RecommendationRequest for aggregated or disaggregated search."""
     max_gpus = facts.free_gpu_count
     tps = [tp for tp in (1, 2, 4, 8) if tp <= max_gpus] or [1]
     replicas = sorted({min(count, max_gpus) for count in (1, 2, 4, 8) if count <= max_gpus}) or [1]
     if mode == "agg":
         configuration = Configuration(mode="agg", engine="vllm", roles=[Role(role="colocated", tp=1, replicas=1)])
-        space = RecommendationSpace(mode="find_configuration", tensor_parallel=tps, replicas=replicas)
+        space = RecommendationSpace(
+            mode="find_configuration",
+            tensor_parallel=tps,
+            replicas=replicas,
+            offloads=offloads or [],
+            prefix_routing=prefix_routing or [],
+        )
     else:
         configuration = Configuration(
             mode="disagg",
@@ -298,8 +324,12 @@ def _prediction_from_evaluation(configuration: Configuration, evaluation: Evalua
 async def recommend_via_estimate_service(
     request: AgenticDeploymentCreateRequest,
     resolved: ResolvedPlanningFacts,
+    *,
+    allow_cpu_offload: bool = False,
+    allow_prefix_routing: bool = False,
+    require_cpu_offload: bool = False,
 ) -> tuple[list[dict[str, Any]], list[AICCandidatePrediction], list[PlanningEvidence]]:
-    """Run EstimateService.recommend for eligible non-joint modes, returning candidate specs and evidence."""
+    """Run EstimateService.recommend for eligible modes, returning candidate specs and evidence."""
     hardware = resolve_estimate_hardware(resolved)
     if hardware is None:
         _diag_logger.info("event=estimate_recommend_skipped model=%s reason=hardware_unresolved", request.model)
@@ -314,6 +344,12 @@ async def recommend_via_estimate_service(
         return [], [], []
     estimator = default_estimator()
     cross_evals = min(3, max(1, resolved.facts.max_candidates or 3))
+    offloads = _build_joint_offload_grid(
+        resolved.facts,
+        allow_cpu_offload=allow_cpu_offload,
+        require_cpu_offload=require_cpu_offload,
+    )
+    prefix_routing = [False, True] if allow_prefix_routing else []
     specs: list[dict[str, Any]] = []
     predictions: list[AICCandidatePrediction] = []
     evidence: list[PlanningEvidence] = []
@@ -324,6 +360,8 @@ async def recommend_via_estimate_service(
             hardware,
             mode=mode,
             cross_evaluations=cross_evals if mode == "agg" else 0,
+            offloads=offloads if mode == "agg" else None,
+            prefix_routing=prefix_routing if mode == "agg" else None,
         )
         result: RecommendationResult = await estimator.recommend(rec_request)
         searches_summary = ", ".join(
@@ -374,6 +412,16 @@ async def recommend_via_estimate_service(
                     "tensor_parallel_size": colocated.tp,
                     "prefill_replicas": None,
                     "prefill_tensor_parallel_size": None,
+                    "native_cpu_cache_gib": (
+                        round(cfg.offload.tiers[0].bytes / (1024**3), 3)
+                        if cfg.offload and cfg.offload.tiers
+                        else None
+                    ),
+                    "prefix_routing": (
+                        bool(cfg.engine_settings["enable_prefix_caching"])
+                        if isinstance(cfg.engine_settings.get("enable_prefix_caching"), bool)
+                        else False
+                    ),
                 }
             else:
                 prefill = roles.get("prefill")

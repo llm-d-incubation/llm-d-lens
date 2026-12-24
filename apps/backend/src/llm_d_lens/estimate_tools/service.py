@@ -594,20 +594,73 @@ class EstimateService:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise TimeoutError
-        sweep = OptimizeRequest.model_validate(
-            request.model_dump(
-                include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids", "engine_settings"}}
-            )
-        )
-        sweep.run = RunControls.model_validate(
-            {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}
-        )
-        sweep.budget.wall_duration_s = remaining
-        sweep.budget.max_evaluations = request.evaluation_limit("blis")
-        sweep.budget.parallelism = request.budget.parallelism - 1
-        sweep.budget.cross_evaluations = 0
         with TemporaryDirectory(prefix="recommend-", dir=scratch) as temporary:
-            result = await blis._search_topologies(sweep, profile, Path(temporary), asyncio.Event())
+            if request.space.offloads or request.space.prefix_routing:
+                ttft_target = request.aisimulate_ttft_target_ms
+                tpot_target = request.aisimulate_tpot_target_ms
+                latency_target = request.aisimulate_e2e_target_ms
+                for constraint in request.constraints.metrics:
+                    name = constraint.metric.name.lower()
+                    if "ttft" in name:
+                        ttft_target = constraint.threshold
+                    elif "tpot" in name or "itl" in name:
+                        tpot_target = constraint.threshold
+                    elif "e2e" in name:
+                        latency_target = constraint.threshold
+                if ttft_target is None and tpot_target is None and latency_target is None:
+                    ttft_target = 2000.0
+                joint_sweep = blis._JointSweepRequest(
+                    tools=["blis"],
+                    runtime_profiles=request.runtime_profiles,
+                    model=request.model,
+                    hardware=request.hardware,
+                    configuration=request.configuration,
+                    workload=request.workload,
+                    constraints=request.constraints,
+                    run=RunControls.model_validate(
+                        {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}
+                    ),
+                    mode="economic" if request.aisimulate_target == "min_gpus" else "performance",
+                    budget=SearchBudget(
+                        max_evaluations=request.evaluation_limit("blis"),
+                        parallelism=max(1, request.budget.parallelism - 1),
+                        wall_duration_s=remaining,
+                        cross_evaluations=0,
+                    ),
+                    space=blis._JointSearchSpace(
+                        tensor_parallel=list(request.space.tensor_parallel),
+                        replicas=list(request.space.replicas),
+                        engine_settings=(
+                            [{"enable_prefix_caching": enabled} for enabled in request.space.prefix_routing]
+                            if request.space.prefix_routing
+                            else [{}]
+                        ),
+                        offloads=(
+                            list(request.space.offloads)
+                            if request.space.offloads
+                            else [request.configuration.offload]
+                        ),
+                        ttft_target_ms=ttft_target,
+                        tpot_target_ms=tpot_target,
+                        latency_target_ms=latency_target,
+                    ),
+                )
+                result = await blis._search_joint(joint_sweep, profile, Path(temporary), asyncio.Event())
+            else:
+                sweep = OptimizeRequest.model_validate(
+                    request.model_dump(
+                        include=set(OptimizeRequest.model_fields),
+                        exclude={"space": {"role_grids", "engine_settings", "offloads", "prefix_routing"}},
+                    )
+                )
+                sweep.run = RunControls.model_validate(
+                    {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}
+                )
+                sweep.budget.wall_duration_s = remaining
+                sweep.budget.max_evaluations = request.evaluation_limit("blis")
+                sweep.budget.parallelism = request.budget.parallelism - 1
+                sweep.budget.cross_evaluations = 0
+                result = await blis._search_topologies(sweep, profile, Path(temporary), asyncio.Event())
         if isinstance(result, Problem):
             return ToolRecommendations(tool="blis", status="unsupported", reason=result)
         evaluations = [evaluation for candidate in result.candidates for evaluation in candidate.evaluations]

@@ -355,6 +355,61 @@ def test_resolve_estimate_hardware_returns_none_when_system_ambiguous_or_missing
     assert resolve_estimate_hardware(mixed_systems) is None
 
 
+def test_recommend_via_estimate_service_passes_joint_offload_and_prefix_routing(monkeypatch):
+    seen_requests = []
+    hw = Hardware(profile_id="nvidia", model="NVIDIA-H100-80GB-HBM3", nodes=1, devices_per_node=4)
+    model = Model(name="Qwen/Qwen3-8B")
+
+    async def fake_recommend(req):
+        seen_requests.append(req)
+        cfg = EffectiveConfiguration(
+            model=model,
+            hardware=hw,
+            configuration=Configuration(
+                mode="agg",
+                engine="vllm",
+                roles=[Role(role="colocated", tp=2, replicas=2)],
+                offload=req.space.offloads[-1] if req.space.offloads else None,
+                engine_settings={"enable_prefix_caching": True} if True in req.space.prefix_routing else {},
+            ),
+        )
+        blis_ev = Evaluation(
+            tool="blis",
+            strategy="managed_sweep",
+            configuration_fingerprint=cfg.fingerprint,
+            status="succeeded",
+            metrics=[_metric("ttft_ms", 110.0)],
+        )
+        return RecommendationResult(
+            outcome="succeeded",
+            searches=[SearchOutcome(tool="blis", status="succeeded", search_complete=True)],
+            candidates=[Candidate(effective_configuration=cfg, generated_by=["blis"], evaluations=[blis_ev])],
+            search_complete=True,
+        )
+
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.estimate_bridge.default_estimator",
+        lambda: SimpleNamespace(recommend=fake_recommend),
+    )
+    resolved = _resolved(free_gpus=4)
+    resolved = resolved.model_copy(update={"facts": replace(resolved.facts, cpu_buffer_gib=64.0)})
+    specs, _, evidence = asyncio.run(
+        recommend_via_estimate_service(
+            _request(forbidden_features=["pd_disaggregation"]),
+            resolved,
+            allow_cpu_offload=True,
+            allow_prefix_routing=True,
+        )
+    )
+    assert len(seen_requests) == 1
+    assert seen_requests[0].space.prefix_routing == [False, True]
+    assert len(seen_requests[0].space.offloads) >= 2
+    assert seen_requests[0].budget.cross_evaluations == 3
+    assert specs[0]["native_cpu_cache_gib"] == 8.0
+    assert specs[0]["prefix_routing"] is True
+    assert any(item.id.startswith("estimate:blis:") and item.status == "succeeded" for item in evidence)
+
+
 def test_agentic_create_skips_redundant_blis_estimate_when_recommend_cross_evaluated(monkeypatch):
     resolved = _resolved(free_gpus=4)
     hw = Hardware(profile_id="nvidia", model="NVIDIA-H100-80GB-HBM3", nodes=1, devices_per_node=4)
@@ -498,3 +553,58 @@ def test_resolve_estimate_hardware_returns_none_when_system_ambiguous_or_missing
         }
     )
     assert resolve_estimate_hardware(mixed_systems) is None
+
+
+def test_recommend_via_estimate_service_passes_joint_offload_and_prefix_routing(monkeypatch):
+    seen_requests = []
+    hw = Hardware(profile_id="nvidia", model="NVIDIA-H100-80GB-HBM3", nodes=1, devices_per_node=4)
+    model = Model(name="Qwen/Qwen3-8B")
+
+    async def fake_recommend(req):
+        seen_requests.append(req)
+        cfg = EffectiveConfiguration(
+            model=model,
+            hardware=hw,
+            configuration=Configuration(
+                mode="agg",
+                engine="vllm",
+                roles=[Role(role="colocated", tp=2, replicas=2)],
+                offload=req.space.offloads[-1] if req.space.offloads else None,
+                engine_settings={"enable_prefix_caching": True} if True in req.space.prefix_routing else {},
+            ),
+        )
+        blis_ev = Evaluation(
+            tool="blis",
+            strategy="managed_sweep",
+            configuration_fingerprint=cfg.fingerprint,
+            status="succeeded",
+            metrics=[_metric("ttft_ms", 110.0)],
+        )
+        return RecommendationResult(
+            outcome="succeeded",
+            searches=[SearchOutcome(tool="blis", status="succeeded", search_complete=True)],
+            candidates=[Candidate(effective_configuration=cfg, generated_by=["blis"], evaluations=[blis_ev])],
+            search_complete=True,
+        )
+
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.estimate_bridge.default_estimator",
+        lambda: SimpleNamespace(recommend=fake_recommend),
+    )
+    resolved = _resolved(free_gpus=4)
+    resolved = resolved.model_copy(update={"facts": replace(resolved.facts, cpu_buffer_gib=64.0)})
+    specs, _, evidence = asyncio.run(
+        recommend_via_estimate_service(
+            _request(forbidden_features=["pd_disaggregation"]),
+            resolved,
+            allow_cpu_offload=True,
+            allow_prefix_routing=True,
+        )
+    )
+    assert len(seen_requests) == 1
+    assert seen_requests[0].space.prefix_routing == [False, True]
+    assert len(seen_requests[0].space.offloads) >= 2
+    assert seen_requests[0].budget.cross_evaluations == 3
+    assert specs[0]["native_cpu_cache_gib"] == 8.0
+    assert specs[0]["prefix_routing"] is True
+    assert any(item.id.startswith("estimate:blis:") and item.status == "succeeded" for item in evidence)

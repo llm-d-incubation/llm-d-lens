@@ -281,3 +281,32 @@ def test_cross_evaluation_budget_allocation_and_zero_budget_serialization():
 def test_cross_evaluation_rejects_out_of_scope_shapes(patch):
     with pytest.raises(ValidationError):
         RecommendationRequest.model_validate(_recommendation_payload(**patch))
+
+
+def test_recommendation_space_allows_offloads_and_prefix_routing_with_cross_evaluations():
+    req = RecommendationRequest.model_validate(
+        _recommendation_payload(
+            space={
+                "mode": "find_configuration",
+                "tensor_parallel": [1, 2],
+                "replicas": [1, 2],
+                "offloads": [None, {"tiers": [{"tier": "cpu_dram", "bytes": 4294967296}]}],
+                "prefix_routing": [False, True],
+            }
+        )
+    )
+    assert len(req.space.offloads) == 2
+    assert req.space.prefix_routing == [False, True]
+    assert req.budget.cross_evaluations == 2
+
+    with pytest.raises(ValidationError, match="duplicate"):
+        RecommendationRequest.model_validate(
+            _recommendation_payload(
+                space={
+                    "mode": "find_configuration",
+                    "tensor_parallel": [1, 2],
+                    "replicas": [1, 2],
+                    "prefix_routing": [True, True],
+                }
+            )
+        )

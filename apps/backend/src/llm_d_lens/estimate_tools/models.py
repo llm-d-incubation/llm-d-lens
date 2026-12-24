@@ -304,12 +304,21 @@ class SearchSpace(Contract):
 class RecommendationSpace(SearchSpace):
     role_grids: dict[Literal["colocated", "prefill", "decode"], RoleSearchGrid] = Field(default_factory=dict)
     engine_settings: dict[str, list[JsonValue]] = Field(default_factory=dict)
+    offloads: list[KVOffload | None] = Field(default_factory=list)
+    prefix_routing: list[Annotated[bool, Field(strict=True)]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_grid(self) -> Self:
         for values in self.engine_settings.values():
             if not values or len({json.dumps(item, sort_keys=True) for item in values}) != len(values):
                 raise ValueError("Engine setting grids require non-empty distinct values")
+        offload_keys = [value.model_dump_json() if value is not None else "null" for value in self.offloads]
+        if len(set(offload_keys)) != len(offload_keys):
+            raise ValueError("Offload grids must not contain duplicates")
+        if len(set(self.prefix_routing)) != len(self.prefix_routing):
+            raise ValueError("Prefix routing grids must not contain duplicates")
+        if self.mode == "find_capacity" and (self.offloads or self.prefix_routing):
+            raise ValueError("Capacity search does not support offload or prefix routing grids")
         return self._check_grid(has_role_grids=bool(self.role_grids))
 
 
@@ -448,7 +457,8 @@ class RecommendationRequest(OptimizeRequest):
             raise ValueError("AISimulate min_goodput_rps is only supported with target='min_gpus'")
         axes_by_role = self.recommendation_axes()
         topology_count = math.prod(max(1, len(axis)) for axes in axes_by_role.values() for axis in axes.values())
-        if topology_count > 4096:
+        joint_variants = max(1, len(self.space.offloads)) * max(1, len(self.space.prefix_routing))
+        if topology_count * joint_variants > 4096:
             raise ValueError("Recommendation topology grid exceeds the server limit of 4096")
         engine_count = math.prod(
             [len(values) for values in self.space.engine_settings.values()]

@@ -1320,6 +1320,14 @@ class AgenticDeploymentService:
             if provider_ref and provider_ref != "pd-disaggregation":
                 raise ValueError("Joint recommendation requires P/D, but the selected provider does not use it.")
             provider_ref = "pd-disaggregation"
+        require_cpu_offload = bool(set(requirement.required_features) & _MANUAL_JOINT_OFFLOAD_FEATURES)
+        _, _, estimate_evidence = await recommend_via_estimate_service(
+            request,
+            resolved,
+            allow_cpu_offload=allow_cpu_offload,
+            allow_prefix_routing=allow_prefix_routing,
+            require_cpu_offload=require_cpu_offload,
+        )
         evidence = await manual_joint_search(
             resolved,
             request.model,
@@ -1328,13 +1336,20 @@ class AgenticDeploymentService:
             provider_ref=provider_ref,
             allow_cpu_offload=allow_cpu_offload,
             allow_prefix_routing=allow_prefix_routing,
-            require_cpu_offload=bool(set(requirement.required_features) & _MANUAL_JOINT_OFFLOAD_FEATURES),
+            require_cpu_offload=require_cpu_offload,
         )
         optimization_target = evidence.details["optimization_target"]
         facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))
+        seen_evidence_ids = {item.id for item in resolved.evidence}
+        merged_evidence = [
+            *resolved.evidence,
+            *(item for item in estimate_evidence if item.id not in seen_evidence_ids and not seen_evidence_ids.add(item.id)),
+        ]
+        if evidence.id not in seen_evidence_ids:
+            merged_evidence.append(evidence)
         resolved = resolved.model_copy(
             update={
-                "evidence": [*resolved.evidence, evidence],
+                "evidence": merged_evidence,
                 "facts": facts,
                 "trace": [
                     *(item for item in resolved.trace if item["phase"] != "aic"),
