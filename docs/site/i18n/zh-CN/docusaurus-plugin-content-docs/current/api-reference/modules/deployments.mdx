@@ -199,9 +199,11 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 - `requirements.performance_targets.e2eMs`：可选正整数，表示端到端 P95 延迟目标，
   单位毫秒，与 `ttftMs` 和 `tpotMs` 并列。测试排名要求每次完整重复均满足所设目标。
 - `planner_prompt`：可选 AI 目标。显式选择 `ai_provider_id` 后，可以从任意语言的明确陈述中
-  补充未知的 `prefixReuse` 和 `prefillHeavy`，结构化值优先。
-  补充后设置 `workload.interpretationSource=ai_goal`；解析失败返回 `422`。
-  数值限制不会自动推测。Manual 不调用外部 AI 提供方。
+  提取未知的 `prefixReuse` 和 `prefillHeavy`，以及显式的 `inputTokens`、`outputTokens`、
+  `ttftMs` 和 `tpotMs`。提取到的 token 长度和延迟目标会覆盖结构化需求中的对应字段；
+  `prefixReuse` 和 `prefillHeavy` 则以结构化值为准。补充布尔特征后设置
+  `workload.interpretationSource=ai_goal`；解析失败返回 `422`。
+  Manual 不调用外部 AI 提供方。
 - `planning_facts.max_candidates`：Agentic 保留候选数量上限，1–10。
   Manual 即使收到较小上限，也保留各个不同的已支持能力族。
   实际空闲资源优先于客户端提交的硬件数据。
@@ -456,9 +458,11 @@ HTTP 端点验证审核校验和后，源码审批使用 `service.approve(run_id
 http_request=..., source_endpoint=...)`。`deploy.providers.configuration_manifest`
 中的 `SourceCompositionAdapter` 复用现有的命名空间隔离部署、缓存预检查、就绪检查和清理。
 
-`OpenAICompatiblePlanner.interpret_workload(goal)` 仅返回布尔或 null 类型的
-`prefixReuse` 与 `prefillHeavy`；响应无效或提供方失败时抛出 `OpenAIPlannerError`。
-共享 `create` 只补充原来未知的特征，不覆盖明确需求，也不推测资源数量。
+`OpenAICompatiblePlanner.interpret_workload(goal)` 返回布尔或 null 类型的
+`prefixReuse` 与 `prefillHeavy`，以及正整数或 null 类型的 `inputTokens`、
+`outputTokens`、`ttftMs` 与 `tpotMs`；响应无效或提供方失败时抛出 `OpenAIPlannerError`。
+共享 `create` 只补充原来未知的布尔特征，同时将提取到的 token 长度和延迟目标覆盖到需求中，
+但不会推测资源数量。
 
 ```python
 from llm_d_lens.agentic.planner import OpenAICompatiblePlanner
@@ -877,10 +881,10 @@ pd-disaggregation 候选方案，根据其工作负载和 GPU 拓扑结构，分
 已知估算值未能达到原始延迟目标的候选方案会被标记为 `not_satisfied`；
 在同样未达标的候选方案中，相对目标偏差更小的方案排名会优先于
 GPU 节省量更大的方案。未知的估算值不会被视为失败。
-当外部规划器对多个候选方案进行评分时，其选择理由会根据提供的
-规划事实，解释为什么每一个评分较低的返回候选方案排在最高选择之后。
-只有返回的前三个候选方案会被评分；对于该集合之外的候选方案，
-不会推断出任何理由。
+当外部规划器对候选方案进行评分时，`rationale` 仅解释胜出方案（**Why selected**），
+`alternative_reasons` 按 ID 说明每个入围备选方案相对胜出者的权衡（**Why not selected**），
+`exclusion_reasons` 则基于提供的规划事实说明被排除在入围名单之外的候选方案原因。
+包含缺失或空白 `alternative_reasons` 在内的无效响应会触发校验重试。
 
 ### 独立的精确估算
 
