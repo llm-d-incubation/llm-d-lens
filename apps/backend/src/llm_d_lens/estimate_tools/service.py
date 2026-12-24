@@ -664,7 +664,20 @@ class EstimateService:
                 result = await blis._search_topologies(sweep, profile, Path(temporary), asyncio.Event())
         if isinstance(result, Problem):
             return ToolRecommendations(tool="blis", status="unsupported", reason=result)
-        evaluations = [evaluation for candidate in result.candidates for evaluation in candidate.evaluations]
+        if isinstance(result, blis._JointSweepResult):
+            candidates = [
+                Candidate(
+                    effective_configuration=point.effective_configuration,
+                    generated_by=["blis"],
+                    evaluations=[point.evaluation],
+                )
+                for point in result.points
+            ]
+            ranked_fingerprints = [rec.effective_configuration.fingerprint for rec in result.recommendations]
+        else:
+            candidates = result.candidates
+            ranked_fingerprints = result.ranked_fingerprints
+        evaluations = [evaluation for candidate in candidates for evaluation in candidate.evaluations]
         if not any(evaluation.status == "succeeded" for evaluation in evaluations):
             status = (
                 "unsupported" if evaluations and all(item.status == "unsupported" for item in evaluations) else "failed"
@@ -675,7 +688,7 @@ class EstimateService:
                 search_complete=result.search_complete,
                 reason=result.termination_reason or next((item.error for item in evaluations if item.error), None),
             )
-        indexed = {candidate.effective_configuration.fingerprint: candidate for candidate in result.candidates}
+        indexed = {candidate.effective_configuration.fingerprint: candidate for candidate in candidates}
         warnings = ["Only BLIS candidates satisfying the requested constraints and objective definition are included."]
         if unsuccessful := sum(evaluation.status != "succeeded" for evaluation in evaluations):
             warnings.append(f"{unsuccessful} BLIS evaluations did not succeed.")
@@ -684,7 +697,7 @@ class EstimateService:
             status="succeeded",
             search_complete=result.search_complete,
             reason=result.termination_reason,
-            candidates=[indexed[fingerprint] for fingerprint in result.ranked_fingerprints],
+            candidates=[indexed[fingerprint] for fingerprint in ranked_fingerprints if fingerprint in indexed],
             warnings=warnings,
         )
 

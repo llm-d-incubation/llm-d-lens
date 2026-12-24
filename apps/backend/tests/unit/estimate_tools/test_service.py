@@ -374,11 +374,27 @@ async def test_blis_recommendation_uses_joint_sweep_when_offload_or_prefix_routi
     async def search_joint(joint_request, *_args):
         captured["request"] = joint_request
         candidate = tool_candidates(request, "blis", [2]).candidates[0]
-        return SimpleNamespace(
-            candidates=[candidate],
-            ranked_fingerprints=[candidate.effective_configuration.fingerprint],
+        evaluation = candidate.evaluations[0]
+        point = blis._SweepPoint(
+            effective_configuration=candidate.effective_configuration,
+            workload=joint_request.workload,
+            run=joint_request.run,
+            evaluation=evaluation,
+        )
+        recommendation = blis._JointRecommendation(
+            effective_configuration=candidate.effective_configuration,
+            point_fingerprint=point.fingerprint,
+            workload=joint_request.workload,
+            measured_throughput=10.0,
+            throughput_per_device=5.0,
+            device_count=2,
+            metrics=evaluation.metrics,
+        )
+        return blis._JointSweepResult(
+            points=[point],
             search_complete=True,
-            termination_reason=None,
+            recommendations=[recommendation],
+            mode=joint_request.mode,
         )
 
     monkeypatch.setattr(blis, "_search_joint", search_joint)
