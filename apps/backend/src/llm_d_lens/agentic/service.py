@@ -57,6 +57,7 @@ from llm_d_lens.infrastructure.kubernetes import list_resources, run_kubectl
 
 from .benchmark_evidence import BenchmarkRecord
 from .configuration import AGENTIC_RUNTIME_BACKEND, build_agentic_configuration
+from .estimate_bridge import recommend_via_estimate_service, verify_candidate_with_blis
 from .facts import (
     JOINT_SEARCH_ID,
     JOINT_TOPOLOGY_FIELDS,
@@ -582,6 +583,23 @@ class AgenticDeploymentService:
         )
         decision = decision.model_copy(update={"fallback_candidate_ids": [item.id for item in scored_candidates[1:]]})
         selected = scored_candidates[0]
+        if not any(ev_id.startswith("estimate:blis:") for ev_id in selected.evidence_ids):
+            blis_evidence = await verify_candidate_with_blis(request.model, selected, resolved)
+            if blis_evidence is not None:
+                if all(item.id != blis_evidence.id for item in resolved.evidence):
+                    resolved = resolved.model_copy(update={"evidence": [*resolved.evidence, blis_evidence]})
+                selected = selected.model_copy(update={"evidence_ids": [*selected.evidence_ids, blis_evidence.id]})
+                scored_candidates = [selected, *scored_candidates[1:]]
+                if blis_evidence.id not in decision.evidence_ids:
+                    decision = decision.model_copy(update={"evidence_ids": [*decision.evidence_ids, blis_evidence.id]})
+                await self._emit_progress(
+                    on_progress,
+                    {
+                        "phase": "blis_verification",
+                        "status": "complete" if blis_evidence.status == "succeeded" else "skipped",
+                        "message": f"Single-point BLIS verification for {selected.id}: {blis_evidence.status}.",
+                    },
+                )
         candidate = self._agentic_candidate(selected)
         if (
             request.requirements is not None
@@ -1081,6 +1099,49 @@ class AgenticDeploymentService:
     @staticmethod
     async def _generate_non_joint(request, resolved):
         from .facts import _aic_predictions, _supplementary_evidence
+
+        try:
+            specs, predictions, rec_evidence = await recommend_via_estimate_service(request, resolved)
+        except Exception as error:
+            logger.info("EstimateService.recommend unavailable for non-joint search, falling back: %s", error)
+            specs, predictions, rec_evidence = [], [], []
+        if specs:
+            proposals = [
+                CandidateProposal(
+                    provider_ref=spec["provider_ref"],
+                    replicas=spec["replicas"],
+                    tensor_parallel_size=spec["tensor_parallel_size"],
+                    prefill_replicas=spec["prefill_replicas"],
+                    prefill_tensor_parallel_size=spec["prefill_tensor_parallel_size"],
+                    rationale="EstimateService recommendation result.",
+                    evidence_ids=spec["evidence_ids"],
+                )
+                for spec in specs
+            ]
+            available_ids = tuple(item.id for item in rec_evidence if item.status in {"available", "succeeded"})
+            facts = replace(
+                resolved.facts,
+                aic_predictions=tuple(predictions),
+                evidence_ids=(*resolved.facts.evidence_ids, *available_ids),
+            )
+            validator = CandidateValidator()
+            validated = validator.validate(facts, proposals)
+            priorities = {}
+            for spec, proposal in zip(specs, proposals, strict=True):
+                priorities.setdefault(
+                    validator._candidate_id(proposal),
+                    (0 if spec["has_aisimulate"] else 1, spec["rank"]),
+                )
+            ranked = sorted(
+                validated.accepted,
+                key=lambda item: (priorities[item.id], -len(candidate_mechanisms(item)), item.required_gpus),
+            )
+            if ranked:
+                return (
+                    [item.model_copy(update={"prefix_routing": False}) for item in ranked],
+                    {"candidate_proposals": [item.model_dump() for item in proposals], "rejected": validated.rejected},
+                    resolved.model_copy(update={"facts": facts, "evidence": [*resolved.evidence, *rec_evidence]}),
+                )
 
         hardware = resolved.cluster_snapshot.get("hardware") or {}
         evidence = await _supplementary_evidence(request.model, resolved.facts, resolved.facts.free_gpu_count, hardware)

@@ -13,6 +13,7 @@ from llm_d_lens.estimate_tools.models import (
     Evaluation,
     Metric,
     Problem,
+    RecommendationRequest,
     Workload,
 )
 
@@ -171,3 +172,112 @@ def test_execution_success_is_not_constraint_success():
     )
     with pytest.raises(ValidationError, match="outcome"):
         BatchResult(outcome="succeeded", evaluations=[failed])
+
+
+def _recommendation_payload(**overrides):
+    data = {
+        "model": {"name": "Qwen/Qwen3-32B"},
+        "hardware": {"profile_id": "h100", "model": "H100", "nodes": 1, "devices_per_node": 8},
+        "configuration": {"mode": "agg", "engine": "vllm", "roles": [{"role": "colocated", "tp": 1, "replicas": 1}]},
+        "workload": {"distribution": "constant", "input_tokens": 128, "output_tokens": 64, "request_rate": 2.0},
+        "objective": {
+            "metric": {
+                "name": "e2e_ms",
+                "unit": "ms",
+                "statistic": "mean",
+                "formula": "native",
+                "population": "completed_requests",
+                "window": "simulated",
+            },
+            "direction": "minimize",
+            "tie_breaks": ["device_count"],
+        },
+        "budget": {"max_evaluations": 9, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 2},
+        "space": {"mode": "find_configuration", "tensor_parallel": [1, 2], "replicas": [1, 2]},
+    }
+    data.update(overrides)
+    return data
+
+
+def test_cross_evaluation_budget_allocation_and_zero_budget_serialization():
+    from llm_d_lens.estimate_tools.models import Candidate, RecommendationRequest, RecommendationResult, SearchOutcome
+
+    odd = RecommendationRequest.model_validate(_recommendation_payload())
+    assert odd.evaluation_limit("aisimulate") == 3
+    assert odd.evaluation_limit("blis") == 4
+
+    capped = RecommendationRequest.model_validate(
+        _recommendation_payload(
+            budget={"max_evaluations": 300, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 3}
+        )
+    )
+    assert capped.evaluation_limit("aisimulate") == 126
+    assert capped.evaluation_limit("blis") == 127
+
+    with pytest.raises(ValidationError, match="remaining search attempts"):
+        RecommendationRequest.model_validate(
+            _recommendation_payload(
+                budget={"max_evaluations": 3, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 2}
+            )
+        )
+
+    zero = RecommendationRequest.model_validate(
+        _recommendation_payload(
+            budget={"max_evaluations": 9, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 0}
+        )
+    )
+    assert zero.evaluation_limit("aisimulate") == 4
+    assert zero.evaluation_limit("blis") == 5
+
+    cfg = EffectiveConfiguration.from_request(EstimateRequest.model_validate(payload()))
+    ev = Evaluation(tool="blis", strategy="exact", configuration_fingerprint=cfg.fingerprint, status="succeeded")
+    cand = Candidate(effective_configuration=cfg, generated_by=["blis"], evaluations=[ev])
+    res = RecommendationResult(
+        outcome="succeeded",
+        searches=[SearchOutcome(tool="blis", status="succeeded", search_complete=True)],
+        candidates=[cand],
+        search_complete=True,
+    )
+    dumped = res.model_dump()
+    assert "cross_evaluation" not in dumped
+    assert "preferred" not in dumped
+    assert "comparison" not in dumped["candidates"][0]
+    assert "slo_annotations" not in dumped["candidates"][0]
+    assert "effective_inputs" not in dumped["candidates"][0]["evaluations"][0]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"space": {"mode": "find_capacity", "request_rates": [1.0, 2.0]}},
+        {
+            "configuration": {
+                "mode": "disagg",
+                "engine": "vllm",
+                "roles": [{"role": "prefill", "tp": 1, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+            }
+        },
+        {"space": {"mode": "find_configuration", "role_grids": {"colocated": {"tp": [1, 2], "replicas": [1]}}}},
+        {
+            "space": {
+                "mode": "find_configuration",
+                "tensor_parallel": [1, 2],
+                "replicas": [1],
+                "engine_settings": {"max_num_seqs": [16, 32]},
+            }
+        },
+        {"configuration": {"mode": "agg", "engine": "vllm", "roles": [{"role": "colocated", "tp": 1, "pp": 2}]}},
+        {
+            "workload": {
+                "distribution": "native_random",
+                "input_tokens": 128,
+                "output_tokens": 64,
+                "request_rate": 2.0,
+                "random_range_ratio": 0.5,
+            }
+        },
+    ],
+)
+def test_cross_evaluation_rejects_out_of_scope_shapes(patch):
+    with pytest.raises(ValidationError):
+        RecommendationRequest.model_validate(_recommendation_payload(**patch))

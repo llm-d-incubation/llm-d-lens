@@ -30,6 +30,7 @@ from ..models import (
     Contract,
     Digest,
     EffectiveConfiguration,
+    EffectiveInputs,
     EstimateRequest,
     Evaluation,
     KVOffload,
@@ -48,6 +49,35 @@ from ..models import (
     ToolSupport,
     Workload,
 )
+
+
+def _blis_effective_inputs(request: EstimateRequest) -> EffectiveInputs | None:
+    workload, run = request.workload, request.run
+    if workload.distribution != "constant":
+        return None
+    if run.seed is None or run.num_requests is None or run.horizon_s is None:
+        return None
+    if workload.request_rate is None and workload.concurrency is None:
+        return None
+    prompt_tokens = (
+        workload.input_tokens - workload.prefix_tokens if workload.input_includes_prefix else workload.input_tokens
+    )
+    return EffectiveInputs(
+        prompt_tokens=prompt_tokens,
+        prefix_tokens=workload.prefix_tokens,
+        output_tokens=workload.output_tokens,
+        length_distribution="constant",
+        random_range_ratio=1.0,
+        load_kind="request_rate" if workload.request_rate is not None else "concurrency",
+        load_value=float(workload.request_rate if workload.request_rate is not None else workload.concurrency),
+        arrival_policy="constant",
+        num_requests=run.num_requests,
+        seed=run.seed,
+        termination_policy="horizon_and_requests",
+        horizon_s=run.horizon_s,
+        request_deadline_policy="explicit" if run.request_deadline_s is not None else "none",
+        request_deadline_s=run.request_deadline_s,
+    )
 
 
 def _compile_workload(workload: Workload, run: RunControls) -> dict[str, JsonValue] | Problem:
@@ -1707,6 +1737,7 @@ def _parse_result_v1(
         resolved_input_digest=manifest.input_digest,
         evidence_maturity="experimental" if evidence_known else "unknown",
         warnings=warnings,
+        effective_inputs=_blis_effective_inputs(request),
     )
 
 
@@ -2032,6 +2063,7 @@ def _parse_result(
         resolved_input_digest=manifest.input_digest,
         evidence_maturity="experimental" if evidence_known else "unknown",
         warnings=warnings,
+        effective_inputs=_blis_effective_inputs(request),
     )
 
 

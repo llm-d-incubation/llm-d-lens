@@ -18,6 +18,7 @@ from ..models import (
     Capability,
     Configuration,
     EffectiveConfiguration,
+    EffectiveInputs,
     EstimateRequest,
     Evaluation,
     Metric,
@@ -669,12 +670,38 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
             configuration=configuration,
         )
         accounting = item["replay_metrics"]
+        load_kind = (
+            load_domain[0]
+            if load_domain
+            else ("request_rate" if workload.request_rate is not None else "concurrency")
+        )
+        load_value = (
+            float(item["load"])
+            if load_domain
+            else float(workload.request_rate if workload.request_rate is not None else workload.concurrency)
+        )
         evaluation = Evaluation(
             tool="aisimulate",
             strategy="native_recommendation",
             runtime_profile=PROFILE_ID,
             configuration_fingerprint=identity.fingerprint,
             status="succeeded",
+            effective_inputs=EffectiveInputs(
+                prompt_tokens=input_tokens - workload.prefix_tokens,
+                prefix_tokens=workload.prefix_tokens,
+                output_tokens=workload.output_tokens,
+                length_distribution=workload.distribution,
+                random_range_ratio=ratio,
+                load_kind=load_kind,
+                load_value=load_value,
+                arrival_policy="constant",
+                num_requests=int(accounting["num_requests"]),
+                seed=run.seed,
+                termination_policy="horizon_and_requests" if run.horizon_s is not None else "requests_only",
+                horizon_s=run.horizon_s,
+                request_deadline_policy="none",
+                request_deadline_s=None,
+            ),
             metrics=[
                 Metric(
                     name=name,
@@ -932,6 +959,26 @@ async def estimate(request: EstimateRequest) -> Evaluation:
     return Evaluation(
         **base,
         status="succeeded",
+        effective_inputs=EffectiveInputs(
+            prompt_tokens=arguments["mean_input_tokens"] - arguments["cached_prefix_tokens"],
+            prefix_tokens=arguments["cached_prefix_tokens"],
+            output_tokens=arguments["mean_output_tokens"],
+            length_distribution=request.workload.distribution,
+            random_range_ratio=arguments["random_range_ratio"],
+            load_kind="request_rate" if request.workload.request_rate is not None else "concurrency",
+            load_value=float(
+                request.workload.request_rate
+                if request.workload.request_rate is not None
+                else (request.workload.concurrency or 1)
+            ),
+            arrival_policy="constant",
+            num_requests=int(accounting["num_requests"]),
+            seed=request.run.seed,
+            termination_policy="horizon_and_requests" if request.run.horizon_s is not None else "requests_only",
+            horizon_s=request.run.horizon_s,
+            request_deadline_policy="none",
+            request_deadline_s=None,
+        ),
         metrics=metrics,
         request_accounting={
             "submitted": int(accounting["num_requests"]),

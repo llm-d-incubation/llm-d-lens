@@ -1048,3 +1048,262 @@ def test_recommendation_topologies_uses_moe_tp_1_for_dense_models_with_aisim_014
         (2, 2, 1),
         (4, 4, 1),
     ]
+
+
+def _step12_request(**overrides):
+    data = recommendation_payload()
+    data["configuration"] = {
+        "mode": "agg",
+        "engine": "vllm",
+        "engine_version": "0.8.0",
+        "roles": [{"role": "colocated", "tp": 1, "replicas": 1}],
+    }
+    data["hardware"] = {"profile_id": "h100", "model": "H100", "nodes": 1, "devices_per_node": 8}
+    data["run"] = {"seed": 7, "num_requests": 8, "horizon_s": 10.0}
+    data["budget"] = {"max_evaluations": 9, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 2}
+    data["space"] = {"mode": "find_configuration", "tensor_parallel": [1, 2, 4], "replicas": [1]}
+    data.update(overrides)
+    return RecommendationRequest.model_validate(data)
+
+
+def _step12_candidate(request: RecommendationRequest, tp: int, tool: str, *, metric_value: float = 12.0, window: str = "simulated", seed: int | None = 7):
+    from llm_d_lens.estimate_tools.models import EffectiveInputs, Metric
+
+    cfg = EffectiveConfiguration(
+        model=request.model,
+        hardware=request.hardware,
+        configuration=request.configuration.model_copy(
+            update={"roles": [request.configuration.roles[0].model_copy(update={"tp": tp, "replicas": 1})]}
+        ),
+    )
+    ev = Evaluation(
+        tool=tool,
+        strategy="native_recommendation" if tool == "aisimulate" else "exact",
+        configuration_fingerprint=cfg.fingerprint,
+        status="succeeded",
+        metrics=[
+            Metric(
+                name="e2e_ms",
+                value=metric_value,
+                unit="ms",
+                statistic="mean",
+                formula="shared_e2e_formula",
+                population="completed_requests",
+                window=window,
+            )
+        ],
+        effective_inputs=EffectiveInputs(
+            prompt_tokens=request.workload.input_tokens,
+            prefix_tokens=0,
+            output_tokens=request.workload.output_tokens,
+            length_distribution="constant",
+            random_range_ratio=1.0,
+            load_kind="request_rate",
+            load_value=float(request.workload.request_rate),
+            arrival_policy="constant",
+            num_requests=request.run.num_requests or 8,
+            seed=seed,
+            termination_policy="horizon_and_requests",
+            horizon_s=request.run.horizon_s,
+            request_deadline_policy="none",
+        ),
+    )
+    return Candidate(effective_configuration=cfg, generated_by=[tool], evaluations=[ev])
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_overlap_order_and_one_way_blis(monkeypatch):
+    request = _step12_request(tools=["blis", "aisimulate"])
+    a1 = _step12_candidate(request, 1, "aisimulate", metric_value=10.0)
+    a2 = _step12_candidate(request, 2, "aisimulate", metric_value=20.0)
+    x_aisim = _step12_candidate(request, 4, "aisimulate", metric_value=30.0)
+    x_blis = _step12_candidate(request, 4, "blis", metric_value=25.0)
+    b_only = _step12_candidate(request, 8, "blis", metric_value=40.0)
+
+    dispatched: list[int] = []
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[a1, a2, x_aisim])
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[b_only, x_blis])
+
+    async def fake_one(self, child_req, tool, deadline):
+        assert tool == "blis"
+        assert child_req.run.wall_timeout_s is None
+        tp = child_req.configuration.roles[0].tp
+        dispatched.append(tp)
+        return _step12_candidate(request, tp, "blis", metric_value=15.0).evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    result = await service.EstimateService().recommend(request)
+    # Visited in AISimulate's native order [A1(tp=1), A2(tp=2), X(tp=4)]; X skipped, B(tp=8) not sent to AISimulate.
+    assert dispatched == [1, 2]
+    assert result.cross_evaluation is not None
+    assert result.cross_evaluation.attempted == 2
+    assert result.cross_evaluation.skipped == 1
+    assert result.cross_evaluation.stop_reason == "exhausted"
+    assert result.preferred is not None
+    assert result.preferred.configuration_fingerprint == a1.effective_configuration.fingerprint
+    assert result.preferred.generating_tool == "aisimulate"
+
+    by_tp = {c.effective_configuration.configuration.roles[0].tp: c for c in result.candidates}
+    assert by_tp[1].generated_by == ["aisimulate"]
+    assert [ev.tool for ev in by_tp[1].evaluations] == ["aisimulate", "blis"]
+    assert by_tp[1].comparison is not None and by_tp[1].comparison.status == "comparable"
+    assert by_tp[4].comparison is not None and by_tp[4].comparison.status == "comparable"
+    assert by_tp[8].comparison is None
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_skips_overlap_and_falls_back_without_cross_eval(monkeypatch):
+    request = _step12_request(
+        budget={"max_evaluations": 10, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 3}
+    )
+    x_aisim = _step12_candidate(request, 4, "aisimulate")
+    a1 = _step12_candidate(request, 1, "aisimulate")
+    x_blis = _step12_candidate(request, 4, "blis")
+
+    dispatched: list[int] = []
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[x_aisim, a1])
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[x_blis])
+
+    async def fake_one(self, child_req, tool, deadline):
+        tp = child_req.configuration.roles[0].tp
+        dispatched.append(tp)
+        return _step12_candidate(request, tp, "blis").evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    result = await service.EstimateService().recommend(request)
+    assert dispatched == [1]
+    assert result.cross_evaluation.attempted == 1
+    assert result.cross_evaluation.skipped == 1
+    assert result.cross_evaluation.stop_reason == "exhausted"
+
+    # BLIS-only fallback: AISimulate returns no candidates -> no cross-evaluation, preferred is BLIS.
+    dispatched.clear()
+
+    async def fake_recommend_fallback(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[])
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[x_blis])
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_fallback)
+    fallback_result = await service.EstimateService().recommend(request)
+    assert dispatched == []
+    assert fallback_result.cross_evaluation.attempted == 0
+    assert fallback_result.cross_evaluation.skipped == 0
+    assert fallback_result.cross_evaluation.stop_reason == "exhausted"
+    assert fallback_result.preferred.generating_tool == "blis"
+    assert fallback_result.preferred.configuration_fingerprint == x_blis.effective_configuration.fingerprint
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_identity_drift_and_slo_annotations(monkeypatch):
+    from llm_d_lens.estimate_tools.models import MetricConstraint, MetricDefinition
+
+    slo_le = MetricConstraint(
+        metric=MetricDefinition(
+            name="e2e_ms",
+            unit="ms",
+            statistic="mean",
+            formula="shared_e2e_formula",
+            population="completed_requests",
+            window="simulated",
+        ),
+        comparison="le",
+        threshold=15.0,
+    )
+    request = _step12_request(
+        constraints={"metrics": [slo_le.model_dump()]},
+        budget={"max_evaluations": 10, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 4},
+    )
+    c_both_pass = _step12_candidate(request, 1, "aisimulate", metric_value=10.0)
+    c_split = _step12_candidate(request, 2, "aisimulate", metric_value=10.0)
+    c_both_fail = _step12_candidate(request, 4, "aisimulate", metric_value=20.0)
+    c_mismatch = _step12_candidate(request, 8, "aisimulate", metric_value=10.0)
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(
+                tool="aisimulate",
+                status="succeeded",
+                search_complete=True,
+                candidates=[c_both_pass, c_split, c_both_fail, c_mismatch],
+            )
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[])
+
+    async def fake_one(self, child_req, tool, deadline):
+        tp = child_req.configuration.roles[0].tp
+        if tp == 8:
+            # Return a mismatched fingerprint!
+            return _step12_candidate(request, 1, "blis", metric_value=5.0).evaluations[0]
+        val = {1: 12.0, 2: 20.0, 4: 25.0}[tp]
+        return _step12_candidate(request, tp, "blis", metric_value=val).evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    result = await service.EstimateService().recommend(request)
+    by_tp = {c.effective_configuration.configuration.roles[0].tp: c for c in result.candidates}
+    assert by_tp[1].slo_annotations[0].verdict == "both_pass"
+    assert by_tp[1].slo_annotations[0].passing_tools == ["aisimulate", "blis"]
+    assert by_tp[2].slo_annotations[0].verdict == "split"
+    assert by_tp[2].slo_annotations[0].passing_tools == ["aisimulate"]
+    assert [v.value for v in by_tp[2].slo_annotations[0].tool_verdicts] == [10.0, 20.0]
+    assert by_tp[4].slo_annotations[0].verdict == "both_fail"
+    assert by_tp[4].slo_annotations[0].passing_tools == []
+    # Post-execution fingerprint mismatch -> failed evaluation, no metrics, no comparison, no slo_annotations
+    blis_ev_8 = next(ev for ev in by_tp[8].evaluations if ev.tool == "blis")
+    assert blis_ev_8.status == "failed"
+    assert blis_ev_8.error.code == "configuration_identity_mismatch"
+    assert blis_ev_8.metrics == []
+    assert by_tp[8].comparison is None
+    assert by_tp[8].slo_annotations is None
+    # Preferred remains AISimulate's first candidate regardless of annotations
+    assert result.preferred.configuration_fingerprint == c_both_pass.effective_configuration.fingerprint
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_comparison_reasons_and_deadline_cancellation(monkeypatch):
+    request = _step12_request()
+    c_unknown = _step12_candidate(request, 1, "aisimulate", seed=None)
+    c_window_mismatch = _step12_candidate(request, 2, "aisimulate", window="replay_duration_ms=100")
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(
+                tool="aisimulate", status="succeeded", search_complete=True, candidates=[c_unknown, c_window_mismatch]
+            )
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[])
+
+    async def fake_one(self, child_req, tool, deadline):
+        tp = child_req.configuration.roles[0].tp
+        return _step12_candidate(request, tp, "blis", window="simulated").evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    svc = service.EstimateService()
+    result = await svc.recommend(request)
+    assert svc._active == 0
+    by_tp = {c.effective_configuration.configuration.roles[0].tp: c for c in result.candidates}
+    assert by_tp[1].comparison.status == "not_comparable"
+    assert by_tp[1].comparison.reason == "effective_inputs_unknown"
+    assert by_tp[2].comparison.status == "not_comparable"
+    assert by_tp[2].comparison.reason == "no_matching_metric"
+
+    # Cancellation during cross-evaluation propagates and cleans up admission slot
+    async def cancel_one(self, child_req, tool, deadline):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(service.EstimateService, "_one", cancel_one)
+    with pytest.raises(asyncio.CancelledError):
+        await svc.recommend(request)
+    assert svc._active == 0

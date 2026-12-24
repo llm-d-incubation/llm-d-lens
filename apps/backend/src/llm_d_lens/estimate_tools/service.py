@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 import sys
+from collections import Counter
 from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,18 +21,25 @@ from .blis import RuntimeProfile
 from .models import (
     BatchResult,
     Candidate,
+    CandidateComparison,
+    CrossEvaluationSummary,
     EffectiveConfiguration,
     EstimateRequest,
     Evaluation,
     ExecutionStatus,
+    MetricConstraint,
+    MetricDefinition,
     OptimizeRequest,
+    PreferredCandidate,
     Problem,
     RecommendationRequest,
     RecommendationResult,
     RunControls,
     SearchOutcome,
+    SLOAnnotation,
     ToolId,
     ToolRecommendations,
+    ToolSLOVerdict,
     ToolSupport,
 )
 
@@ -241,6 +249,90 @@ def _failure(request: EstimateRequest, tool: ToolId, status: ExecutionStatus, co
         status=status,
         error=Problem(code=code, message=message),
     )
+
+
+def _metric_key(metric: MetricDefinition) -> tuple[str, str, str, str, str, str]:
+    return (metric.name, metric.unit, metric.statistic, metric.formula, metric.population, metric.window)
+
+
+def _compare_candidate(candidate: Candidate) -> CandidateComparison | None:
+    aisim_ok = [ev for ev in candidate.evaluations if ev.tool == "aisimulate" and ev.status == "succeeded"]
+    blis_ok = [ev for ev in candidate.evaluations if ev.tool == "blis" and ev.status == "succeeded"]
+    if not aisim_ok or not blis_ok:
+        return None
+    if len(aisim_ok) > 1 or len(blis_ok) > 1:
+        return CandidateComparison(status="not_comparable", reason="ambiguous_evidence")
+    ae, be = aisim_ok[0], blis_ok[0]
+    if (
+        ae.effective_inputs is None
+        or be.effective_inputs is None
+        or ae.effective_inputs.has_unknown()
+        or be.effective_inputs.has_unknown()
+    ):
+        return CandidateComparison(status="not_comparable", reason="effective_inputs_unknown")
+    if ae.effective_inputs != be.effective_inputs:
+        return CandidateComparison(status="not_comparable", reason="effective_inputs_differ")
+    aisim_counts = Counter(_metric_key(metric) for metric in ae.metrics)
+    blis_counts = Counter(_metric_key(metric) for metric in be.metrics)
+    if any(count > 1 for count in aisim_counts.values()) or any(count > 1 for count in blis_counts.values()):
+        return CandidateComparison(status="not_comparable", reason="ambiguous_evidence")
+    blis_keys = set(blis_counts)
+    matched = [
+        MetricDefinition(
+            name=metric.name,
+            unit=metric.unit,
+            statistic=metric.statistic,
+            formula=metric.formula,
+            population=metric.population,
+            window=metric.window,
+        )
+        for metric in ae.metrics
+        if _metric_key(metric) in blis_keys
+    ]
+    if not matched:
+        return CandidateComparison(status="not_comparable", reason="no_matching_metric")
+    return CandidateComparison(status="comparable", matched_metrics=matched)
+
+
+def _annotate_slos(candidate: Candidate, constraints: list[MetricConstraint]) -> list[SLOAnnotation] | None:
+    if candidate.comparison is None or candidate.comparison.status != "comparable" or not constraints:
+        return None
+    ae = next(ev for ev in candidate.evaluations if ev.tool == "aisimulate" and ev.status == "succeeded")
+    be = next(ev for ev in candidate.evaluations if ev.tool == "blis" and ev.status == "succeeded")
+    aisim_by_key = {_metric_key(metric): metric.value for metric in ae.metrics}
+    blis_by_key = {_metric_key(metric): metric.value for metric in be.metrics}
+    matched_keys = {_metric_key(metric) for metric in candidate.comparison.matched_metrics}
+    annotations: list[SLOAnnotation] = []
+    for constraint in constraints:
+        key = _metric_key(constraint.metric)
+        if key not in matched_keys:
+            continue
+        aisim_val = aisim_by_key[key]
+        blis_val = blis_by_key[key]
+        aisim_passed = (
+            aisim_val <= constraint.threshold
+            if constraint.comparison == "le"
+            else aisim_val >= constraint.threshold
+        )
+        blis_passed = (
+            blis_val <= constraint.threshold
+            if constraint.comparison == "le"
+            else blis_val >= constraint.threshold
+        )
+        passing = [tool for tool, passed in (("aisimulate", aisim_passed), ("blis", blis_passed)) if passed]
+        verdict = "both_pass" if len(passing) == 2 else "split" if len(passing) == 1 else "both_fail"
+        annotations.append(
+            SLOAnnotation(
+                constraint=constraint,
+                verdict=verdict,
+                passing_tools=passing,
+                tool_verdicts=[
+                    ToolSLOVerdict(tool="aisimulate", value=aisim_val, passed=aisim_passed),
+                    ToolSLOVerdict(tool="blis", value=blis_val, passed=blis_passed),
+                ],
+            )
+        )
+    return annotations or None
 
 
 class EstimateService:
@@ -513,6 +605,7 @@ class EstimateService:
         sweep.budget.wall_duration_s = remaining
         sweep.budget.max_evaluations = request.evaluation_limit("blis")
         sweep.budget.parallelism = request.budget.parallelism - 1
+        sweep.budget.cross_evaluations = 0
         with TemporaryDirectory(prefix="recommend-", dir=scratch) as temporary:
             result = await blis._search_topologies(sweep, profile, Path(temporary), asyncio.Event())
         if isinstance(result, Problem):
@@ -561,6 +654,47 @@ class EstimateService:
                 tool=tool, status="failed", reason=Problem(code="tool_search_failed", message=f"{tool} search failed")
             )
 
+    async def _cross_evaluate_blis(
+        self, request: RecommendationRequest, candidate: Candidate, deadline: float
+    ) -> Evaluation:
+        cand_fp = candidate.effective_configuration.fingerprint
+        child = EstimateRequest(
+            tools=["blis"],
+            runtime_profiles={"blis": request.runtime_profiles["blis"]} if "blis" in request.runtime_profiles else {},
+            model=candidate.effective_configuration.model,
+            hardware=candidate.effective_configuration.hardware,
+            configuration=candidate.effective_configuration.configuration,
+            workload=request.workload,
+            constraints=request.constraints,
+            run=request.run.model_copy(update={"wall_timeout_s": None}),
+        )
+        prepared = _blis_request_with_default_engine_version(child, self.profiles)
+        if EffectiveConfiguration.from_request(prepared).fingerprint != cand_fp:
+            return Evaluation(
+                tool="blis",
+                strategy="exact",
+                configuration_fingerprint=cand_fp,
+                status="unsupported",
+                error=Problem(
+                    code="configuration_identity_mismatch",
+                    message="Target input preparation changed the candidate configuration identity",
+                ),
+            )
+        evaluation = await self._one(prepared, "blis", deadline)
+        if evaluation.configuration_fingerprint != cand_fp:
+            return Evaluation(
+                tool="blis",
+                strategy=evaluation.strategy,
+                runtime_profile=evaluation.runtime_profile,
+                configuration_fingerprint=cand_fp,
+                status="failed",
+                error=Problem(
+                    code="configuration_identity_mismatch",
+                    message="Target evaluation returned a mismatched configuration fingerprint",
+                ),
+            )
+        return evaluation
+
     async def recommend(self, request: RecommendationRequest | dict) -> RecommendationResult:
         request = RecommendationRequest.model_validate(request)
         if self._active >= self.max_active:
@@ -585,6 +719,59 @@ class EstimateService:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(self._recommend_one(request, tool, deadline)) for tool in request.tools]
             results = [task.result() for task in tasks]
+            candidates = Candidate.union(candidate for result in results for candidate in result.candidates)
+            cross_evaluation: CrossEvaluationSummary | None = None
+            preferred: PreferredCandidate | None = None
+            if request.budget.cross_evaluations > 0:
+                results_by_tool = {result.tool: result for result in results}
+                aisim_result = results_by_tool.get("aisimulate")
+                blis_result = results_by_tool.get("blis")
+                by_fingerprint = {candidate.effective_configuration.fingerprint: candidate for candidate in candidates}
+                attempted = 0
+                skipped = 0
+                stop_reason = "exhausted"
+                if aisim_result is not None and aisim_result.status == "succeeded" and aisim_result.candidates:
+                    seen: set[str] = set()
+                    for aisim_cand in aisim_result.candidates:
+                        fp = aisim_cand.effective_configuration.fingerprint
+                        if fp in seen:
+                            continue
+                        seen.add(fp)
+                        merged = by_fingerprint[fp]
+                        if any(ev.tool == "blis" and ev.status == "succeeded" for ev in merged.evaluations):
+                            skipped += 1
+                            continue
+                        if asyncio.get_running_loop().time() >= deadline:
+                            stop_reason = "deadline_reached"
+                            break
+                        if attempted >= request.budget.cross_evaluations:
+                            stop_reason = "quota_reached"
+                            break
+                        attempted += 1
+                        merged.evaluations.append(await self._cross_evaluate_blis(request, merged, deadline))
+                cross_evaluation = CrossEvaluationSummary(
+                    attempted=attempted,
+                    skipped=skipped,
+                    stop_reason=stop_reason,
+                )
+                for candidate in candidates:
+                    candidate.comparison = _compare_candidate(candidate)
+                    if (
+                        candidate.comparison is not None
+                        and candidate.comparison.status == "comparable"
+                        and "aisimulate" in candidate.generated_by
+                    ):
+                        candidate.slo_annotations = _annotate_slos(candidate, request.constraints.metrics)
+                if aisim_result is not None and aisim_result.candidates:
+                    preferred = PreferredCandidate(
+                        configuration_fingerprint=aisim_result.candidates[0].effective_configuration.fingerprint,
+                        generating_tool="aisimulate",
+                    )
+                elif blis_result is not None and blis_result.candidates:
+                    preferred = PreferredCandidate(
+                        configuration_fingerprint=blis_result.candidates[0].effective_configuration.fingerprint,
+                        generating_tool="blis",
+                    )
         finally:
             self._active -= 1
         successes = sum(result.status == "succeeded" for result in results)
@@ -592,7 +779,9 @@ class EstimateService:
             outcome="succeeded" if successes == len(results) else "partial" if successes else "failed",
             searches=[SearchOutcome.model_validate(result.model_dump(exclude={"candidates"})) for result in results],
             search_complete=all(result.status == "succeeded" and result.search_complete for result in results),
-            candidates=Candidate.union(candidate for result in results for candidate in result.candidates),
+            candidates=candidates,
+            cross_evaluation=cross_evaluation,
+            preferred=preferred,
         )
 
 
