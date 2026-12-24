@@ -9,6 +9,7 @@ import pytest
 from llm_d_lens.agentic.estimate_bridge import (
     build_blis_estimate_request,
     recommend_via_estimate_service,
+    resolve_estimate_hardware,
 )
 from llm_d_lens.agentic.facts import PlanningEvidence, ResolvedPlanningFacts
 from llm_d_lens.agentic.models import AgenticDeploymentCreateRequest
@@ -289,6 +290,71 @@ def test_agentic_create_runs_estimate_recommend_and_single_point_blis_verificati
     assert any(ev_id.startswith("estimate:blis:") for ev_id in run.decision_evidence_ids)
 
 
+def test_resolve_estimate_hardware_falls_back_to_aic_system_for_multi_entry_or_alias_models():
+    base = _resolved(free_gpus=4)
+    multi_entry = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [
+                        {"id": "intel-xpu", "gpuCount": 2, "models": ["Intel Arc Pro B60"]},
+                        {"id": "intel-xpu", "gpuCount": 2, "models": ["b60"]},
+                    ]
+                }
+            }
+        }
+    )
+    hw_multi = resolve_estimate_hardware(multi_entry)
+    assert hw_multi is not None
+    assert hw_multi.profile_id == "intel-xpu"
+    assert hw_multi.model == "b60"
+    assert hw_multi.devices_per_node == 4
+
+    single_alias = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [
+                        {"id": "intel-xpu", "gpuCount": 4, "models": ["Intel Arc Pro B60", "b60"]},
+                    ]
+                }
+            }
+        }
+    )
+    hw_alias = resolve_estimate_hardware(single_alias)
+    assert hw_alias is not None
+    assert hw_alias.profile_id == "intel-xpu"
+    assert hw_alias.model == "b60"
+
+
+def test_resolve_estimate_hardware_returns_none_when_system_ambiguous_or_missing():
+    base = _resolved(free_gpus=4)
+    empty_models = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [{"id": "intel-xpu", "gpuCount": 4, "models": []}],
+                }
+            }
+        }
+    )
+    assert resolve_estimate_hardware(empty_models) is None
+
+    mixed_systems = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [
+                        {"id": "nvidia", "gpuCount": 2, "models": ["NVIDIA-H100-80GB-HBM3"]},
+                        {"id": "intel-xpu", "gpuCount": 2, "models": ["b60"]},
+                    ]
+                }
+            }
+        }
+    )
+    assert resolve_estimate_hardware(mixed_systems) is None
+
+
 def test_agentic_create_skips_redundant_blis_estimate_when_recommend_cross_evaluated(monkeypatch):
     resolved = _resolved(free_gpus=4)
     hw = Hardware(profile_id="nvidia", model="NVIDIA-H100-80GB-HBM3", nodes=1, devices_per_node=4)
@@ -367,3 +433,68 @@ def test_agentic_create_skips_redundant_blis_estimate_when_recommend_cross_evalu
     assert estimate_calls == []
     assert any(ev.id.startswith("estimate:blis:") and ev.status == "succeeded" for ev in run.planning_evidence)
     assert any(ev_id.startswith("estimate:blis:") for ev_id in run.decision_evidence_ids)
+
+
+def test_resolve_estimate_hardware_falls_back_to_aic_system_for_multi_entry_or_alias_models():
+    base = _resolved(free_gpus=4)
+    multi_entry = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [
+                        {"id": "intel-xpu", "gpuCount": 2, "models": ["Intel Arc Pro B60"]},
+                        {"id": "intel-xpu", "gpuCount": 2, "models": ["b60"]},
+                    ]
+                }
+            }
+        }
+    )
+    hw_multi = resolve_estimate_hardware(multi_entry)
+    assert hw_multi is not None
+    assert hw_multi.profile_id == "intel-xpu"
+    assert hw_multi.model == "b60"
+    assert hw_multi.devices_per_node == 4
+
+    single_alias = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [
+                        {"id": "intel-xpu", "gpuCount": 4, "models": ["Intel Arc Pro B60", "b60"]},
+                    ]
+                }
+            }
+        }
+    )
+    hw_alias = resolve_estimate_hardware(single_alias)
+    assert hw_alias is not None
+    assert hw_alias.profile_id == "intel-xpu"
+    assert hw_alias.model == "b60"
+
+
+def test_resolve_estimate_hardware_returns_none_when_system_ambiguous_or_missing():
+    base = _resolved(free_gpus=4)
+    empty_models = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [{"id": "intel-xpu", "gpuCount": 4, "models": []}],
+                }
+            }
+        }
+    )
+    assert resolve_estimate_hardware(empty_models) is None
+
+    mixed_systems = base.model_copy(
+        update={
+            "cluster_snapshot": {
+                "hardware": {
+                    "accelerators": [
+                        {"id": "nvidia", "gpuCount": 2, "models": ["NVIDIA-H100-80GB-HBM3"]},
+                        {"id": "intel-xpu", "gpuCount": 2, "models": ["b60"]},
+                    ]
+                }
+            }
+        }
+    )
+    assert resolve_estimate_hardware(mixed_systems) is None

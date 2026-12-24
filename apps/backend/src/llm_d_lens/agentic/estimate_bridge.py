@@ -27,12 +27,15 @@ from llm_d_lens.estimate_tools.models import (
     Workload,
 )
 from llm_d_lens.estimate_tools.service import default_estimator
+from llm_d_lens.hardware.models import HardwareProfile
+from llm_d_lens.hardware.registry import all_profiles
 
 from .facts import PlanningEvidence, ResolvedPlanningFacts, _public_rag_hardware
 from .models import AgenticDeploymentCreateRequest
 from .planner import AICCandidatePrediction, PlannedCandidate, PlanningFacts
 
 logger = logging.getLogger(__name__)
+_diag_logger = logging.getLogger("uvicorn.error")
 
 _DEFAULT_RUN_CONTROLS = RunControls(seed=1, num_requests=64, horizon_s=60.0)
 _OBJECTIVE_TARGETS = {
@@ -44,14 +47,73 @@ _OBJECTIVE_TARGETS = {
 }
 
 
+def _resolve_fallback_estimate_hardware(overview: dict[str, Any]) -> tuple[HardwareProfile, str, str] | None:
+    """Fall back to AIC-style single-system hardware resolution when strict RAG matching fails."""
+    accelerators = (overview.get("hardware") or {}).get("accelerators") or []
+    active = [item for item in accelerators if item.get("gpuCount", 0) > 0] or list(accelerators)
+    if not active:
+        return None
+    profiles_by_id = {profile.id: profile for profile in all_profiles()}
+    matched_profiles: list[HardwareProfile] = []
+    all_models: list[str] = []
+    for item in active:
+        profile = profiles_by_id.get(item.get("id"))
+        if profile is None:
+            return None
+        matched_profiles.append(profile)
+        all_models.extend(m.strip() for m in item.get("models") or [] if isinstance(m, str) and m.strip())
+    if len({p.id for p in matched_profiles}) != 1:
+        return None
+    profile = matched_profiles[0]
+    system = profile.planning.aic_system_for_models(all_models)
+    if not system:
+        return None
+    families = {name.lower() for name in profile.planning.model_family_names}
+    non_family_models = {m for m in all_models if m.lower() not in families}
+    hardware_model = sorted(non_family_models)[0] if len(non_family_models) == 1 else system
+    return profile, hardware_model, system
+
+
 def resolve_estimate_hardware(resolved: ResolvedPlanningFacts) -> Hardware | None:
     """Resolve a tool-neutral Hardware contract from the planning cluster snapshot."""
     if resolved.facts.free_gpu_count < 1:
+        _diag_logger.info("event=estimate_hardware_skipped reason=no_free_gpus free_gpu_count=%d", resolved.facts.free_gpu_count)
         return None
     discovered = _public_rag_hardware(resolved.cluster_snapshot)
-    if discovered is None:
-        return None
-    profile, hardware_model = discovered
+    if discovered is not None:
+        profile, hardware_model = discovered
+        _diag_logger.info(
+            "event=estimate_hardware_resolved source=public_rag profile_id=%s hardware_model=%s devices_per_node=%d",
+            profile.id,
+            hardware_model,
+            resolved.facts.free_gpu_count,
+        )
+    else:
+        fallback = _resolve_fallback_estimate_hardware(resolved.cluster_snapshot)
+        if fallback is None:
+            hw = resolved.cluster_snapshot.get("hardware") or {}
+            acc_summary = [
+                {
+                    "id": item.get("id"),
+                    "gpuCount": item.get("gpuCount"),
+                    "models": item.get("models"),
+                }
+                for item in (hw.get("accelerators") or [])
+            ]
+            _diag_logger.info(
+                "event=estimate_hardware_skipped reason=unresolved_cluster_hardware accelerators=%s",
+                acc_summary or hw.get("accelerator") or hw.get("product") or "unknown",
+            )
+            return None
+        profile, hardware_model, aic_system = fallback
+        _diag_logger.info(
+            "event=estimate_hardware_resolved source=aic_system_fallback profile_id=%s hardware_model=%s "
+            "aic_system=%s devices_per_node=%d",
+            profile.id,
+            hardware_model,
+            aic_system,
+            resolved.facts.free_gpu_count,
+        )
     return Hardware(
         profile_id=profile.id,
         model=hardware_model,
@@ -240,9 +302,15 @@ async def recommend_via_estimate_service(
     """Run EstimateService.recommend for eligible non-joint modes, returning candidate specs and evidence."""
     hardware = resolve_estimate_hardware(resolved)
     if hardware is None:
+        _diag_logger.info("event=estimate_recommend_skipped model=%s reason=hardware_unresolved", request.model)
         return [], [], []
     modes = _allowed_modes(request, resolved.facts.free_gpu_count)
     if not modes:
+        _diag_logger.info(
+            "event=estimate_recommend_skipped model=%s reason=no_allowed_modes free_gpus=%d",
+            request.model,
+            resolved.facts.free_gpu_count,
+        )
         return [], [], []
     estimator = default_estimator()
     cross_evals = min(3, max(1, resolved.facts.max_candidates or 3))
@@ -258,6 +326,32 @@ async def recommend_via_estimate_service(
             cross_evaluations=cross_evals if mode == "agg" else 0,
         )
         result: RecommendationResult = await estimator.recommend(rec_request)
+        searches_summary = ", ".join(
+            f"{s.tool}:{s.status}" + (f"({s.reason.code})" if s.reason else "") for s in result.searches
+        )
+        cross_summary = (
+            f"attempted={result.cross_evaluation.attempted},skipped={result.cross_evaluation.skipped},"
+            f"stop={result.cross_evaluation.stop_reason}"
+            if result.cross_evaluation
+            else "disabled"
+        )
+        blis_statuses = [
+            f"{ev.status}" + (f"({ev.error.code})" if ev.error else "")
+            for cand in result.candidates
+            for ev in cand.evaluations
+            if ev.tool == "blis"
+        ]
+        _diag_logger.info(
+            "event=estimate_recommend_result model=%s mode=%s outcome=%s candidates=%d searches=[%s] "
+            "cross_eval=%s blis_evals=%s",
+            request.model,
+            mode,
+            result.outcome,
+            len(result.candidates),
+            searches_summary,
+            cross_summary,
+            blis_statuses,
+        )
         rec_evidence_id = f"estimate-recommend:{mode}"
         evidence.append(
             PlanningEvidence(
@@ -392,15 +486,30 @@ async def verify_candidate_with_blis(
     """Run single-point BLIS verification via EstimateService.estimate for one candidate."""
     estimate_request = build_blis_estimate_request(model, candidate, resolved)
     if estimate_request is None:
+        _diag_logger.info("event=blis_verify_skipped candidate=%s model=%s reason=hardware_unresolved", candidate.id, model)
         return None
     try:
         batch = await default_estimator().estimate(estimate_request)
     except Exception as error:
-        logger.info("Single-point BLIS verification skipped for candidate %s: %s", candidate.id, error)
+        _diag_logger.info(
+            "event=blis_verify_skipped candidate=%s model=%s reason=exception error=%s",
+            candidate.id,
+            model,
+            error,
+        )
         return None
     blis_eval = next((ev for ev in batch.evaluations if ev.tool == "blis"), None)
     if blis_eval is None:
+        _diag_logger.info("event=blis_verify_skipped candidate=%s model=%s reason=no_blis_evaluation", candidate.id, model)
         return None
+    _diag_logger.info(
+        "event=blis_verify_result candidate=%s model=%s evidence_id=estimate:blis:%s status=%s error_code=%s",
+        candidate.id,
+        model,
+        blis_eval.configuration_fingerprint,
+        blis_eval.status,
+        blis_eval.error.code if blis_eval.error else None,
+    )
     return PlanningEvidence(
         id=f"estimate:blis:{blis_eval.configuration_fingerprint}",
         source="blis",

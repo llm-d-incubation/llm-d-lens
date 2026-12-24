@@ -102,6 +102,7 @@ from .planning_requirements import Provenance, RuntimeIdentity
 from .planning_snapshot import PlanningSnapshotStore
 
 logger = logging.getLogger(__name__)
+_diag_logger = logging.getLogger("uvicorn.error")
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 RetrievalContext = tuple[PlanningFacts, PlanningEvidence, InternalCaseOutcome, CaseEvidenceBundle]
 MAX_DISPLAYED_PLAN_CANDIDATES = 3
@@ -583,9 +584,20 @@ class AgenticDeploymentService:
         )
         decision = decision.model_copy(update={"fallback_candidate_ids": [item.id for item in scored_candidates[1:]]})
         selected = scored_candidates[0]
-        if not any(ev_id.startswith("estimate:blis:") for ev_id in selected.evidence_ids):
+        existing_blis_ids = [ev_id for ev_id in selected.evidence_ids if ev_id.startswith("estimate:blis:")]
+        if existing_blis_ids:
+            _diag_logger.info("event=blis_verify_reused candidate=%s evidence_ids=%s", selected.id, existing_blis_ids)
+        else:
             blis_evidence = await verify_candidate_with_blis(request.model, selected, resolved)
-            if blis_evidence is not None:
+            if blis_evidence is None:
+                _diag_logger.info("event=blis_verify_none candidate=%s", selected.id)
+            else:
+                _diag_logger.info(
+                    "event=blis_verify_attached candidate=%s evidence_id=%s status=%s",
+                    selected.id,
+                    blis_evidence.id,
+                    blis_evidence.status,
+                )
                 if all(item.id != blis_evidence.id for item in resolved.evidence):
                     resolved = resolved.model_copy(update={"evidence": [*resolved.evidence, blis_evidence]})
                 selected = selected.model_copy(update={"evidence_ids": [*selected.evidence_ids, blis_evidence.id]})
@@ -982,6 +994,13 @@ class AgenticDeploymentService:
                         ),
                     },
                 )
+                _diag_logger.info(
+                    "event=planning_search_mode mode=%s joint=%s cpu_offload=%s prefix_routing=%s",
+                    request.planning_mode,
+                    joint,
+                    cpu_offload,
+                    prefix_routing,
+                )
                 if joint:
                     options, details, resolved = await self._generate_manual_joint(
                         request, resolved, allow_cpu_offload=cpu_offload, allow_prefix_routing=prefix_routing
@@ -1137,11 +1156,24 @@ class AgenticDeploymentService:
                 key=lambda item: (priorities[item.id], -len(candidate_mechanisms(item)), item.required_gpus),
             )
             if ranked:
+                _diag_logger.info(
+                    "event=non_joint_selected model=%s source=estimate_service accepted=%d rejected=%d",
+                    request.model,
+                    len(ranked),
+                    len(validated.rejected),
+                )
                 return (
                     [item.model_copy(update={"prefix_routing": False}) for item in ranked],
                     {"candidate_proposals": [item.model_dump() for item in proposals], "rejected": validated.rejected},
                     resolved.model_copy(update={"facts": facts, "evidence": [*resolved.evidence, *rec_evidence]}),
                 )
+            _diag_logger.info(
+                "event=non_joint_fallback model=%s reason=all_proposals_rejected rejected=%d",
+                request.model,
+                len(validated.rejected),
+            )
+        else:
+            _diag_logger.info("event=non_joint_fallback model=%s reason=estimate_recommend_empty_specs", request.model)
 
         hardware = resolved.cluster_snapshot.get("hardware") or {}
         evidence = await _supplementary_evidence(request.model, resolved.facts, resolved.facts.free_gpu_count, hardware)
