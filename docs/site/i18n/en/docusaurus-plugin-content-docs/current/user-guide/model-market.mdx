@@ -3,11 +3,94 @@ title: Model Catalog
 description: Create a deployment in a shared planning workflow and review its configuration before approval.
 ---
 
-Open **Model Catalog** and choose a model. Search combines with category filters,
-ignores case, and requires every search word to match the model metadata.
-**Clear filters** resets the active filters.
+Open **Model Catalog** and choose a model. The toolbar places **Search**, **Publisher**
+and **Tasks** filters on the left, with **All filters** and the model count on the
+right. **Tasks** filters by model type (such as `text-generation` or
+`image-text-to-text`). The model count shows `X of Y models` while any search or
+filter is active, and the total catalog count otherwise. Search ignores case,
+requires every word to match, and matches model name, publisher, repository, model
+type, modality labels, precision and other model metadata.
 
-Filter by **Publisher / organization** within each category. **Sort by** defaults to newest release first; oldest first and name order are also available. Models without a release date appear last in either date order. Search, category and publisher filters combine; **Clear filters** resets all three.
+Each **Publisher** option shows the matching model count (for example
+`Qwen (17 models)`), counting the current search, task and advanced filters but
+excluding the publisher filter itself. **All filters** opens a drawer. **Input type** and **Output type** are
+multi-select dropdowns (default all types), **Precision** is a single-select
+dropdown, and **Context window**, **Token limits**, and **Parameters** each use
+a two-handle range slider over bucket ranges; the full default range applies no
+filter, and a narrowed range excludes models missing that value. **Sort**
+defaults to newest release first (oldest first and name order are also available);
+models without a release date appear last in either date order. **Clear all**
+resets Search, Publisher, Tasks and all filter facets while keeping the selected
+sort. **Done** closes the drawer.
+
+Model cards show an inline SVG publisher icon — the publisher's logo where recognized,
+otherwise a lettermark — without visible publisher text or external image requests, and
+the model name, with the model type in small text underneath. Attribute rows
+appear in two columns as label and value: Input type, Output type, Context window,
+Token limits, Precision, and Parameters (for example `6B` or `70B`). Token limits
+shows the model's published output limit (for example `128K output`), or
+`Not listed` when no output limit is published; it is not derived from the context
+window.
+
+The **Cluster** and **Model cache** selectors sit in a full-width controls panel below the
+page header. The selectors are announced with the accessible names **Cluster** and
+**Model cache**. The panel places **Cluster** and **Model cache** on the left, each label to
+the left of its control, and **Add custom model** at the right inside the panel; the button
+height matches the **Model cache** selector. When the user cannot create catalog entries,
+**Add custom model** is hidden and the panel still spans the full width. Opening from
+**Deploy a model** on Clusters preselects that cluster and preserves it in the entry URL;
+if that cluster is no longer present or ready, Model Catalog falls back to the first ready
+cluster. Otherwise the selectors default to the first ready cluster and the first ready
+model-cache storage. When there is no selectable option, they stay empty. Changing **Cluster** reloads
+the storage list and selects its first ready storage.
+
+When a cluster and a ready model-cache storage are selected, each card is checked
+against the cache entries in that storage. A card whose model is ready and synchronized
+in the cache is enabled: selecting it opens the Create deployment setup form with that
+cluster and model cache preselected, and **Generate plan** carries them into the plan.
+Each card shows its model cache status as a tag in the bottom-left corner, on the same
+row as the **Built-in** or **Custom** tag at the bottom-right; the status labels are
+`Checking model cache…`, `In model cache`, `Needs sync to new nodes`, `Downloading…`,
+`Download failed`, `Removing from model cache`, `Model cache unavailable`, or
+`Not in model cache`. Cards whose model is not usable stay on the page and cannot open
+the setup form. If a periodic cache status refresh fails after an earlier successful load,
+cards keep their last known status, ordering and availability gating while the page shows
+an error; an initial load failure shows `Model cache unavailable`. When no cluster or no
+ready model-cache storage is selected, all cards show `Model cache unavailable` and are
+disabled; while clusters or storage volumes are loading, cards show
+`Checking model cache…` and are disabled.
+
+When a model cache storage is selected and its entries have loaded, models that are
+ready in that cache are listed first in the card grid; **Sort** still applies within
+each group. The order is unchanged when no cache is selected or cache entries are
+unavailable.
+
+Any card action button sits directly below the **Copy & customize** or **Edit defaults**
+icon:
+
+- A **Download** icon button (accessible name `Download <model name>`) appears when the
+  model is not in the selected cache where download applies: `Not in model cache`,
+  `Download failed`, `Removing from model cache`, `Model cache unavailable`, or no model
+  cache selected. It requires create and read permission for model-cache entries.
+- A **Sync** icon button (accessible name `Sync <model name>`) appears instead for a
+  `Needs sync to new nodes` card. It requires sync and read permission for model-cache
+  entries. Clicking it opens the [Model Cache](/user-guide/model-cache) page, shows the
+  matching cached model and starts the same **Sync new nodes** action as that entry's
+  button; errors appear on that page, and returning to **Model Catalog** refreshes cache
+  status.
+- Cards that are in the model cache, are being checked, or are downloading show neither
+  action.
+
+Clicking a blocked card flashes the present **Download** or **Sync** button three times as a
+hint (or shows a short static highlight when reduced motion is enabled), clearing
+afterwards. **Download** opens the
+[Model Cache](/user-guide/model-cache) page and the prefilled **Download a model** dialog
+with the card's model repository and revision plus the selected cluster and storage;
+confirm **Start download** there. It also works when no cluster or storage is selected
+yet: choose them in the dialog. When no cluster or ready model-cache storage is selected,
+cards are disabled and cannot open the setup form; **Download** remains available.
+**Generate plan** still requires the model to be ready in the selected model cache. Returning to **Model Catalog** from **Model Cache**
+keeps the chosen cluster and storage and refreshes cache status.
 
 ## Manage custom models
 
@@ -18,6 +101,15 @@ custom entry; deleting it retains cached weights and existing deployments.
 Custom entries are stored on the server and appear in Model Cache's catalog picker.
 Cache selection matches both repository and revision. The custom-model form requires weight size for planning; context metadata is optional.
 Model support and resource feasibility are checked during planning.
+
+All three forms share an optional **Model capabilities** section: **Input type** and
+**Output type** checkboxes, **Maximum output tokens**, and **Parameters (B)**. Leave a
+modality group empty to derive it from the model type; **Reset to model type** clears
+the selection. **Copy & customize** prefills these fields from the built-in model's
+resolved values. Custom entries keep the values you save as explicit edits instead of
+inheriting built-in metadata, even when the repository matches a built-in model.
+**Maximum output tokens** cannot exceed **Maximum context (tokens)**; **Parameters (B)**
+must be greater than `0` and at most `100000`.
 
 Every new plan saves the model entry version and resolved parameters. Concurrent
 catalog edits require reloading and reviewing the defaults before creating a plan.
@@ -38,16 +130,25 @@ do not establish every possible Guide combination.
 
 ## Choose the target
 
-1. Select a model. The deployment setup card at the top shows cluster, deployment
-   name, model cache and Pod placement as directly editable fields. A ready cluster
-   is preselected when available; the deployment name is generated. With no cluster,
-   choose **Connect cluster**.
-2. Choose **Optimize for**: Balanced, Low latency or High throughput. The form
-   defaults to Manual.
-3. Click **Generate plan** for Manual or **Generate plan with AI** for Agentic.
-   No numeric parameters are required for those objectives.
+1. Choose the target **Cluster** and **Model cache** in the controls panel below the page
+   header, then select a model. The deployment setup card at the top shows cluster, deployment
+   name, model cache and Pod placement as directly editable fields; its **Cluster** and
+   **Model cache** fields stay in sync with the catalog selectors. A ready cluster and
+   its first ready model-cache storage are preselected when available; the deployment
+   name is generated. With no cluster, choose **Connect cluster**.
+2. Choose **Optimize for**: Balanced, Low latency or High throughput. Both Manual and
+   Agentic planning use it. Manual uses the goal to choose the topology; Agentic also uses
+   it to choose optimizations. The form defaults to Manual; under **Deployment planner**,
+   turn on **Try Agentic** to add an **AI provider** and an optional **User preference**.
+   If no provider is available, use **Configure AI providers**, which opens **External
+   providers** in a new tab. **Workload & limits** is visible and optional; placeholders
+   show the computed defaults.
+3. Click **Generate plan**; with **Try Agentic** enabled, the selected AI provider is used.
+   It opens the generated plan directly; the selected cluster and model cache carry into the
+   plan. No numeric parameters are required.
 
-Use **Prepare model cache** when files are missing. See
+Use **Prepare model cache** when files are missing; it uses the same download dialog
+and is shown to users who can create and read model-cache entries. See
 [Model Cache](/user-guide/model-cache) and [Storage](/user-guide/storage).
 
 The initial context length is the model card's exact `contextLength`, with `4096`
@@ -58,7 +159,7 @@ initial deployment inputs.
 
 ## Enter requirements
 
-Use **Generate plan** or **Generate plan with AI**; there is no Guide selector.
+Use **Generate plan** (Manual or Agentic); there is no Guide selector.
 Optional **Workload & limits** fields include context length, an accelerator ceiling,
 one load target (**Concurrency** or **QPS**), mean input and output tokens, a shared
 input-prefix percentage, and P95 TTFT/TPOT targets. Blank values use labeled

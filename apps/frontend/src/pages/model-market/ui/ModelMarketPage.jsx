@@ -1,22 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Database, HardDrive, Layers, Network, Rocket, Search, Server, SlidersHorizontal, Tag, Wrench } from 'lucide-react';
-import { MODELS, defaultServing, filterCatalogModels } from '@repo/shared/catalog';
+import { ArrowLeft, ArrowRight, Box, CheckCircle2, ChevronDown, Copy, Database, Download, HardDrive, Layers, Network, Pencil, RefreshCw, Rocket, Search, Server, SlidersHorizontal, Tag, Wrench } from 'lucide-react';
+import { MODELS, CONTEXT_BUCKETS, PARAMETER_BUCKETS, TOKEN_LIMIT_BUCKETS, INPUT_MODALITIES, OUTPUT_MODALITIES, defaultServing, filterCatalogModels, formatParameterCount, formatTokenCount, modalityLabel, normalizePrecision, publisherFacets, taskLabel } from '@repo/shared/catalog';
 import { useModelCatalog } from '../../../shared/lib/useModelCatalog';
 import CatalogModelEditor from './CatalogModelEditor';
 import ModelParametersForm from './ModelParametersForm';
 import { requestJson } from '../../../shared/api/httpClient';
 import { usePolling } from '../../../shared/lib/usePolling';
-import { Badge, Button, Checkbox, EmptyState, Input, ModuleHeader, ModulePage, Panel, Select, Spinner, StorageVolumeSelect, ToggleGroup } from '../../../shared/ui';
+import { Badge, Button, Checkbox, EmptyState, Input, Modal, ModuleHeader, ModulePage, MultiSelectDropdown, Panel, Select, Spinner, StorageVolumeSelect, ToggleGroup } from '../../../shared/ui';
+import { cn } from '../../../shared/lib/cn';
 import { PickerSelect } from '../../../shared/ui/FormControls';
 import { FormError } from '../../../shared/ui/FormError';
 import { listStorageVolumes } from '../../storage';
-import { listModelCacheEntries } from '../../model-cache';
+import { listModelCacheEntries, modelCacheActionKind, modelCacheCardState, modelCacheStatusTone, modelCacheSyncEntry, orderCachedFirst, resolveModelCacheVolume } from '../../model-cache';
 import { AgenticDeploymentWorkspace, AutoscalingControl, autoscalingRequested, HIGHLIGHT_DEPLOYMENT_KEY, ManualDeploymentWorkspace, OptimizationChecklist, previewOptimizations, requirementsFromRun, servingArguments } from '../../deployment';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from '../../deployment/ui/AgenticPlanningControls';
 import SimulationLoadField, { handleSimulationLoadTargetChange, simulationLoadError } from '../../deployment/ui/SimulationLoadField';
 import { SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../../deployment/model/simulationWorkloadDefaults';
 import { useAuth } from '../../auth';
-import { consumePendingModelMarketCluster } from '../model/transfer';
 import { standardRecommendation } from '../model/standardRecommendation';
 import PodPlacementControl from '../../../shared/ui/PodPlacementControl';
 import { listDeploymentNodeLabels } from '../../optimization/ui/OptimizationWorkspace/remoteDeployBackend';
@@ -52,29 +52,288 @@ function deploymentName(model) {
     return `${String(model.id || 'model').slice(0, 54)}-${suffix}`;
 }
 
-export function ModelCard({ model, onSelect }) {
-    return (
-        <Button type="button" variant="catalogCard" onClick={() => onSelect(model)}
-            className="group flex h-auto min-h-52 flex-col items-stretch justify-start gap-0 whitespace-normal rounded-lg p-5 text-left font-normal">
-            <div className="flex items-start justify-between gap-4">
-                <div>
-                    <p className="text-xs font-medium uppercase text-[var(--brand-accent)] dark:text-cyan-300">{model.family}</p>
-                    <h2 className="mt-2 text-lg font-semibold text-slate-900 dark:text-white">{model.name}</h2>
-                </div>
-                <Box size={19} className="shrink-0 text-[var(--brand-accent)] transition dark:text-slate-500 dark:group-hover:text-cyan-300" aria-hidden="true" />
+function emptyFilters() {
+    return {
+        inputTypes: [], outputTypes: [], precision: '',
+        contextWindow: [0, CONTEXT_BUCKETS.length - 1],
+        tokenLimits: [0, TOKEN_LIMIT_BUCKETS.length - 1],
+        parameters: [0, PARAMETER_BUCKETS.length - 1],
+    };
+}
+
+function isRangeRestricted(range, length) {
+    return Array.isArray(range) && range.length === 2
+        && Number.isFinite(range[0]) && Number.isFinite(range[1])
+        && (range[0] > 0 || range[1] < length - 1);
+}
+
+function advancedFilterCount(filters) {
+    let count = 0;
+    if ((filters.inputTypes || []).length > 0) count += 1;
+    if ((filters.outputTypes || []).length > 0) count += 1;
+    if (String(filters.precision || '').trim()) count += 1;
+    if (isRangeRestricted(filters.contextWindow, CONTEXT_BUCKETS.length)) count += 1;
+    if (isRangeRestricted(filters.tokenLimits, TOKEN_LIMIT_BUCKETS.length)) count += 1;
+    if (isRangeRestricted(filters.parameters, PARAMETER_BUCKETS.length)) count += 1;
+    return count;
+}
+
+function FilterGroup({ title, children }) {
+    return <fieldset className="space-y-2">
+        <legend className="text-xs font-semibold uppercase tracking-wider text-theme-muted">{title}</legend>
+        {children}
+    </fieldset>;
+}
+
+function BucketRangeSlider({ label, buckets, value, onChange }) {
+    const last = buckets.length - 1;
+    const numeric = Array.isArray(value) && value.length === 2 && Number.isFinite(value[0]) && Number.isFinite(value[1]);
+    let min = numeric ? Math.min(Math.max(Math.trunc(value[0]), 0), last) : 0;
+    let max = numeric ? Math.min(Math.max(Math.trunc(value[1]), 0), last) : last;
+    if (min > max) min = max;
+    const percent = index => (last > 0 ? (index / last) * 100 : 0);
+    const inRange = index => index >= min && index <= max;
+    const minOnTop = min === max && min * 2 >= last;
+    return <div className="space-y-1">
+        <div className="relative h-5">
+            <div className="absolute inset-x-2 top-1/2 h-1.5 -translate-y-1/2 rounded-full bg-slate-200 dark:bg-slate-700/70">
+                <div className="absolute inset-y-0 rounded-full bg-[var(--brand-accent)]" style={{ left: `${percent(min)}%`, right: `${100 - percent(max)}%` }} />
             </div>
-            <dl className="mt-5 grid grid-cols-2 gap-x-3 gap-y-4 text-xs">
-                <div><dt className="text-slate-500">Released</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.releaseDate || 'Not listed'}</dd></div>
-                <div><dt className="text-slate-500">Precision</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.dtype}</dd></div>
-                <div><dt className="text-slate-500">Weights</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.weightGiB ? `${model.weightGiB} GiB` : 'Not listed'}</dd></div>
-                <div><dt className="text-slate-500">Context</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.contextLength ? model.contextLength.toLocaleString() : 'Not listed'}</dd></div>
-                <div className="col-span-2"><dt className="text-slate-500">Model type</dt><dd className="mt-1 text-slate-700 dark:text-slate-200">{model.modelType}</dd></div>
-            </dl>
-        </Button>
+            <input type="range" min="0" max={last} step="1" value={min} aria-label={`Minimum ${label}`} aria-valuetext={buckets[min].label}
+                onChange={event => onChange([Math.min(Number(event.target.value), max), max])}
+                className={cn('slice-span-range absolute inset-0 w-full focus:z-30', minOnTop ? 'z-20' : 'z-10')} />
+            <input type="range" min="0" max={last} step="1" value={max} aria-label={`Maximum ${label}`} aria-valuetext={buckets[max].label}
+                onChange={event => onChange([min, Math.max(Number(event.target.value), min)])}
+                className={cn('slice-span-range absolute inset-0 w-full focus:z-30', minOnTop ? 'z-10' : 'z-20')} />
+        </div>
+        <div aria-hidden="true">
+            <div className="relative mx-2 h-1">
+                {buckets.map((bucket, index) => (
+                    <span key={bucket.id}
+                        className={cn('absolute top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full',
+                            inRange(index) ? 'bg-[var(--brand-accent)]' : 'bg-slate-300 dark:bg-slate-600')}
+                        style={{ left: `${percent(index)}%` }} />
+                ))}
+            </div>
+            <div className="relative mx-2 mt-0.5 h-3 text-[10px] leading-[12px] text-theme-muted max-[359px]:hidden">
+                {buckets.map((bucket, index) => (
+                    <span key={bucket.id}
+                        className={cn('absolute top-0 -translate-x-1/2 whitespace-nowrap',
+                            inRange(index) ? 'text-theme-text' : 'text-theme-muted')}
+                        style={{ left: `${percent(index)}%` }}>
+                        {bucket.tick || bucket.label}
+                    </span>
+                ))}
+            </div>
+        </div>
+    </div>;
+}
+
+export function AllFiltersPanel({ value, onChange, models = [], sort, onSortChange, onClearAll, resultCount }) {
+    const update = patch => onChange({ ...value, ...patch });
+    const toggleMulti = (key, item) => {
+        if (item === '') { update({ [key]: [] }); return; }
+        const current = value[key] || [];
+        update({ [key]: current.includes(item) ? current.filter(entry => entry !== item) : [...current, item] });
+    };
+    const precisions = [...new Set(models.map(model => normalizePrecision(model.precision || model.dtype)).filter(Boolean))].sort();
+    const currentPrecision = normalizePrecision(value.precision || '');
+    if (currentPrecision && !precisions.includes(currentPrecision)) precisions.push(currentPrecision);
+    precisions.sort();
+    const shownCount = resultCount ?? 0;
+    return <div className="space-y-5">
+        <p role="status" className="text-xs text-theme-muted">{shownCount} model{shownCount === 1 ? '' : 's'}</p>
+        <FilterGroup title="Input type">
+            <MultiSelectDropdown variant="field" label="Input type" options={INPUT_MODALITIES} selected={new Set(value.inputTypes || [])} formatLabel={modalityLabel} emptyLabel="All input types" clearLabel="All input types" onChange={item => toggleMulti('inputTypes', item)} />
+        </FilterGroup>
+        <FilterGroup title="Output type">
+            <MultiSelectDropdown variant="field" label="Output type" options={OUTPUT_MODALITIES} selected={new Set(value.outputTypes || [])} formatLabel={modalityLabel} emptyLabel="All output types" clearLabel="All output types" onChange={item => toggleMulti('outputTypes', item)} />
+        </FilterGroup>
+        <FilterGroup title="Context window">
+            <BucketRangeSlider label="context window" buckets={CONTEXT_BUCKETS} value={value.contextWindow} onChange={contextWindow => update({ contextWindow })} />
+        </FilterGroup>
+        <FilterGroup title="Token limits">
+            <BucketRangeSlider label="token limits" buckets={TOKEN_LIMIT_BUCKETS} value={value.tokenLimits} onChange={tokenLimits => update({ tokenLimits })} />
+        </FilterGroup>
+        <FilterGroup title="Precision">
+            <div className="space-y-2">
+                <Select aria-label="Filter by precision" value={currentPrecision} onChange={event => update({ precision: event.target.value })}>
+                    <option value="">All precisions</option>
+                    {precisions.map(precision => <option key={precision} value={precision}>{precision}</option>)}
+                </Select>
+                {!precisions.length && <p className="text-xs text-theme-muted">No precision values listed.</p>}
+            </div>
+        </FilterGroup>
+        <FilterGroup title="Parameters">
+            <BucketRangeSlider label="parameters" buckets={PARAMETER_BUCKETS} value={value.parameters} onChange={parameters => update({ parameters })} />
+        </FilterGroup>
+        <FilterGroup title="Sort">
+            <Select aria-label="Sort models" value={sort} onChange={event => onSortChange(event.target.value)}>
+                <option value="newest">Release date: newest first</option>
+                <option value="oldest">Release date: oldest first</option>
+                <option value="name">Name: A–Z</option>
+            </Select>
+        </FilterGroup>
+        <Button type="button" variant="secondary" size="sm" onClick={onClearAll}>Clear all</Button>
+    </div>;
+}
+
+export function PublisherFilter({ value = '', onChange, options = [], placeholder = 'publishers', defaultOpen = false, className }) {
+    const [open, setOpen] = useState(Boolean(defaultOpen));
+    const rootRef = useRef(null);
+    const triggerRef = useRef(null);
+    const listRef = useRef(null);
+    const selected = options.find(option => option.value === value);
+    const label = value ? selected?.label ?? value : placeholder;
+    const choose = nextValue => {
+        onChange?.(nextValue);
+        setOpen(false);
+        triggerRef.current?.focus();
+    };
+    useEffect(() => {
+        if (!open) return undefined;
+        const items = [...(listRef.current?.querySelectorAll('[role="option"]:not(:disabled)') || [])];
+        (items.find(item => item.getAttribute('aria-selected') === 'true') || items[0])?.focus();
+        const onPointerDown = event => { if (!rootRef.current?.contains(event.target)) setOpen(false); };
+        const onKeyDown = event => { if (event.key === 'Escape') { setOpen(false); triggerRef.current?.focus(); } };
+        document.addEventListener('pointerdown', onPointerDown);
+        document.addEventListener('keydown', onKeyDown);
+        return () => {
+            document.removeEventListener('pointerdown', onPointerDown);
+            document.removeEventListener('keydown', onKeyDown);
+        };
+    }, [open]);
+    const onListKeyDown = event => {
+        const items = [...(listRef.current?.querySelectorAll('[role="option"]:not(:disabled)') || [])];
+        const index = items.indexOf(document.activeElement);
+        const target = { ArrowDown: items[Math.min(index + 1, items.length - 1)], ArrowUp: items[Math.max(index - 1, 0)], Home: items[0], End: items.at(-1) }[event.key];
+        if (target) { event.preventDefault(); target.focus(); } else if (event.key === 'Tab') setOpen(false);
+    };
+    const optionClass = active => cn('flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors', active ? 'bg-theme-bg font-medium text-theme-text' : 'text-theme-text hover:bg-theme-bg');
+    return (
+        <div ref={rootRef} className={cn('relative min-w-0 w-48 shrink', className)}>
+            <Button ref={triggerRef} type="button" variant="secondary" size="sm" aria-label="Filter by publisher" aria-haspopup="listbox" aria-expanded={open}
+                onClick={() => setOpen(current => !current)}
+                onKeyDown={event => { if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) { event.preventDefault(); setOpen(true); } }}
+                className="h-9 w-full min-w-0 justify-between gap-2 bg-white py-0 font-sans text-sm font-normal hover:bg-white dark:bg-slate-900 dark:hover:bg-slate-900">
+                <span className="truncate">{label}</span>
+                <ChevronDown size={14} className={cn('shrink-0 transition', open && 'rotate-180')} aria-hidden="true" />
+            </Button>
+            {open && (
+                <div ref={listRef} role="listbox" aria-label="Publishers" onKeyDown={onListKeyDown}
+                    className="absolute left-0 z-30 mt-1 max-h-64 w-max min-w-full max-w-[min(24rem,calc(100vw-2rem))] overflow-auto rounded-lg border border-theme-border bg-theme-card py-1 shadow-lg">
+                    <button type="button" role="option" aria-selected={value === ''} onClick={() => choose('')} className={optionClass(value === '')}>
+                        <span className="min-w-0 flex-1 truncate">{placeholder}</span>
+                    </button>
+                    {options.map(option => (
+                        <button key={option.value} type="button" role="option" aria-selected={option.value === value} onClick={() => choose(option.value)} className={optionClass(option.value === value)}>
+                            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                            <span className="ml-auto inline-flex min-w-6 shrink-0 items-center justify-center rounded-md border border-theme-border bg-theme-bg px-1.5 py-0.5 text-[11px] font-medium text-theme-muted">{option.count}</span>
+                        </button>
+                    ))}
+                </div>
+            )}
+        </div>
     );
 }
 
-export default function ModelMarketPage({ onNavigate, isActive = true }) {
+const MODEL_CARD_ACTION_HINT_MS = 4200; // matches 1.4s × 3 in index.css
+
+export function ModelCard({ model, onSelect, onEdit, action, cacheStatus, cacheDisabled = false, cacheLabel = '' }) {
+    const [hint, setHint] = useState({ active: false, nonce: 0 });
+    const inputTypes = (model.inputTypes || []).map(modalityLabel).join(', ') || 'Not listed';
+    const outputTypes = (model.outputTypes || []).map(modalityLabel).join(', ') || 'Not listed';
+    const tokenLimits = typeof model.maxOutputTokens === 'number' && model.maxOutputTokens > 0
+        ? `${formatTokenCount(model.maxOutputTokens)} output`
+        : 'Not listed';
+    const custom = model.source === 'custom';
+    const actionLabel = custom ? 'Edit defaults' : 'Copy & customize';
+    const EditIcon = custom ? Pencil : Copy;
+    const actionPresentation = action?.kind === 'sync'
+        ? { Icon: RefreshCw, verb: 'Sync' }
+        : action?.kind === 'download'
+            ? { Icon: Download, verb: 'Download' }
+            : undefined;
+    const CardActionIcon = actionPresentation?.Icon;
+    const headerPadding = (onEdit || actionPresentation) ? 'pr-12' : undefined;
+    const hasAction = Boolean(actionPresentation);
+    const showCache = Boolean(cacheStatus);
+    useEffect(() => {
+        if (!hasAction) {
+            // Reset the one-shot hint when the action disappears so it cannot replay when the action returns.
+            // eslint-disable-next-line react-hooks/set-state-in-effect
+            setHint(current => (current.active || current.nonce ? { active: false, nonce: 0 } : current));
+        }
+    }, [hasAction]);
+    useEffect(() => {
+        if (!hint.active) return undefined;
+        const nonce = hint.nonce;
+        const timer = setTimeout(() => {
+            setHint(current => (current.active && current.nonce === nonce ? { ...current, active: false } : current));
+        }, MODEL_CARD_ACTION_HINT_MS);
+        return () => clearTimeout(timer);
+    }, [hint.active, hint.nonce]);
+    return (
+        <div className="relative flex flex-col">
+            <Button type="button" variant="catalogCard" aria-disabled={cacheDisabled ? 'true' : undefined}
+                title={cacheDisabled ? cacheLabel : undefined}
+                onClick={() => {
+                    if (cacheDisabled) {
+                        if (actionPresentation) setHint(current => ({ active: true, nonce: current.nonce + 1 }));
+                        return;
+                    }
+                    onSelect(model);
+                }}
+                className={cn('group flex h-auto min-h-52 flex-col items-stretch justify-start gap-0 whitespace-normal rounded-lg p-5 text-left font-normal', cacheDisabled && 'aria-disabled:cursor-not-allowed aria-disabled:opacity-60')}>
+                <div className={cn('flex items-start gap-3', headerPadding)}>
+                    <img src={model.publisherIcon} alt={model.publisherName} title={model.publisherName} width={40} height={40} className="h-10 w-10 shrink-0 rounded-lg" />
+                    <div className="min-w-0 flex-1">
+                        <h2 className="truncate text-lg font-semibold text-slate-900 dark:text-white" title={model.name}>{model.name}</h2>
+                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{model.taskLabel || taskLabel(model.modelType)}</p>
+                    </div>
+                </div>
+                <dl className="mt-5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
+                    <dt className="font-semibold text-slate-500">Input type</dt><dd className="text-slate-700 dark:text-slate-200">{inputTypes}</dd>
+                    <dt className="font-semibold text-slate-500">Output type</dt><dd className="text-slate-700 dark:text-slate-200">{outputTypes}</dd>
+                    <dt className="font-semibold text-slate-500">Context window</dt><dd className="text-slate-700 dark:text-slate-200">{formatTokenCount(model.contextLength)}</dd>
+                    <dt className="font-semibold text-slate-500">Token limits</dt><dd className="text-slate-700 dark:text-slate-200">{tokenLimits}</dd>
+                    <dt className="font-semibold text-slate-500">Precision</dt><dd className="text-slate-700 dark:text-slate-200">{normalizePrecision(model.precision || model.dtype) || 'Not listed'}</dd>
+                    <dt className="font-semibold text-slate-500">Parameters</dt><dd className="text-slate-700 dark:text-slate-200">{formatParameterCount(model.parametersB)}</dd>
+                </dl>
+                <span className={cn('mt-auto flex items-center gap-2 pt-3', showCache ? 'justify-between' : 'justify-end')}>
+                    {showCache && (
+                        <Badge tone={modelCacheStatusTone(cacheStatus)} size="sm" className="min-w-0">
+                            <span className="min-w-0 truncate">{cacheLabel}</span>
+                        </Badge>
+                    )}
+                    <Badge tone="neutral" size="sm" className="shrink-0">{custom ? 'Custom' : 'Built-in'}</Badge>
+                </span>
+            </Button>
+            {(onEdit || actionPresentation) && (
+                <div className="absolute right-3 top-4 z-10 flex flex-col items-center gap-0">
+                    {onEdit && (
+                        <Button type="button" size="icon" variant="ghost" aria-label={actionLabel} title={actionLabel} onClick={onEdit}
+                            className="mt-0.5 h-8 w-8">
+                            <EditIcon size={14} aria-hidden="true" />
+                        </Button>
+                    )}
+                    {actionPresentation && (
+                        <Button key={hint.nonce} type="button" size="icon" variant="ghost"
+                            className={cn('h-8 w-8', hint.active && 'model-card-action-hint')}
+                            aria-label={`${actionPresentation.verb} ${model.name}`}
+                            title={`${actionPresentation.verb} ${model.name}`}
+                            onClick={action.onClick}
+                            onAnimationEnd={() => setHint(current => (current.active ? { ...current, active: false } : current))}>
+                            <CardActionIcon size={15} aria-hidden="true" />
+                        </Button>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+
+export default function ModelMarketPage({ onNavigate, isActive = true, initialClusterId = '' }) {
     const { can } = useAuth();
     const catalog = useModelCatalog(isActive);
     const [editingModel, setEditingModel] = useState(undefined);
@@ -84,13 +343,22 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         try { return MODELS.find(model => model.repository === JSON.parse(saved)?.model) || null; }
         catch { return null; }
     });
-    const [category, setCategory] = useState('All'), [search, setSearch] = useState('');
-    const [publisher, setPublisher] = useState(''), [sort, setSort] = useState('newest');
+    const [search, setSearch] = useState(''), [publisher, setPublisher] = useState('');
+    const [task, setTask] = useState(''), [sort, setSort] = useState('newest');
+    const [filters, setFilters] = useState(emptyFilters), [filtersOpen, setFiltersOpen] = useState(false);
     const [name, setName] = useState(''), [description, setDescription] = useState('');
     const [cluster, setCluster] = useState(''), [clusters, setClusters] = useState([]);
+    const [loadingClusters, setLoadingClusters] = useState(true);
     const [storage, setStorage] = useState(''), [volumes, setVolumes] = useState([]);
-    const [loadingStorage, setLoadingStorage] = useState(false), [cacheReady, setCacheReady] = useState(false);
-    const [checkingCache, setCheckingCache] = useState(false), [error, setError] = useState('');
+    // Cluster whose model-cache volume request has settled (success, empty, or failure).
+    const [volumesCluster, setVolumesCluster] = useState(''), [loadingStorage, setLoadingStorage] = useState(false);
+    const [entriesState, setEntriesState] = useState({ target: '', status: 'idle', entries: [] });
+    const [loadErrors, setLoadErrors] = useState({});
+    const [formError, setFormError] = useState('');
+    const clearLoadError = useCallback(source => setLoadErrors(current => (current[source] ? { ...current, [source]: '' } : current)), []);
+    const recordLoadError = useCallback((source, message) => setLoadErrors(current => ({ ...current, [source]: message })), []);
+    const volumesError = cluster && volumesCluster === cluster ? loadErrors.volumes : '';
+    const loadError = [loadErrors.clusters, loadErrors.overview, volumesError, loadErrors.entries].filter(Boolean).join('; ');
     const [draft, setDraft] = useState(null);
     const [objective, setObjective] = useState('balanced');
     const [placement, setPlacement] = useState('prefer-same-node'), [placementNode, setPlacementNode] = useState('');
@@ -106,7 +374,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const [autoscaling, setAutoscaling] = useState(false);
     const [workloadInitiallyOpen, setWorkloadInitiallyOpen] = useState(false);
     const [previousPlans, setPreviousPlans] = useState([]);
-    const [pendingCluster] = useState(() => consumePendingModelMarketCluster());
+    const preferredClusterRef = useRef(initialClusterId || '');
     const [hardware, setHardware] = useState(null);
     const cacheRequest = useRef(0);
     useEffect(() => {
@@ -119,17 +387,24 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             const values = JSON.parse(saved);
             setName(values.deployName || deploymentName(selected));
             setDescription(values.description || '');
-            setCluster(values.cluster || '');
-        } catch { setError('The saved model draft could not be restored. Choose deployment requirements again.'); }
+            setCluster(current => current || values.cluster || '');
+        } catch { setFormError('The saved model draft could not be restored. Choose deployment requirements again.'); }
     }, [selected]);
     const loadClusters = useCallback(async () => {
         try {
             const payload = await requestJson('/api/cluster/clusters');
             const items = payload.items || [];
             setClusters(items);
-            setCluster(current => current || (items.some(item => item.id === pendingCluster) ? pendingCluster : items.find(item => item.ready)?.id) || '');
-        } catch (failure) { setError(failure.message); }
-    }, [pendingCluster]);
+            clearLoadError('clusters');
+            const preferred = preferredClusterRef.current;
+            preferredClusterRef.current = '';
+            setCluster(current => {
+                if (preferred && items.some(item => item.id === preferred && item.ready)) return preferred;
+                return current || items.find(item => item.ready)?.id || '';
+            });
+        } catch (failure) { recordLoadError('clusters', failure.message); }
+        finally { setLoadingClusters(false); }
+    }, [clearLoadError, recordLoadError]);
     useEffect(() => { if (isActive) loadClusters(); }, [loadClusters, isActive]);
     useEffect(() => {
         if (!isActive || !selected) return undefined;
@@ -147,34 +422,90 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     }, [isActive, selected, mode, objective, workload.maxAccelerators, workload.inputTokens, workload.outputTokens, autoscaling, forbidden, hardware?.usableGpuCount]);
     usePolling(loadClusters, { enabled: isActive });
     useEffect(() => {
+        setHardware(null); setVolumes([]); setStorage(''); setPlacementNode(''); setVolumesCluster('');
+        clearLoadError('volumes');
+    }, [cluster, clearLoadError]);
+    useEffect(() => {
+        if (!isActive) { setVolumesCluster(''); return undefined; }
+        if (!cluster) return undefined;
         let active = true;
-        setHardware(null); setVolumes([]); setStorage(''); setCacheReady(false); setPlacementNode('');
-        if (!cluster || !isActive) return undefined;
+        clearLoadError('volumes');
         setLoadingStorage(true);
         requestJson(`/api/cluster/overview?clusterId=${encodeURIComponent(cluster)}`)
-            .then(overview => { if (active) setHardware(overview.kubernetes?.hardware || null); })
-            .catch(failure => { if (active) setError(failure.message); });
+            .then(overview => {
+                if (!active) return;
+                setHardware(overview.kubernetes?.hardware || null);
+                clearLoadError('overview');
+            })
+            .catch(failure => { if (active) recordLoadError('overview', failure.message); });
         listStorageVolumes({ clusterId: cluster, purpose: 'model-cache' }).then(items => {
             if (!active) return;
             setVolumes(items);
-            setStorage(items.find(item => item.status === 'ready')?.id || '');
-        }).catch(failure => { if (active) setError(failure.message); })
-            .finally(() => { if (active) setLoadingStorage(false); });
+            setVolumesCluster(cluster);
+            clearLoadError('volumes');
+            setStorage(current => resolveModelCacheVolume(items, current));
+        }).catch(failure => {
+            if (!active) return;
+            setVolumes([]); setVolumesCluster(cluster); setStorage('');
+            recordLoadError('volumes', failure.message);
+        }).finally(() => { if (active) setLoadingStorage(false); });
         return () => { active = false; };
-    }, [cluster, isActive]);
-    const checkCache = useCallback(async () => {
+    }, [cluster, isActive, clearLoadError, recordLoadError]);
+    const cacheTarget = cluster && storage && volumesCluster === cluster ? `${cluster}\u0000${storage}` : '';
+    const cacheTargetLoading = !cacheTarget && (
+        loadingClusters
+        || (Boolean(cluster) && !volumesError && (loadingStorage || volumesCluster !== cluster))
+    );
+    const fetchCacheEntries = useCallback(async () => {
+        if (!cacheTarget) return;
         const request = ++cacheRequest.current;
-        if (!selected || !storage || !cluster) { setCacheReady(false); return; }
-        setCheckingCache(true);
         try {
             const entries = await listModelCacheEntries({ clusterId: cluster, storageVolumeId: storage });
-            if (request === cacheRequest.current) setCacheReady(entries.some(entry => entry.status === 'ready' && entry.source?.kind === 'huggingface' && String(entry.source.huggingface.repoId || '').toLowerCase() === selected.repository.toLowerCase() && (entry.source.huggingface.revision || 'main') === selected.revision));
-        } catch (failure) { if (request === cacheRequest.current) { setCacheReady(false); setError(failure.message); } }
-        finally { if (request === cacheRequest.current) setCheckingCache(false); }
-    }, [selected, storage, cluster]);
-    useEffect(() => { setCacheReady(false); if (isActive) checkCache(); return () => { cacheRequest.current += 1; }; }, [checkCache, isActive]);
-    usePolling(checkCache, { enabled: isActive && Boolean(selected && storage && cluster), intervalMs: 10000 });
-    const choose = model => { setSelected(model); setDescription(''); setDraft(null); setMode('manual'); setPlanner(current => ({ ...current, prompt: '' })); setPreviousPlans([]); setServing(defaultServing(model)); setForbidden([]); setAllowAdmission(false); setAutoscaling(false); setWorkloadInitiallyOpen(false); };
+            if (request !== cacheRequest.current) return;
+            setEntriesState({ target: cacheTarget, status: 'ready', entries });
+            clearLoadError('entries');
+        } catch (failure) {
+            if (request !== cacheRequest.current) return;
+            setEntriesState(previous => {
+                if (previous.target === cacheTarget && ['ready', 'stale'].includes(previous.status)) {
+                    return { target: cacheTarget, status: 'stale', entries: previous.entries || [] };
+                }
+                return { target: cacheTarget, status: 'error', entries: [] };
+            });
+            recordLoadError('entries', failure.message);
+        }
+    }, [cacheTarget, cluster, storage, clearLoadError, recordLoadError]);
+    useEffect(() => {
+        if (!isActive || !cacheTarget) {
+            if (!cacheTarget) {
+                setEntriesState({ target: '', status: 'idle', entries: [] });
+                clearLoadError('entries');
+            }
+            return undefined;
+        }
+        clearLoadError('entries');
+        setEntriesState({ target: cacheTarget, status: 'loading', entries: [] });
+        fetchCacheEntries();
+        return () => { cacheRequest.current += 1; };
+    }, [isActive, cacheTarget, fetchCacheEntries, clearLoadError]);
+    usePolling(fetchCacheEntries, { enabled: isActive && Boolean(cacheTarget), intervalMs: 10000 });
+    const selectedCardState = selected ? modelCacheCardState({ cacheTarget, entriesState, model: selected, targetLoading: cacheTargetLoading }) : null;
+    const cacheReady = selectedCardState?.status === 'ready';
+    const checkingCache = selectedCardState?.status === 'checking';
+    const choose = model => {
+        setFormError('');
+        setSelected(model);
+        setDescription('');
+        setDraft(null);
+        setMode('manual');
+        setPlanner(current => ({ ...current, prompt: '' }));
+        setPreviousPlans([]);
+        setServing(defaultServing(model));
+        setForbidden([]);
+        setAllowAdmission(false);
+        setAutoscaling(false);
+        setWorkloadInitiallyOpen(false);
+    };
     const syncSetupFromRun = run => {
         if (!run?.request) return;
         const restored = requirementsFromRun(run);
@@ -209,23 +540,23 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
         setWorkloadInitiallyOpen(nextAutoscaling || nextAllowAdmission || Object.values(nextWorkload).some(Boolean));
     };
     const begin = event => {
-        event.preventDefault(); setError('');
-        if (!cacheReady) { setError('The selected model must be ready in the selected model cache.'); return; }
+        event.preventDefault(); setFormError('');
+        if (!cacheReady) { setFormError('The selected model must be ready in the selected model cache.'); return; }
         const loadError = simulationLoadError(loadTarget, workload.requestRate);
-        if (loadError) { setError(loadError); return; }
+        if (loadError) { setFormError(loadError); return; }
         const invalid = Object.entries(workload).find(([key, value]) => {
             if (value === '') return false;
             if (key === 'requestRate') return !(Number(value) > 0);
             if (!/^[1-9]\d*$/.test(String(value))) return true;
             return key === 'sharedPrefixPercent' && Number(value) > 99;
         });
-        if (invalid) { setError(invalid[0] === 'sharedPrefixPercent' ? 'sharedPrefixPercent must be a whole number between 1 and 99.' : `${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
-        if (!autoscaling && allowAdmission && !(workload.requestTtftMs && workload.requestTpotMs)) { setError('SLO-aware admission needs both the TTFT and TPOT request budgets.'); return; }
-        if (mode === 'agentic' && !provider) { setError('Select an AI provider or switch back to Manual.'); return; }
+        if (invalid) { setFormError(invalid[0] === 'sharedPrefixPercent' ? 'sharedPrefixPercent must be a whole number between 1 and 99.' : `${invalid[0]} must be a positive ${invalid[0] === 'requestRate' ? '' : 'whole '}number.`); return; }
+        if (!autoscaling && allowAdmission && !(workload.requestTtftMs && workload.requestTpotMs)) { setFormError('SLO-aware admission needs both the TTFT and TPOT request budgets.'); return; }
+        if (mode === 'agentic' && !provider) { setFormError('Select an AI provider or switch back to Manual.'); return; }
         const plannerPrompt = mode === 'agentic' ? planner.prompt.trim() : '';
         let vllmArguments;
         try { vllmArguments = servingArguments(serving, selected.vllmArguments || []); }
-        catch (failure) { setError(failure.message); return; }
+        catch (failure) { setFormError(failure.message); return; }
         const defaults = standardRecommendation(selected, hardware);
         const { contextLength, sharedPrefixPercent, requestTtftMs, requestTpotMs, ...limits } = workload;
         setDraft({
@@ -248,28 +579,95 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             },
         });
     };
-    const publishers = [...new Set(catalog.models.filter(model => category === 'All' || model.category === category).map(model => model.family))].sort((a, b) => a.localeCompare(b));
-    const models = filterCatalogModels(catalog.models, { category, publisher, search, sort });
+    const activeAdvancedCount = advancedFilterCount(filters);
+    const { options: publisherOptions } = publisherFacets(catalog.models, { search, task, sort, ...filters }, publisher);
+    const taskValues = [...new Set(catalog.models.map(model => model.modelType).filter(Boolean))].sort((a, b) => taskLabel(a).localeCompare(taskLabel(b)));
+    const filteredModels = filterCatalogModels(catalog.models, { search, publisher, task, sort, ...filters });
+    const cardStates = new Map(filteredModels.map(model => [model.id, modelCacheCardState({ cacheTarget, entriesState, model, targetLoading: cacheTargetLoading })]));
+    const models = orderCachedFirst(filteredModels, model => cardStates.get(model.id)?.status === 'ready');
+    const totalModels = catalog.models.length;
+    const hasAnyFilter = Boolean(search.trim() || publisher || task || activeAdvancedCount);
+    const modelCountLabel = hasAnyFilter
+        ? `${models.length} of ${totalModels} model${totalModels === 1 ? '' : 's'}`
+        : `${totalModels} model${totalModels === 1 ? '' : 's'}`;
+    const clearAllFilters = () => { setSearch(''); setPublisher(''); setTask(''); setFilters(emptyFilters()); };
+    const canDownload = can('model-cache:entry:create') && can('model-cache:entry:read');
+    const canSync = can('model-cache:entry:sync') && can('model-cache:entry:read');
+    const canAddCustomModel = can('model-catalog:entry:create');
+    const downloadModel = model => onNavigate('model-cache', { downloadModel: { clusterId: cluster, repoId: model.repository, revision: model.revision || 'main', storageVolumeId: storage } });
+    const syncModelEntry = entry => onNavigate('model-cache', {
+        clusterId: entry.clusterId || cluster,
+        entryId: entry.id,
+        syncModelCacheEntry: { entryId: entry.id },
+    });
+    const targetControls = (
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-theme-border bg-theme-card px-3 py-2">
+            <div role="group" aria-labelledby="model-market-cluster-label" className="flex min-w-0 flex-1 items-center gap-2 sm:flex-none">
+                <Network size={14} aria-hidden="true" className="shrink-0 text-theme-muted" />
+                <span id="model-market-cluster-label" className="shrink-0 text-xs font-medium text-theme-muted">Cluster</span>
+                <PickerSelect aria-label="Cluster" className="min-w-0 flex-1 sm:w-44 sm:flex-none" value={cluster} onChange={setCluster}
+                    placeholder={loadingClusters ? 'Loading clusters…' : clusters.length ? 'Select cluster' : 'No cluster connected'}
+                    options={clusters.map(item => ({ value: item.id, label: item.name, detail: item.ready ? undefined : 'Not ready', disabled: !item.ready }))} />
+            </div>
+            <div role="group" aria-labelledby="model-market-storage-label" className="flex min-w-0 flex-1 items-center gap-2 sm:flex-none">
+                <HardDrive size={14} aria-hidden="true" className="shrink-0 text-theme-muted" />
+                <span id="model-market-storage-label" className="shrink-0 text-xs font-medium text-theme-muted">Model cache</span>
+                {cluster
+                    ? <StorageVolumeSelect aria-label="Model cache" className="min-w-0 flex-1 sm:w-52 sm:flex-none" value={storage} onChange={setStorage} volumes={volumes} loading={loadingStorage} placeholder="Select model cache" emptyLabel="No ready model-cache storage" />
+                    : <p className="flex h-10 min-w-0 flex-1 items-center rounded-lg border border-dashed border-theme-border px-3 text-sm text-theme-muted sm:w-52 sm:flex-none">Select a cluster first</p>}
+            </div>
+            {canAddCustomModel && (
+                <Button type="button" size="md" onClick={() => setEditingModel(null)} className="ml-auto h-10 shrink-0 py-0">Add custom model</Button>
+            )}
+        </div>
+    );
     if (!selected) return <ModulePage contentClassName="flex flex-col gap-4 py-4 lg:py-5">
-        <ModuleHeader icon={Database} title="Model Catalog" actions={can('model-catalog:entry:create') ? <Button onClick={() => setEditingModel(null)}>Add custom model</Button> : undefined} />
+        <ModuleHeader icon={Database} title="Model Catalog" />
+        {targetControls}
         <FormError message={catalog.error} />
+        <FormError message={loadError} />
         {editingModel !== undefined && <CatalogModelEditor model={editingModel} canDelete={can('model-catalog:entry:delete')} onClose={() => setEditingModel(undefined)} onSaved={() => { setEditingModel(undefined); catalog.reload(); }} />}
-        <p className="text-sm text-theme-muted">Choose a model to deploy.</p>
-        <div className="flex flex-wrap items-center gap-3">
-            <div className="flex min-w-0 w-full flex-wrap gap-2 lg:w-auto lg:flex-1" role="tablist" aria-label="Model categories">{catalog.categories.map(item => <Button type="button" key={item} role="tab" size="sm" variant="catalogTab" className="h-auto rounded-md px-3 py-1.5 font-normal" aria-selected={category === item} onClick={() => { setCategory(item); setPublisher(''); }}>{item}</Button>)}</div>
-            <div className="ml-auto flex max-w-full flex-wrap items-center gap-2">
-                <label className="text-xs text-theme-muted"><Select aria-label="Filter by publisher" value={publisher} onChange={event => setPublisher(event.target.value)}><option value="">All publishers</option>{publishers.map(value => <option key={value} value={value}>{value}</option>)}</Select></label>
-                <label className="text-xs text-theme-muted"><Select aria-label="Sort models" value={sort} onChange={event => setSort(event.target.value)}><option value="newest">Release date: newest first</option><option value="oldest">Release date: oldest first</option><option value="name">Name: A–Z</option></Select></label>
-                <span role="status" className="text-xs text-theme-muted">{models.length} models</span>
-                <div className="w-52 sm:w-64">
-                    <Input type="search" icon={Search} aria-label="Search models" value={search} onChange={event => setSearch(event.target.value)} placeholder="Search models, publishers, repositories, types, or precision..." />
+        <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <div className="w-72 min-w-0 shrink">
+                    <Input className="h-9 min-w-0 py-0 font-sans text-sm font-normal" type="search" icon={Search} aria-label="Search models" value={search} onChange={event => setSearch(event.target.value)} placeholder="search" />
                 </div>
-                {(search || publisher || category !== 'All') && <Button type="button" size="sm" variant="secondary" onClick={() => { setSearch(''); setPublisher(''); setCategory('All'); }}>Clear filters</Button>}
+                <PublisherFilter value={publisher} onChange={setPublisher} options={publisherOptions} />
+                <div className="w-44 min-w-0 shrink">
+                    <Select className="h-9 w-full min-w-0 py-0 font-sans text-sm font-normal" aria-label="Filter by task" value={task} onChange={event => setTask(event.target.value)}>
+                        <option value="">tasks</option>
+                        {taskValues.map(value => <option key={value} value={value}>{taskLabel(value)}</option>)}
+                    </Select>
+                </div>
+                <Button type="button" variant="secondary" size="sm" className="h-9 shrink-0 py-0" onClick={() => setFiltersOpen(true)}>
+                    <SlidersHorizontal size={14} aria-hidden="true" />
+                    {activeAdvancedCount > 0 ? `All filters (${activeAdvancedCount})` : 'All filters'}
+                </Button>
+            </div>
+            <div className="ml-auto flex shrink-0 items-center gap-2 whitespace-nowrap">
+                <span role="status" className="text-sm text-theme-muted">{modelCountLabel}</span>
             </div>
         </div>
-        <section className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">{models.map(model => <div key={model.id} className="flex flex-col gap-2"><ModelCard model={model} onSelect={choose} />
-            <div className="flex items-center justify-between gap-2"><Badge tone="neutral">{model.source === 'custom' ? 'Custom' : 'Built-in'}</Badge>
-            {(model.source === 'custom' ? can('model-catalog:entry:update') : can('model-catalog:entry:create')) && <Button size="xs" variant="ghost" onClick={() => setEditingModel(model)}>{model.source === 'custom' ? 'Edit defaults' : 'Copy & customize'}</Button>}</div></div>)}{!models.length && <EmptyState className="col-span-full" icon={<Search size={22} aria-hidden="true" />} title="No matching models" message="Try another search, publisher, or model category." />}</section>
+        <section className="grid gap-4 grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))]">{models.map(model => {
+            const canEdit = model.source === 'custom' ? can('model-catalog:entry:update') : can('model-catalog:entry:create');
+            const cardState = cardStates.get(model.id);
+            const actionKind = modelCacheActionKind(cardState.status);
+            let action;
+            if (actionKind === 'sync') {
+                const entry = modelCacheSyncEntry(entriesState.entries, model);
+                if (canSync && entry) action = { kind: 'sync', onClick: () => syncModelEntry(entry) };
+            } else if (actionKind === 'download' && canDownload) {
+                action = { kind: 'download', onClick: () => downloadModel(model) };
+            }
+            return <ModelCard key={model.id} model={model} onSelect={choose} onEdit={canEdit ? () => setEditingModel(model) : undefined}
+                action={action}
+                cacheStatus={cardState.status}
+                cacheDisabled={cardState.disabled} cacheLabel={cardState.label} />;
+        })}{!models.length && <EmptyState className="col-span-full" icon={<Search size={22} aria-hidden="true" />} title="No matching models" message="Try changing the search, publisher, task, or filters." />}</section>
+        {filtersOpen && <Modal isOpen={filtersOpen} onClose={() => setFiltersOpen(false)} title="All filters" variant="drawer" size="md"
+            footer={<Button type="button" onClick={() => setFiltersOpen(false)}>Done</Button>}>
+            <AllFiltersPanel value={filters} onChange={setFilters} models={catalog.models} sort={sort} onSortChange={setSort} onClearAll={clearAllFilters} resultCount={models.length} />
+        </Modal>}
     </ModulePage>;
     const allowed = can('deployment:run:create');
     // Swap with the current plan so users can move back and forth without losing either.
@@ -298,7 +696,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
     const Workspace = mode === 'manual' ? ManualDeploymentWorkspace : AgenticDeploymentWorkspace;
     return <ModulePage contentClassName="mx-auto flex max-w-7xl flex-col gap-5">
         {!draft && <ModuleHeader icon={Rocket} title="Create deployment" />}
-        {!draft && <Button className="self-start" variant="ghost" onClick={() => { setSelected(null); setDraft(null); setPreviousPlans([]); }}><ArrowLeft size={15} />Model Catalog</Button>}
+        {!draft && <Button className="self-start" variant="ghost" onClick={() => { setFormError(''); setSelected(null); setDraft(null); setPreviousPlans([]); }}><ArrowLeft size={15} />Model Catalog</Button>}
         {!allowed ? <EmptyState title="Your role cannot create deployments" message="Use an existing deployment or request deployment-create permission." action={<Button onClick={() => onNavigate('optimization-deployments')}>Open Deployments</Button>} /> : draft ? <>
             <Workspace key={`${mode}:${draft.clusterId}:${draft.model}:${draft.deploymentName}:${draft.planningAttemptId || 'initial'}`} mode={mode} embedded draft={draft} onBack={run => {
                 if (run) syncSetupFromRun(run);
@@ -312,17 +710,20 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
             <Panel id="deployment-target" padding="none" tone="soft">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-theme-border px-5 py-4">
                     <div className="flex min-w-0 items-center gap-3"><span className="deployment-mode-icon"><Box size={20} /></span><div className="min-w-0"><p className="text-xs font-semibold uppercase tracking-wider text-theme-muted">{[selected.family, selected.dtype, selected.weightGiB && `${selected.weightGiB} GiB`].filter(Boolean).join(' · ')}</p><h2 className="truncate text-xl font-semibold tracking-tight">{selected.name}</h2></div></div>
-                    <span role="status">{!cluster ? null : loadingStorage || (checkingCache && !cacheReady) ? <Badge tone="info" size="md"><Spinner size="sm" />Checking model cache</Badge>
-                        : cacheReady ? <Badge tone="success" size="md"><CheckCircle2 size={13} />Model cache ready</Badge> : <Badge tone="warning" size="md">Model cache not ready</Badge>}</span>
+                    <span role="status">{loadingStorage || checkingCache ? <Badge tone="info" size="md"><Spinner size="sm" />Checking model cache</Badge>
+                        : cacheReady ? <Badge tone="success" size="md"><CheckCircle2 size={13} />Model cache ready</Badge>
+                        : selectedCardState?.status === 'unavailable' ? <Badge tone="warning" size="md">Model cache unavailable</Badge>
+                        : cluster ? <Badge tone="warning" size="md">Model cache not ready</Badge>
+                        : null}</span>
                 </div>
                 <div className="grid gap-4 p-5 sm:grid-cols-2 xl:grid-cols-4">
                     <SetupField icon={<Server size={13} aria-hidden="true" />} label="Cluster"><PickerSelect aria-label="Cluster" value={cluster} onChange={setCluster} placeholder={clusters.length ? 'Select cluster' : 'No cluster connected'} options={clusters.map(item => ({ value: item.id, label: item.name, detail: item.ready ? undefined : 'Not ready', disabled: !item.ready }))} /></SetupField>
                     <SetupField icon={<Tag size={13} aria-hidden="true" />} label="Deployment name"><Input aria-label="Deployment name" required value={name} onChange={event => setName(event.target.value)} /></SetupField>
-                    <SetupField icon={<HardDrive size={13} aria-hidden="true" />} label="Model cache">{cluster ? <StorageVolumeSelect value={storage} onChange={setStorage} volumes={volumes} loading={loadingStorage} placeholder="Select model cache" /> : <p className="deployment-setup-value text-theme-muted">Select a cluster first</p>}</SetupField>
+                    <SetupField icon={<HardDrive size={13} aria-hidden="true" />} label="Model cache">{cluster ? <StorageVolumeSelect aria-label="Model cache" value={storage} onChange={setStorage} volumes={volumes} loading={loadingStorage} placeholder="Select model cache" /> : <p className="deployment-setup-value text-theme-muted">Select a cluster first</p>}</SetupField>
                     <SetupField icon={<Network size={13} aria-hidden="true" />} label="Pod placement"><PodPlacementControl inline value={placement} onChange={setPlacement} clusterId={cluster} nodeName={placementNode} onNodeChange={setPlacementNode} listNodeLabels={listDeploymentNodeLabels} /></SetupField>
                 </div>
                 {!clusters.length && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-3 text-sm"><span className="text-theme-muted">Connect a cluster to deploy.</span><Button type="button" size="sm" variant="secondary" onClick={() => onNavigate('clusters')}>Connect cluster<ArrowRight size={14} /></Button></div>}
-                {cluster && !cacheReady && !loadingStorage && !checkingCache && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-3 text-sm"><span className="text-theme-muted">Download {selected.repository} into this model cache before building a plan.</span><Button type="button" size="sm" variant="secondary" onClick={() => onNavigate('model-cache', { downloadModel: { clusterId: cluster, repoId: selected.repository, revision: selected.revision, storageVolumeId: storage } })}>Prepare model cache<ArrowRight size={14} /></Button></div>}
+                {cluster && !cacheReady && !loadingStorage && !checkingCache && <div className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-3 text-sm"><span className="text-theme-muted">Download {selected.repository} into this model cache before building a plan.</span>{canDownload && <Button type="button" size="sm" variant="secondary" onClick={() => downloadModel(selected)}>Prepare model cache<ArrowRight size={14} /></Button>}</div>}
             </Panel>
             <Panel id="deployment-mode" padding="none" aria-label="Deployment planning">
                 <div className="space-y-6 p-5 sm:p-6">
@@ -373,7 +774,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                                     {workloadField('requestTpotMs', 'Request TPOT budget (ms)', 'Required')}
                                 </div>}
                             </WorkloadGroup>
-                            {(customCount > 0 || autoscaling || allowAdmission || loadTarget === 'requestRate') && <Button type="button" size="xs" variant="ghost" onClick={() => { setError(''); setLoadTarget('concurrency'); setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, '']))); setAutoscaling(false); setAllowAdmission(false); }}>Reset to defaults</Button>}
+                            {(customCount > 0 || autoscaling || allowAdmission || loadTarget === 'requestRate') && <Button type="button" size="xs" variant="ghost" onClick={() => { setFormError(''); setLoadTarget('concurrency'); setWorkload(Object.fromEntries(Object.keys(workload).map(key => [key, '']))); setAutoscaling(false); setAllowAdmission(false); }}>Reset to defaults</Button>}
                         </div>
                     </details>
                     <details id="deployment-optimizations" className="deployment-workload">
@@ -396,7 +797,7 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     </div>
                     </section>
                 </div>
-                <AgenticPlanningControls enabled={mode === 'agentic'} onEnabledChange={value => { setMode(value ? 'agentic' : 'manual'); setError(''); }}
+                <AgenticPlanningControls enabled={mode === 'agentic'} onEnabledChange={value => { setMode(value ? 'agentic' : 'manual'); setFormError(''); }}
                     providers={providers} provider={provider} onProviderChange={value => setPlanner(current => ({ ...current, provider: value }))}
                     preference={planner.prompt} onPreferenceChange={value => setPlanner(current => ({ ...current, prompt: value }))} />
                 <div id="deployment-continue" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border px-5 py-4">
@@ -404,7 +805,8 @@ export default function ModelMarketPage({ onNavigate, isActive = true }) {
                     <Button type="submit" size="md" disabled={!cluster || !name || !cacheReady || checkingCache || !selected.vllmSupported || (mode === 'agentic' && !provider)}>Generate plan<ArrowRight size={15} /></Button>
                 </div>
             </Panel>
-            <FormError message={error} />
+            <FormError message={loadError} />
+            <FormError message={formError} />
             {!selected.vllmSupported && <p role="alert">This model requires a runtime not supported by this workflow.</p>}
         </form>}
     </ModulePage>;
