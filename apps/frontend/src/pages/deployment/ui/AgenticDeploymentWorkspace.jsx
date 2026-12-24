@@ -53,6 +53,33 @@ import { loadClusterOverviewWithHardware } from '../../optimization/ui/Optimizat
 
 const InferenceDesigner = lazy(() => import('./inference-designer/InferenceDesigner').then(module => ({ default: module.InferenceDesigner })));
 
+function positiveNumber(value) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function positiveWholeNumber(value) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+}
+
+function planEstimateWorkload(run) {
+    const profile = run.request?.planning_facts?.workload_profile;
+    const reqWorkload = run.request?.requirements?.workload;
+    const inputTokens = positiveWholeNumber(profile?.mean_input_tokens ?? reqWorkload?.inputTokens) ?? 1024;
+    const outputTokens = positiveWholeNumber(profile?.mean_output_tokens ?? reqWorkload?.outputTokens) ?? 128;
+    const requestRate = positiveNumber(profile?.request_rate ?? reqWorkload?.requestRate);
+    const concurrency = requestRate ? null : (positiveWholeNumber(profile?.concurrency ?? reqWorkload?.concurrency) ?? 10);
+    const sharedPrefixPercent = Number(reqWorkload?.sharedPrefixPercent);
+    const sharedPrefixRatio = Number.isFinite(sharedPrefixPercent) && sharedPrefixPercent >= 0
+        ? Math.min(99, sharedPrefixPercent) / 100
+        : (Number.isFinite(Number(profile?.shared_prefix_ratio)) && Number(profile.shared_prefix_ratio) > 0 && Number(profile.shared_prefix_ratio) < 1
+            ? Number(profile.shared_prefix_ratio)
+            : 0);
+    const prefixTokens = sharedPrefixRatio > 0 ? Math.min(inputTokens - 1, Math.floor(inputTokens * sharedPrefixRatio)) : 0;
+    return { inputTokens, outputTokens, prefixTokens, includesPrefix: true, concurrency, requestRate };
+}
+
 export function manualPlanEstimateContext(run) {
     const candidate = run.selected_candidate;
     const source = run.configuration_plan?.source_draft;
@@ -96,6 +123,7 @@ export function manualPlanEstimateContext(run) {
         context.configuration.pod_placement = runtime?.podPlacement
             ?? run.request.placement_replicas ?? 'prefer-same-node';
     }
+    context.workload = planEstimateWorkload(run);
     return context;
 }
 
@@ -312,7 +340,7 @@ export function DeploymentSummary({
         [null, 'Readiness does not verify workload performance'],
     ];
     const endpointMissing = checked && Boolean(plan.source_bundle) && !plan.endpoints?.some(item => item.value === endpoint);
-    const enabledOptimizations = plan?.decisions?.length ? optimizationRows(plan, candidate).filter(row => row.state === 'Enabled') : null;
+    const enabledOptimizations = plan?.decisions?.length ? optimizationRows(plan, candidate).filter(row => (checked ? row.state === 'Enabled' : row.checked)) : null;
     const preflightNotes = preflightScopeNotes(plan);
     // The Deploy button and readiness checks already say a checked plan awaits confirmation.
     const showHero = submitted || cleanupRequired || busy || editing || !checked;
@@ -331,9 +359,9 @@ export function DeploymentSummary({
                 <Badge tone="info" size="md">KEDA · in-flight</Badge>
             </div>}
             {enabledOptimizations && <div aria-label="Enabled optimizations" className="rounded-xl border border-theme-border p-3">
-                <p className="text-xs text-theme-muted">Enabled in this YAML ({enabledOptimizations.length})</p>
+                <p className="text-xs text-theme-muted">{checked ? `Enabled in this YAML (${enabledOptimizations.length})` : `Planned optimizations (${enabledOptimizations.length})`}</p>
                 {enabledOptimizations.length ? <ul className="mt-2 flex flex-wrap gap-1.5">{enabledOptimizations.map(row => <li key={row.id}><Badge tone="info" size="md">{row.label}</Badge></li>)}</ul>
-                    : <p className="mt-1 text-sm">No optimizations are enabled.</p>}
+                    : <p className="mt-1 text-sm">{checked ? 'No optimizations are enabled.' : 'No optimizations are planned.'}</p>}
             </div>}
             <ul className="grid gap-2" aria-label="Deployment readiness">{checks.map(([state, label]) => <li key={label} className={cn('deployment-check', `deployment-tone-${state ? 'success' : state === null ? 'neutral' : 'warning'}`)}>
                 {state ? <CheckCircle2 size={16} aria-hidden="true" /> : state === null ? <Info size={16} aria-hidden="true" /> : <Circle size={16} aria-hidden="true" />}<span>{label}</span>
@@ -1027,6 +1055,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     : run.status !== 'awaiting_approval' ? `Plan status: ${String(run.status).replaceAll('_', ' ')}.`
                         : editing ? 'Apply or discard your changes first.' : !plan ? 'No configuration generated yet.' : '';
     const enabled = plan?.decisions?.filter(item => ['enabled', 'dependency'].includes(item.status) && item.capability_id !== 'autoscaling' && item.capability_id !== 'scaling') || [];
+    const plannedOptimizationCount = checked ? enabled.length : optimizationRows(plan, run?.selected_candidate, mode).filter(row => row.checked).length;
     const sourceReview = Boolean(plan?.source_bundle && plan.source_draft);
     const frozenPlan = approval?.prepared;
     const preflightStatus = frozenPlan?.preflight?.status;
@@ -1101,7 +1130,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                 ? `Prefill ${run.selected_candidate.prefill_replicas} × TP ${run.selected_candidate.prefill_tensor_parallel_size || 1} · Decode ${run.selected_candidate.replicas || 1} × TP ${run.selected_candidate.tensor_parallel_size || 1}${plan?.source_draft?.runtimeConfiguration?.slices > 1 ? ` · ${plan.source_draft.runtimeConfiguration.slices} slices` : ''}`
                 : `${run.selected_candidate?.replicas || 1} serving replicas · TP ${run.selected_candidate?.tensor_parallel_size || 1}${autoscalingOn ? ' · KEDA (in-flight)' : ''}` },
             { icon: Cpu, tone: 'brand', label: 'Accelerators', value: `${plan?.resource_estimate?.accelerators ?? '?'} of ${plan?.resource_estimate?.available_accelerators ?? '?'} free`, detail: draft.clusterName || draft.clusterId },
-            { icon: Sparkles, tone: 'violet', label: 'Optimizations', value: `${enabled.length} enabled`, detail: mode === 'manual' ? 'Compatible defaults' : `Objective: ${requirements.objective}` },
+            { icon: Sparkles, tone: 'violet', label: 'Optimizations', value: checked ? `${enabled.length} enabled` : `${plannedOptimizationCount} planned`, detail: mode === 'manual' ? 'Compatible defaults' : `Objective: ${requirements.objective}` },
             { icon: editing ? AlertTriangle : checked ? ShieldCheck : AlertTriangle, tone: editing || !checked ? 'warning' : 'success', label: 'Status', value: editing ? 'Unapplied changes' : checked ? 'Ready to deploy' : 'Checks pending', detail: slaSummary(run) },
         ]} />}
         {error && <div className="space-y-2"><p className="text-sm font-semibold text-theme-text">{run?.deployment_run_id ? 'Deployment update needs attention' : run ? 'Your saved plan is preserved' : 'Unable to prepare the deployment plan'}</p><FormError message={error} /><p className="text-sm text-theme-muted">{run?.deployment_run_id ? 'The deployment may still be running. Check its execution status before taking further action.' : run ? 'Review the message, retry resource checks or adjust the workload and limits. No deployment starts without confirmation.' : 'Check the target and inputs, then build the plan again.'}</p></div>}
