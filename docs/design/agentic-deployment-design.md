@@ -366,7 +366,7 @@ and unrestricted YAML round-trip editing must not be presented as implemented.
 
 1. Validates and reads the active cluster session;
 2. Calls cluster overview to obtain per-GPU VRAM, free GPU count, and available CPU buffer;
-3. Uses `resolve_workload_signals()` to normalize measured workload shape or Use case fallback;
+3. Normalizes explicit workload inputs (and simulation defaults when omitted, without use-case fallback);
 4. Collects AIC support/search, total Deploy history count, and historical performance
    measurements plus persisted deployment topologies from completed Simulation runs of the same
    model;
@@ -657,7 +657,7 @@ User                 Agentic Service           Cluster Overview             Depl
 | Phase | Current status | Behavior on failure |
 | --- | --- | --- |
 | UI/API request | Implemented | Rejects plan creation on parameter validation failure |
-| workload profile | First version implemented | Falls back to Use case hard thresholds when shape measurements are missing |
+| workload profile | First version implemented | Uses explicit workload inputs or simulation defaults; does not fall back to use-case hard thresholds |
 | live Cluster facts | Implemented | Fails when valid VRAM/GPU data cannot be obtained; does not trust old resource values |
 | bounded candidates and hard constraints | Implemented | Returns `cannot_satisfy`; does not call provider/deploy |
 | AIC exact-prediction ranking | First version implemented | Restores heuristic ranking when unsupported, failed, or unmatched |
@@ -677,10 +677,11 @@ User                 Agentic Service           Cluster Overview             Depl
 
 ### Goal
 
-Agentic Deployment maintains two candidate generators. When external AI is configured,
-prefer AI Generator, whose model autonomously selects MCP tools through native tool calling
-to gather evidence. Fall back to the existing Deterministic Generator when no provider is
-configured, provider/MCP is unavailable, the result is empty, or all proposals fail validation.
+When external AI is configured, AI Generator autonomously selects allowlisted MCP tools
+through native tool calling to gather evidence and perform bounded structured search.
+Invalid first-round tool batches receive one corrective retry; there is no Deterministic
+Generator or built-in candidate fallback when AI is unconfigured, provider/MCP is
+unavailable, the result is empty, or all proposals fail validation.
 Generation and scoring are separate stages; scoring failure does not regenerate candidates.
 
 ### Architecture
@@ -693,14 +694,11 @@ flowchart TD
     T -->|yes, bounded| MT[Model requests allowlisted MCP tools]
     MT --> G
     T -->|submit candidates| F[Normalize authoritative facts from MCP results]
-    F --> V
-    V[Deterministic validator]
+    F --> V[Deterministic validator]
     V -->|at least one valid| C[Validated candidate set]
-    V -->|empty or all invalid| D[Deterministic generator]
-    A -->|no| IF[Resolve planning facts internally]
-    G -->|provider or MCP unavailable| IF
-    IF --> D
-    D --> C
+    V -->|empty or all invalid| FAIL[Fail planning run with reason]
+    A -->|no| FAIL
+    G -->|provider or MCP unavailable| FAIL
     C --> S{External AI available}
     S -->|yes| L[AI scorer]
     S -->|no or scoring failure| DS[Deterministic scorer]
@@ -713,11 +711,11 @@ flowchart TD
 
 ### Boundaries and trust model
 
-- The normal AI path does not call `resolve_planning_facts` before generation. The model must
+- The AI path does not call `resolve_planning_facts` before generation. The model must
   call `get_cluster_overview`; the server normalizes hardware facts from this MCP round and
   validates candidates against the same snapshot.
-- Without AI, or on AI/MCP failure, Deterministic Generator gets facts directly through internal
-  `resolve_planning_facts`. Approval still refreshes hardware facts internally and revalidates.
+- There is no Deterministic Generator fallback for candidate generation. Approval still
+  refreshes hardware facts internally and revalidates.
 - AI Generator outputs only `CandidateProposalSet`; it cannot score, select, render, approve, or deploy.
 - AI sees only the explicitly reviewed planning-tool allowlist. Other MCP catalog tools are
   rejected before execution, even if the model guesses their names.
@@ -752,29 +750,14 @@ messages. After collecting evidence, the model must call the local terminal tool
 Schema with unknown fields forbidden.
 
 The backend no longer calls `get_cluster_overview` in advance. The first actual tool batch
-must call only `get_cluster_overview` and `search_candidates(sourceIds=["aic"])` in parallel.
-Only when ordinary search returns no AIC candidates should it call
-`search_aic_with_relaxation(clusterId, workload, searchConfig)` (if available). This tool
-extracts the available GPU budget from cluster overview, then calls
-`POST /api/candidate-search/relaxed`. With the same model, ISL/OSL, hardware, and GPU budget,
-the API tries original TTFT/TPOT limits, 1.25x limits, 1.5x limits, then no latency limits,
-stopping at a complete, resource-feasible result. It returns `attempts`, `candidates`, an
-`anchor` selected by relative violation of the original targets, `sloSatisfied`, and the
-reason no anchor exists. It never fabricates performance predictions.
+must call `get_cluster_overview` and `search_candidates` in parallel. An invalid first
+batch is not executed; the generator gives the model one corrective retry before failing
+the run (no relaxed AIC search or built-in candidate fallback). After the first round,
+the model may autonomously use the reviewed planning tools below before submitting via
+`submit_candidate_proposals`.
 
-Results missing required metrics or complete topology cannot be anchors; if all searches
-are empty, `anchor` is null. AI may propose scaling from a noncompliant anchor, keeping the
-same mode and treating the anchor as a lower bound: first increase replicas for the relevant
-role (DP in the current schema); if insufficient or infeasible, consider TP supported by the
-current hardware/provider. In PD mode, prioritize prefill replicas for TTFT pressure and
-decode replicas for TPOT pressure; never reduce either role's replicas or GPU allocation.
-Neither increased replicas nor TP proves single-request TTFT/TPOT compliance; explicit AIC
-estimates or benchmarks are still required. The server currently validates GPU/VRAM/CPU
-resource constraints but does not enforce the direction of topology changes relative to
-the scaling anchor. Prompt constraints are not performance guarantees.
-
-Cluster overview must succeed before submission; otherwise reject the round and fall back.
-After the first round, AI may autonomously use the reviewed planning tools below.
+Cluster overview must succeed before submission; otherwise reject the round and fail the
+planning run.
 
 AIC applicability has three explicit states: a complete SLO-compliant prediction is
 `applicable + valid`; supported aggregated/disaggregated topology without a valid prediction
@@ -799,16 +782,16 @@ checks. No create/update/delete/deploy/approve/port-forward tools are exposed. A
 
 | Condition | Generator behavior |
 | --- | --- |
-| External AI not configured | Use deterministic directly; do not record a fault |
+| External AI not configured | Fail the planning request; no built-in candidate fallback |
 | Some AI candidates valid | Retain valid candidates; no fallback |
 | One AI candidate valid | Accept; diversity is not required |
-| AIC unavailable, empty, incomplete, or failing explicit SLOs | Retry fixed relaxation steps; return nearest complete anchor or `no_complete_anchor`. Candidates passing cluster hard constraints may still be accepted without proven SLO compliance, but extrapolation is not prediction |
-| Provider unavailable or timed out | Fall back to deterministic; record `provider_unavailable` |
-| Required cluster MCP call fails | Resolve facts internally; fall back; record `mcp_unavailable` |
-| Empty response, invalid structure, or empty candidates | Fall back; record `invalid_response` |
-| Validator rejects every proposal | Fall back; record `all_ai_candidates_invalid` |
-| AI does not obtain valid cluster overview | Treat as invalid response; resolve facts internally and fall back |
-| Neither AI nor internal fallback obtains authoritative cluster facts | Fail the request; do not produce deployable candidates without trusted facts |
+| AIC unavailable, empty, incomplete, or failing explicit SLOs | Candidates passing cluster hard constraints may still be accepted without proven SLO compliance, but extrapolation is not prediction |
+| Invalid first tool batch | Give one corrective retry; if the retry also violates the contract, fail the run |
+| Provider unavailable or timed out | Fail the run; record `provider_unavailable` |
+| Required cluster MCP call fails | Fail the run; record `mcp_unavailable` |
+| Empty response, invalid structure, or empty candidates | Fail the run; record `invalid_response` |
+| Validator rejects every proposal | Fail the run; record `all_ai_candidates_invalid` |
+| AI does not obtain valid cluster overview | Treat as invalid response and fail the run |
 
 Generator and Scorer record their sources and fallbacks separately. AI scoring failure switches
 to deterministic scoring without triggering generation again.
@@ -976,7 +959,7 @@ The server first applies coarse database filters for accelerator, backend, quant
 
 `match_similarity` expresses only the relevance of a historical record to the current target. It is not deployment success probability or a promise of current performance. Aggregate `confidence` and effective sample size belong only to the deterministic path.
 
-The current request does not require direct workload input. Versioned `resolve_workload_signals()` maps use case to query profile $q$, including token lengths, concurrency, request rate, shared-prefix and prefill signals. Explicit workload overrides only corresponding fields and records provenance. If the mapping is unknown or cannot provide comparison fields, do not fabricate workload; related history cannot become high-similarity performance evidence.
+The current request does not require direct workload input. Query profile $q$ uses explicit workload fields when provided (or simulation defaults when omitted) and records provenance. If comparison fields are missing, do not fabricate workload; related history cannot become high-similarity performance evidence.
 
 For historical record $r$ passing database hard filters and current candidate query $q$, the retriever computes configuration/workload and performance-target similarity $S$:
 
@@ -1081,7 +1064,7 @@ AI cannot generate new candidates or interpret unstructured features as performa
 
 Generation is a tool-calling stage, not a directly deployable configuration catalog. The first server-built user message contains only `cluster_id`, `model`, `operator_preference`, and `deployment_intent` stripped of live-resource/AIC/evidence fields. The system prompt fixes the provider allowlist/semantics, minimum-resource topology principle, PD field contract, and read-only MCP allowlist. It forbids inventing providers, hardware, AIC results, or benchmark facts, and forbids writes, deployment, approval, deletion, and port-forward operations.
 
-The first round exposes only `get_cluster_overview` and `search_candidates`, requiring parallel calls; `sourceIds` must include `aic`. The server normalizes arguments using `cluster_id` and `sourceIds` and returns bounded results. Later calls remain restricted to allowlisted read-only tools. The model submits one to ten proposals only through `submit_candidate_proposals`; `CandidateValidator` independently recomputes memory, GPU, CPU buffer, PD completeness, and deduplication. The current implementation injects no historical benchmark prior. Future priors must be a separate bounded field containing validated candidates/provenance, without aggregate metrics, confidence, $N_{eff}$, SLO conclusions, or unauthorized data.
+The first round exposes only `get_cluster_overview` and `search_candidates`, requiring parallel calls (with one corrective retry if the first batch violates the contract, and no built-in candidate fallback). The server normalizes arguments using `cluster_id` and returns bounded results. Later calls remain restricted to allowlisted read-only tools. The model submits one to ten proposals only through `submit_candidate_proposals`; `CandidateValidator` independently recomputes memory, GPU, CPU buffer, PD completeness, and deduplication. The current implementation injects no historical benchmark prior. Future priors must be a separate bounded field containing validated candidates/provenance, without aggregate metrics, confidence, $N_{eff}$, SLO conclusions, or unauthorized data.
 
 Illustrative first user message, without real credentials, tool results, or full internal facts:
 

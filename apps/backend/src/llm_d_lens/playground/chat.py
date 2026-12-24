@@ -62,6 +62,7 @@ SYSTEM_PROMPT = (
     "create_agentic_plan. To change the requirements or preferences of an existing plan, create a new plan "
     "using the updated inputs. Do not silently decide on the user's behalf. "
     "Once a plan comes back with candidates, present them to the user in plain language (key differences like "
+    "replicas, tensor parallelism, prefill/decode split, and their supporting evidence) and ask which one "
     "they want -- do not pick a candidate yourself and proceed straight to approval. Only call "
     "select_agentic_plan_candidate after the user has told you which candidate they want, and only call "
     "approve_agentic_plan once the user has explicitly confirmed they want to deploy that selected "
