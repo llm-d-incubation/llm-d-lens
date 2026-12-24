@@ -766,7 +766,7 @@ def test_manual_joint_search_ranks_simulated_topologies(
             if "concurrency" in load
             else {"type": "constant_rate", "sessions_per_second": load["requestRate"] * 1.05 / 2}
             if "requestRate" in load
-            else {"type": "concurrency", "concurrency": 1}
+            else {"type": "concurrency", "concurrency": 10}
         )
         assert config["traffic"]["load"] == expected_load
         assert config["traffic"]["stop"] == {"sessions": max(64, 4 * load.get("concurrency", 0))}

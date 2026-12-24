@@ -11,7 +11,7 @@ from dataclasses import asdict, replace
 from math import isfinite
 from typing import Any, TypedDict
 
-from aisim.config.traffic import SyntheticSessionSource, SyntheticSource
+from aisim.config.traffic import SyntheticSessionSource, SyntheticSource, TrafficPredictionLoad
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -1084,7 +1084,11 @@ def _resolve_joint_workload(facts: PlanningFacts) -> tuple[SyntheticSessionSourc
         or int(concurrency_value) != concurrency_value
     ):
         raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
-    concurrency = int(concurrency_value) if concurrency_value is not None else 1
+    concurrency = (
+        int(concurrency_value)
+        if concurrency_value is not None
+        else TrafficPredictionLoad.model_validate({"type": "concurrency"}).concurrency
+    )
     return source, concurrency, qps
 
 
