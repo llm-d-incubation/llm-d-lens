@@ -315,7 +315,7 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
             "host_offload": {"num_host_blocks": 1024, "d2h_bandwidth_gbps": 32.0, "h2d_bandwidth_gbps": 32.0},
         },
     }
-    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -409,6 +409,115 @@ async def test_blis_recommendation_uses_joint_sweep_when_offload_or_prefix_routi
         {"enable_prefix_caching": True},
     ]
     assert len(captured["request"].space.offloads) == 2
+
+
+@pytest.mark.asyncio
+async def test_blis_recommendation_dispatches_disagg_with_offload_and_prefix_routing(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["configuration"] = {
+        "mode": "disagg",
+        "engine": "vllm",
+        "roles": [{"role": "prefill", "tp": 1, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+    }
+    data["budget"] = {"max_evaluations": 16, "parallelism": 4, "wall_duration_s": 60.0, "cross_evaluations": 0}
+    data["space"] = {
+        "mode": "find_configuration",
+        "role_grids": {"prefill": {"tp": [1, 2], "replicas": [1]}, "decode": {"tp": [1], "replicas": [1]}},
+        "offloads": [None, {"tiers": [{"tier": "cpu_dram", "bytes": 1024 * 1024 * 1024}]}],
+        "prefix_routing": [False, True],
+    }
+    request = RecommendationRequest.model_validate(data)
+    disagg_calls = []
+
+    async def search_disagg(disagg_request, *_args):
+        disagg_calls.append(disagg_request)
+        candidate = tool_candidates(request, "blis", [1]).candidates[0]
+        return blis._TopologySearchResult(
+            candidates=[candidate],
+            ranked_fingerprints=[candidate.effective_configuration.fingerprint],
+            search_complete=True,
+        )
+
+    monkeypatch.setattr(blis, "_search_disaggregated", search_disagg)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "succeeded"
+    assert len(disagg_calls) == 4
+    assert disagg_calls[0].space.prefill_tensor_parallel == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_blis_recommendation_disagg_returns_underlying_unsupported_problem(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["configuration"] = {
+        "mode": "disagg",
+        "engine": "vllm",
+        "roles": [{"role": "prefill", "tp": 1, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+    }
+    data["budget"] = {"max_evaluations": 16, "parallelism": 4, "wall_duration_s": 60.0, "cross_evaluations": 0}
+    data["space"] = {"mode": "find_configuration", "tensor_parallel": [1], "replicas": [1]}
+    request = RecommendationRequest.model_validate(data)
+
+    async def search_disagg(*_args):
+        return Problem(code="mode_not_supported", message="P/D search is not enabled by this managed profile")
+
+    monkeypatch.setattr(blis, "_search_disaggregated", search_disagg)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "unsupported"
+    assert result.reason is not None
+    assert result.reason.code == "mode_not_supported"
+
+
+@pytest.mark.asyncio
+async def test_blis_recommendation_dispatches_find_capacity(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["budget"] = {"max_evaluations": 16, "parallelism": 4, "wall_duration_s": 60.0, "cross_evaluations": 0}
+    data["space"] = {"mode": "find_capacity", "concurrencies": [4, 8]}
+    request = RecommendationRequest.model_validate(data)
+
+    async def sweep_capacity(sweep_request, *_args):
+        candidate = tool_candidates(request, "blis", [1]).candidates[0]
+        point = blis._SweepPoint(
+            effective_configuration=candidate.effective_configuration,
+            workload=sweep_request.workload,
+            run=sweep_request.run,
+            evaluation=candidate.evaluations[0],
+        )
+        return blis._CapacitySweepResult(
+            points=[point],
+            search_complete=True,
+            load_kind="concurrency",
+            feasible_loads=[4],
+            highest_feasible_load=4,
+        )
+
+    monkeypatch.setattr(blis, "_sweep_capacity", sweep_capacity)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "succeeded"
+    assert len(result.candidates) == 1
 
 
 @pytest.mark.asyncio
@@ -935,7 +1044,7 @@ async def test_aisimulate_recommendation_supports_engine_setting_search_axes(mon
         "prefill": {"max_num_seqs": 8, "block_size": 16},
         "decode": {"max_num_seqs": 32, "block_size": 64, "gpu_memory_utilization": 0.9},
     }
-    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unavailable"
 
 
 @pytest.mark.asyncio
