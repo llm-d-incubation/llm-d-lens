@@ -774,6 +774,8 @@ authz IDs, or a Gateway UID.
 
 ### Detect components before install
 
+When a draft is removed during detection, the endpoint returns HTTP 404 with `cluster_not_found`. If the registration remains but Lens cannot resolve its kubeconfig, both SDK and CLI modes return HTTP 503 with `cluster_configuration_unavailable`. Neither mode falls back to the host's default Kubernetes context.
+
 Search for every component the stored plan would install by its signature across
 namespaces. Nothing is installed and the response also includes the current
 deployment namespace pool state. An `edit` identity only needs namespace-scoped

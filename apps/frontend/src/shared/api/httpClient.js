@@ -2,11 +2,16 @@
 export function problemError(payload, response) {
     const detail = payload?.detail;
     const structured = detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : {};
+    const upstreamFailure = response.status >= 500 && response.status < 600;
+    const fallback = upstreamFailure
+        ? `Lens could not complete the request (HTTP ${response.status}). Check the service status and try again.`
+        : `Request failed (${response.status})`;
     const base = structured.message || structured.code || payload?.error
         || (typeof detail === 'string' ? detail : null) || payload?.message || payload?.title
-        || `Request failed (${response.status})`;
-    // Surface the server's request id so the full traceback can be found in logs.
-    const message = payload?.requestId ? `${base} (ref ${payload.requestId})` : base;
+        || fallback;
+    // A proxy may return HTML instead of a problem document. Never render its body.
+    const requestId = payload?.requestId || response.headers?.get('X-Request-ID');
+    const message = requestId ? `${base} (ref ${requestId})` : base;
     const error = new Error(message);
     error.status = response.status;
     error.code = payload?.code || structured.code || '';

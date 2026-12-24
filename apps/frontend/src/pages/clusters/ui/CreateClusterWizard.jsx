@@ -962,6 +962,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [lensNamespaceReused, setLensNamespaceReused] = useState(false);
     const [serverLensNamespaceImmutable, setServerLensNamespaceImmutable] = useState(false);
     const [componentReport, setComponentReport] = useState(null);
+    const detectionController = useRef(null);
+    const [detectionRevision, setDetectionRevision] = useState(0);
     const [componentReportBusy, setComponentReportBusy] = useState(false);
     const [componentReportError, setComponentReportError] = useState('');
     const [gatewayName, setGatewayName] = useState('');
@@ -1230,6 +1232,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         if ((reuseInspection?.components || []).length > 0) return undefined;
         setStackComponentReport(null);
         const controller = new AbortController();
+        detectionController.current = controller;
         componentDetection(cluster.id, { signal: controller.signal })
             .then((report) => {
                 if (!controller.signal.aborted) setStackComponentReport(report?.components || []);
@@ -1271,6 +1274,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             const current = draftCleanupRef.current;
             if (!current.cluster || current.finished) return;
             if (current.planHash || current.handoff) return; // resumable draft
+            detectionController.current?.abort();
             requestJson(`/api/cluster/clusters/${encodeURIComponent(current.cluster.id)}`, { method: 'DELETE', keepalive: true }).catch(() => {});
             clearResumeState();
         };
@@ -1303,21 +1307,23 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     // Load read-only per-component detection and pool status when Review opens.
     useEffect(() => {
         if (WIZARD_STEP_IDS[stepIndex] !== 'review' || !cluster?.id) return undefined;
-        let cancelled = false;
+        const controller = new AbortController();
+        detectionController.current = controller;
+        const { signal } = controller;
         setComponentReportBusy(true);
         setComponentReportError('');
-        componentDetection(cluster.id)
+        componentDetection(cluster.id, { signal })
             .then((report) => {
-                if (!cancelled) setComponentReport(report);
+                if (!signal.aborted) setComponentReport(report);
             })
             .catch((error) => {
-                if (!cancelled) setComponentReportError(errorMessage(error) || 'Could not detect existing components.');
+                if (!signal.aborted) setComponentReportError(errorMessage(error) || 'Could not detect existing components.');
             })
             .finally(() => {
-                if (!cancelled) setComponentReportBusy(false);
+                if (!signal.aborted) setComponentReportBusy(false);
             });
-        return () => { cancelled = true; };
-    }, [stepIndex, cluster?.id, planHash]);
+        return () => controller.abort();
+    }, [stepIndex, cluster?.id, planHash, detectionRevision]);
 
     useEffect(() => {
         if (stepIndex !== STORAGE_STEP_INDEX || !cluster || storageKind !== 'local-disk') return undefined;
@@ -3506,6 +3512,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     };
 
     const handleDiscard = async () => {
+        detectionController.current?.abort();
         if (cluster && !finished) {
             try {
                 // Discard removes the draft record even when per-cluster
@@ -5536,15 +5543,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                                             size="xs"
                                             variant="secondary"
                                             isLoading={componentReportBusy}
-                                            onClick={() => {
-                                                if (!cluster?.id) return;
-                                                setComponentReportBusy(true);
-                                                setComponentReportError('');
-                                                componentDetection(cluster.id)
-                                                    .then(setComponentReport)
-                                                    .catch((error) => setComponentReportError(errorMessage(error) || 'Could not detect existing components.'))
-                                                    .finally(() => setComponentReportBusy(false));
-                                            }}
+                                            onClick={() => setDetectionRevision((value) => value + 1)}
                                         >
                                             Re-detect
                                         </Button>

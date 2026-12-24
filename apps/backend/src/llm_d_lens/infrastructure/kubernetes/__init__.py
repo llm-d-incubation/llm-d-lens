@@ -245,12 +245,12 @@ async def run_kubectl(
     return await scoped_runner(cluster_id).run(["kubectl", *command], timeout=timeout)
 
 
-def scoped_runner(cluster_id: str | None) -> CommandRunner:
+def scoped_runner(cluster_id: str | None, *, strict: bool = False) -> CommandRunner:
     """Return a command runner pointed at a cluster's kubeconfig.
 
-    With ``cluster_id`` None the ambient context is used; otherwise the cluster's
-    kubeconfig is injected via ``KUBECONFIG``. Raises :class:`FileNotFoundError`
-    when ``cluster_id`` references an unknown cluster.
+    With no cluster ID, use the ambient context. For an explicit cluster,
+    the SDK always requires a resolved kubeconfig. Pass ``strict=True`` to
+    raise :class:`FileNotFoundError` for missing configuration in CLI mode too.
     """
     from llm_d_lens.infrastructure.kubernetes.commands import sdk_enabled
 
@@ -258,7 +258,7 @@ def scoped_runner(cluster_id: str | None) -> CommandRunner:
         return KubernetesCommandRunner(kubeconfig_environment(cluster_id, strict=True))
     if cluster_id is None:
         return CommandRunner()
-    return ScopedCommandRunner(kubeconfig_environment(cluster_id))
+    return ScopedCommandRunner(kubeconfig_environment(cluster_id, strict=strict))
 
 
 class KubernetesCommandRunner(ScopedCommandRunner):

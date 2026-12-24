@@ -69,3 +69,27 @@ test('strict JSON clients reject malformed success but retain domain HTTP errors
     t.mock.method(globalThis, 'fetch', async () => new Response('not JSON',{status:503}));
     await assert.rejects(requestJson('/test', {}, {strictJson:true,errorFactory:()=>new Error('Domain failure')}), /Domain failure/);
 });
+
+test('unstructured upstream failures give recovery guidance without displaying a proxy page', async (t) => {
+    for (const status of [500, 502, 503, 504]) {
+        t.mock.method(globalThis, 'fetch', async () => new Response('<html>private upstream details</html>', {
+            status, headers: { 'X-Request-ID': 'trace-42' },
+        }));
+        await assert.rejects(requestJson('/api/v1/auth/login'), error => {
+            assert.equal(error.status, status);
+            assert.match(error.message, /Lens/);
+            assert.match(error.message, new RegExp(String(status)));
+            assert.match(error.message, /ref trace-42/);
+            assert.doesNotMatch(error.message, /private upstream/);
+            return true;
+        });
+    }
+});
+
+test('structured problems keep the server explanation and reference', async (t) => {
+    t.mock.method(globalThis, 'fetch', async () => Response.json(
+        { detail: 'Check the cluster configuration.', requestId: 'server-42' },
+        { status: 503, headers: { 'X-Request-ID': 'proxy-42' } },
+    ));
+    await assert.rejects(requestJson('/test'), { message: 'Check the cluster configuration. (ref server-42)' });
+});

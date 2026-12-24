@@ -4,6 +4,7 @@ import {
     adminHandoffStatus,
     cancelExecution,
     completeExecution,
+    componentDetection,
     deleteCluster,
     executeOperation,
     executionCompletionProgress,
@@ -564,4 +565,16 @@ test('waitForOperationProgress stops after bounded transient failures', async ()
         /Lost contact while waiting for the operation/,
     );
     assert.equal(calls, OPERATION_PROGRESS_MAX_FAILURES);
+});
+
+test('aborting component detection cancels the outstanding fetch', async (t) => {
+    const controller = new AbortController();
+    t.mock.method(globalThis, 'fetch', (url, { signal }) => {
+        assert.equal(url, '/api/cluster/clusters/draft/component-detection');
+        assert.equal(signal, controller.signal);
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+    });
+    const pending = componentDetection('draft', { signal: controller.signal });
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
 });

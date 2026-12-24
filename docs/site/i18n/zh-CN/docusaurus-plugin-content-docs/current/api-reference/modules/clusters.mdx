@@ -712,6 +712,8 @@ plan 是 Lens 状态；保存它不会变更目标集群。
 
 ### 安装前检测组件
 
+探测期间草稿已被删除时，接口返回 HTTP 404 和 `cluster_not_found`。如果集群注册记录仍在，但 Lens 找不到对应的 kubeconfig，SDK 和 CLI 模式都会返回 HTTP 503 和 `cluster_configuration_unavailable`，不会回退到主机默认的 Kubernetes 上下文。
+
 按组件特征跨命名空间查找计划将安装的所有组件。不会安装任何内容，响应还包含当前部署命名空间池状态。`edit` 身份只需要在 Lens 命名空间中进行命名空间级读取（Deployments、StatefulSets、DaemonSets、Services、Endpoints、Pods、ServiceAccounts、Gateways、HTTPRoutes，以及存在时的监控 CR；绝不读取 Secret），因此 Lens 自有组件无需管理员即可检测复用。身份无法列出的集群级组件报告为 `unknown` 并交给管理员脚本，脚本仅在缺失时安装。直接检测复用的 Prometheus 需要在其命名空间中具有 `monitoring.coreos.com` `prometheuses` get/list；Kubernetes 内置 `edit` 不包含该权限。共享 Gateway 仅在具有期望 GatewayClass 且同时为 `Accepted` 和 `Programmed` 时复用。Gateway ext_authz 以 live Gateway UID 为键：渲染策略使用 `/authorize/gateway/<uid>`，旧 `/cluster/<id>` 路径仍匹配。只有可读 provider policy（Istio `EnvoyFilter`、Envoy AI Gateway `SecurityPolicy`、Agentgateway policy）的每条 authorize 路径都匹配当前集群 ID 或 Gateway UID 时才复用，否则为 stale；不可读为 unknown，只能由同一集群或同一 Gateway UID 的管理员证据满足。stale/unknown 且编辑身份无法重写时作为 `gateway_repair` 交给管理员；该交接授予 policy 读取权限并记录 UID。UID 只为已 finalize 的集群持久化，draft 永不记录。管理员脚本的 bash 检测器在运行时读取相同路径。请求时无法为 Gateway UID 唯一确定集群则返回 `404`。model-service rewrite 可用性先使用未缓存 discovery，再使用管理员记录，然后 Lens 才决定是否可以应用 rewrite。
 
 检测顺序为实时状态 → Lens 命名空间中的 `lens-admin-verification` ConfigMap → `unknown`。

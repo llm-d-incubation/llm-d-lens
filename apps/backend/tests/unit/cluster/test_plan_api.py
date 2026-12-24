@@ -5198,7 +5198,7 @@ def test_component_detection_uses_authoritative_marker_results_for_unknown_live_
             return None
 
         monkeypatch.setattr(component_detection, "detect_components", unknown)
-        monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+        monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id, **_kwargs: object())
         monkeypatch.setattr(namespace_pool, "pool_status", no_pool)
         response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
 
@@ -5265,7 +5265,7 @@ def test_component_detection_reports_outdated_upgrade_and_unverified_skip(monkey
         return None
 
     monkeypatch.setattr(component_detection, "detect_components_with_admin_record", fake_detect)
-    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id, **_kwargs: object())
     monkeypatch.setattr(namespace_pool, "pool_status", no_pool)
     with TestClient(app) as client:
         _store_plan(
@@ -7201,7 +7201,7 @@ def test_component_detection_reuses_restricted_lws_marker_proof_in_lws_system(mo
 
     monkeypatch.setattr(component_detection, "detect_components", unknown)
     monkeypatch.setattr(component_detection, "read_admin_evidence", evidence)
-    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id: object())
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id, **_kwargs: object())
     monkeypatch.setattr(namespace_pool, "pool_status", no_pool)
 
     cluster = _cluster("lws-marker-proof-current")
@@ -8039,3 +8039,75 @@ def test_put_plan_rejects_gateway_namespace_change_with_malformed_stored_plan_af
         )
         assert put.status_code == 409, put.text
         assert put.json()["code"] == "gateway_namespace_immutable"
+
+
+@pytest.mark.parametrize("backend", ["cli", "sdk"])
+def test_component_detection_rejects_ambient_kubeconfig(monkeypatch, tmp_path, backend):
+    from llm_d_lens.cluster import component_detection, sessions
+
+    async def unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("A missing cluster kubeconfig must stop detection before any probe")
+
+    cluster = _cluster("detection-missing-kubeconfig")
+    with TestClient(app) as client:
+        _store_plan(client, cluster)
+        monkeypatch.setenv("PRISM_KUBERNETES_BACKEND", backend)
+        monkeypatch.setenv("KUBECONFIG", str(tmp_path / "ambient.yaml"))
+        monkeypatch.setattr(ClusterDao, "read_kubeconfig", lambda _self, _cluster_id: None)
+        monkeypatch.setattr(sessions, "_SESSION_DIRECTORY", tmp_path)
+        monkeypatch.setattr(component_detection, "detect_components_with_admin_record", unexpected_probe)
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == 503
+    assert response.json()["code"] == "cluster_configuration_unavailable"
+    assert "ambient.yaml" not in response.text
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_component_detection_lost_configuration_returns_actionable_problem(monkeypatch, deleted):
+    from kubernetes.aio.config.config_exception import ConfigException
+
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    cluster = _cluster("detection-lost-config")
+
+    async def lose_configuration(*_args, **_kwargs):
+        if deleted:
+            assert registry.delete_cluster(cluster.id)
+        raise ConfigException("private configuration detail")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        _store_plan(client, cluster)
+        monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id, **_kwargs: object())
+        monkeypatch.setattr(component_detection, "detect_components", lose_configuration)
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == (404 if deleted else 503)
+    assert response.json()["code"] == ("cluster_not_found" if deleted else "cluster_configuration_unavailable")
+    assert "private configuration detail" not in response.text
+
+
+def test_component_detection_does_not_return_success_for_discarded_draft(monkeypatch):
+    from llm_d_lens.cluster import component_detection
+    from llm_d_lens.deploy import namespace_pool
+    from llm_d_lens.infrastructure import kubernetes as kubernetes_module
+
+    cluster = _cluster("detection-discard-during-pool")
+
+    async def no_results(*_args, **_kwargs):
+        return {}
+
+    async def discard_during_pool(*_args, **_kwargs):
+        assert registry.delete_cluster(cluster.id)
+        return
+
+    with TestClient(app) as client:
+        _store_plan(client, cluster)
+        monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda _cluster_id, **_kwargs: object())
+        monkeypatch.setattr(component_detection, "detect_components_with_admin_record", no_results)
+        monkeypatch.setattr(namespace_pool, "pool_status", discard_during_pool)
+        response = client.get(f"/api/cluster/clusters/{cluster.id}/component-detection")
+
+    assert response.status_code == 404
+    assert response.json()["code"] == "cluster_not_found"

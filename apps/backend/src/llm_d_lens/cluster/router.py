@@ -4852,18 +4852,30 @@ async def detect_cluster_components(cluster_id: str, request: Request) -> Compon
     state = _guard().load_plan(cluster.id)
     if state is None:
         raise _plan_missing()
+    from kubernetes.aio.config.config_exception import ConfigException  # noqa: PLC0415
+
     from llm_d_lens.cluster import component_detection  # noqa: PLC0415
     from llm_d_lens.deploy import namespace_pool  # noqa: PLC0415
     from llm_d_lens.infrastructure.kubernetes import scoped_runner  # noqa: PLC0415
 
-    runner = scoped_runner(cluster.id)
-    live_results = await component_detection.detect_components_with_admin_record(
-        runner,
-        state.plan,
-        plan_hash=state.plan_hash,
-        cluster_id=cluster.id,
-        persist_record=True,
-    )
+    try:
+        runner = scoped_runner(cluster.id, strict=True)
+        live_results = await component_detection.detect_components_with_admin_record(
+            runner,
+            state.plan,
+            plan_hash=state.plan_hash,
+            cluster_id=cluster.id,
+            persist_record=True,
+        )
+    except (ConfigException, FileNotFoundError) as error:
+        # Discard may remove the draft and its kubeconfig during a live probe.
+        # Preserve the registration's normal 404 instead of blaming credentials.
+        registry.require_cluster(cluster.id)
+        raise ClusterOverviewError(
+            "Cannot detect components. Check the cluster kubeconfig and credentials, then retry.",
+            status_code=503,
+            code="cluster_configuration_unavailable",
+        ) from error
     from llm_d_lens.db.dao.cluster import ClusterDao  # noqa: PLC0415
 
     stored = ClusterDao().get_component_detections(cluster.id)
@@ -4876,6 +4888,8 @@ async def detect_cluster_components(cluster_id: str, request: Request) -> Compon
         pool = await namespace_pool.pool_status(cluster.id, runner=runner, include_script=False)
     except Exception:  # noqa: BLE001 - pool state must not hide component results
         pool = None
+    # The CLI path can finish successfully even after the draft was discarded.
+    registry.require_cluster(cluster.id)
     if results:
         try:
             ClusterDao().mutate_component_detections(

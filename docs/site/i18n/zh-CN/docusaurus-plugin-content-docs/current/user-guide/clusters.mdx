@@ -654,6 +654,8 @@ Lens RBAC/标记/Lease，以及旧版本遗留的就绪存储卷 Bound satellite
 
 ## 安装前的组件检测
 
+离开审核步骤或丢弃草稿时，页面会取消尚未完成的探测请求。如果草稿仍然存在但探测无法加载凭据，请检查 kubeconfig，然后选择 **Re-detect**。
+
 创建集群前，Lens 会按组件特征跨命名空间查找。版本符合要求且健康的组件会跳过，
 并记录其命名空间与版本。版本化前置条件包括 Gateway API CRD bundle（`gateway.crds`）、
 llm-d stack CRD bundle（`stack.crds`，包含 Gateway API Inference Extension 与

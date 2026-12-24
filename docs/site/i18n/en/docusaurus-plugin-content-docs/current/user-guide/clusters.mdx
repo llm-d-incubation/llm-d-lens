@@ -852,6 +852,8 @@ RBAC, and marker.
 
 ## Component detection before install
 
+Leaving the review step or discarding the draft cancels the pending detection request. If the draft still exists but detection cannot load its credentials, verify the kubeconfig and select **Re-detect**.
+
 Before creating the cluster, Lens searches for each component by its signature
 across namespaces. A healthy component at the required version is skipped and
 recorded with its namespace and version. Versioned prerequisites are the Gateway
