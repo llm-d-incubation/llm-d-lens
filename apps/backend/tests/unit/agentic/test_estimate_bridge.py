@@ -608,3 +608,42 @@ def test_recommend_via_estimate_service_passes_joint_offload_and_prefix_routing(
     assert specs[0]["native_cpu_cache_gib"] == 8.0
     assert specs[0]["prefix_routing"] is True
     assert any(item.id.startswith("estimate:blis:") and item.status == "succeeded" for item in evidence)
+
+
+def test_build_recommendation_request_scales_budget_with_valid_grid():
+    from llm_d_lens.agentic.estimate_bridge import build_recommendation_request
+    from llm_d_lens.estimate_tools.models import KVOffload, KVOffloadTier
+
+    resolved = _resolved(free_gpus=26)
+    hw = resolve_estimate_hardware(resolved)
+    assert hw is not None
+    offloads = [
+        None,
+        KVOffload(tiers=[KVOffloadTier(tier="cpu_dram", bytes=2 * 1024**3)]),
+        KVOffload(tiers=[KVOffloadTier(tier="cpu_dram", bytes=4 * 1024**3)]),
+        KVOffload(tiers=[KVOffloadTier(tier="cpu_dram", bytes=8 * 1024**3)]),
+    ]
+    agg_req = build_recommendation_request(
+        "Qwen/Qwen3-8B",
+        resolved.facts,
+        hw,
+        mode="agg",
+        cross_evaluations=4,
+        offloads=offloads,
+        prefix_routing=[False, True],
+    )
+    assert agg_req.budget.max_evaluations == 212
+    assert agg_req.budget.wall_duration_s == 120.0
+    assert agg_req.evaluation_limit("blis") == 104
+
+    disagg_req = build_recommendation_request(
+        "Qwen/Qwen3-8B",
+        resolved.facts,
+        hw,
+        mode="disagg",
+        offloads=offloads,
+        prefix_routing=[False, True],
+    )
+    assert disagg_req.budget.max_evaluations == 320
+    assert disagg_req.budget.wall_duration_s == 120.0
+    assert disagg_req.evaluation_limit("blis") == 160

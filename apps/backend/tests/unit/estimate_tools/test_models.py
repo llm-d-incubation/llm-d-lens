@@ -208,11 +208,11 @@ def test_cross_evaluation_budget_allocation_and_zero_budget_serialization():
 
     capped = RecommendationRequest.model_validate(
         _recommendation_payload(
-            budget={"max_evaluations": 300, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 3}
+            budget={"max_evaluations": 600, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 3}
         )
     )
-    assert capped.evaluation_limit("aisimulate") == 126
-    assert capped.evaluation_limit("blis") == 127
+    assert capped.evaluation_limit("aisimulate") == 254
+    assert capped.evaluation_limit("blis") == 255
 
     with pytest.raises(ValidationError, match="remaining search attempts"):
         RecommendationRequest.model_validate(

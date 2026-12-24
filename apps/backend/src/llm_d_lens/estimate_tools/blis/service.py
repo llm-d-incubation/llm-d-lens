@@ -2085,7 +2085,7 @@ class _ExecutionResult(Contract):
 
 
 class _SearchLimits(Contract):
-    max_evaluations: PositiveInt = 256
+    max_evaluations: PositiveInt = 512
     parallelism: PositiveInt = 4
     wall_duration_s: PositiveFloat = 120
     max_grid_size: PositiveInt = 4096
@@ -2371,6 +2371,7 @@ async def _search_joint(
     *,
     limits: _SearchLimits | None = None,
     execution_limits: _ExecutionLimits | None = None,
+    prune_to_device_budget: bool = False,
 ) -> _JointSweepResult | Problem:
     """Recommend budgeted configurations for a fixed business workload and latency targets.
 
@@ -2486,6 +2487,7 @@ async def _search_joint(
         limits=limits,
         execution_limits=execution_limits,
         topologies=topologies,
+        prune_to_device_budget=prune_to_device_budget,
     )
     if isinstance(result, Problem):
         return result
@@ -2651,6 +2653,7 @@ async def _search_topologies(
     *,
     limits: _SearchLimits | None = None,
     execution_limits: _ExecutionLimits | None = None,
+    prune_to_device_budget: bool = False,
 ) -> _TopologySearchResult | Problem:
     """Evaluate explicit TP/replica grids, preserving PP/DP, engine, workload and run controls.
 
@@ -2665,7 +2668,13 @@ async def _search_topologies(
     if request.space.mode != "find_configuration" or request.configuration.mode != "agg":
         return Problem(code="search_mode_not_supported", message="Only aggregated topology search is implemented")
     result = await _search_grid(
-        request, profile, directory, cancel_event, limits=limits, execution_limits=execution_limits
+        request,
+        profile,
+        directory,
+        cancel_event,
+        limits=limits,
+        execution_limits=execution_limits,
+        prune_to_device_budget=prune_to_device_budget,
     )
     if isinstance(result, Problem):
         return result
@@ -2680,6 +2689,7 @@ async def _search_disaggregated(
     *,
     limits: _SearchLimits | None = None,
     execution_limits: _ExecutionLimits | None = None,
+    prune_to_device_budget: bool = False,
 ) -> _TopologySearchResult | Problem:
     """Search explicit role TP/replica grids at fixed load, PP/DP, engine and router.
 
@@ -2694,7 +2704,13 @@ async def _search_disaggregated(
     if not profile.disagg_enabled:
         return Problem(code="mode_not_supported", message="P/D search is not enabled by this managed profile")
     result = await _search_grid(
-        request, profile, directory, cancel_event, limits=limits, execution_limits=execution_limits
+        request,
+        profile,
+        directory,
+        cancel_event,
+        limits=limits,
+        execution_limits=execution_limits,
+        prune_to_device_budget=prune_to_device_budget,
     )
     if isinstance(result, Problem):
         return result
@@ -2801,6 +2817,7 @@ async def _search_grid(
     limits: _SearchLimits | None = None,
     execution_limits: _ExecutionLimits | None = None,
     topologies: list[tuple[int, int]] | None = None,
+    prune_to_device_budget: bool = False,
 ) -> _GridSearchResult | Problem:
     limits = _SearchLimits.model_validate((limits or _SearchLimits()).model_dump())
     if request.budget.cross_evaluations:
@@ -2835,7 +2852,28 @@ async def _search_grid(
         if joint and request.space.offloads
         else [request.configuration.offload]
     )
-    topology_count = len(topologies) if topologies is not None else math.prod(len(axis) for axis in topology_axes)
+    topology_list = topologies
+    if topology_list is None and prune_to_device_budget and not capacity:
+        available = min(request.hardware.device_count, request.constraints.max_devices or request.hardware.device_count)
+        if disaggregated:
+            roles_by_name = {role.role: role for role in request.configuration.roles}
+            prefill_group = roles_by_name["prefill"].pp * roles_by_name["prefill"].dp
+            decode_group = roles_by_name["decode"].pp * roles_by_name["decode"].dp
+            topology_list = [
+                (p_tp, p_r, d_tp, d_r)
+                for p_tp, p_r, d_tp, d_r in product(*topology_axes)
+                if p_tp * prefill_group * p_r + d_tp * decode_group * d_r <= available
+            ]
+        else:
+            group_size = request.configuration.roles[0].pp * request.configuration.roles[0].dp
+            topology_list = [
+                (tp, replica_count)
+                for tp, replica_count in product(*topology_axes)
+                if tp * group_size * replica_count <= available
+            ]
+        if not topology_list:
+            return Problem(code="no_budgeted_topologies", message="No topology fits the device budget")
+    topology_count = len(topology_list) if topology_list is not None else math.prod(len(axis) for axis in topology_axes)
     grid_size = topology_count * math.prod(
         len(values) for values in (loads if capacity else [None], fabrics, variants, offloads)
     )
@@ -2973,7 +3011,7 @@ async def _search_grid(
         )
 
     grid = product(
-        topologies if topologies is not None else product(*topology_axes),
+        topology_list if topology_list is not None else product(*topology_axes),
         loads if capacity else [None],
         fabrics,
         variants,

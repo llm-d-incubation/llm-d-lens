@@ -354,7 +354,9 @@ async def _run_blis_disagg_search(
             ),
             space=disagg_space,
         )
-        part = await blis._search_disaggregated(disagg_request, profile, temp_dir, asyncio.Event())
+        part = await blis._search_disaggregated(
+            disagg_request, profile, temp_dir, asyncio.Event(), prune_to_device_budget=True
+        )
         if isinstance(part, Problem):
             if not candidates:
                 return part
@@ -765,13 +767,17 @@ class EstimateService:
                         latency_target_ms=latency_target,
                     ),
                 )
-                result = await blis._search_joint(joint_sweep, profile, temp_dir, asyncio.Event())
+                result = await blis._search_joint(
+                    joint_sweep, profile, temp_dir, asyncio.Event(), prune_to_device_budget=True
+                )
             else:
                 sweep = _blis_optimize_request(request, run_controls, remaining, max_evaluations, parallelism)
                 colocated_axes = request.recommendation_axes()["colocated"]
                 sweep.space.tensor_parallel = list(colocated_axes["tp"])
                 sweep.space.replicas = list(colocated_axes["replicas"])
-                result = await blis._search_topologies(sweep, profile, temp_dir, asyncio.Event())
+                result = await blis._search_topologies(
+                    sweep, profile, temp_dir, asyncio.Event(), prune_to_device_budget=True
+                )
         if isinstance(result, Problem):
             return ToolRecommendations(tool="blis", status="unsupported", reason=result)
         if isinstance(result, blis._JointSweepResult):

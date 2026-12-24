@@ -242,6 +242,25 @@ def build_recommendation_request(
             sla_kwargs["aisimulate_ttft_target_ms"] = facts.ttft_slo_ms
         if facts.tpot_slo_ms is not None:
             sla_kwargs["aisimulate_tpot_target_ms"] = facts.tpot_slo_ms
+    if mode == "agg":
+        valid_topologies = sum(1 for tp in tps for replica_count in replicas if tp * replica_count <= max_gpus)
+        blis_grid = (
+            max(1, valid_topologies)
+            * max(1, len(offloads or []))
+            * max(1, len(prefix_routing or []))
+        )
+    else:
+        valid_topologies = sum(
+            1
+            for p_tp in tps
+            for p_r in replicas
+            for d_tp in tps
+            for d_r in replicas
+            if p_tp * p_r + d_tp * d_r <= max_gpus
+        )
+        blis_grid = max(1, valid_topologies)
+    effective_cross = cross_evaluations if mode == "agg" else 0
+    max_evaluations = min(512, max(16, blis_grid * 2 + effective_cross))
     return RecommendationRequest(
         tools=["aisimulate", "blis"],
         model=Model(name=model),
@@ -252,10 +271,10 @@ def build_recommendation_request(
         run=_DEFAULT_RUN_CONTROLS,
         objective=_build_objective(facts),
         budget=SearchBudget(
-            max_evaluations=16,
+            max_evaluations=max_evaluations,
             parallelism=4,
-            wall_duration_s=60.0,
-            cross_evaluations=cross_evaluations if mode == "agg" else 0,
+            wall_duration_s=120.0,
+            cross_evaluations=effective_cross,
         ),
         space=space,
         aisimulate_target=_OBJECTIVE_TARGETS[facts.objective],

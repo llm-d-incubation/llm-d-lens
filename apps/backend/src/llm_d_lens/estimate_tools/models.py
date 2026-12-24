@@ -411,8 +411,8 @@ class RecommendationRequest(OptimizeRequest):
         return value
 
     def evaluation_limit(self, tool: ToolId) -> int:
-        attempts = min(self.budget.max_evaluations, 256) - self.budget.cross_evaluations
-        aisimulate_limit = attempts // 2
+        attempts = min(self.budget.max_evaluations, 512) - self.budget.cross_evaluations
+        aisimulate_limit = min(attempts // 2, 256)
         return aisimulate_limit if tool == "aisimulate" else attempts - aisimulate_limit
 
     @model_validator(mode="after")
@@ -429,7 +429,7 @@ class RecommendationRequest(OptimizeRequest):
         if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
         if self.budget.cross_evaluations:
-            if min(self.budget.max_evaluations, 256) - self.budget.cross_evaluations < 2:
+            if min(self.budget.max_evaluations, 512) - self.budget.cross_evaluations < 2:
                 raise ValueError("Cross-evaluation requires at least two remaining search attempts")
             if (
                 self.space.mode != "find_configuration"

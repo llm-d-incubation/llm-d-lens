@@ -328,7 +328,7 @@ async def test_blis_recommendation_projects_shared_search_space(monkeypatch, tmp
     monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
     request = RecommendationRequest.model_validate(recommendation_payload())
 
-    async def search(sweep, _profile, _scratch, _cancelled):
+    async def search(sweep, _profile, _scratch, _cancelled, **_kwargs):
         assert sweep.space.model_dump() == {
             "mode": "find_configuration",
             "tensor_parallel": [1, 2, 4],
@@ -371,7 +371,7 @@ async def test_blis_recommendation_uses_joint_sweep_when_offload_or_prefix_routi
     request = RecommendationRequest.model_validate(data)
     captured = {}
 
-    async def search_joint(joint_request, *_args):
+    async def search_joint(joint_request, *_args, **_kwargs):
         captured["request"] = joint_request
         candidate = tool_candidates(request, "blis", [2]).candidates[0]
         evaluation = candidate.evaluations[0]
@@ -435,7 +435,7 @@ async def test_blis_recommendation_dispatches_disagg_with_offload_and_prefix_rou
     request = RecommendationRequest.model_validate(data)
     disagg_calls = []
 
-    async def search_disagg(disagg_request, *_args):
+    async def search_disagg(disagg_request, *_args, **_kwargs):
         disagg_calls.append(disagg_request)
         candidate = tool_candidates(request, "blis", [1]).candidates[0]
         return blis._TopologySearchResult(
@@ -471,7 +471,7 @@ async def test_blis_recommendation_disagg_returns_underlying_unsupported_problem
     data["space"] = {"mode": "find_configuration", "tensor_parallel": [1], "replicas": [1]}
     request = RecommendationRequest.model_validate(data)
 
-    async def search_disagg(*_args):
+    async def search_disagg(*_args, **_kwargs):
         return Problem(code="mode_not_supported", message="P/D search is not enabled by this managed profile")
 
     monkeypatch.setattr(blis, "_search_disaggregated", search_disagg)
