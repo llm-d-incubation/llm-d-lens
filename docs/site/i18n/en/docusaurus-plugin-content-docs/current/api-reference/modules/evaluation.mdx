@@ -312,6 +312,12 @@ asyncio.run(main())
 
 `BenchmarkSpec` also accepts optional `scenario_preset`, `api_type` (`completion` or `chat`), `ignore_eos`, `dataset_seed`, `dataset_seed_increment`, per-point token distributions (`isl_stdev`, `isl_min`, `isl_max`, `osl_stdev`, `osl_min`, `osl_max`), `dataset_source` (`sharegpt` or `registered_trace` with `harness="aiperf"`), and `auto_tune` (adaptive geometric-doubling + bisection search over `concurrency` or `rate`). `BenchmarkSlaTargets` supports `mean`, `p50`, `p90`, `p95`, and `p99` percentiles for `ttft`, `tpot`, and `e2e`, plus explicit `slo_{avg,p95,p99}_{ttft,tpot,e2e}_ms` bounds. Completed multi-stage sweeps persist `metrics.operating_points` (`recommended_load`, `slo_met_load`, `slo_boundary_located`, `first_breach_load`, `first_breach_reasons`, `peak_load`, `peak_total_tps`), `metrics.validity` (`sufficient`, `stop_reason`, `warnings`), and pooled `metrics.latency_distributions.itl_per_chunk` when per-request token timestamps are available.
 
+For ShareGPT with `harness="inference-perf"`, `dataset_source.max_input_tokens` filters
+whole conversations after applying the chat template. `max_output_tokens` caps generation.
+With `concurrency` set, the default `num_requests` is `max(20, concurrency * 8)` per instance.
+Without concurrency, `duration_seconds` sets the traffic duration. A measured success rate below
+`sla_targets.success_rate_min_percent` fails the run and retains its report.
+
 ### Estimate benchmark timing
 
 <Tabs>
@@ -412,7 +418,7 @@ request those values explicitly.
 | Monitoring preparation | Reuse a healthy Prometheus target (`up == 1`); otherwise attempt monitor resources and supporting RBAC. Discovery, setup and readiness share a 30-second deadline. Failure is recorded, not a benchmark failure. |
 | Prometheus collection | Query the benchmark window even after setup failure, with a 120-second deadline. Discover the cluster's central Prometheus; do not infer an external Prometheus URL from the model endpoint. Missing series remain unavailable, not zero. |
 | KV capture | Use already instrumented containers, starting/stopping capture via `kubectl exec`. Benchmarking never installs probes, changes model manifests or restarts the service. Unsupported layouts, missing probes/request IDs, capture conflicts or worker parallelism other than one produce unavailable evidence. |
-| Resource snapshots | Capture completion-time resources before cleanup, best-effort with a 30-second deadline. A missing historical snapshot is not replaced by current live resources. |
+| Resource snapshots | Count accelerator devices allocated to active Pods via DRA once per driver, pool and device. Capacity uses the larger of plugin and ResourceSlice counts per node and hardware profile. Capture completion-time resources before cleanup, best-effort with a 30-second deadline. A missing historical snapshot is not replaced by current live resources. |
 
 Probe installation is a separate deployment-rendering step: eligible new vLLM
 manifests receive instrumentation; the current injector skips PD manifests.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyBenchmarkPreset, applyScenarioArchetype, benchmarkIssues, benchmarkSummary, benchmarkScenario, sliceSweepIssues } from './benchmarkSettings.js';
+import { applyBenchmarkPreset, applyScenarioArchetype, benchmarkIssues, benchmarkSummary, benchmarkScenario, configurationContextLimit, fitRecommendedLengths, sliceSweepIssues } from './benchmarkSettings.js';
 
 test('Slice sweeps require request-rate stages and a latency SLO', () => {
  const sweep = [{ deployable_configuration: { provenance: { slice_sweep: { group: 'g', slices: 2 } } } }];
@@ -58,9 +58,44 @@ test('validates serialized fields even when their editor mode is inactive', () =
  assert.match(benchmarkIssues(b,{}).join(' '),/Warm-up/);
 });
 
-test('prefill overrides do not override the decode context limit', async () => {
- const {configurationContextLimit}=await import('./benchmarkSettings.js');
+test('prefill overrides do not override the decode context limit', () => {
  assert.equal(configurationContextLimit([{deployable_configuration:{content:{decode:{maxModelLen:4096},prefill:{maxModelLen:4096},customParameters:[{name:'max-model-len',target:'prefill',value:'8192'}]}}}]),4096);
+});
+
+test('Wide-EP resolves the two LeaderWorkerSet context limits and keeps explicit overrides', () => {
+ const workload = (role, value) => `kind: LeaderWorkerSet
+metadata:
+  labels: {llm-d.ai/role: ${role}}
+spec:
+  leaderWorkerTemplate:
+    workerTemplate:
+      spec:
+        containers:
+          - name: vllm
+            args: ['vllm serve model --max-model-len \${MAX_MODEL_LEN}']
+            env: [{name: MAX_MODEL_LEN, value: "${value}"}]
+`;
+ const content = { prefill: {}, decode: {}, officialGuide: {
+  renderedManifest: workload('prefill', 2048) + '---\n' + workload('decode', 512),
+ } };
+ const artifacts = [{ deployable_configuration: { provider_ref: 'wide-ep', content } }];
+ assert.equal(configurationContextLimit(artifacts), 512);
+ content.customParameters = [{ name: 'max-model-len', target: 'decode', value: '4096' }];
+ assert.equal(configurationContextLimit(artifacts), 2048);
+ content.officialGuide.renderedManifest = 'leaderWorkerTemplate: [--max-model-len';
+ assert.equal(configurationContextLimit(artifacts), 4096);
+});
+
+test('a short context changes only the initial length recommendation and still rejects oversized edits', () => {
+ const guide = { ...applyBenchmarkPreset('throughput'), matrix: [{ isl: 1024, osl: 256 }] };
+ const recommended = fitRecommendedLengths(guide, 512);
+ assert.deepEqual(recommended.matrix, applyBenchmarkPreset('quick').matrix);
+ assert.deepEqual(recommended.concurrency_stages, guide.concurrency_stages);
+ assert.deepEqual(benchmarkIssues(recommended, {}, 512), []);
+ assert.match(benchmarkIssues(guide, {}, 512).join(' '), /512 tokens/);
+ for (const limit of [0, 64, 1280]) assert.equal(fitRecommendedLengths(guide, limit), guide);
+ const sweep = applyBenchmarkPreset('long');
+ assert.equal(fitRecommendedLengths(sweep, 512), sweep);
 });
 
 
@@ -73,6 +108,20 @@ test('load generator memory survives preset changes and is validated', () => {
  for (const value of [0, 513, 1.5, '']) {
   assert.ok(benchmarkIssues({...changed, harness_memory_gib:value}).some(issue => issue.includes('Load generator memory')));
  }
+});
+
+test('ShareGPT counts concurrent requests, checks chat context and preserves duration mode', () => {
+ const dataset = { kind: 'sharegpt', concurrency: 4, duration_seconds: 60, max_input_tokens: 256, max_output_tokens: 128 };
+ const bench = { ...applyBenchmarkPreset('quick'), harness: 'inference-perf', matrix: [], dataset_source: dataset };
+ assert.equal(benchmarkSummary(bench, 1).requests, 32);
+ assert.equal(benchmarkSummary(bench, 1).durationSeconds, null);
+ assert.deepEqual(benchmarkIssues(bench, {}, 384), []);
+ assert.ok(benchmarkIssues(bench, {}, 383).some(issue => issue.includes('context limit')));
+ dataset.num_requests = 11;
+ assert.equal(benchmarkSummary(bench, 2).requests, 22);
+ dataset.concurrency = null;
+ assert.equal(benchmarkSummary(bench, 1).durationSeconds, 60);
+ assert.equal(benchmarkSummary(bench, 1).requests, null);
 });
 
 test('scenario archetypes prefill distributions and SLOs while validating auto-tune and real datasets', () => {

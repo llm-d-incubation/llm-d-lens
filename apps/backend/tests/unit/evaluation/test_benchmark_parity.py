@@ -659,6 +659,44 @@ async def test_deployment_monitoring_splits_namespace_monitors_and_cluster_rbac(
 
 
 @pytest.mark.asyncio
+async def test_resource_snapshot_counts_active_dra_devices_once(monkeypatch):
+    monkeypatch.setattr(router, "deployment_runtime_overrides", lambda _sid: {})
+    monkeypatch.setattr(router.sessions, "get_session", lambda _sid: None)
+    monkeypatch.setattr(router, "_kubectl_raw", AsyncMock(return_value=None))
+    gpu = {"driver": "gpu.intel.com", "pool": "node-a", "device": "gpu0"}
+    results = [gpu, gpu, {**gpu, "device": "gpu1", "adminAccess": True}, {**gpu, "driver": "dra.net"}]
+
+    def claim(name, devices):
+        return {"metadata": {"name": name}, "status": {"allocation": {"devices": {"results": devices}}}}
+
+    inventory = {
+        "pods": [
+            {"spec": {"resourceClaims": [{"resourceClaimName": "direct"}]}},
+            {"status": {"resourceClaimStatuses": [{"resourceClaimName": "generated"}]}},
+            {"status": {"phase": "Succeeded"}, "spec": {"resourceClaims": [{"resourceClaimName": "old"}]}},
+        ],
+        "resourceclaims": [
+            claim("direct", results),
+            claim("generated", [{**gpu, "device": "gpu2"}]),
+            claim("old", [{**gpu, "device": "gpu3"}]),
+        ],
+        "nodes": [{"metadata": {"name": "node-a"}, "status": {"allocatable": {"gpu.intel.com/i915": "2"}}}],
+        "resourceslices": [
+            {"spec": {"nodeName": "node-a", "driver": driver, "devices": [{"name": f"gpu{i}"} for i in range(4)]}}
+            for driver in ("gpu.intel.com", "gpu.intel.com", "dra.net")
+        ],
+    }
+
+    async def read(args, env):
+        return {"items": inventory[args[1]]}
+
+    monkeypatch.setattr(router, "_kubectl_json", read)
+    result = await router._kubernetes_resource_snapshot("session", "test")
+    assert result["requested_gpus"] == 2
+    assert result["allocatable_gpus"] == 4
+
+
+@pytest.mark.asyncio
 async def test_resource_snapshot_falls_back_to_prometheus_http_on_non_admin_403(monkeypatch):
     import httpx
 

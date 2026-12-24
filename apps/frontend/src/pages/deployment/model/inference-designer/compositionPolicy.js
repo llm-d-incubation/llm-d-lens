@@ -1,5 +1,19 @@
 import { deploymentSelection } from './deploymentSelection.js';
+import { withSourceOwnedTopology } from './sliceLayout.js';
 import yaml from 'js-yaml';
+
+const MODEL_SERVER_NAMES = new Set(['modelserver', 'model-server', 'vllm', 'sglang']);
+const containerTp = container => {
+    const command = [...(container.command || []), ...(container.args || [])].join(' ');
+    const raw = command.match(/--tensor-parallel-size(?:=|\s+)(\S+)/)?.[1];
+    if (!raw) return undefined;
+    if (/^\d+$/.test(raw)) return raw;
+    if (raw === '$TP_SIZE' || raw === '${TP_SIZE}') {
+        const envTp = (container.env || []).find(item => item?.name === 'TP_SIZE')?.value;
+        return /^\d+$/.test(String(envTp || '')) ? String(envTp) : undefined;
+    }
+    return undefined;
+};
 
 /** Make revision-owned defaults explicit; unresolved source expressions stay unresolved. */
 export function compositionDefaults(catalog) {
@@ -41,7 +55,7 @@ export function compositionRequest(draft, sessionId) {
         sourcePlan: draft.sourcePlan ? Object.fromEntries(
             ['documents', 'replacements', 'sourceNamespaces', 'namespaceLabels', 'workloadPatches', 'existingModelIntegration', 'existingPoolIntegration']
                 .map(key => [key, draft.sourcePlan[key]])) : undefined,
-        runtimeConfiguration: draft.runtimeConfiguration,
+        runtimeConfiguration: withSourceOwnedTopology(draft.runtimeConfiguration, draft.selectedGuides),
         nativeCpuCacheGiB: draft.capabilityOverrides?.cache === false || draft.capabilityOverrides?.prefix === false ? undefined : draft.nativeCpuCacheGiB,
         router: draft.sourceRouter.values.length ? draft.sourceRouter : undefined };
 }
@@ -61,20 +75,27 @@ export function compositionDisplayDraft(draft, result) {
     const documents = yaml.loadAll(result.files.find(file => file.name === 'deployment.yaml')?.content || '').filter(Boolean);
     const display = { ...draft, renderedOptimizations: result.optimizations };
     for (const doc of documents.filter(item => item.kind === 'Deployment')) {
-        const container = doc.spec?.template?.spec?.containers?.find(item => item.name === 'modelserver');
+        const container = doc.spec?.template?.spec?.containers?.find(item => MODEL_SERVER_NAMES.has(item.name));
         if (!container) continue;
         const role = /prefill/.test(`${doc.metadata?.name} ${JSON.stringify(doc.spec.template.metadata?.labels || {})}`) ? 'prefill' : 'decode';
-        const command = [...(container.command || []), ...(container.args || [])].join(' ');
-        const tp = command.match(/--tensor-parallel-size(?:=|\s+)(\d+)/)?.[1];
+        const tp = containerTp(container);
+        if (role === 'prefill') { display.prefillReplicas = String(doc.spec.replicas ?? 1); if (tp) display.prefillTp = tp; }
+        else { display.replicas = String(doc.spec.replicas ?? 1); if (tp) display.tp = tp; }
+    }
+    for (const doc of documents.filter(item => item.kind === 'LeaderWorkerSet')) {
+        const container = doc.spec?.leaderWorkerTemplate?.workerTemplate?.spec?.containers?.find(item => MODEL_SERVER_NAMES.has(item.name));
+        if (!container) continue;
+        const role = /prefill/.test(`${doc.metadata?.name} ${JSON.stringify(doc.spec?.leaderWorkerTemplate?.workerTemplate?.metadata?.labels || {})}`) ? 'prefill' : 'decode';
+        const tp = containerTp(container);
         if (role === 'prefill') { display.prefillReplicas = String(doc.spec.replicas ?? 1); if (tp) display.prefillTp = tp; }
         else { display.replicas = String(doc.spec.replicas ?? 1); if (tp) display.tp = tp; }
     }
     for (const doc of documents.filter(item => item.kind === 'DisaggregatedSet')) {
         display.slices = String(doc.spec?.slices ?? 1);
         for (const role of doc.spec?.roles || []) {
-            const container = role.spec?.leaderWorkerTemplate?.workerTemplate?.spec?.containers?.find(item => item.name === 'modelserver');
+            const container = role.spec?.leaderWorkerTemplate?.workerTemplate?.spec?.containers?.find(item => MODEL_SERVER_NAMES.has(item.name));
             if (!container) continue;
-            const tp = [...(container.command || []), ...(container.args || [])].join(' ').match(/--tensor-parallel-size(?:=|\s+)(\d+)/)?.[1];
+            const tp = containerTp(container);
             if (/prefill/.test(role.name || '')) { display.prefillReplicas = String(role.spec.replicas ?? 1); if (tp) display.prefillTp = tp; }
             else { display.replicas = String(role.spec.replicas ?? 1); if (tp) display.tp = tp; }
         }

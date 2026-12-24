@@ -85,8 +85,8 @@ export function StorageVolumeSelect({
     }, []);
 
     const choose = (volume) => {
-        if (!isVolumeSelectable(volume)) return;
-        onChange(volume.id);
+        if (volume !== '' && !isVolumeSelectable(volume)) return;
+        onChange(volume === '' ? '' : volume.id);
         setSearch('');
         setOpen(false);
     };

@@ -53,4 +53,13 @@ export const GUIDE_FOCUS = {
         series: [['queue_depth', 'Waiting requests']], unit: 'requests',
         workload: 'Compare Kubernetes RR and Optimized Baseline under streamed, varying output-length traffic with SLO headers.',
     },
+    'wide-ep': {
+        label: 'Wide Expert Parallelism',
+        title: 'Rank load balance & generation latency',
+        objective: 'Spread concurrent requests across DP/EP workers while keeping generation latency stable.',
+        primary: ['ttft', 'itl', 'tpot', 'tokenLoadCv'],
+        supporting: ['queue', 'hbmUsage', 'prefillQueue', 'decodeQueue', 'prefillRunning', 'decodeRunning', 'prefillGpu', 'decodeGpu', 'transferLatency', 'transferRate', 'transferBandwidth', 'transferFailures'],
+        series: [['queue_depth', 'Waiting requests'], ['prefill_waiting_requests', 'Prefill queue'], ['decode_waiting_requests', 'Decode queue']], unit: 'requests',
+        workload: 'Send concurrent distinct prompts so prefix affinity does not pin load to one DP rank.',
+    },
 };

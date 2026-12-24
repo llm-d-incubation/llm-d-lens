@@ -317,6 +317,11 @@ asyncio.run(main())
 
 `BenchmarkSpec` 同时支持可选的 `scenario_preset`、`api_type`（`completion` 或 `chat`）、`ignore_eos`、`dataset_seed`、`dataset_seed_increment`、单点 token 长度分布（`isl_stdev`、`isl_min`、`isl_max`、`osl_stdev`、`osl_min`、`osl_max`）、真实数据集来源 `dataset_source`（`sharegpt` 或配合 `harness="aiperf"` 的 `registered_trace`）以及自适应负载寻优 `auto_tune`（在 `concurrency` 或 `rate` 轴上执行指数倍增框定区间与二分搜索）。`BenchmarkSlaTargets` 支持 `ttft`、`tpot`、`e2e` 的 `mean`、`p50`、`p90`、`p95`、`p99` 聚合阈值及显式 `slo_{avg,p95,p99}_{ttft,tpot,e2e}_ms` 约束。多阶段扫描完成后会持久化 `metrics.operating_points`（`recommended_load`、`slo_met_load`、`slo_boundary_located`、`first_breach_load`、`first_breach_reasons`、`peak_load`、`peak_total_tps`）、覆盖度校验 `metrics.validity`（`sufficient`、`stop_reason`、`warnings`），并在采集到逐请求流式时间戳时计算分块解码卡顿分布 `metrics.latency_distributions.itl_per_chunk`。
 
+使用 `harness="inference-perf"` 评测 ShareGPT 时，`dataset_source.max_input_tokens` 按应用聊天模板后
+的长度筛选完整对话，`max_output_tokens` 限制生成长度。设置 `concurrency` 时，每个实例的
+`num_requests` 默认为 `max(20, concurrency * 8)`。不设置并发数时，`duration_seconds` 控制流量时长。
+实际成功率低于 `sla_targets.success_rate_min_percent` 时，评测标为失败并保留报告。
+
 ### 启动一次基准测试运行
 
 配置驱动工作流和已有服务评测都调用 `create_run()` 并使用同一执行器；工作流另外负责部署编排和比较。
@@ -332,7 +337,7 @@ asyncio.run(main())
 | 监控准备 | 优先复用健康的 Prometheus target（`up == 1`），否则尝试创建监控资源及配套 RBAC。发现、配置和就绪等待共用 30 秒时限；失败会记录，但不使压测失败。 |
 | Prometheus 采集 | 即使准备失败，仍查询压测时间窗口，时限 120 秒。仅发现集群的中心 Prometheus，不根据模型端点推断外部 Prometheus URL。缺失序列保持不可用，不记为零。 |
 | KV capture | 使用已有探针的容器，通过 `kubectl exec` 启停采集。压测不会安装探针、修改模型清单或重启服务。不支持的布局、缺失探针或请求 ID、采集冲突、worker 并行度不为一都会产生不可用证据。 |
-| 资源快照 | 在完成时、清理前尽力采集，时限 30 秒。缺失的历史快照不会用当前资源补写。 |
+| 资源快照 | 按驱动、设备池和设备去重统计活动 Pod 的 DRA 加速卡分配。每个节点按硬件类型取设备插件与 ResourceSlice 两者中较大的容量。 在完成时、清理前尽力采集，时限 30 秒。缺失的历史快照不会用当前资源补写。 |
 
 探针安装属于独立的部署渲染步骤：符合条件的新 vLLM 清单会加入探针，当前注入器跳过 PD 清单。
 已有探针的部署不需要重新部署即可采集。KV 工作集采集要求兼容的 vLLM V1、

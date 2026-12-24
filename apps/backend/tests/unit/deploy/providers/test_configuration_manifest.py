@@ -757,7 +757,7 @@ async def test_readiness_retries_until_newly_applied_deployment_is_visible(monke
     assert sleep.await_count == 2
 
 
-def _storage_manifest(volume_source: dict) -> str:
+def _storage_manifest(volume_source: dict, container_name: str = "modelserver") -> str:
     return yaml.safe_dump_all(
         [
             {
@@ -769,7 +769,7 @@ def _storage_manifest(volume_source: dict) -> str:
                         "spec": {
                             "containers": [
                                 {
-                                    "name": "modelserver",
+                                    "name": container_name,
                                     "image": "model:v1",
                                     "volumeMounts": [
                                         {"name": "model-cache", "mountPath": "/model-cache", "readOnly": False}
@@ -786,8 +786,11 @@ def _storage_manifest(volume_source: dict) -> str:
 
 
 @pytest.mark.asyncio
-async def test_legacy_manifest_rewrites_inline_storage_before_apply(monkeypatch, tmp_path: Path):
-    original = _storage_manifest({"persistentVolumeClaim": {"claimName": "prism-storage-storage-6bb85a3e"}})
+@pytest.mark.parametrize("container_name", ["modelserver", "vllm", "sglang", "model-server"])
+async def test_legacy_manifest_rewrites_inline_storage_before_apply(monkeypatch, tmp_path: Path, container_name):
+    original = _storage_manifest(
+        {"persistentVolumeClaim": {"claimName": "prism-storage-storage-6bb85a3e"}}, container_name
+    )
     manifest = tmp_path / "manifest.yaml"
     manifest.write_text(original, encoding="utf-8")
     artifact = GuideDeploymentArtifact(

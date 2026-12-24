@@ -68,11 +68,11 @@ export default function GuideCoreMetrics({details, runs, selected, guideType, on
                 <span className="ml-3" title={shortCase(selected)}>{isSummary?'Full case':selected.load==null?'Full run':`${selected.load} ${selected.loadKind==='rate'?'req/s':'concurrent'}`}</span>
                 <span title={[selected.scopeLabel, selected.window && `${selected.window.start} → ${selected.window.end}`].filter(Boolean).join(' · ')} className="ml-2 inline-block rounded border border-theme-border bg-theme-bg px-2 py-0.5 text-[10px] text-theme-text">{selected.stage?'Stage':'Full run'}</span>
             </summary>
-            {guide==='optimized-baseline' && <EndpointLoads run={selected}/>}
+            {['optimized-baseline','wide-ep'].includes(guide) && <EndpointLoads run={selected}/>}
             <MechanismTimeline run={selected} profile={profile}/>
             <h4 className="mt-5 text-sm font-medium text-theme-text">Request results</h4>
             <div className="grid gap-x-6 sm:grid-cols-2 xl:grid-cols-3">{['throughput','itl','tpot','e2e','inputThroughput','requestRate','requestCount','successCount','failureCount','successRate','goodput','duration'].map(key=><Metric key={key} metric={readResultMetric(selected,key,stat)} onInspect={onInspect}/>)}</div>
-            <h4 className="mt-5 text-sm font-medium text-theme-text">{guide==='pd-disaggregation'?'P/D pool pressure and transfer cost':guide==='tiered-prefix-cache'?'Restore cost and capacity evidence':guide==='precise-prefix-cache-routing'?'Engine reuse and index evidence':'Cache reuse evidence'}</h4>
+            <h4 className="mt-5 text-sm font-medium text-theme-text">{guide==='pd-disaggregation'?'P/D pool pressure and transfer cost':guide==='wide-ep'?'Endpoint balance and pool telemetry':guide==='tiered-prefix-cache'?'Restore cost and capacity evidence':guide==='precise-prefix-cache-routing'?'Engine reuse and index evidence':'Cache reuse evidence'}</h4>
             <div className="grid gap-x-6 sm:grid-cols-2 xl:grid-cols-3">{[...(isSummary?profile.primary:[]),...profile.supporting].map(key=><Metric key={key} metric={readResultMetric(selected,key,stat)} onInspect={onInspect}/>)}</div>
         </details>
     </section>;

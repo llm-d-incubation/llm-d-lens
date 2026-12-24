@@ -125,6 +125,28 @@ test('the compact corner list shows only optimization names and settings', () =>
     assert.doesNotMatch(html, /<table|type="checkbox"|Parameters/);
 });
 
+test('enabled KV transport counts separately until Prefill / Decode separation is enabled', () => {
+    const transport = { capability_id: 'kv-transport', label: 'KV transport', status: 'enabled' };
+    const parent = 'pd_disaggregation';
+    for (const [state, selection] of [
+        ['Off', { requirements: { forbidden_features: [parent] } }],
+        ['Auto: off', { optimization_choices: [choice(parent, { auto: true, intended: false })] }],
+        ['Degraded', {}],
+    ]) {
+        const standalone = { validation: plan.validation, ...selection, decisions: [transport] };
+        const rows = optimizationRows(standalone, null);
+        assert.equal(rows.find(row => row.id === parent).state, state);
+        assert.equal(rows.find(row => row.id === transport.capability_id)?.state, 'Enabled');
+        assert.match(renderToStaticMarkup(<OptimizationTable compact plan={standalone} />), />1\/6</);
+    }
+
+    const grouped = { validation: plan.validation, decisions: [{ capability_id: parent, status: 'enabled' }, transport] };
+    const rows = optimizationRows(grouped, null);
+    assert.deepEqual(rows.find(row => row.id === parent).children.map(row => row.id), ['kv-transport']);
+    assert.match(renderToStaticMarkup(<OptimizationTable compact plan={grouped} />), />1\/5</);
+    assert.match(renderToStaticMarkup(<OptimizationTable plan={grouped} />), /1 of 5 optimizations enabled/);
+});
+
 test('recipe-controlled capabilities expose settings instead of enabled no-op checkboxes', () => {
     const recipes = OPTIMIZATIONS.filter(option => option.selection === 'recipe');
     assert.ok(recipes.length > 0);

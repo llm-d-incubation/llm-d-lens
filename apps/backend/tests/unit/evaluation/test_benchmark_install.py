@@ -165,19 +165,24 @@ def test_rendered_harness_repairs_client_before_running_original_command(tmp_pat
         assert configuration.read_text(encoding="utf-8").count("self.no_proxy = None") == 1
 
 
-def test_sharegpt_compatibility_upgrades_existing_harness_template(tmp_path):
+@pytest.mark.parametrize("already_normalized", [False, True])
+def test_sharegpt_compatibility_upgrades_existing_harness_template(tmp_path, already_normalized):
     template = _write_harness_template(tmp_path)
     anchor = "{{ harness_command }}"
     proxy = router._harness_kubernetes_no_proxy_command()
+    previous = "{# Lens: normalize serialized ShareGPT chat turns in inference-perf. #}\n" if already_normalized else ""
+    normalize = router._harness_sharegpt_chat_command() if already_normalized else ""
     template.write_text(
-        "{# Lens: preserve Kubernetes client NO_PROXY in the harness image. #}\n"
-        + template.read_text().replace(anchor, f"{proxy} {anchor}")
+        previous
+        + "{# Lens: preserve Kubernetes client NO_PROXY in the harness image. #}\n"
+        + template.read_text().replace(anchor, f"{proxy} {normalize} {anchor}")
     )
     router._patch_harness_kubernetes_no_proxy(tmp_path)
     router._patch_harness_kubernetes_no_proxy(tmp_path)
     patched = template.read_text()
     assert patched.count(proxy) == 1
     assert patched.count(router._harness_sharegpt_chat_command()) == 1
+    assert patched.count(router._harness_sharegpt_limits_command()) == 1
     assert patched.endswith(anchor + "\n")
 
 

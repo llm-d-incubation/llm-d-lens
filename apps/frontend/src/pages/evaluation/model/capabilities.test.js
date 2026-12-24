@@ -1,7 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { applyRecommendedWorkload, benchmarkWorkloadMode, configurationSummary, defaultGuideVariant, requiredBaselineTypes } from "./capabilities.js";
+import { applyRecommendedWorkload, benchmarkWorkloadMode, configurationSummary, defaultGuideVariant, requiredBaselineTypes, wideEpSelection } from "./capabilities.js";
+
+test('Wide-EP combinations keep their meaning in either order and explain incompatible sources', () => {
+    const info = { splitRoles: false, blocked: { 'pd-disaggregation': 'Single pool' } };
+    const ids = ['wide-ep', 'tiered-prefix-cache', 'precise-prefix-cache-routing'];
+    const expected = { error: '', nativeCpuCacheEnabled: true, precisePrefixRouting: true };
+    for (const first of ids) {
+        assert.deepEqual(wideEpSelection([first, ...ids.filter(id => id !== first)], info), expected);
+    }
+    assert.equal(wideEpSelection(['wide-ep', 'pd-disaggregation'], info).error, 'Single pool');
+    assert.equal(wideEpSelection(['pd-disaggregation', 'wide-ep'], { splitRoles: true, blocked: {} }).error, '');
+    assert.match(wideEpSelection(['wide-ep', 'optimized-baseline'], info).error, /separate/);
+    assert.ok(wideEpSelection(ids, null).error);
+    const artifact = { deployable_configuration: { provider_ref: 'wide-ep', content: {
+        guideComposition: { precisePrefixRouting: true, nativeCpuCacheGiB: 16 },
+    } } };
+    assert.equal(configurationSummary(artifact).guide, 'wide-ep + Precise prefix-cache routing + CPU KV cache (16 GiB/pod)');
+});
 
 test('one saved P/D configuration identifies both composed optimizations', () => {
     const artifact = { deployable_configuration: { provider_ref: 'pd-disaggregation', content: {
@@ -15,6 +32,17 @@ test('SLO recommendations carry budgets and switching guides clears them', () =>
     const slo = applyRecommendedWorkload({}, { evaluation: { recommended_workload: { kind: 'matrix', headers } } });
     assert.deepEqual(slo.headers, headers);
     assert.equal(applyRecommendedWorkload(slo, {}).headers, null);
+});
+
+test("saved aggregated Wide-EP summaries distinguish replicas from DP ranks", () => {
+    const configuration = {
+        provider_ref: "wide-ep",
+        content: { decode: { replicaCount: 1, tensorParallelSize: 8 } },
+        provenance: { data_parallel_size_by_role: { decode: 2 } },
+    };
+    assert.equal(configurationSummary({ deployable_configuration: configuration }).topology, "1 replica · TP8 · DP2");
+    delete configuration.provenance;
+    assert.equal(configurationSummary({ deployable_configuration: configuration }).topology, "1 replica · TP8");
 });
 
 test("guide defaults are read from capability metadata", () => {

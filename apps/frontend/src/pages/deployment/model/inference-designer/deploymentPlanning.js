@@ -23,6 +23,8 @@ export const requirementCapability = id => ({
     prefix: 'prefix_cache', chunked: 'chunked_prefill', transfer: 'pd_disaggregation', affinity: 'prefix_routing', cache: 'external_kv_cache',
     // The P/D KV transport exists only with Prefill / Decode separation.
     'kv-transport': 'pd_disaggregation',
+    // The offload connector is a detail of KV cache offload, not an independent choice.
+    'cache-implementation': 'external_kv_cache',
 }[id]);
 
 // Bump the version whenever the backend composition adapter starts accepting new transports.

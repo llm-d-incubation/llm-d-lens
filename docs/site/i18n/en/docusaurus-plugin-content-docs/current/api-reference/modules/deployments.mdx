@@ -168,7 +168,13 @@ Slices are retained. External scaling with multiple Slices is rejected. `sliceRo
 is `inherit` or `prefer`; the latter requires supported llm-d Router 1.0 single-EPP
 profiles and adds a soft prefill affinity scorer, not a strict routing guarantee.
 Official and remote custom sources render from fixed Git snapshots; external Kustomize
-dependencies must be vendored. Local inputs and referenced files are copied before
+dependencies must be vendored (remote directory paths resolve `kustomization.yaml`, and GitHub
+403/429 rate limits fall back to `git` before returning 503; set `GITHUB_TOKEN` to raise API
+quota). For `wide-ep`, `plan` also accepts `{role}DataParallelSize`,
+`{role}WideEpTensorParallelSize`, `{role}WideEpRanksPerPod`, `{role}WideEpReplicas` (`role` is
+`prefill` or `decode`) and `wideEpObjective` (`"min-accelerators"` or `"kv-headroom"`), returning
+per-role `placement`, `crossNode`, `accelerators`, `tensorParallelSize` and `ranksPerPod` in
+`summary.wideEp`, and `start_run` rechecks live per-node free accelerators before apply. Local inputs and referenced files are copied before
 rendering. Local provenance uses `revisionKind="content-snapshot"`, `snapshotChecksum`
 (SHA-256) and its first 40 hex characters in `commit`, not the dirty tree's Git HEAD.
 `POST /api/v1/configurations/render` accepts `candidate_config.disaggregated_set`,
@@ -905,6 +911,38 @@ claim. They do not depend on variant names. This endpoint is owned by
 Python deployment providers use `guide_overlays` (above) and
 `llm_d_lens.hardware.resolver.deployment_mode(profile, access_mode)` for the
 corresponding source and hardware contracts.
+
+For `pd-disaggregation` and `wide-ep`, the planning request accepts
+`guideSettings.rdmaNicCount` when the source has a matching RDMA device request.
+Omit it to keep the original count. A positive integer overrides the per-pod total
+without changing TP or selectors. Each template must split the total evenly across
+its NIC requests. The Python planner `plan_documents` reports Wide-EP ranks in
+`summary.dataParallelSizeByRole` and accelerator totals in `summary.requestedAccelerators`.
+
+Omit the Wide-EP sizing fields to retain the source layout. Set
+`wideEpObjective` to `min-accelerators` for the smallest estimated layout or
+`kv-headroom` to use more cards within the source and cluster budgets. An explicit
+role rank count overrides the objective. Automated sizing needs the model size
+and accelerator memory. Multi-port routers use the smallest local rank count across
+roles. Only single-rank Pod templates with `TP_SIZE` allow changing TP.
+Lens checks model Pod readiness and ready routing endpoints before reporting
+Wide-EP as ready. A failed scale or patch returns a stop error and leaves the case retryable.
+
+For Wide-EP with a profile that exposes NIC MTU, `guideSettings.rdmaNicMtu` accepts
+a positive integer and filters the RDMA device requests. When omitted, `plan_documents`
+preserves source MTU selectors. For mixed MTUs it otherwise selects a common value
+for the worker group when possible and reports the outcome in `validation.warnings`.
+
+For the official Wide-EP vLLM source, `prepare` returns
+`capabilities.wideEpComposition.splitRoles` and `blocked` reasons keyed by Guide ID.
+Keep `guide` set to `wide-ep` and pass `guideComposition` to `plan`, for example
+`{"precisePrefixRouting":true,"nativeCpuCacheGiB":16}`. Either field can be omitted.
+The planner preserves the source roles, checks the donor revisions and reserves CPU
+cache per model pod. For native CPU offload, the managed runtime images must match
+after applying the cluster or hardware profile pin. Split templates can use either
+`--kv_transfer_config` or `--kv-transfer-config` for the built-in NIXL connector.
+The planner preserves the producer and consumer roles in a single `MultiConnector`
+per server. Precise routing requires a single local DP rank per pod.
 
 Agentic creation streams use `llm_d_lens.agentic.streaming.planning_stream_response`. The route retains principal resolution and expected-error classification. Streams emit `progress` followed by `complete` or `error`; disconnect cleanup cancels and awaits unfinished planning. Gateway operation/log streams remain separate.
 

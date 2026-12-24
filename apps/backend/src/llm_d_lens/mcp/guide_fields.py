@@ -130,6 +130,48 @@ class GuidePlanFields(BaseModel):
     decode_tensor_parallel_size: int | None = Field(
         None, alias="decodeTensorParallelSize", ge=0, description="pd-disaggregation only."
     )
+    prefill_data_parallel_size: int | None = Field(
+        None,
+        alias="prefillDataParallelSize",
+        ge=2,
+        description="wide-ep only: prefill DP/EP ranks. Omit to use the source or the selected objective.",
+    )
+    decode_data_parallel_size: int | None = Field(
+        None,
+        alias="decodeDataParallelSize",
+        ge=2,
+        description="wide-ep only: decode DP/EP ranks. Omit to use the source or the selected objective.",
+    )
+    prefill_wide_ep_tensor_parallel_size: int | None = Field(
+        None,
+        alias="prefillWideEpTensorParallelSize",
+        ge=1,
+        description="wide-ep only: prefill TP per rank; only one-rank-per-pod layouts (Intel XPU) can change it.",
+    )
+    decode_wide_ep_tensor_parallel_size: int | None = Field(
+        None,
+        alias="decodeWideEpTensorParallelSize",
+        ge=1,
+        description="wide-ep only: decode TP per rank; only one-rank-per-pod layouts (Intel XPU) can change it.",
+    )
+    prefill_wide_ep_ranks_per_pod: int | None = Field(
+        None, alias="prefillWideEpRanksPerPod", ge=1, description="wide-ep only: prefill ranks per pod."
+    )
+    decode_wide_ep_ranks_per_pod: int | None = Field(
+        None, alias="decodeWideEpRanksPerPod", ge=1, description="wide-ep only: decode ranks per pod."
+    )
+    prefill_wide_ep_replicas: int | None = Field(
+        None, alias="prefillWideEpReplicas", ge=1, description="wide-ep only: prefill LeaderWorkerSet replicas."
+    )
+    decode_wide_ep_replicas: int | None = Field(
+        None, alias="decodeWideEpReplicas", ge=1, description="wide-ep only: decode LeaderWorkerSet replicas."
+    )
+    wide_ep_objective: Literal["min-accelerators", "kv-headroom"] | None = Field(
+        None,
+        alias="wideEpObjective",
+        description="wide-ep only. Omit to keep the source topology. Use min-accelerators for the fewest cards "
+        "then pods, or kv-headroom to use more of the available budget.",
+    )
     max_model_len: int | None = Field(None, alias="maxModelLen", ge=1, description="vLLM max-model-len.")
     max_num_seqs: int | None = Field(None, alias="maxNumSeqs", ge=1, description="vLLM max-num-seqs.")
     gpu_memory_utilization: float | None = Field(
@@ -157,7 +199,8 @@ class GuidePlanFields(BaseModel):
     guide_settings: dict[str, Any] | None = Field(
         None,
         alias="guideSettings",
-        description="Guide-specific overrides: rdmaNicCount (int, P/D RDMA NICs per pod), "
+        description="Guide-specific overrides: rdmaNicCount (int, P/D or Wide-EP RDMA NICs per pod), "
+        "rdmaNicMtu (int, Wide-EP RDMA NIC MTU selector), "
         "cacheCpuGiB (number, tiered-prefix-cache CPU offload GiB), and routerValues (YAML string deep-merged "
         "over the guide's Helm router values — use this, not customPatches, to override EPP config such as "
         "router.epp.pluginsCustomConfig['pd-config.yaml']).",

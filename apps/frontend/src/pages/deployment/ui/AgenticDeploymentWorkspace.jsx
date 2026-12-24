@@ -312,7 +312,11 @@ export function DeploymentSummary({
         [null, 'Readiness does not verify workload performance'],
     ];
     const endpointMissing = checked && Boolean(plan.source_bundle) && !plan.endpoints?.some(item => item.value === endpoint);
-    const enabledOptimizations = plan?.decisions?.length ? optimizationRows(plan, candidate).filter(row => row.state === 'Enabled') : null;
+    const enabledOptimizations = plan?.decisions?.length
+        ? optimizationRows(plan, candidate)
+            .flatMap(row => [row, ...(row.children ?? [])])
+            .filter(row => row.state === 'Enabled')
+        : null;
     const preflightNotes = preflightScopeNotes(plan);
     // The Deploy button and readiness checks already say a checked plan awaits confirmation.
     const showHero = submitted || cleanupRequired || busy || editing || !checked;

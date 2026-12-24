@@ -118,6 +118,39 @@ def test_matching_argv_manifest_proves_all_explicit_configuration_facts():
     validate_manifest_facts(_content(manifest), manifest)
 
 
+def test_wide_ep_estimate_uses_worker_group_size_times_local_ranks():
+    worker = _deployment(
+        command=["/bin/bash", "-c"],
+        args=[
+            "exec vllm serve example/model --data-parallel-size $((LWS_GROUP_SIZE * DP_SIZE_LOCAL)) "
+            "--tensor-parallel-size 2 --enable-expert-parallel"
+        ],
+        environment=[{"name": "DP_SIZE_LOCAL", "value": "2"}],
+    )["spec"]["template"]
+    manifest = _manifest(
+        {
+            "kind": "LeaderWorkerSet",
+            "metadata": {"name": "wide-ep", "labels": {"llm-d.ai/role": "decode"}},
+            "spec": {"replicas": 1, "leaderWorkerTemplate": {"size": 2, "workerTemplate": worker}},
+        }
+    )
+    role = {"role": "colocated", "tp": 2, "dp": 4, "expert_parallel": True}
+    content = {
+        **_model_only_content("wide-ep"),
+        "deploymentType": "baseline",
+        "serving": {"replicaCount": 1, "tensorParallelSize": 2},
+        "estimateConfiguration": {
+            "model": {"name": "example/model"},
+            "hardware": {"profile_id": "test", "model": "test", "nodes": 2, "devices_per_node": 4},
+            "configuration": {"roles": [role]},
+        },
+    }
+    validate_manifest_facts(content, manifest)
+    role["dp"] = 2
+    with pytest.raises(ValueError, match="data-parallel-size differs"):
+        validate_manifest_facts(content, manifest)
+
+
 def test_manifest_rejects_administrator_managed_hugging_face_environment():
     manifest = _manifest(_deployment())
     content = _content(manifest)

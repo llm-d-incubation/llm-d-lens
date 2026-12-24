@@ -50,6 +50,13 @@ export const GUIDE_EXPLORER_PROFILES = {
         evidenceKeys: ['ttft', 'throughput', 'queue'],
         limitations: ['Short warm-up windows may still use the placeholder model.', 'HTTP status alone does not identify an admission rejection.', 'Missing router metrics do not establish zero violations or a trained predictor.'],
     },
+    'wide-ep': {
+        title: 'Wide expert parallelism & rank balance',
+        question: 'Does load spread across endpoints while keeping generation latency stable under expert parallelism?',
+        description: 'Compare the validated Wide-EP topology with a matched-budget baseline under concurrent non-shared-prefix traffic. Inspect endpoint load balance alongside role queues and KV transfer cost when P/D is disaggregated.',
+        evidenceKeys: ['tokenLoadCv', 'prefillQueue', 'decodeQueue', 'prefillGpu', 'decodeGpu', 'transferLatency', 'queue', 'hbmUsage', 'transferRate', 'transferFailures', 'transferBandwidth'],
+        limitations: ['Endpoint window-mean CV reflects router-observed endpoints, not individual internal expert hotspots.', 'Aggregated Wide-EP variants serve prefill and decode in one pool, so separate prefill and transfer metrics remain uncollected.', 'Configured DP/EP topology does not prove per-request rank assignment without rank-level scrape targets.'],
+    },
 };
 
 /** Select the evaluated candidate Guide before any comparison baseline. */
