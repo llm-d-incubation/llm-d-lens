@@ -394,6 +394,10 @@ class RecommendationRequest(OptimizeRequest):
     aisimulate_estimation_mode: Literal["auto", "op_level", "fpm_interpolation", "fpm_regression"] | None = None
     aisimulate_prefill_hardware_profile_id: NonemptyString | None = None
     aisimulate_decode_hardware_profile_id: NonemptyString | None = None
+    aisimulate_max_num_seqs: PositiveInt | None = None
+    aisimulate_max_num_batched_tokens: PositiveInt | None = None
+    aisimulate_gpu_memory_utilization: float | None = None
+    aisimulate_context_length: PositiveInt | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -431,16 +435,6 @@ class RecommendationRequest(OptimizeRequest):
         if self.budget.cross_evaluations:
             if min(self.budget.max_evaluations, 512) - self.budget.cross_evaluations < 2:
                 raise ValueError("Cross-evaluation requires at least two remaining search attempts")
-            if (
-                self.space.mode != "find_configuration"
-                or self.configuration.mode != "agg"
-                or self.space.role_grids
-                or self.space.engine_settings
-                or any(role.pp != 1 or role.dp != 1 or role.expert_parallel for role in self.configuration.roles)
-            ):
-                raise ValueError("Cross-evaluation requires an aggregated TP/replica configuration search")
-            if self.workload.distribution != "constant":
-                raise ValueError("Cross-evaluation requires a constant synthetic workload")
         if self.aisimulate_target == "pareto" and len(self.aisimulate_pareto_objectives) < 2:
             raise ValueError("AISimulate Pareto target requires at least two Pareto objectives")
         if self.aisimulate_pareto_objectives and self.aisimulate_target != "pareto":

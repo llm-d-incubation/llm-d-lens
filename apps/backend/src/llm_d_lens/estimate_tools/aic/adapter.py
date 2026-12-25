@@ -517,6 +517,10 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
                 code="run_controls_not_representable", message="Invalid replay request count or random seed"
             ),
         )
+    if request.space.offloads or request.space.prefix_routing:
+        from .joint import recommend_joint
+
+        return await recommend_joint(request, system_name(request), profile_id=PROFILE_ID)
     try:
         options, fixed = recommendation_settings(request)
     except ValueError as error:

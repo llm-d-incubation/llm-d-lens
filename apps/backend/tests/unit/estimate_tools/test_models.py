@@ -278,9 +278,9 @@ def test_cross_evaluation_budget_allocation_and_zero_budget_serialization():
         },
     ],
 )
-def test_cross_evaluation_rejects_out_of_scope_shapes(patch):
-    with pytest.raises(ValidationError):
-        RecommendationRequest.model_validate(_recommendation_payload(**patch))
+def test_cross_evaluation_allows_all_shapes(patch):
+    req = RecommendationRequest.model_validate(_recommendation_payload(**patch))
+    assert req.budget.cross_evaluations == 2
 
 
 def test_recommendation_space_allows_offloads_and_prefix_routing_with_cross_evaluations():

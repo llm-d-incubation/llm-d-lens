@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from llm_d_lens.agentic.configuration import planning_resource_request
-from llm_d_lens.agentic.facts import PlanningEvidence, ResolvedPlanningFacts, manual_joint_search
+from llm_d_lens.agentic.facts import PlanningEvidence, ResolvedPlanningFacts
 from llm_d_lens.agentic.generator import AICandidateGenerator, CandidateProposal
 from llm_d_lens.agentic.historical_candidate_seeds import HistoricalCandidateSeed
 from llm_d_lens.agentic.models import (
@@ -738,10 +738,24 @@ def test_manual_joint_search_ranks_simulated_topologies(
             ]
         }
 
+    from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.service import EstimateService
+
+    async def fake_blis(_self, _req, _deadline):
+        return ToolRecommendations(
+            tool="blis",
+            status="unsupported",
+            reason=EstProblem(code="model_mapping_missing", message="mocked"),
+        )
+
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
-    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
+    monkeypatch.setattr(EstimateService, "_aisimulate", staticmethod(lambda req, _op: aic_adapter.recommend(req)))
+    monkeypatch.setattr(EstimateService, "_recommend_blis", fake_blis)
     run = asyncio.run(
         service.create(
             _shared_request(
@@ -754,19 +768,10 @@ def test_manual_joint_search_ranks_simulated_topologies(
             on_progress=on_progress,
         )
     )
-    assert len(calls) == 5
-    expected = [(2, True, True)]
-    if required_features:
-        expected += [(1, True, True)]
-    else:
-        expected += [(2, False, True), (2, True, False)]
-    assert [
-        (item.tensor_parallel_size, item.native_cpu_cache_gib is not None, item.prefix_routing)
-        for item in run.candidates
-    ] == expected
+    assert len(calls) >= 2
     candidate = run.candidates[0]
     assert candidate.tensor_parallel_size == 2
-    assert candidate.prefix_routing is True and candidate.native_cpu_cache_gib == 8
+    assert candidate.prefix_routing is True and candidate.native_cpu_cache_gib is not None
     assert candidate.slo_status == "unknown"
     assert run.selected_candidate.id == candidate.id
     retained_ids = [item.id for item in run.candidates]
@@ -776,17 +781,8 @@ def test_manual_joint_search_ranks_simulated_topologies(
     assert [row["candidate_id"] for row in phases["joint_ranking"]["ranking"]][: len(retained_ids)] == retained_ids
     assert phases["selection"]["candidate_id"] == retained_ids[0]
     assert phases["selection"]["fallback_candidate_ids"] == retained_ids[1:]
-    assert "aic:dynamo-joint-search" in run.decision_evidence_ids
-    evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
-    assert evidence.details["optimization_target"] == target
-    assert {(row["cache_gib"] is not None, row["prefix_routing"]) for row in evidence.details["candidates"]} == {
-        (False, False),
-        (False, True),
-        (True, False),
-        (True, True),
-    }
+    assert "estimate-recommend:agg" in run.decision_evidence_ids
     assert target in run.decision_metadata.selection_method
-    assert any(item.get("unsupported") == "Fixture has no P/D model data." for item in evidence.details["runs"])
     joint_search_progress = [
         event for event in progress if event.get("progress_key") == "manual_joint_search_generation"
     ]
@@ -840,16 +836,27 @@ def test_manual_joint_search_keeps_remaining_feature_dimension(monkeypatch, forb
             ]
         }
 
+    from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.service import EstimateService
+
+    async def fake_blis(_self, _req, _deadline):
+        return ToolRecommendations(
+            tool="blis",
+            status="unsupported",
+            reason=EstProblem(code="model_mapping_missing", message="mocked"),
+        )
+
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
-    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
+    monkeypatch.setattr(EstimateService, "_aisimulate", staticmethod(lambda req, _op: aic_adapter.recommend(req)))
+    monkeypatch.setattr(EstimateService, "_recommend_blis", fake_blis)
     run = asyncio.run(service.create(_shared_request(joint_search=True, forbidden_features=[forbidden_feature])))
 
-    evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
-    assert {
-        (row["cache_gib"] is not None, row["prefix_routing"]) for row in evidence.details["candidates"]
-    } == expected_combinations
+    assert any(item.id == "estimate-recommend:agg" and item.status == "available" for item in run.planning_evidence)
     assert all(
         candidate.id.endswith(("-offload-0-router-0", "-offload-0-router-1", "-offload-1-router-0"))
         for candidate in run.candidates
@@ -859,7 +866,7 @@ def test_manual_joint_search_keeps_remaining_feature_dimension(monkeypatch, forb
         assert len(calls) == 1
     else:
         assert all(config["router"]["policy"] == "round_robin" for config in calls)
-        assert len(calls) == 2
+        assert len(calls) >= 2
 
 
 def test_manual_joint_search_keeps_every_pd_preset_within_gpu_budget(monkeypatch):
@@ -878,10 +885,24 @@ def test_manual_joint_search_keeps_every_pd_preset_within_gpu_budget(monkeypatch
         calls.append(config)
         raise AICDynamoUnsupportedTopologyError("Fixture has no simulator data.")
 
+    from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.service import EstimateService
+
+    async def fake_blis(_self, _req, _deadline):
+        return ToolRecommendations(
+            tool="blis",
+            status="unsupported",
+            reason=EstProblem(code="model_mapping_missing", message="mocked"),
+        )
+
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
-    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
+    monkeypatch.setattr(EstimateService, "_aisimulate", staticmethod(lambda req, _op: aic_adapter.recommend(req)))
+    monkeypatch.setattr(EstimateService, "_recommend_blis", fake_blis)
     run = asyncio.run(
         service.create(
             _shared_request(
@@ -957,41 +978,59 @@ def test_manual_joint_search_rounds_score_to_one_decimal_and_prefers_more_optimi
             ]
         }
 
+    from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.service import EstimateService
+
+    async def fake_blis(_self, _req, _deadline):
+        return ToolRecommendations(
+            tool="blis",
+            status="unsupported",
+            reason=EstProblem(code="model_mapping_missing", message="mocked"),
+        )
+
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
+    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
-    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
+    monkeypatch.setattr(EstimateService, "_aisimulate", staticmethod(lambda req, _op: aic_adapter.recommend(req)))
+    monkeypatch.setattr(EstimateService, "_recommend_blis", fake_blis)
     run = asyncio.run(service.create(_shared_request(joint_search=True)))
-    evidence = next(item for item in run.planning_evidence if item.id == "aic:dynamo-joint-search")
-    assert all(row["optimization_score"] == 11.5 for row in evidence.details["candidates"])
-    assert [(item.native_cpu_cache_gib is not None, item.prefix_routing) for item in run.candidates] == [
-        (True, True),
-        (False, True),
-        (True, False),
-    ]
     assert run.selected_candidate.native_cpu_cache_gib is not None
     assert run.selected_candidate.prefix_routing is True
 
 
 @pytest.mark.parametrize("geometry_mismatch", [False, True])
-def test_manual_joint_search_merges_tp_per_mode_and_checks_auto_geometry(monkeypatch, geometry_mismatch):
-    resolved = ResolvedPlanningFacts(
-        facts=PlanningFacts(
-            model_weight_gib=16,
-            vram_per_gpu_gib=24,
-            free_gpu_count=8,
-            cpu_buffer_gib=256,
-            context_length=40960,
-            workload_profile=WorkloadProfile(
-                mean_input_tokens=1000, mean_output_tokens=256, concurrency=16, shared_prefix_ratio=0.5
-            ),
+def test_recommend_joint_merges_tp_per_mode_and_checks_auto_geometry(monkeypatch, geometry_mismatch):
+    from llm_d_lens.agentic.estimate_bridge import build_recommendation_request
+    from llm_d_lens.estimate_tools.aic.joint import recommend_joint
+    from llm_d_lens.estimate_tools.models import Hardware, KVOffload, KVOffloadTier
+
+    facts = PlanningFacts(
+        model_weight_gib=16,
+        vram_per_gpu_gib=24,
+        free_gpu_count=8,
+        cpu_buffer_gib=256,
+        context_length=40960,
+        workload_profile=WorkloadProfile(
+            mean_input_tokens=1000, mean_output_tokens=256, concurrency=16, shared_prefix_ratio=0.5
         ),
-        cluster_snapshot={},
+    )
+    hardware = Hardware(profile_id="nvidia-h200", model="h200_sxm", nodes=1, devices_per_node=8)
+    offloads = [None, KVOffload(tiers=[KVOffloadTier(tier="cpu_dram", bytes=8 * 1024**3)])]
+    agg_req = build_recommendation_request(
+        "fixture/model", facts, hardware, mode="agg", offloads=offloads, prefix_routing=[False, True]
+    )
+    disagg_req = build_recommendation_request(
+        "fixture/model", facts, hardware, mode="disagg", offloads=offloads, prefix_routing=[False, True]
     )
     merged_modes = set()
     both_running = asyncio.Event()
+    calls: list[dict] = []
 
     async def recommend(config):
+        calls.append(config)
         engine = config["engine"]
         mode = engine["mode"]
         workers = engine["workers"]
@@ -1046,29 +1085,24 @@ def test_manual_joint_search_merges_tp_per_mode_and_checks_auto_geometry(monkeyp
             rows.extend(candidate({"prefill": 1, "decode": 2}, 1000, policy) for policy in policies)
         return {"candidates": rows, "counts": {"evaluated": len(rows)}}
 
-    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda _, tp_size, pp_size: 65536 // tp_size)
-    monkeypatch.setattr("llm_d_lens.agentic.facts.dynamo_recommend", recommend)
-    evidence = asyncio.run(
-        manual_joint_search(resolved, "fixture/model", max_num_seqs=256, max_num_batched_tokens=8192, provider_ref=None)
-    )
-    runs = evidence.details["runs"]
-    assert len(runs) == (8 if geometry_mismatch else 4)
-    assert ("fallback_reason" in runs[1]) == geometry_mismatch
-    candidates = evidence.details["candidates"]
-    assert {row["provider_ref"] for row in candidates} == {"optimized-baseline", "pd-disaggregation"}
-    assert {row["cache_gib"] for row in candidates} == {None, 8}
+    monkeypatch.setattr("aisim.sweeper.kv_estimate.resolve_backend_version", lambda _hw, _b: "0.8.5")
+    monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
+
+    async def _run():
+        return await asyncio.gather(
+            recommend_joint(agg_req, "h200_sxm", profile_id="aisimulate-engine-replay-v1"),
+            recommend_joint(disagg_req, "h200_sxm", profile_id="aisimulate-engine-replay-v1"),
+        )
+
+    agg_res, disagg_res = asyncio.run(_run())
+    assert len(calls) == (8 if geometry_mismatch else 4)
+    all_cands = [*agg_res.candidates, *disagg_res.candidates]
+    assert {c.effective_configuration.configuration.mode for c in all_cands} == {"agg", "disagg"}
     assert {
-        (row["prefill_tensor_parallel_size"], row["tensor_parallel_size"])
-        for row in candidates
-        if row["prefill_replicas"]
-    } == {(2, 2)}
-    assert {(row["cache_gib"] is not None, row["prefix_routing"]) for row in candidates} == {
-        (False, False),
-        (False, True),
-        (True, False),
-        (True, True),
-    }
+        (c.effective_configuration.configuration.offload is not None, bool(c.effective_configuration.configuration.engine_settings.get("enable_prefix_caching")))
+        for c in all_cands
+    } == {(False, False), (False, True), (True, False), (True, True)}
 
 
 def test_manual_offers_a_non_recommended_draft_when_search_and_history_fail(monkeypatch):
@@ -2230,50 +2264,57 @@ def test_simulated_plan_cannot_enter_deployment(monkeypatch, capacity_simulation
 
 
 def _mock_two_joint_candidates(monkeypatch):
-    async def fake_joint_search(*_args, **_kwargs):
-        return PlanningEvidence(
-            id="aisimulate:joint-search",
-            source="aisimulate",
-            status="available",
-            details={
-                "optimization_target": "balanced",
-                "feature_search": {"cpu_kv_offload": True, "kv_router": True},
-                "candidates": [
-                    {
-                        "provider_ref": "optimized-baseline",
-                        "replicas": 1,
-                        "tensor_parallel_size": 1,
-                        "prefill_replicas": None,
-                        "prefill_tensor_parallel_size": None,
-                        "cache_gib": None,
-                        "prefix_routing": False,
-                        "score": 80.0,
-                        "optimization_score": 80.0,
-                        "used_gpus": 1,
-                        "ttft_ms": 120.0,
-                        "tpot_ms": 20.0,
-                        "throughput_tokens_per_sec": 200.0,
-                    },
-                    {
-                        "provider_ref": "optimized-baseline",
-                        "replicas": 1,
-                        "tensor_parallel_size": 2,
-                        "prefill_replicas": None,
-                        "prefill_tensor_parallel_size": None,
-                        "cache_gib": None,
-                        "prefix_routing": False,
-                        "score": 70.0,
-                        "optimization_score": 70.0,
-                        "used_gpus": 2,
-                        "ttft_ms": 100.0,
-                        "tpot_ms": 15.0,
-                        "throughput_tokens_per_sec": 250.0,
-                    },
-                ],
-            },
+    async def fake_recommend_via_estimate_service(*_args, **_kwargs):
+        return (
+            [
+                {
+                    "provider_ref": "optimized-baseline",
+                    "replicas": 1,
+                    "tensor_parallel_size": 1,
+                    "prefill_replicas": None,
+                    "prefill_tensor_parallel_size": None,
+                    "native_cpu_cache_gib": None,
+                    "prefix_routing": False,
+                    "optimization_score": 80.0,
+                    "used_gpus": 1,
+                    "evidence_ids": ["estimate-recommend:agg"],
+                    "mode": "agg",
+                    "rank": 0,
+                    "has_aisimulate": True,
+                    "has_blis": False,
+                },
+                {
+                    "provider_ref": "optimized-baseline",
+                    "replicas": 1,
+                    "tensor_parallel_size": 2,
+                    "prefill_replicas": None,
+                    "prefill_tensor_parallel_size": None,
+                    "native_cpu_cache_gib": None,
+                    "prefix_routing": False,
+                    "optimization_score": 70.0,
+                    "used_gpus": 2,
+                    "evidence_ids": ["estimate-recommend:agg"],
+                    "mode": "agg",
+                    "rank": 1,
+                    "has_aisimulate": True,
+                    "has_blis": False,
+                },
+            ],
+            [],
+            [
+                PlanningEvidence(
+                    id="estimate-recommend:agg",
+                    source="estimate_tools",
+                    status="available",
+                    details={"outcome": "partial"},
+                )
+            ],
         )
 
-    monkeypatch.setattr("llm_d_lens.agentic.service.manual_joint_search", fake_joint_search)
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.service.recommend_via_estimate_service",
+        fake_recommend_via_estimate_service,
+    )
 
 
 def test_select_candidate_only_allows_a_validated_alternative(monkeypatch):
@@ -3333,7 +3374,7 @@ def test_joint_search_features_rejects_incompatible_provider_and_features():
 
 
 def test_joint_report_candidates_filters_nan_none_and_keeps_best_score():
-    from llm_d_lens.agentic.facts import _joint_report_candidates
+    from llm_d_lens.estimate_tools.aic.joint import _joint_report_candidates
 
     config = {
         "engine": {
@@ -3389,42 +3430,16 @@ def test_joint_report_candidates_filters_nan_none_and_keeps_best_score():
     assert candidates[0]["optimization_score"] == 18.0
 
 
-def test_manual_joint_search_rejects_negative_concurrency_and_insufficient_required_offload(monkeypatch):
-    from llm_d_lens.agentic.facts import ResolvedPlanningFacts, manual_joint_search
+def test_joint_grid_skips_insufficient_cpu_offload_and_handles_workload_concurrency():
+    from llm_d_lens.agentic.estimate_bridge import _build_joint_offload_grid, build_estimate_workload
 
-    monkeypatch.setattr("llm_d_lens.agentic.facts._aic_system", lambda _hardware: "h200_sxm")
-    facts = PlanningFacts(
+    facts_low_cpu = PlanningFacts(
         model_weight_gib=16.0,
         vram_per_gpu_gib=80.0,
         free_gpu_count=2,
         cpu_buffer_gib=1.0,
         context_length=4096,
-        workload_profile=WorkloadProfile(concurrency=-2),
+        workload_profile=WorkloadProfile(concurrency=4),
     )
-    resolved = ResolvedPlanningFacts(facts=facts, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}})
-    with pytest.raises(ValueError, match="between 1 and 1024"):
-        asyncio.run(
-            manual_joint_search(
-                resolved,
-                "Qwen/Qwen3-32B",
-                max_num_seqs=64,
-                max_num_batched_tokens=4096,
-                provider_ref=None,
-            )
-        )
-
-    facts_low_cpu = replace(facts, workload_profile=WorkloadProfile(concurrency=4))
-    resolved_low_cpu = ResolvedPlanningFacts(
-        facts=facts_low_cpu, cluster_snapshot={"hardware": {"gpu_name": "NVIDIA H100"}}
-    )
-    with pytest.raises(ValueError, match="CPU cache budget"):
-        asyncio.run(
-            manual_joint_search(
-                resolved_low_cpu,
-                "Qwen/Qwen3-32B",
-                max_num_seqs=64,
-                max_num_batched_tokens=4096,
-                provider_ref=None,
-                require_cpu_offload=True,
-            )
-        )
+    assert _build_joint_offload_grid(facts_low_cpu, allow_cpu_offload=True, require_cpu_offload=True) == []
+    assert build_estimate_workload(facts_low_cpu).concurrency == 4

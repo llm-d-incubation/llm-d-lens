@@ -130,7 +130,11 @@ def build_estimate_workload(facts: PlanningFacts) -> Workload:
     shared_prefix_ratio = (
         profile.shared_prefix_ratio
         if profile and profile.shared_prefix_ratio is not None
-        else facts.shared_prefix_ratio
+        else (
+            facts.shared_prefix_ratio
+            if facts.shared_prefix_ratio > 0
+            else min(1.0, max(0.5, 16 / input_tokens))
+        )
     )
     prefix_tokens = int(round(input_tokens * shared_prefix_ratio)) if shared_prefix_ratio > 0 else 0
     if input_tokens > 1:
@@ -138,7 +142,7 @@ def build_estimate_workload(facts: PlanningFacts) -> Workload:
     else:
         prefix_tokens = 0
     request_rate = profile.request_rate if profile else None
-    concurrency = profile.concurrency if profile else None
+    concurrency = int(profile.concurrency) if profile and profile.concurrency is not None else None
     if request_rate is None and concurrency is None:
         concurrency = 1
     return Workload(
@@ -189,13 +193,11 @@ def _build_joint_offload_grid(
     if not allow_cpu_offload:
         return []
     budget_gib = min(8.0, facts.cpu_buffer_gib * 0.5 / max(1, facts.free_gpu_count))
-    tiers_gib = [gib for gib in (2, 4, 8) if gib <= budget_gib]
-    if not tiers_gib and budget_gib >= 1.0:
-        tiers_gib = [int(budget_gib)]
+    if budget_gib < 1.0:
+        return []
     variants: list[KVOffload | None] = [] if require_cpu_offload else [None]
-    for gib in tiers_gib:
-        variants.append(KVOffload(tiers=[KVOffloadTier(tier="cpu_dram", bytes=int(gib * (1024**3)))]))
-    return variants if len(variants) > 1 or (require_cpu_offload and variants) else []
+    variants.append(KVOffload(tiers=[KVOffloadTier(tier="cpu_dram", bytes=int(round(budget_gib * (1024**3))))]))
+    return variants
 
 
 def build_recommendation_request(
@@ -207,6 +209,8 @@ def build_recommendation_request(
     cross_evaluations: int = 0,
     offloads: list[KVOffload | None] | None = None,
     prefix_routing: list[bool] | None = None,
+    max_num_seqs: int | None = None,
+    max_num_batched_tokens: int | None = None,
 ) -> RecommendationRequest:
     """Construct a RecommendationRequest for aggregated or disaggregated search."""
     max_gpus = facts.free_gpu_count
@@ -233,6 +237,8 @@ def build_recommendation_request(
                 "prefill": RoleSearchGrid(tp=tps, replicas=replicas),
                 "decode": RoleSearchGrid(tp=tps, replicas=replicas),
             },
+            offloads=offloads or [],
+            prefix_routing=prefix_routing or [],
         )
     sla_kwargs: dict[str, Any] = {}
     if facts.end_to_end_latency_slo_ms is not None:
@@ -258,8 +264,12 @@ def build_recommendation_request(
             for d_r in replicas
             if p_tp * p_r + d_tp * d_r <= max_gpus
         )
-        blis_grid = max(1, valid_topologies)
-    effective_cross = cross_evaluations if mode == "agg" else 0
+        blis_grid = (
+            max(1, valid_topologies)
+            * max(1, len(offloads or []))
+            * max(1, len(prefix_routing or []))
+        )
+    effective_cross = cross_evaluations
     max_evaluations = min(512, max(16, blis_grid * 2 + effective_cross))
     return RecommendationRequest(
         tools=["aisimulate", "blis"],
@@ -278,6 +288,10 @@ def build_recommendation_request(
         ),
         space=space,
         aisimulate_target=_OBJECTIVE_TARGETS[facts.objective],
+        aisimulate_context_length=facts.context_length,
+        aisimulate_gpu_memory_utilization=facts.gpu_memory_utilization,
+        aisimulate_max_num_seqs=max_num_seqs,
+        aisimulate_max_num_batched_tokens=max_num_batched_tokens,
         **sla_kwargs,
     )
 
@@ -378,9 +392,11 @@ async def recommend_via_estimate_service(
             resolved.facts,
             hardware,
             mode=mode,
-            cross_evaluations=cross_evals if mode == "agg" else 0,
-            offloads=offloads if mode == "agg" else None,
-            prefix_routing=prefix_routing if mode == "agg" else None,
+            cross_evaluations=cross_evals,
+            offloads=offloads,
+            prefix_routing=prefix_routing,
+            max_num_seqs=request.max_num_seqs,
+            max_num_batched_tokens=request.max_num_batched_tokens,
         )
         result: RecommendationResult = await estimator.recommend(rec_request)
         searches_summary = ", ".join(
@@ -453,6 +469,16 @@ async def recommend_via_estimate_service(
                     "tensor_parallel_size": decode.tp,
                     "prefill_replicas": prefill.replicas,
                     "prefill_tensor_parallel_size": prefill.tp,
+                    "native_cpu_cache_gib": (
+                        round(cfg.offload.tiers[0].bytes / (1024**3), 3)
+                        if cfg.offload and cfg.offload.tiers
+                        else None
+                    ),
+                    "prefix_routing": (
+                        bool(cfg.engine_settings["enable_prefix_caching"])
+                        if isinstance(cfg.engine_settings.get("enable_prefix_caching"), bool)
+                        else False
+                    ),
                 }
             cand_evidence_ids = [rec_evidence_id]
             aisim_eval = next(
@@ -475,12 +501,16 @@ async def recommend_via_estimate_service(
                         details=blis_eval.model_dump(mode="json"),
                     )
                 )
+            used_gpus = sum(role.device_count for role in cfg.roles)
+            opt_score = _metric_value(aisim_eval, "optimization_score") if aisim_eval is not None else None
             specs.append(
                 {
                     **proposal_fields,
                     "evidence_ids": cand_evidence_ids,
                     "mode": mode,
                     "rank": rank,
+                    "used_gpus": used_gpus,
+                    "optimization_score": opt_score,
                     "has_aisimulate": aisim_eval is not None,
                     "has_blis": blis_eval is not None,
                     "blis_status": blis_eval.status if blis_eval is not None else None,

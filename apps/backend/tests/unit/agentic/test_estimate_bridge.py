@@ -170,7 +170,7 @@ def test_recommend_via_estimate_service_runs_agg_with_cross_eval_and_disagg(monk
 
     assert [req.configuration.mode for req in seen_requests] == ["agg", "disagg"]
     assert seen_requests[0].budget.cross_evaluations == 3
-    assert seen_requests[1].budget.cross_evaluations == 0
+    assert seen_requests[1].budget.cross_evaluations == 3
     assert len(specs) == 2
     assert specs[0]["provider_ref"] == "optimized-baseline"
     assert specs[0]["has_blis"] is True
@@ -644,6 +644,6 @@ def test_build_recommendation_request_scales_budget_with_valid_grid():
         offloads=offloads,
         prefix_routing=[False, True],
     )
-    assert disagg_req.budget.max_evaluations == 320
+    assert disagg_req.budget.max_evaluations == 512
     assert disagg_req.budget.wall_duration_s == 120.0
-    assert disagg_req.evaluation_limit("blis") == 160
+    assert disagg_req.evaluation_limit("blis") == 256

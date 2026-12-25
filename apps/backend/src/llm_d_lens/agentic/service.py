@@ -65,7 +65,6 @@ from .facts import (
     PlanningHardwareSnapshot,
     ResolvedPlanningFacts,
     joint_candidate_rank_key,
-    manual_joint_search,
     resolve_planning_facts,
     resolve_public_rag_evidence,
     resolve_retrieval_hardware,
@@ -1321,32 +1320,39 @@ class AgenticDeploymentService:
                 raise ValueError("Joint recommendation requires P/D, but the selected provider does not use it.")
             provider_ref = "pd-disaggregation"
         require_cpu_offload = bool(set(requirement.required_features) & _MANUAL_JOINT_OFFLOAD_FEATURES)
-        _, _, estimate_evidence = await recommend_via_estimate_service(
+        specs, predictions, estimate_evidence = await recommend_via_estimate_service(
             request,
             resolved,
             allow_cpu_offload=allow_cpu_offload,
             allow_prefix_routing=allow_prefix_routing,
             require_cpu_offload=require_cpu_offload,
         )
-        evidence = await manual_joint_search(
-            resolved,
-            request.model,
-            max_num_seqs=request.max_num_seqs,
-            max_num_batched_tokens=request.max_num_batched_tokens,
-            provider_ref=provider_ref,
-            allow_cpu_offload=allow_cpu_offload,
-            allow_prefix_routing=allow_prefix_routing,
-            require_cpu_offload=require_cpu_offload,
+        if not specs:
+            raise ValueError("No evaluated topology met the selected joint-search feature constraints.")
+
+        optimization_target = {
+            "balanced": "throughput_per_gpu",
+            "latency": "e2e_latency",
+            "throughput": "throughput",
+            "cost": "min_gpus",
+            "reliability": "min_gpus",
+        }[resolved.facts.objective]
+        available_ids = tuple(item.id for item in estimate_evidence if item.status in {"available", "succeeded"})
+        facts = replace(
+            resolved.facts,
+            aic_predictions=tuple(predictions),
+            evidence_ids=(*resolved.facts.evidence_ids, *available_ids),
         )
-        optimization_target = evidence.details["optimization_target"]
-        facts = replace(resolved.facts, evidence_ids=(*resolved.facts.evidence_ids, JOINT_SEARCH_ID))
         seen_evidence_ids = {item.id for item in resolved.evidence}
         merged_evidence = [
             *resolved.evidence,
             *(item for item in estimate_evidence if item.id not in seen_evidence_ids and not seen_evidence_ids.add(item.id)),
         ]
-        if evidence.id not in seen_evidence_ids:
-            merged_evidence.append(evidence)
+        offload_searched = any(spec.get("native_cpu_cache_gib") is not None for spec in specs)
+        feature_search = {
+            "cpu_kv_offload": offload_searched,
+            "prefix_routing": allow_prefix_routing,
+        }
         resolved = resolved.model_copy(
             update={
                 "evidence": merged_evidence,
@@ -1356,34 +1362,51 @@ class AgenticDeploymentService:
                     {
                         "phase": "aic",
                         "status": "complete",
-                        "evidence_id": JOINT_SEARCH_ID,
+                        "evidence_id": available_ids[0] if available_ids else JOINT_SEARCH_ID,
                         "router": "round_robin or kv_router" if allow_prefix_routing else "round_robin",
-                        "host_offload": "optional G2" if evidence.details["feature_search"]["cpu_kv_offload"] else None,
-                        "feature_search": evidence.details["feature_search"],
+                        "host_offload": "optional G2" if offload_searched else None,
+                        "feature_search": feature_search,
                         "search_target": optimization_target,
                     },
                 ],
             }
         )
-        rows = evidence.details["candidates"]
-        unique_topologies = dict.fromkeys(tuple(row[key] for key in JOINT_TOPOLOGY_FIELDS) for row in rows)
+        unique_topologies = dict.fromkeys(tuple(spec[key] for key in JOINT_TOPOLOGY_FIELDS) for spec in specs)
         proposals = [
             CandidateProposal(
                 **dict(zip(JOINT_TOPOLOGY_FIELDS, topology, strict=True)),
-                rationale="AISimulate Dynamo joint topology recommendation.",
-                evidence_ids=[JOINT_SEARCH_ID],
+                rationale="EstimateService unified joint topology recommendation.",
+                evidence_ids=list(available_ids) or [JOINT_SEARCH_ID],
             )
             for topology in unique_topologies
         ]
-        validated = CandidateValidator().validate(facts, proposals)
+        validator = CandidateValidator()
+        validated = validator.validate(facts, proposals)
         accepted = {tuple(getattr(item, key) for key in JOINT_TOPOLOGY_FIELDS): item for item in validated.accepted}
-        # Reuse topology validation across feature variants without changing simulator rank.
+
+        def _spec_rank_key(spec: dict[str, Any]) -> tuple[Any, ...]:
+            score = spec.get("optimization_score")
+            if score is not None:
+                return (
+                    0,
+                    *joint_candidate_rank_key(
+                        {
+                            "optimization_score": score,
+                            "cache_gib": spec.get("native_cpu_cache_gib"),
+                            "prefix_routing": bool(spec.get("prefix_routing")),
+                            "provider_ref": spec["provider_ref"],
+                            "used_gpus": spec.get("used_gpus") or 1,
+                        }
+                    ),
+                )
+            return (1 if spec.get("has_aisimulate") else 2, spec.get("rank", 0))
+
         candidates = []
-        for row in sorted(rows, key=joint_candidate_rank_key):
-            item = accepted.get(tuple(row[key] for key in JOINT_TOPOLOGY_FIELDS))
+        for spec in sorted(specs, key=_spec_rank_key):
+            item = accepted.get(tuple(spec[key] for key in JOINT_TOPOLOGY_FIELDS))
             if item is None:
                 continue
-            cache_gib, prefix_routing = row["cache_gib"], row["prefix_routing"]
+            cache_gib, prefix_routing = spec.get("native_cpu_cache_gib"), bool(spec.get("prefix_routing"))
             candidates.append(
                 item.model_copy(
                     update={
@@ -1394,6 +1417,7 @@ class AgenticDeploymentService:
                         ),
                         "native_cpu_cache_gib": cache_gib,
                         "prefix_routing": prefix_routing,
+                        "evidence_ids": list(dict.fromkeys([*item.evidence_ids, *spec.get("evidence_ids", [])])),
                     }
                 )
             )
@@ -1411,7 +1435,7 @@ class AgenticDeploymentService:
                 "candidate_proposals": [proposal.model_dump() for proposal in proposals],
                 "rejected": validated.rejected,
                 "optimization_target": optimization_target,
-                "feature_search": evidence.details["feature_search"],
+                "feature_search": feature_search,
             },
             resolved,
         )
