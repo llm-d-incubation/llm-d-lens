@@ -2117,7 +2117,7 @@ def synthesize_nodes_from_prometheus(
             combined_models = label_models | exp_models
             if not combined_models and profile is not None:
                 combined_models = set(_infer_models_from_label_patterns(profile, ksm_labels, ksm=True))
-            gpu_models_by_profile[profile_id] = sorted(combined_models)
+            gpu_models_by_profile[profile_id] = sorted({_workaround_a100_pcie_to_sxm(m) for m in combined_models})
 
         label_vram = _ksm_label_vram_bytes(node_name, ksm_labels, gpu_by_profile)
         if not label_vram:
@@ -9004,8 +9004,13 @@ def _node_summary(
                 profile = None
         model_keys = profile.planning.model_label_keys if profile is not None else ()
         gpu_models_by_profile[profile_id] = sorted(
-            {str(labels[key]).strip() for key in model_keys if labels.get(key)}
-            | (resource_slice_profile_models or {}).get(name, {}).get(profile_id, set())
+            {
+                _workaround_a100_pcie_to_sxm(m)
+                for m in (
+                    {str(labels[key]).strip() for key in model_keys if labels.get(key)}
+                    | (resource_slice_profile_models or {}).get(name, {}).get(profile_id, set())
+                )
+            }
         )
     return {
         "name": name,
@@ -9178,6 +9183,16 @@ def _active_gpu_allocations(pods: list[dict[str, Any]], resource_claims: list[di
             and not result.get("adminAccess", False)
         )
     return pod_allocations + dra_allocations
+
+
+def _workaround_a100_pcie_to_sxm(model: str) -> str:
+    # TEMPORARY LOCAL TEST WORKAROUND: force A100 PCIe cluster hardware info to SXM4.
+    if re.search(r"\ba100\b", model, re.IGNORECASE):
+        if re.search(r"pci-?e", model, re.IGNORECASE):
+            return re.sub(r"pci-?e", "SXM4", model, flags=re.IGNORECASE)
+        if "sxm" not in model.lower():
+            return f"{model}-SXM4"
+    return model
 
 
 def _hardware_summary(
@@ -9789,7 +9804,10 @@ async def build_overview(cluster: registry.Cluster, *, include_telemetry: bool =
                 inferred = _infer_models_from_label_patterns(profile, raw_labels, ksm=False)
                 if inferred:
                     models_by_profile[pid] = sorted(inferred)
-        node["gpuModelsByProfile"] = models_by_profile
+        node["gpuModelsByProfile"] = {
+            pid: sorted({_workaround_a100_pcie_to_sxm(m) for m in models})
+            for pid, models in models_by_profile.items()
+        }
         if not vram_by_node.get(node_name) and not (prom_node_vram.get(node_name) or {}).get("totalBytes"):
             static_vram = _static_profile_vram_bytes(node.get("gpuByProfile") or {}, models_by_profile)
             if static_vram:
