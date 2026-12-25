@@ -89,12 +89,27 @@ would run:
 llmd plan optimized-baseline -n <namespace> --var INFRA_PROVIDER=ocp --offline
 ```
 
+If a directory has no guide, kustomization, or manifests of its own, `llmd` can resolve it to
+its nearest parent guide below the checkout root. A subdirectory whose name
+matches a declared `TOPOLOGY` value selects it. For multimodal E-disaggregation,
+the `e-pd/` or `e-p-d/` prefix in `--var INFRA_PROVIDER=...` also selects the
+topology and is removed before the guide loads its environment. If neither
+selects a topology and the guide offers multiple values, pass
+`--var TOPOLOGY=VALUE`. When more than one selector is present, they must
+agree. The plan shows the resolved guide and selected topology.
+
 `--set KEY=VALUE` passes a value to the Helm charts the guide installs (the
 router), as `helm install --set` would. `NAMESPACE` comes from `-n`, and
 `REPO_ROOT` is the source checkout. The plan lists each guide step and what
 `llmd` did with it:
 
 - `followed`: the step's `helm install` or `kubectl apply -k|-f` is rendered.
+  Lens also renders a direct `kubectl create rolebinding` or
+  `kubectl create clusterrolebinding`, or a client dry run with YAML output
+  piped to `kubectl apply -f -`, without running either command. A standalone
+  dry run does not add an object. `--skip-admin-parts` leaves cluster-scoped
+  bindings to an administrator. RoleBinding commands naming another namespace
+  or an explicit kube context are not applied by Lens.
 - `yours`: creating the namespace or a Secret is left to you. The plan checks
   that the Secret exists.
 - `administrator`: a cluster-wide prerequisite (CRDs from the network, an
@@ -106,6 +121,27 @@ router), as `helm install --set` would. `NAMESPACE` comes from `-n`, and
   that step too (`skip_in: [ci]`).
 
 Gateway Mode needs a cluster Gateway, so `llmd` follows Standalone Mode.
+
+Guide variables support `$NAME`, `${NAME}`, `${NAME:-default}` and four static
+glob trims. A single operator removes the shortest match; a doubled operator
+removes the longest:
+
+| Expression | Removes |
+| --- | --- |
+| `${NAME%pattern}` / `${NAME%%pattern}` | A matching suffix |
+| `${NAME#pattern}` / `${NAME##pattern}` | A matching prefix |
+
+For example, `${ROUTER_VALUES%/*}` extracts the directory of a path containing
+`/`, and `${ROUTER_VALUES##*/}` extracts its filename. A non-matching pattern
+leaves the value unchanged, an empty value stays empty, and an unset or unknown
+variable remains unresolved. Use bare expressions or double-quote the whole
+expression; a single-quoted expression is literal.
+
+Patterns are written directly in the expression and support `*`, `?`, and
+simple bracket sets and ranges such as `[abc]`, `[!abc]`, and `[a-z]`. This
+subset does not evaluate variables, substitutions, escapes, quotes, POSIX
+character classes, or extended globs within patterns. It matches strings, not
+files, and does not run Bash.
 
 ## Inference endpoints
 

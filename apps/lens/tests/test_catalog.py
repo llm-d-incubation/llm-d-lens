@@ -64,6 +64,17 @@ def test_a_stack_is_a_guide_or_any_path_with_manifests(llmrepo):
         find_stack(source, "../outside")
     with pytest.raises(UsageError, match="no Kubernetes manifests"):
         find_stack(source, "charts/router/Chart.yaml")
+    subdir = llmrepo / "guides" / "demo-baseline" / "topology-a"
+    subdir.mkdir()
+    found_parent = find_stack(source, "guides/demo-baseline/topology-a")
+    assert (found_parent.id, found_parent.kind) == ("guides/demo-baseline", "guide")
+
+
+def test_parent_guide_fallback_does_not_reach_checkout_root(llmrepo):
+    (llmrepo / "guide.yaml").write_text("name: root\n", encoding="utf-8")
+    (llmrepo / "empty").mkdir()
+    with pytest.raises(UsageError, match="no Kubernetes manifests"):
+        find_stack(resolve_source(str(llmrepo)), "empty")
 
 
 def test_a_stack_is_found_by_the_end_of_its_path(llmrepo):

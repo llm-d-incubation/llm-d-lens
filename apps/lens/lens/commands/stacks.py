@@ -76,7 +76,9 @@ def command_stacks(ctx: Context) -> int:
 
 def _show_guide(ctx: Context, stack: catalog.Stack, variables: dict[str, str]) -> int:
     guide = guides.load_guide(stack.path, stack.id)
-    followed = guides.follow(guide, stack.source.root, namespace="NAMESPACE", overrides=variables)
+    followed = guides.follow(
+        guide, stack.source.root, namespace="NAMESPACE", overrides=variables, selected_from=stack.selected_from
+    )
     root = stack.source.root
     summary = {
         "stack": stack.id,
@@ -108,8 +110,10 @@ def _show_guide(ctx: Context, stack: catalog.Stack, variables: dict[str, str]) -
         print(f"  {item}")
     for finding in followed.findings:
         print(f"  {finding.severity.upper():<8} {finding.message}")
+        if finding.hint:
+            print(f"           hint: {finding.hint}")
     chosen = "".join(f" --var {name}={value}" for name, value in variables.items())
-    print(f"\nPlan it: llmd plan {stack.id} -n NAMESPACE{chosen}")
+    print(f"\nPlan it: llmd plan {stack.selected_from or stack.id} -n NAMESPACE{chosen}")
     return 0
 
 

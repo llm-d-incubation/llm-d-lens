@@ -25,6 +25,7 @@ section left with none of its steps that way blocks the plan.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -40,12 +41,20 @@ from .model import Finding
 OTHER_MODES = {"gateway"}
 #: Variables that pick the guide's variant, in the order the plan names them.
 VARIANT_VARIABLES = ("ACCELERATOR_TYPE", "MODEL_SERVER", "INFRA_PROVIDER")
+#: Standard caller variables (e.g. CI workflow inputs) ignored if a guide does not declare them.
+OPTIONAL_CALLER_VARIABLES = frozenset(
+    {"ACCELERATOR_TYPE", "MODEL_SERVER", "INFRA_PROVIDER", "MODEL", "MONITORING", "CONNECTOR", "VARIANT"}
+)
 #: Set by llmd itself: the checkout, and the target namespace (``-n``).
 FIXED = ("REPO_ROOT", "NAMESPACE")
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _EXPORT = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_TRIM = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(%%?|##?)(.*)", re.DOTALL)
+_TRIM_REFERENCE = re.compile(r"\$\{" + _NAME.pattern + r"[%#]")
+_TRIM_PATTERN = re.compile(r"""(?:[^\s$`'"\\{}()[\];|&<>]|\[!?[^\s$`'"\\{}()[\];|&<>^!][^\s$`'"\\{}()[\];|&<>^]*\])*""")
+_SHELL_LEXEME = re.compile(r"""(?P<comment>\#.*)|(?:\\.|"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'\\;&|<>])+|[;&|<>]+""")
 _IF_TEST = re.compile(
     r'^if\s+\[\[\s+"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?\s+(==|!=)\s+"?([^"\s\]]*)"?\s+\]\]\s*;\s*then$'
 )
@@ -144,7 +153,7 @@ def load_guide(directory: Path, identifier: str) -> Guide:
 class Unit:
     """One thing a guide applies: a Helm chart, a kustomize directory, or manifest files."""
 
-    kind: str  # helm | kustomize | manifests
+    kind: str  # helm | kustomize | manifests | inline
     step: str
     path: Path | None = None
     #: For a Helm chart: the chart as the guide names it (an ``oci://`` reference or a local path).
@@ -154,6 +163,9 @@ class Unit:
     values: tuple[Path, ...] = ()
     #: ``(flag, "key=value")`` pairs: ``--set``, ``--set-string``, ``--set-json``.
     sets: tuple[tuple[str, str], ...] = ()
+    #: For an ``inline`` unit: statically synthesized Kubernetes objects and their summary.
+    documents: tuple[dict[str, Any], ...] = ()
+    summary: str = ""
 
 
 @dataclass
@@ -181,9 +193,9 @@ class Environment:
         #: Variables that have no value, and why (sensitive, or set from a command's output).
         self.unknown: dict[str, str] = {}
 
-    def assign(self, name: str, raw: str) -> None:
+    def assign(self, name: str, raw: str, *, shell_word: bool = False) -> None:
         try:
-            self.values[name] = self.expand(raw)
+            self.values[name] = self.expand(raw, shell_word=shell_word)
             self.unknown.pop(name, None)
         except _UnsetError as unset:
             self.values.pop(name, None)
@@ -193,20 +205,26 @@ class Environment:
         self.values[name] = value
         self.unknown.pop(name, None)
 
-    def expand(self, text: str) -> str:
-        """``$NAME``, ``${NAME}`` and ``${NAME:-default}``; a command substitution has no value."""
+    def expand(self, text: str, *, shell_word: bool = False) -> str:
+        """Expand without a shell; remove source quotes only for a single assignment word."""
         if "`" in text:
             raise _UnsetError("it is set from a command's output")
         out, index, quoted = [], 0, False
         while index < len(text):
             char = text[index]
             following = text[index + 1 : index + 2]
-            if char == '"':
+            if char == "\\" and following and (not quoted or following in ("$", '"', "\\", "`")):
+                out.append(following if shell_word else text[index : index + 2])
+                index += 2
+            elif char == '"':
                 quoted = not quoted
-            if char == "'" and not quoted:
+                if not shell_word:
+                    out.append(char)
+                index += 1
+            elif char == "'" and not quoted:
                 end = text.find("'", index + 1)
                 end = len(text) - 1 if end < 0 else end
-                out.append(text[index : end + 1])
+                out.append(text[index + 1 : end] if shell_word else text[index : end + 1])
                 index = end + 1
             elif char != "$" or not following:
                 out.append(char)
@@ -217,10 +235,7 @@ class Environment:
                 end = _closing(text, index + 1)
                 if end < 0:
                     raise _UnsetError(f"{text!r} has an unbalanced ${{")
-                name, separator, default = text[index + 2 : end].partition(":-")
-                if not _NAME.fullmatch(name):
-                    raise _UnsetError(f"${{{text[index + 2 : end]}}} is not a plain variable")
-                out.append(self._value(name, default if separator else None))
+                out.append(self._braced(text[index + 2 : end]))
                 index = end + 1
             elif match := _NAME.match(text, index + 1):
                 out.append(self._value(match.group(0), None))
@@ -229,6 +244,17 @@ class Environment:
                 out.append(char)
                 index += 1
         return "".join(out)
+
+    def _braced(self, expression: str) -> str:
+        if match := _TRIM.fullmatch(expression):
+            name, operator, pattern = match.groups()
+            if not _TRIM_PATTERN.fullmatch(pattern):
+                raise _UnsetError(f"${{{expression}}} does not use a supported literal glob pattern")
+            return _trim(self._value(name, None), operator, pattern)
+        name, separator, default = expression.partition(":-")
+        if not _NAME.fullmatch(name):
+            raise _UnsetError(f"${{{expression}}} is not a plain variable")
+        return self._value(name, default if separator else None)
 
     def _value(self, name: str, default: str | None) -> str:
         value = self.values.get(name)
@@ -240,6 +266,18 @@ class Environment:
 
     def get(self, name: str) -> str | None:
         return self.values.get(name)
+
+
+def _trim(value: str, operator: str, pattern: str) -> str:
+    match = re.compile(fnmatch.translate(pattern)).fullmatch
+    lengths = range(len(value) + 1)
+    for length in reversed(lengths) if len(operator) == 2 else lengths:
+        if operator[0] == "#":
+            if match(value, 0, length):
+                return value[length:]
+        elif match(value, len(value) - length):
+            return value[: len(value) - length]
+    return value
 
 
 def _closing(text: str, opening: int) -> int:
@@ -266,6 +304,16 @@ def _unquote(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
         return value[1:-1]
     return value
+
+
+def _assign_shell(env: Environment, name: str, value: str, *, unquoted: str) -> None:
+    if value.startswith("'") and value.endswith("'") and value.count("'") == 2:
+        env.set(name, value[1:-1])
+    elif _TRIM_REFERENCE.search(value):
+        # Inspect the source pattern before shlex can erase quotes or escapes inside it.
+        env.assign(name, value, shell_word=True)
+    else:
+        env.assign(name, unquoted)
 
 
 # -- the variables -------------------------------------------------------------------------------------
@@ -307,9 +355,9 @@ def _run_env_lines(env: Environment, lines: list[str]) -> None:
                 matches = (value == test.group(3)) == (test.group(2) == "==")
                 _run_env_lines(env, then_lines if matches else else_lines)
             continue
-        if match := _EXPORT.match(line):
-            value = match.group(2).split(" #", 1)[0]
-            env.assign(match.group(1), _unquote(value))
+        if match := _EXPORT.match(_without_comment(line).rstrip()):
+            value = match.group(2)
+            _assign_shell(env, match.group(1), value, unquoted=_unquote(value))
 
 
 def _if_block(lines: list[str], index: int) -> tuple[list[str], list[str], int]:
@@ -346,7 +394,9 @@ def environment(guide: Guide, root: Path, *, namespace: str, overrides: dict[str
             )
     files = _env_files(guide, root, env)
     known = set(static) | {name for path in files for name in _exported(path)}
-    unknown = sorted(set(overrides) - known)
+    ignored = OPTIONAL_CALLER_VARIABLES - known
+    active_overrides = {name: value for name, value in overrides.items() if name not in ignored}
+    unknown = sorted(set(active_overrides) - known)
     if unknown:
         raise UsageError(
             f"guide {guide.id} has no variable {', '.join(unknown)}",
@@ -355,15 +405,15 @@ def environment(guide: Guide, root: Path, *, namespace: str, overrides: dict[str
     for name, spec in static.items():
         if name in FIXED:
             continue
-        if name in overrides:
-            env.set(name, overrides[name])
+        if name in active_overrides:
+            env.set(name, active_overrides[name])
             continue
         spec = spec if isinstance(spec, dict) else {"default": spec}
         if spec.get("sensitive"):
             env.unknown[name] = f"${name} is sensitive; llmd does not read it"
         elif spec.get("default") is not None:
             env.assign(name, _text(spec["default"]))
-    for name, value in overrides.items():
+    for name, value in active_overrides.items():
         if name not in static:
             env.set(name, value)  # an env file's ``${NAME:-default}`` keeps it, as the shell would
     for path in files:
@@ -400,11 +450,52 @@ def _lines(run: str) -> list[str]:
     return lines
 
 
+def _without_comment(line: str) -> str:
+    if "#" in line:
+        for lexeme in _SHELL_LEXEME.finditer(line):
+            if lexeme.lastgroup == "comment":
+                return line[: lexeme.start()]
+    return line
+
+
 def _tokens(line: str) -> list[str]:
     lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|<>")
     lexer.whitespace_split = True
-    lexer.commenters = "#"
+    lexer.commenters = ""
     return list(lexer)
+
+
+def _assign_line(env: Environment, line: str, tokens: list[str]) -> bool:
+    """Keep the source quoting for standalone assignments before shlex discards it."""
+    if not tokens or (tokens[0] != "export" and not _ASSIGNMENT.fullmatch(tokens[0])):
+        return False
+    words = [word[0] for word in _SHELL_LEXEME.finditer(line)]
+    if tokens[:1] == ["export"]:
+        words, tokens = words[1:], tokens[1:]
+    if not words or len(words) != len(tokens):
+        return False
+    assignments = []
+    for word, token in zip(words, tokens, strict=True):
+        source, parsed = _ASSIGNMENT.fullmatch(word), _ASSIGNMENT.fullmatch(token)
+        if not source or not parsed or source[1] != parsed[1]:
+            return False
+        assignments.append((source[1], source[2], parsed[2]))
+    for name, value, unquoted in assignments:
+        _assign_shell(env, name, value, unquoted=unquoted)
+    return True
+
+
+def _redirect(token: str) -> bool:
+    return set(token) <= set("<>&") and ("<" in token or ">" in token)
+
+
+def _plain_pipeline(tokens: list[str]) -> bool:
+    return (
+        tokens.count("|") <= 1
+        and tokens[:1] != ["|"]
+        and tokens[-1:] != ["|"]
+        and not any(word in _SEPARATORS or word == "|&" or _redirect(word) for word in tokens)
+    )
 
 
 def _commands(tokens: list[str]) -> list[list[list[str]]]:
@@ -420,7 +511,7 @@ def _commands(tokens: list[str]) -> list[list[list[str]]]:
             commands.append([[]])
         elif token in _PIPES:
             commands[-1].append([])
-        elif set(token) <= set("<>&") and ("<" in token or ">" in token):
+        elif _redirect(token):
             segment = commands[-1][-1]
             if segment and segment[-1] in ("0", "1", "2"):
                 segment.pop()
@@ -430,12 +521,49 @@ def _commands(tokens: list[str]) -> list[list[list[str]]]:
     return [[segment for segment in pipeline if segment] for pipeline in commands if any(pipeline)]
 
 
-def _verb(words: list[str]) -> tuple[str, list[str]]:
-    """A kubectl or helm verb and the words after it, skipping global flags before the verb."""
+def _verb_index(words: list[str]) -> int:
     index = 1
     while index < len(words) and words[index].startswith("-"):
         index += 2 if words[index] in ("-n", "--namespace", "--context", "--kubeconfig") else 1
+    return index
+
+
+def _verb(words: list[str]) -> tuple[str, list[str]]:
+    """A kubectl or helm verb and the words after it, skipping global flags before the verb."""
+    index = _verb_index(words)
     return (words[index], words[index + 1 :]) if index < len(words) else ("", [])
+
+
+_NAMESPACE_OPTIONS = {"-n": "--namespace", "--namespace": "--namespace"}
+
+
+def _value_options(words: list[str], options: dict[str, str]) -> tuple[list[str], dict[str, list[str]]]:
+    """Read an explicit allowlist of value flags, with either a separate or an attached value."""
+    positional: list[str] = []
+    values: dict[str, list[str]] = {}
+    args = iter(words)
+    for word in args:
+        if not word.startswith("-"):
+            positional.append(word)
+            continue
+        flag, equals, value = word.partition("=")
+        if flag not in options:
+            raise ValueError(f"unsupported option {flag}")
+        if flag == "--dry-run" and not equals:
+            raise ValueError("use --dry-run=client or --dry-run=server")
+        value = value if equals else next(args, "")
+        if not value or (not equals and value.startswith("-") and value != "-"):
+            raise ValueError(f"{flag} requires a value")
+        values.setdefault(options[flag], []).append(value)
+    return positional, values
+
+
+def _namespace_flags(words: list[str], index: int, flags: dict[str, list[str]]) -> list[str]:
+    """Keep every namespace on either side of the verb so each can be checked."""
+    positional, options = _value_options(words[1:index], _NAMESPACE_OPTIONS)
+    if positional:
+        raise ValueError("expected only namespace options before the command verb")
+    return options.get("--namespace", []) + flags.get("--namespace", [])
 
 
 @dataclass
@@ -450,7 +578,15 @@ class _Follower:
     def __init__(self, guide: Guide, root: Path, env: Environment, namespace: str) -> None:
         self.guide, self.root, self.env, self.namespace = guide, root, env, namespace
 
-    def command(self, raw: list[list[str]], expanded: list[list[str]] | None, group: str, step: str):
+    def command(
+        self,
+        raw: list[list[str]],
+        expanded: list[list[str]] | None,
+        group: str,
+        step: str,
+        *,
+        plain_pipeline: bool = True,
+    ):
         """What one command (a pipeline) of a step means."""
         first = raw[0]
         if first[0] == "export" or all(_ASSIGNMENT.match(word) for word in first):
@@ -466,18 +602,25 @@ class _Follower:
                 return _Outcome("admin", f"llmd does not run {program}")
             return _Outcome("refused", f"it runs {program}")
         tools = [segment[0] for segment in raw]
-        if tools[0] in ("kubectl", "oc") and _verb(first)[0] == "create":
-            kind = (_verb(first)[1] or [""])[0]
-            rest = [segment for segment in raw[1:] if not _is_apply_stdin(segment)]
-            if kind in ("namespace", "ns") and not rest:
-                return _Outcome("yours", "llmd does not create namespaces; the namespace exists already")
-            if kind == "secret" and not rest:
-                return _Outcome("yours", "create the Secret yourself; the plan checks that it exists")
-        if len(raw) == 2 and tools == ["kubectl", "kubectl"] and _verb(first)[0] == "kustomize":
+        verb, args = _verb(first) if tools[0] in ("kubectl", "oc") else ("", [])
+        if verb == "create":
+            kind = args[0] if args else ""
+            if kind in ("rolebinding", "clusterrolebinding"):
+                if expanded is None:
+                    return _Outcome("refused", "its variables have no value")
+                if not plain_pipeline or len(raw) != len(expanded):
+                    return _Outcome("refused", "expected a direct RBAC binding command or a plain pipe to apply")
+                return self.create_rbac_binding(expanded, group, step)
+            if all(_is_apply_stdin(segment) for segment in raw[1:]):
+                if kind in ("namespace", "ns"):
+                    return _Outcome("yours", "llmd does not create namespaces; the namespace exists already")
+                if kind == "secret":
+                    return _Outcome("yours", "create the Secret yourself; the plan checks that it exists")
+        if tools == ["kubectl", "kubectl"] and verb == "kustomize":
             if expanded is None:
                 return _Outcome("refused", "its variables have no value")
             return self.apply(expanded[1], group, step, piped=_verb(expanded[0])[1])
-        if len(raw) == 1 and tools[0] in ("kubectl", "oc") and _verb(first)[0] == "apply":
+        if len(raw) == 1 and verb == "apply":
             if expanded is None:
                 return _Outcome("refused", "its variables have no value")
             return self.apply(expanded[0], group, step)
@@ -494,6 +637,13 @@ class _Follower:
             tool = changing[0] in ("kubectl", "oc", "helm")
             return _Outcome("admin", "for an administrator" if tool else f"llmd does not run {changing[0]}")
         return _Outcome("refused", f"it runs {' '.join(changing[:2])}")
+
+    def _namespace_outcome(self, namespace: str | None, group: str) -> _Outcome | None:
+        if namespace not in (None, self.namespace):
+            return _Outcome("admin" if group != "deploy" else "refused", f"it applies to namespace {namespace}")
+        if namespace is None and group != "deploy":
+            return _Outcome("admin", "no target namespace specified, for an administrator")
+        return None
 
     def apply(self, words: list[str], group: str, step: str, piped: list[str] | None = None) -> _Outcome:
         """``kubectl apply -k DIR`` / ``-f FILE`` (or ``-f -`` after ``kubectl kustomize DIR``)."""
@@ -521,12 +671,8 @@ class _Follower:
             return _Outcome("refused", "it names nothing to apply")
         if "://" in target:
             return _Outcome("admin", "a manifest from the network; llmd reads only the source's files")
-        if namespace not in (None, self.namespace):
-            if group != "deploy":
-                return _Outcome("admin", f"it applies to namespace {namespace}")
-            return _Outcome("refused", f"it applies to namespace {namespace}")
-        if namespace is None and group != "deploy":
-            return _Outcome("admin", "cluster-wide, for an administrator")
+        if outcome := self._namespace_outcome(namespace, group):
+            return outcome
         path = self._local(target)
         if path is None:
             return _Outcome("refused", f"{target} is outside the source checkout")
@@ -540,6 +686,78 @@ class _Follower:
         if not manifest_files(path):
             return _Outcome("refused", f"{shown} holds no Kubernetes manifests")
         return _Outcome("unit", f"read {shown}", [Unit("manifests", step, path=path)])
+
+    def create_rbac_binding(self, pipeline: list[list[str]], group: str, step: str) -> _Outcome:
+        """Synthesize direct binding creates and client-generated YAML applied from stdin."""
+        words, *downstream = pipeline
+        index = _verb_index(words)
+        if words[0] not in ("kubectl", "oc") or words[index] != "create":
+            return _Outcome("refused", "expected kubectl create binding")
+        binding_kind = words[index + 1]
+        if binding_kind not in ("rolebinding", "clusterrolebinding"):
+            return _Outcome("refused", "expected RoleBinding or ClusterRoleBinding")
+        cluster_scoped = binding_kind == "clusterrolebinding"
+        role_flags = {"--clusterrole": "ClusterRole"}
+        if not cluster_scoped:
+            role_flags["--role"] = "Role"
+        subject_flags = {"--user": "User", "--group": "Group"}
+        options = {
+            **_NAMESPACE_OPTIONS,
+            **{flag: flag for flag in (*role_flags, *subject_flags, "--serviceaccount", "--dry-run", "--output")},
+            "-o": "--output",
+        }
+        try:
+            names, flags = _value_options(words[index + 2 :], options)
+            namespaces = _namespace_flags(words, index, flags)
+            if cluster_scoped and namespaces:
+                raise ValueError("ClusterRoleBinding must not specify a namespace")
+            roles = [(kind, name) for flag, kind in role_flags.items() for name in flags.get(flag, [])]
+            if len(names) != 1 or len(roles) != 1:
+                raise ValueError("expected one name and exactly one --role or --clusterrole")
+            dry_run, output = flags.get("--dry-run", []), flags.get("--output", [])
+            if downstream:
+                if dry_run != ["client"] or output != ["yaml"] or len(downstream) != 1:
+                    raise ValueError("expected --dry-run=client -o yaml piped to kubectl apply -f -")
+                apply_namespaces = _stdin_apply_namespaces(downstream[0])
+                if cluster_scoped and apply_namespaces:
+                    raise ValueError("ClusterRoleBinding apply must not specify a namespace")
+                namespaces += apply_namespaces
+            elif dry_run or output:
+                if dry_run in (["client"], ["server"]) and len(output) <= 1:
+                    return _Outcome("read")
+                raise ValueError("direct create must not use --dry-run or --output")
+            if not cluster_scoped:
+                for namespace in namespaces or [None]:
+                    if outcome := self._namespace_outcome(namespace, group):
+                        return outcome
+            api_group = "rbac.authorization.k8s.io"
+            subjects = [
+                {"kind": kind, "name": name, "apiGroup": api_group}
+                for flag, kind in subject_flags.items()
+                for name in flags.get(flag, [])
+            ]
+            for account in flags.get("--serviceaccount", []):
+                parts = account.split(":")
+                if len(parts) != 2 or not all(parts):
+                    raise ValueError("--serviceaccount must be <namespace>:<name>")
+                subjects.append({"kind": "ServiceAccount", "name": parts[1], "namespace": parts[0]})
+        except ValueError as error:
+            return _Outcome("refused", str(error))
+        name = names[0]
+        kind, role = roles[0]
+        document_kind = "ClusterRoleBinding" if cluster_scoped else "RoleBinding"
+        metadata = {"name": name}
+        if not cluster_scoped:
+            metadata["namespace"] = self.namespace
+        doc: dict[str, Any] = {
+            "apiVersion": f"{api_group}/v1",
+            "kind": document_kind,
+            "metadata": metadata,
+            "roleRef": {"apiGroup": api_group, "kind": kind, "name": role},
+            "subjects": subjects,
+        }
+        summary = f"{document_kind}/{name}"
+        return _Outcome("unit", f"synthesize {summary}", [Unit("inline", step, documents=(doc,), summary=summary)])
 
     def helm(self, words: list[str], step: str) -> _Outcome:
         rest = [word for word in words[2:] if word not in ("--install", "-i")]
@@ -603,6 +821,17 @@ def _is_apply_stdin(segment: list[str]) -> bool:
     return segment[:1] in (["kubectl"], ["oc"]) and _verb(segment)[0] == "apply" and "-" in segment
 
 
+def _stdin_apply_namespaces(words: list[str]) -> list[str]:
+    index = _verb_index(words)
+    if words[0] not in ("kubectl", "oc") or words[index : index + 1] != ["apply"]:
+        raise ValueError("expected kubectl apply -f -")
+    options = {**_NAMESPACE_OPTIONS, "-f": "--filename", "--filename": "--filename"}
+    positional, flags = _value_options(words[index + 1 :], options)
+    if positional or flags.get("--filename") != ["-"]:
+        raise ValueError("expected kubectl apply -f -")
+    return _namespace_flags(words, index, flags)
+
+
 def _is_helm_install(words: list[str]) -> bool:
     verb, rest = _verb(words)
     return verb == "install" or (verb == "upgrade" and ("--install" in rest or "-i" in rest))
@@ -635,6 +864,8 @@ def describe_unit(unit: Unit, root: Path) -> str:
         return f"kustomize build {shown(unit.path)}"
     if unit.kind == "manifests":
         return f"read {shown(unit.path)}"
+    if unit.kind == "inline":
+        return unit.summary or f"inline {len(unit.documents)} object(s)"
     chart = unit.chart
     if "://" not in chart and Path(chart).is_absolute():
         chart = shown(Path(chart))
@@ -664,10 +895,91 @@ def _shown_command(raw_line: str) -> str:
     return text if len(text) <= 110 else text[:107] + "..."
 
 
-def follow(guide: Guide, root: Path, *, namespace: str, overrides: dict[str, str]) -> Followed:
+def _normalize_guide_overrides(guide: Guide, selected_from: str, overrides: dict[str, str]) -> dict[str, str] | Finding:
+    """Resolve parent-guide topology selectors and combine CONNECTOR into INFRA_PROVIDER when needed."""
+    normalized = overrides.copy()
+    if selected_from:
+        allowed = next((item.get("values", []) for item in guide.variables() if item["name"] == "TOPOLOGY"), [])
+        selectors: list[tuple[str, str]] = []
+        if "TOPOLOGY" in overrides:
+            chosen = overrides["TOPOLOGY"]
+            selectors.append((chosen, f"TOPOLOGY={chosen}"))
+        directory = Path(selected_from).name
+        if directory in allowed:
+            selectors.append((directory, f"directory {selected_from}"))
+
+        provider = normalized.get("INFRA_PROVIDER", "")
+        prefix, separator, name = provider.partition("/")
+        if separator and prefix in allowed:
+            if not name:
+                return Finding(
+                    "error",
+                    "guide-provider-required",
+                    f"INFRA_PROVIDER={provider} must include a provider after {prefix}/",
+                )
+            selectors.append((prefix, f"INFRA_PROVIDER={provider}"))
+            normalized["INFRA_PROVIDER"] = name
+
+        if len({topology for topology, _ in selectors}) > 1:
+            return Finding(
+                "error",
+                "guide-topology-conflict",
+                "Conflicting topology selectors: " + ", ".join(label for _, label in selectors),
+                hint="Make the directory, TOPOLOGY, and INFRA_PROVIDER prefix agree.",
+            )
+        selected = selectors[0][0] if selectors else None
+        if len(allowed) > 1 and selected not in allowed:
+            return Finding(
+                "error",
+                "guide-topology-required",
+                f"{selected_from} resolves to guide {guide.id}; choose a topology explicitly with --var TOPOLOGY=VALUE",
+                hint=f"Allowed values: {', '.join(allowed)}.",
+            )
+        if selected is not None:
+            normalized["TOPOLOGY"] = selected
+
+    static = guide.static()
+    connector = normalized.get("CONNECTOR", "")
+    provider = normalized.get("INFRA_PROVIDER", "")
+    if "CONNECTOR" not in static and connector and "/" not in provider:
+        combined = f"{connector}/{provider or 'base'}"
+        allowed_providers = next(
+            (item.get("values", []) for item in guide.variables() if item["name"] == "INFRA_PROVIDER"),
+            [],
+        )
+        if not allowed_providers or combined in allowed_providers:
+            normalized["INFRA_PROVIDER"] = combined
+        normalized.pop("CONNECTOR", None)
+
+    return normalized
+
+
+def follow(guide: Guide, root: Path, *, namespace: str, overrides: dict[str, str], selected_from: str = "") -> Followed:
     """The units a guide's steps apply to ``namespace``, every step's outcome, and the findings."""
-    env = environment(guide, root, namespace=namespace, overrides=overrides)
     result = Followed()
+    resolved = _normalize_guide_overrides(guide, selected_from, overrides)
+    if isinstance(resolved, Finding):
+        result.findings.append(resolved)
+        return result
+    overrides = resolved
+    env = environment(guide, root, namespace=namespace, overrides=overrides)
+    if selected_from:
+        selected = overrides.get("TOPOLOGY")
+        topology = env.get("TOPOLOGY")
+        if selected is not None and topology != selected:
+            result.findings.append(
+                Finding(
+                    "error",
+                    "guide-topology-conflict",
+                    f"Guide environment changed TOPOLOGY from {selected!r} to {topology!r}",
+                    hint="Check the guide's env.source files for assignments to TOPOLOGY.",
+                )
+            )
+            return result
+        detail = f"{selected_from} resolves to guide {guide.id}"
+        if topology:
+            detail += f" with TOPOLOGY={topology}"
+        result.findings.append(Finding("info", "guide-parent-selected", detail))
     follower = _Follower(guide, root, env, namespace)
     sections: dict[str, list[str]] = {}
     for group in ("prerequisites", "deploy"):
@@ -736,12 +1048,17 @@ def follow(guide: Guide, root: Path, *, namespace: str, overrides: dict[str, str
 def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: str) -> list[tuple[str, _Outcome]]:
     outcomes = []
     for line in _lines(step.get("run") or ""):
+        command = _without_comment(line)
         try:
-            raw = _commands(_tokens(line))
+            raw_tokens = _tokens(command)
+            raw = _commands(raw_tokens)
         except ValueError:
             outcomes.append((line, _Outcome("refused", "its quoting cannot be read")))
             continue
-        if "$(" in line or "`" in line:
+        if _assign_line(follower.env, command, raw_tokens):
+            outcomes.append((line, _Outcome("set")))
+            continue
+        if "$(" in command or "`" in command:
             first = raw[0][0] if raw and raw[0] else []
             if first and (first[0] == "export" or all(_ASSIGNMENT.match(word) for word in first)):
                 follower.command(raw, None, group, path)  # the variables are set without a value
@@ -752,7 +1069,8 @@ def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: st
                 outcomes.append((line, _Outcome("refused", "it runs a command substitution")))
             continue
         try:
-            expanded = _commands(_tokens(follower.env.expand(line)))
+            expanded_tokens = _tokens(follower.env.expand(command))
+            expanded = _commands(expanded_tokens)
         except _UnsetError as unset:
             expanded, reason = None, unset.reason
         except ValueError:
@@ -761,8 +1079,11 @@ def _follow_step(follower: _Follower, step: dict[str, Any], group: str, path: st
             reason = ""
             if len(expanded) != len(raw):
                 expanded, reason = None, "a variable holds shell operators"
+        plain_pipeline = expanded is not None and _plain_pipeline(raw_tokens) and _plain_pipeline(expanded_tokens)
         for position, pipeline in enumerate(raw):
-            outcome = follower.command(pipeline, expanded[position] if expanded else None, group, path)
+            outcome = follower.command(
+                pipeline, expanded[position] if expanded else None, group, path, plain_pipeline=plain_pipeline
+            )
             if outcome.state == "refused" and reason and outcome.detail == "its variables have no value":
                 outcome.detail = reason
             outcomes.append((line, outcome))

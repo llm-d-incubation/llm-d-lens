@@ -42,7 +42,7 @@ def command_render(ctx: Context) -> int:
     if blocking:
         raise UsageError(
             f"guide {stack.id} cannot be rendered with these variables",
-            hint=f"Run `llmd stacks {stack.id}` for its variables.",
+            hint=blocking[0].hint or f"Run `llmd stacks {stack.id}` for its variables.",
         )
     print(f"[render] {rendered.command}: {len(rendered.documents)} object(s)", file=sys.stderr)
     if args.output == "json":

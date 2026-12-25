@@ -2,6 +2,7 @@
 
 import json
 import shutil
+from textwrap import indent
 
 import pytest
 
@@ -12,7 +13,7 @@ from lens.guides import Environment, follow, load_guide
 from lens.plan import Options, make_plan
 from lens.process import subprocess_runner
 from lens.render import render
-from lens.sources import resolve_source
+from lens.sources import Source, resolve_source
 
 needs_tools = pytest.mark.skipif(
     shutil.which("helm") is None or (shutil.which("kustomize") is None and shutil.which("kubectl") is None),
@@ -94,6 +95,81 @@ def test_expansion_follows_the_shell():
     assert env.expand("x${A}y$A ${B:-two} '${C}'") == "x1y1 two '${C}'"
     env.assign("D", "$(date)")
     assert env.get("D") is None and "command's output" in env.unknown["D"]
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("${PATH_VALUE%/*}", "one/two"),
+        ("${PATH_VALUE%%/*}", "one"),
+        ("${PATH_VALUE#*/}", "two/file.yaml"),
+        ("${PATH_VALUE##*/}", "file.yaml"),
+        ("${PATH_VALUE%.[xy]a?l}", "one/two/file"),
+        ("${PATH_VALUE%.[x-z]*}", "one/two/file"),
+        ("${PATH_VALUE%.[!x]*}", "one/two/file"),
+        ("${PATH_VALUE%%*.json}", "one/two/file.yaml"),
+        ("${PATH_VALUE##}", "one/two/file.yaml"),
+        ("${PATH_VALUE%*}", "one/two/file.yaml"),
+        ("${PATH_VALUE##*}", ""),
+        ('"${PATH_VALUE##*/}"', '"file.yaml"'),
+        ("'${PATH_VALUE##*/}'", "'${PATH_VALUE##*/}'"),
+    ],
+)
+def test_literal_glob_parameter_expansion(expression, expected):
+    env = Environment()
+    env.set("PATH_VALUE", "one/two/file.yaml")
+    assert env.expand(expression) == expected
+
+
+@pytest.mark.parametrize("operator", ["%", "%%", "#", "##"])
+def test_glob_trim_distinguishes_empty_and_unknown_values(operator):
+    env = Environment()
+    env.set("EMPTY", "")
+    env.unknown["SENSITIVE"] = "not read"
+    env.assign("RESULT", f"${{EMPTY{operator}*}}")
+    assert env.get("RESULT") == ""
+    env.assign("RESULT", f"${{MISSING{operator}*}}")
+    assert env.get("RESULT") is None and env.unknown["RESULT"] == "$MISSING has no value"
+    env.assign("RESULT", f"${{SENSITIVE{operator}*}}")
+    assert env.unknown["RESULT"] == "not read"
+
+
+@pytest.mark.parametrize("pattern", ["$PATTERN", "$(date)", "`date`", '"*"', r"\*", "@(x|y)", "[[:alpha:]]", "[!]"])
+def test_glob_trim_does_not_evaluate_dynamic_or_extended_patterns(pattern):
+    env = Environment()
+    env.set("PATH_VALUE", "one/two")
+    env.set("PATTERN", "*/")
+    env.assign("RESULT", f"${{PATH_VALUE#{pattern}}}")
+    assert env.get("RESULT") is None
+    assert any(reason in env.unknown["RESULT"] for reason in ("literal glob pattern", "command's output"))
+
+
+def test_guide_passes_trimmed_paths_to_helm(llmrepo):
+    guide = load_guide(llmrepo / GUIDE, GUIDE)
+    router = llmrepo / GUIDE / "router"
+    (router / "amd.demo-baseline.values.yaml").write_text("{}\n")
+    guide.data["deploy"]["router_values"][0]["run"] += """
+        export BASENAME=${ROUTER_VALUES##*/} # ${NOT_SET}
+        export LITERAL='${ROUTER_VALUES##*/}'
+        export MIXED='${ROUTER_VALUES##*/}:'"${ROUTER_VALUES##*/}"
+        export ACCELERATOR_VALUES="-f ${ROUTER_VALUES%/*}/amd.${ROUTER_VALUES##*/}"
+        export NOT_SUPPORTED=${ROUTER_VALUES%"*"}
+    """
+    standalone = guide.data["deploy"]["standalone"][0]
+    standalone["run"] = standalone["run"].replace(
+        "-f ${ROUTER_VALUES}", "-f ${ROUTER_VALUES%/*}/${ROUTER_VALUES##*/} ${ACCELERATOR_VALUES}"
+    )
+    result = follow(guide, llmrepo, namespace="team-a", overrides={})
+    assert result.findings == []
+    assert [path.name for path in result.units[0].values] == [
+        "base.values.yaml",
+        "demo-baseline.values.yaml",
+        "amd.demo-baseline.values.yaml",
+    ]
+    assert result.variables["BASENAME"] == "demo-baseline.values.yaml"
+    assert result.variables["LITERAL"] == "${ROUTER_VALUES##*/}"
+    assert result.variables["MIXED"] == "${ROUTER_VALUES##*/}:demo-baseline.values.yaml"
+    assert "NOT_SUPPORTED" not in result.variables
 
 
 @needs_tools
@@ -190,3 +266,273 @@ def test_a_guide_stands_up_and_is_torn_down_in_one_namespace(llmrepo, tmp_path, 
     assert "Removed 8 object(s) of demo-baseline" in capsys.readouterr().out
     assert cluster.names("team-a", "deployments.apps") == []
     assert cluster.get("team-a", "secrets", "llm-d-hf-token") is not None  # the user's Secret stays
+
+
+def _rb_stack(tmp_path, command):
+    guide_dir = tmp_path / "guides" / "rb-demo"
+    guide_dir.mkdir(parents=True)
+    (guide_dir / "guide.yaml").write_text(
+        "name: rb-demo\n"
+        "env:\n"
+        "  static:\n"
+        "    NAMESPACE: demo-ns\n"
+        "deploy:\n"
+        "  rbac:\n"
+        "    - run: |\n" + indent(command, "        ") + "\n",
+        encoding="utf-8",
+    )
+    return find_stack(Source("local", str(tmp_path), tmp_path, "local"), "guides/rb-demo")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "kubectl create rolebinding fma-launcher-pod-state-writer \\\n"
+        "  --role=fma-launcher-pod-state-writer --serviceaccount=${NAMESPACE}:fma-launcher \\\n"
+        "  -n ${NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -",
+        "oc --namespace=${NAMESPACE} create rolebinding fma-launcher-pod-state-writer "
+        "--role fma-launcher-pod-state-writer --serviceaccount ${NAMESPACE}:fma-launcher",
+        "kubectl -n ${NAMESPACE} create rolebinding fma-launcher-pod-state-writer "
+        "--role=fma-launcher-pod-state-writer --serviceaccount=${NAMESPACE}:fma-launcher -n ${NAMESPACE} "
+        "--dry-run=client --output=yaml | oc --namespace=${NAMESPACE} apply --filename=- -n ${NAMESPACE}",
+    ],
+)
+def test_create_rolebinding_is_synthesized_statically(tmp_path, command):
+    rendered = render(_rb_stack(tmp_path, command), runner=None, namespace="team-a")
+    assert not [f for f in rendered.findings if f.severity == "error"]
+    assert len(rendered.documents) == 1
+    rb = rendered.documents[0]
+    assert rb == {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {"name": "fma-launcher-pod-state-writer", "namespace": "team-a"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "fma-launcher-pod-state-writer",
+        },
+        "subjects": [{"kind": "ServiceAccount", "name": "fma-launcher", "namespace": "team-a"}],
+    }
+
+
+def test_clusterrolebinding_is_synthesized_and_skipped_as_admin_part(tmp_path):
+    stack = _rb_stack(
+        tmp_path,
+        "kubectl create clusterrolebinding metrics-reader "
+        "--clusterrole=cluster-monitoring-view "
+        "--serviceaccount=team-a:keda-epp-metrics-reader "
+        "--dry-run=client -o yaml | kubectl apply -f -",
+    )
+    rendered = render(stack, runner=None, namespace="team-a")
+    [binding] = rendered.documents
+    assert binding["kind"] == "ClusterRoleBinding"
+    assert "namespace" not in binding["metadata"]
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "keda-epp-metrics-reader", "namespace": "team-a"}]
+
+    plan = make_plan(
+        stack,
+        Options(namespace="team-a", instance="rb-demo", skip_admin_parts=True),
+        runner=subprocess_runner,
+    )
+    assert not [item for item in plan.documents if item["kind"] == "ClusterRoleBinding"]
+    assert any(
+        item.code == "admin-part-skipped" and "ClusterRoleBinding/metrics-reader" in item.message
+        for item in plan.findings
+    )
+    assert (
+        main(["plan", "guides/rb-demo", "--source", str(tmp_path), "-n", "team-a", "--offline", "--skip-admin-parts"])
+        == 0
+    )
+
+
+_CREATE = "kubectl create rolebinding demo --role=read-only"
+_PREVIEW = " --dry-run=client -o yaml"
+
+
+@pytest.mark.parametrize("mode", ["client", "server"])
+def test_standalone_rolebinding_dry_run_is_not_rendered(tmp_path, mode):
+    stack = _rb_stack(tmp_path, f"{_CREATE} --dry-run={mode} -o yaml\n{_CREATE.replace(' demo ', ' actual ')}")
+    rendered = render(stack, runner=None, namespace="team-a")
+    assert not rendered.findings
+    assert [doc["metadata"]["name"] for doc in rendered.documents] == ["actual"]
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        (_CREATE + " | kubectl apply -f -", "expected --dry-run=client"),
+        (_CREATE + " --dry-run=server -o yaml | kubectl apply -f -", "expected --dry-run=client"),
+        (_CREATE + " --dry-run=client -o name | kubectl apply -f -", "expected --dry-run=client"),
+        (_CREATE + _PREVIEW + " | kubectl apply -f other.yaml", "expected kubectl apply -f -"),
+        (_CREATE + _PREVIEW + " | kubectl apply -f - -f other.yaml", "expected kubectl apply -f -"),
+        (_CREATE + _PREVIEW + " | kubectl apply -f - -n team-b", "namespace team-b"),
+        (_CREATE + _PREVIEW + " | kubectl -n team-b apply -f - -n team-a", "namespace team-b"),
+        (_CREATE + _PREVIEW + " | kubectl --context staging apply -f -", "unsupported option --context"),
+        (_CREATE.replace("kubectl ", "kubectl -n team-b "), "namespace team-b"),
+        (_CREATE.replace("kubectl ", "kubectl -n team-b ") + " -n team-a", "namespace team-b"),
+        (_CREATE.replace("kubectl ", "kubectl --context=staging "), "unsupported option --context"),
+        (_CREATE + " --clusterrole=admin", "exactly one --role or --clusterrole"),
+        (_CREATE + " --dry-run client", "use --dry-run=client or --dry-run=server"),
+        (_CREATE + " --serviceaccount demo", "<namespace>:<name>"),
+        (_CREATE + _PREVIEW + " |& kubectl apply -f -", "plain pipe"),
+        ("false && " + _CREATE, "plain pipe"),
+    ],
+)
+def test_rolebinding_commands_outside_supported_forms_are_refused(tmp_path, command, reason):
+    rendered = render(_rb_stack(tmp_path, command), runner=None, namespace="team-a")
+    assert not rendered.documents
+    [finding] = [item for item in rendered.findings if item.code == "guide-step-not-followed"]
+    assert reason in finding.message
+
+
+@pytest.fixture
+def multi_topology_source(tmp_path):
+    guide = tmp_path / "guides" / "multi"
+    (guide / "split").mkdir(parents=True)
+    (guide / "nested").mkdir()
+    (guide / "env.sh").write_text(
+        'export WORKLOAD="${TOPOLOGY}"\nexport PROVIDER_FROM_ENV="${INFRA_PROVIDER}"\n',
+        encoding="utf-8",
+    )
+    (guide / "guide.yaml").write_text(
+        "name: multi\n"
+        "env:\n"
+        "  static:\n"
+        "    TOPOLOGY: {default: combined, values: [combined, split]}\n"
+        "    INFRA_PROVIDER: {default: base, values: [base, custom/site]}\n"
+        "  source: ['${REPO_ROOT}/guides/multi/env.sh']\n"
+        "deploy:\n"
+        "  workloads:\n"
+        "    - run: kubectl apply -f ${REPO_ROOT}/guides/multi/${WORKLOAD}.yaml\n",
+        encoding="utf-8",
+    )
+    for name in ("combined", "split"):
+        (guide / f"{name}.yaml").write_text(
+            f"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {name}\n",
+            encoding="utf-8",
+        )
+    return Source("local", str(tmp_path), tmp_path, "local")
+
+
+def test_subdirectory_to_multi_topology_guide_requires_an_explicit_choice(multi_topology_source, capsys):
+    source = multi_topology_source
+    stack = find_stack(source, "guides/multi/nested")
+    assert (stack.id, stack.selected_from) == ("guides/multi", "guides/multi/nested")
+    for variables in (None, {"TOPOLOGY": "typo"}):
+        rendered = render(stack, runner=None, variables=variables)
+        assert not rendered.documents
+        [finding] = rendered.findings
+        assert finding.severity == "error" and finding.code == "guide-topology-required"
+        assert "combined, split" in finding.hint
+    direct = render(find_stack(source, "guides/multi"), runner=None)
+    assert [doc["metadata"]["name"] for doc in direct.documents] == ["combined"]
+    selected = render(stack, runner=None, variables={"TOPOLOGY": "split"})
+    assert [doc["metadata"]["name"] for doc in selected.documents] == ["split"]
+    assert any(item.code == "guide-parent-selected" and "TOPOLOGY=split" in item.message for item in selected.findings)
+    inferred = render(find_stack(source, "guides/multi/split"), runner=None)
+    assert [doc["metadata"]["name"] for doc in inferred.documents] == ["split"]
+    from_provider = render(stack, runner=None, variables={"INFRA_PROVIDER": "split/custom/site"})
+    assert [doc["metadata"]["name"] for doc in from_provider.documents] == ["split"]
+    assert from_provider.variables["INFRA_PROVIDER"] == "custom/site"
+    assert from_provider.variables["PROVIDER_FROM_ENV"] == "custom/site"
+    assert from_provider.variables["TOPOLOGY"] == "split"
+    assert [item.code for item in from_provider.findings] == ["guide-parent-selected"]
+    assert (
+        main(
+            [
+                "plan",
+                "guides/multi/nested",
+                "--source",
+                str(source.root),
+                "-n",
+                "team-a",
+                "--offline",
+                "--var",
+                "TOPOLOGY=split",
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert "ConfigMap/split" in output and "ConfigMap/combined" not in output
+    assert "guides/multi/nested resolves to guide guides/multi with TOPOLOGY=split" in output
+    assert main(["plan", "guides/multi/split", "--source", str(source.root), "-n", "team-a", "--offline"]) == 0
+    assert "guides/multi/split resolves to guide guides/multi with TOPOLOGY=split" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("directory", "variables", "signals"),
+    [
+        ("split", {"TOPOLOGY": "combined"}, ("TOPOLOGY=combined", "guides/multi/split")),
+        ("split", {"INFRA_PROVIDER": "combined/base"}, ("INFRA_PROVIDER=combined/base", "guides/multi/split")),
+        (
+            "nested",
+            {"TOPOLOGY": "combined", "INFRA_PROVIDER": "split/base"},
+            ("TOPOLOGY=combined", "INFRA_PROVIDER=split/base"),
+        ),
+    ],
+)
+def test_parent_guide_rejects_conflicting_topology_selectors(multi_topology_source, directory, variables, signals):
+    stack = find_stack(multi_topology_source, f"guides/multi/{directory}")
+    rendered = render(stack, runner=None, variables=variables)
+    assert not rendered.documents
+    [finding] = rendered.findings
+    assert (finding.severity, finding.code) == ("error", "guide-topology-conflict")
+    assert all(signal in finding.message for signal in signals)
+
+
+def test_parent_guide_accepts_agreeing_topology_selectors(multi_topology_source):
+    stack = find_stack(multi_topology_source, "guides/multi/split")
+    rendered = render(stack, runner=None, variables={"TOPOLOGY": "split", "INFRA_PROVIDER": "split/custom/site"})
+    assert [doc["metadata"]["name"] for doc in rendered.documents] == ["split"]
+    assert [item.code for item in rendered.findings] == ["guide-parent-selected"]
+
+
+def test_parent_guide_rejects_provider_prefix_without_a_provider(multi_topology_source):
+    stack = find_stack(multi_topology_source, "guides/multi/nested")
+    rendered = render(stack, runner=None, variables={"INFRA_PROVIDER": "split/"})
+    assert not rendered.documents
+    assert [item.code for item in rendered.findings] == ["guide-provider-required"]
+
+
+def test_parent_guide_rejects_topology_changed_by_its_environment(multi_topology_source):
+    stack = find_stack(multi_topology_source, "guides/multi/split")
+    with (stack.path / "env.sh").open("a", encoding="utf-8") as script:
+        script.write("export TOPOLOGY=combined\n")
+    rendered = render(stack, runner=None)
+    assert not rendered.documents
+    [finding] = rendered.findings
+    assert finding.code == "guide-topology-conflict"
+    assert "changed TOPOLOGY from 'split' to 'combined'" in finding.message
+
+
+def test_undeclared_optional_caller_variables_are_ignored(llmrepo):
+    result = followed(llmrepo, VARIANT="cpu", CONNECTOR="nixl", MODEL="Qwen/Qwen3-0.6B")
+    assert not [finding for finding in result.findings if finding.severity == "error"]
+    assert "VARIANT" not in result.variables
+
+
+def test_connector_combines_with_infra_provider_when_undeclared(tmp_path):
+    guide_dir = tmp_path / "guides/pd"
+    (guide_dir / "nixl/base").mkdir(parents=True)
+    (guide_dir / "nixl/base/deploy.yaml").write_text(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: pd-cfg\n",
+        encoding="utf-8",
+    )
+    (guide_dir / "guide.yaml").write_text(
+        """
+env:
+  static:
+    INFRA_PROVIDER:
+      default: base
+      values: [base, nixl/base]
+deploy:
+  workloads:
+    - run: kubectl apply -n "${NAMESPACE}" -f "${REPO_ROOT}/guides/pd/${INFRA_PROVIDER}/deploy.yaml"
+""",
+        encoding="utf-8",
+    )
+    stack = find_stack(Source("local", str(tmp_path), tmp_path, "local"), "guides/pd")
+    rendered = render(stack, runner=None, variables={"INFRA_PROVIDER": "base", "CONNECTOR": "nixl"})
+    assert not [finding for finding in rendered.findings if finding.severity == "error"]
+    assert [doc["metadata"]["name"] for doc in rendered.documents] == ["pd-cfg"]

@@ -41,6 +41,7 @@ class Stack:
     id: str  # the path in the source, e.g. guides/optimized-baseline
     kind: str  # guide | kustomize | manifests
     source: Source
+    selected_from: str = ""  # a subdirectory that resolved to its parent guide
 
     @property
     def path(self) -> Path:
@@ -240,8 +241,10 @@ def source_stacks(source: Source, runner: Runner, prefix: str = "") -> list[Stac
 
 def find_stack(source: Source, reference: str, *, runner: Runner | None = None, listed=None) -> Stack:
     """A stack by its path in the source: a guide, a kustomize unit, a directory of manifests, or one
-    file. A path the source does not have is looked up among the listed stacks (``listed``, or
-    :func:`list_stacks` with ``runner``) by the end of their path: ``optimized-baseline`` finds
+    file. A directory with none of those walks up to the nearest parent directory that has a
+    ``guide.yaml`` below the checkout root, keeping the selected subdirectory for guide variant checks.
+    A path the source does not have is looked up among the listed stacks (``listed``,
+    or :func:`list_stacks` with ``runner``) by the end of their path: ``optimized-baseline`` finds
     ``guides/optimized-baseline`` when no other listed stack ends the same way."""
     reference = reference.strip().strip("/")
     if not reference:
@@ -258,13 +261,22 @@ def find_stack(source: Source, reference: str, *, runner: Runner | None = None, 
                 + ", ".join(stack.id for stack in found),
                 hint="Name one by more of its path.",
             )
-    identifier = path.relative_to(source.root.resolve()).as_posix()
+    root = source.root.resolve()
+    identifier = path.relative_to(root).as_posix()
     if path.is_dir() and (path / GUIDE_FILE).is_file():
         return Stack(id=identifier, kind="guide", source=source)
     if path.is_dir() and kustomization_file(path):
         return Stack(id=identifier, kind="kustomize", source=source)
     if path.exists() and manifest_files(path):
         return Stack(id=identifier, kind="manifests", source=source)
+    if path.is_dir():
+        for parent in path.parents:
+            if parent == root or not parent.is_relative_to(root):
+                break
+            if (parent / GUIDE_FILE).is_file():
+                return Stack(
+                    id=parent.relative_to(root).as_posix(), kind="guide", source=source, selected_from=identifier
+                )
     if path.exists():
         raise UsageError(f"{reference} holds no Kubernetes manifests and no {GUIDE_FILE}")
     raise NotFoundError(
