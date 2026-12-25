@@ -585,8 +585,8 @@ async def test_get_status_passes_reused_detection_for_managed_mode(monkeypatch):
     )
     monkeypatch.setattr(
         stack_service,
-        "expected_dashboard_names",
-        AsyncMock(return_value=runner.dashboard_names),
+        "_dashboard_expectations",
+        AsyncMock(return_value={"expected_dashboards": runner.dashboard_names}),
     )
     monkeypatch.setattr(stack_service, "operations", SimpleNamespace(active_id=lambda *_args: None))
     monkeypatch.setattr("llm_d_lens.cluster.guard.load_plan", lambda _cluster_id: None)
@@ -2915,7 +2915,7 @@ async def test_cluster_stack_custom_monitoring_namespace_resolution_and_registry
     monkeypatch.setattr(stack_service, "discover_cluster_stack", fake_discover)
     monkeypatch.setattr(stack_service, "_runner", lambda _cid: object())
     monkeypatch.setattr(stack_service.operations, "active_id", lambda *_a: None)
-    monkeypatch.setattr(stack_service, "expected_dashboard_names", lambda _cid=None: _async_val([]))
+    monkeypatch.setattr(stack_service, "_dashboard_expectations", AsyncMock(return_value={"expected_dashboards": []}))
     monkeypatch.setattr(stack_service.runner, "executable", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(stack_service, "installer_path", lambda _cid=None: _async_val(installer_script))
     monkeypatch.setattr(stack_service, "read_and_persist_monitoring_marker", lambda _cid: _async_val(None))
@@ -3140,7 +3140,7 @@ async def test_online_install_reinstall_preserves_nodeports_applies_rbac_and_upd
 
     reconcile_runner = ReconcileRunner()
     monkeypatch.setattr(stack_service, "_runner", lambda _cid: reconcile_runner)
-    monkeypatch.setattr(stack_service, "expected_dashboard_names", lambda _cid=None: _async_val([]))
+    monkeypatch.setattr(stack_service, "_dashboard_expectations", AsyncMock(return_value={"expected_dashboards": []}))
     monkeypatch.setattr(
         stack_service,
         "discover_cluster_stack",
@@ -4927,3 +4927,207 @@ exit 0
         assert f'namespace: "{placement}"' in applied
         deleted = deleted_path.read_text(encoding="utf-8").splitlines()
         assert deleted == [f"{legacy}|{placement}"]
+
+
+@pytest.mark.parametrize("scenario", ["legacy", "repeat", "edited", "legacy-edited", "foreign", "unknown", "denied"])
+@pytest.mark.asyncio
+async def test_guarded_dashboard_upgrades(monkeypatch, scenario):
+    import yaml
+
+    from llm_d_lens.monitoring.cluster_stack import service
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(namespace="grafana", label="grafana_dashboard", label_value="1")
+    monkeypatch.setattr(service, "dashboards_dir", AsyncMock(return_value=None))
+    monkeypatch.setattr("llm_d_lens.monitoring.service_links.grafana_dashboard_placement", lambda *a, **kw: placement)
+    live = service._overview_dashboard_manifest("grafana", placement=placement, cluster_id="demo")
+    metadata = live["metadata"]
+    if scenario.startswith("legacy"):
+        live["data"]["llm-d-overview.json"] = '{"title":"old"}'
+        metadata["annotations"] = {"kubectl.kubernetes.io/last-applied-configuration": json.dumps(live)}
+        metadata["managedFields"] = [
+            {
+                "manager": "kubectl-client-side-apply",
+                "operation": "Update",
+                "fieldsV1": {"f:data": {"f:llm-d-overview.json": {}}},
+            }
+        ]
+    elif scenario != "unknown":
+        service._dashboard_write(live, None)
+    metadata["resourceVersion"] = "42"
+    if scenario.endswith("edited"):
+        live["data"]["llm-d-overview.json"] = "edited"
+    if scenario == "foreign":
+        metadata["labels"]["llm-d-prism.io/cluster-id"] = "other"
+    runner = AsyncMock()
+    runner.run.side_effect = [_result([], stdout=json.dumps(live), returncode=int(scenario == "denied")), _result([])]
+    apply = service.apply_cluster_dashboards(
+        "demo", monitoring_namespace="monitoring", lens_namespace=None, runner=runner
+    )
+    if scenario not in ("legacy", "repeat"):
+        with pytest.raises(RuntimeError, match="grafana/llm-d-overview"):
+            await apply
+        assert runner.run.call_count == 1
+        return
+    await apply
+    command = runner.run.call_args.args[0]
+    assert ("--force-conflicts" in command) == (scenario == "legacy")
+    assert "--field-manager=lens-grafana-dashboards" in command
+    updated = yaml.safe_load(runner.run.call_args.kwargs["input"])
+    assert updated["metadata"]["resourceVersion"] == "42"
+    assert updated["metadata"]["annotations"][service._DASHBOARD_CHECKSUM] == service._dashboard_digest(updated["data"])
+
+
+@pytest.mark.parametrize("scenario", ["legacy", "repeat", "edited", "foreign", "denied"])
+def test_guarded_dashboard_script(tmp_path, scenario):
+    import yaml
+
+    from llm_d_lens.monitoring.cluster_stack import service
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(namespace="grafana", label="grafana_dashboard", label_value="1")
+    manifest = service._overview_dashboard_manifest("grafana", placement=placement, cluster_id="demo")
+    script = service._dashboard_script([manifest])
+    stub = r"""set -euo pipefail
+kubectl() {
+  case "$1" in
+    get)
+      case "$SCENARIO" in
+        denied) return 1 ;;
+        foreign) printf UNVERIFIED ;;
+        legacy) printf '42 - CSA\nold' ;;
+        repeat) printf '42 %s \nold' "$CHECKSUM" ;;
+        edited) printf '42 %s \nedited' "$CHECKSUM" ;;
+      esac ;;
+    create) cat >/dev/null; printf old ;;
+    apply) echo "$*" >&2; cat ;;
+  esac
+}
+"""
+    result = subprocess.run(
+        ["bash", "-s"],
+        input=stub + script,
+        text=True,
+        capture_output=True,
+        env={
+            "TMP_DIR": str(tmp_path),
+            "SCENARIO": scenario,
+            "CHECKSUM": service._dashboard_digest({"dashboard.json": "old"}),
+        },
+    )
+    if scenario in ("legacy", "repeat"):
+        assert result.returncode == 0, result.stderr
+        assert ("--force-conflicts" in result.stderr) == (scenario == "legacy")
+        assert yaml.safe_load(result.stdout)["metadata"]["resourceVersion"] == "42"
+    else:
+        assert result.returncode != 0 and not result.stdout
+        assert "grafana/llm-d-overview" in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_dashboard_preserves_foreign_configmap(monkeypatch):
+    from llm_d_lens.monitoring.cluster_stack import service
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    placement = GrafanaDashboardPlacement(namespace="grafana", label="dashboard", label_value="1")
+    monkeypatch.setattr(service, "dashboards_dir", AsyncMock(return_value=None))
+    monkeypatch.setattr("llm_d_lens.monitoring.service_links.grafana_dashboard_placement", lambda *a, **kw: placement)
+    runner = AsyncMock()
+    runner.run.return_value = _result([], stdout=json.dumps({"metadata": {"name": "llm-d-overview"}}))
+    with pytest.raises(RuntimeError, match="llm-d-overview"):
+        await service.apply_cluster_dashboards(
+            "demo", monitoring_namespace="monitoring", lens_namespace=None, runner=runner
+        )
+    assert all(call.args[0][1] == "get" for call in runner.run.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_large_dashboard_avoids_client_side_last_applied_annotation(monkeypatch, tmp_path):
+    import yaml
+
+    from llm_d_lens.monitoring.cluster_stack import service
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement
+
+    content = json.dumps({"description": "x" * (256 * 1024)})
+    (tmp_path / "large.json").write_text(content, encoding="utf-8")
+    placement = GrafanaDashboardPlacement(namespace="grafana", label="dashboard", label_value="1")
+    monkeypatch.setattr(service, "dashboards_dir", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr("llm_d_lens.monitoring.service_links.grafana_dashboard_placement", lambda *a, **kw: placement)
+    runner = AsyncMock()
+    runner.run.return_value = _result([])
+    await service.apply_cluster_dashboards(
+        "demo", monitoring_namespace="monitoring", lens_namespace="lens-x", runner=runner
+    )
+    argv = runner.run.call_args.args[0]
+    manifests = list(yaml.safe_load_all(runner.run.call_args.kwargs["input"]))
+    large = next(item for item in manifests if item["metadata"]["name"] == "large")
+    assert large["data"]["dashboard.json"] == content
+    assert large["metadata"]["namespace"] == "grafana"
+    assert len(json.dumps(large).encode()) > 256 * 1024
+    assert "--server-side" in argv
+    assert "--force-conflicts" not in argv
+
+    script = service.render_monitoring_stack_script(extra_dashboards={"large": content})
+    _assert_bash_syntax(script)
+    assert "LENS_DASHBOARDS" in script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "inventory", "expected", "stack"),
+    [
+        (0, "complete", "ready", "ready"),
+        (0, "partial", "degraded", "degraded"),
+        (0, "edited", "degraded", "degraded"),
+        (0, "", "missing", "degraded"),
+        (1, "", "unknown", "ready"),
+    ],
+)
+async def test_reused_stack_reports_missing_dashboards_only_after_successful_read(
+    monkeypatch, tmp_path, code, inventory, expected, stack
+):
+    from types import SimpleNamespace
+
+    from llm_d_lens.monitoring.cluster_stack import service
+    from llm_d_lens.monitoring.service_links import GrafanaDashboardPlacement, MonitoringAccessResult
+
+    snapshot = SimpleNamespace(
+        namespace="monitoring",
+        status="ready",
+        message="Endpoints are healthy",
+        components=[
+            SimpleNamespace(name="grafana", status="ready"),
+            SimpleNamespace(name="llm_d_dashboards", status="unknown"),
+        ],
+    )
+    monkeypatch.setattr(service, "_safe_monitoring_settings", lambda *_: {"monitoring_mode": "existing"})
+    access = MonitoringAccessResult(reachable=True, access_mode="admin", can_manage=True, context="test")
+    monkeypatch.setattr(service, "probe_monitoring_access", AsyncMock(return_value=access))
+    monkeypatch.setattr(service, "discover_cluster_stack_via_http", AsyncMock(return_value=snapshot))
+    (tmp_path / "large.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(service, "dashboards_dir", AsyncMock(return_value=tmp_path))
+    placement = GrafanaDashboardPlacement(namespace="grafana", label="dashboard", label_value="yes")
+    monkeypatch.setattr("llm_d_lens.monitoring.service_links.grafana_dashboard_placement", lambda *a, **kw: placement)
+    items, _ = await service.cluster_dashboard_manifests("demo", monitoring_namespace="monitoring")
+    if inventory == "edited":
+        items[1]["data"]["dashboard.json"] = "edited"
+    elif inventory == "partial":
+        items.pop()
+    elif not inventory:
+        items.clear()
+    runner = AsyncMock()
+    runner.run.return_value = _result([], stdout=json.dumps({"items": items}), returncode=code)
+    monkeypatch.setattr(service, "_runner", lambda _: runner)
+
+    result = await service.get_status("monitoring", cluster_id="demo")
+
+    dashboards = next(component for component in result.components if component.name == "llm_d_dashboards")
+    assert dashboards.status == expected
+    assert result.status == stack
+    argv = runner.run.call_args.args[0]
+    assert "grafana" in argv and "dashboard=yes" in argv and "--all-namespaces" not in argv
+    if expected == "degraded":
+        assert (dashboards.ready, dashboards.desired) == (1, 2)
+        assert "large" in dashboards.diagnostics[0].message
+        if inventory == "edited":
+            assert dashboards.diagnostics[0].code == "DASHBOARDS_OUT_OF_SYNC"

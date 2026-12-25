@@ -47,6 +47,7 @@ from llm_d_lens.monitoring.deployment.service import (
 )
 from llm_d_lens.monitoring.prometheus import invalidate_prometheus_endpoint_cache
 from llm_d_lens.monitoring.service_links import (
+    GrafanaDashboardPlacement,
     _load_cluster_plan_preserving_monitoring,
     grafana_dashboard_placement,
     invalidate_monitoring_access_cache,
@@ -77,6 +78,7 @@ from llm_d_lens.monitoring.service_links import (
 )
 
 from .discovery import (
+    _dashboard_component,
     discover_cluster_stack,
     discover_cluster_stack_non_admin,
     discover_cluster_stack_via_http,
@@ -358,6 +360,39 @@ def _invalidate_cluster_monitoring_cache(cluster_id: str | None) -> None:
         invalidate(cluster_id)
 
 
+async def _check_reused_dashboards(snapshot: ClusterStackStatusResponse, cluster_id: str) -> None:
+    """An HTTP health check cannot tell whether the Grafana sidecar received our dashboards."""
+    if not any(c.name == "grafana" and c.status == "ready" for c in snapshot.components):
+        return
+    from llm_d_lens.monitoring.service_links import resolve_grafana_namespace  # noqa: PLC0415
+
+    manifests, placement = await cluster_dashboard_manifests(
+        cluster_id,
+        monitoring_namespace=snapshot.namespace,
+        grafana_namespace=resolve_grafana_namespace(cluster_id, fallback=snapshot.namespace),
+        lens_namespace=_lens_namespace(cluster_id),
+    )
+    if not placement.sidecar:
+        return
+    selector = f"{placement.label}={placement.label_value}"
+    try:
+        result = await _runner(cluster_id).run(
+            ["kubectl", "get", "configmaps", "-n", placement.namespace, "-l", selector, "-o", "json"],
+            timeout=10,
+        )
+        if result.returncode != 0:
+            return
+        inventory = json.loads(result.stdout)["items"]
+        dashboards = _dashboard_component(inventory, dashboard_configmap_names(cluster_id), manifests)
+    except Exception:  # noqa: BLE001 - a failed inventory must not turn HTTP health into a stack outage
+        logger.debug("Dashboard inventory unavailable for cluster %s", cluster_id, exc_info=True)
+        return
+    snapshot.components = [dashboards if c.name == "llm_d_dashboards" else c for c in snapshot.components]
+    if dashboards.status != "ready" and snapshot.status == "ready":
+        snapshot.status = "degraded"
+        snapshot.message = dashboards.diagnostics[0].message
+
+
 async def get_status(namespace: str | None = None, *, cluster_id: str | None = None) -> ClusterStackStatusResponse:
     settings = _safe_monitoring_settings(cluster_id)
     if cluster_id and settings:
@@ -395,7 +430,7 @@ async def get_status(namespace: str | None = None, *, cluster_id: str | None = N
                 settings=settings,
             )
         if access.access_mode == "admin" and (settings or {}).get("monitoring_mode") == "existing":
-            return await discover_cluster_stack_via_http(
+            snapshot = await discover_cluster_stack_via_http(
                 namespace,
                 cluster_id,
                 context=access.context,
@@ -404,11 +439,13 @@ async def get_status(namespace: str | None = None, *, cluster_id: str | None = N
                 can_manage=True,
                 allow_port_forward=True,
             )
+            await _check_reused_dashboards(snapshot, cluster_id)
+            return snapshot
 
     snapshot = await discover_cluster_stack(
         namespace,
         _runner(cluster_id),
-        expected_dashboards=await expected_dashboard_names(cluster_id),
+        **await _dashboard_expectations(cluster_id, namespace),
         **_monitoring_discovery_inputs(cluster_id, namespace, settings),
     )
     snapshot.access_mode = "admin"
@@ -962,7 +999,7 @@ async def verify_status(namespace: str | None = None, *, cluster_id: str | None 
     snapshot = await discover_cluster_stack(
         resolved_ns,
         active_runner,
-        expected_dashboards=await expected_dashboard_names(cluster_id),
+        **await _dashboard_expectations(cluster_id, resolved_ns),
         **_monitoring_discovery_inputs(
             cluster_id,
             resolved_ns,
@@ -1186,6 +1223,7 @@ def _render_online_installer_script(
     grafana_in_stack = graf_ns == mon_ns
     prom_np, graf_np = _resolve_configured_node_ports_for_cluster(cluster_id)
     stack_script = render_monitoring_stack_script(
+        cluster_id=cluster_id,
         namespace=mon_ns,
         release=KUBE_PROMETHEUS_STACK_RELEASE,
         prometheus_node_port=prom_np,
@@ -1669,6 +1707,176 @@ async def cluster_dashboard_manifests(
     return manifests, placement
 
 
+async def _dashboard_expectations(cluster_id: str | None, namespace: str) -> dict[str, Any]:
+    if not cluster_id:
+        return {"expected_dashboards": await expected_dashboard_names(cluster_id)}
+    from llm_d_lens.monitoring.service_links import resolve_grafana_namespace  # noqa: PLC0415
+
+    manifests, _ = await cluster_dashboard_manifests(
+        cluster_id,
+        monitoring_namespace=namespace,
+        lens_namespace=_lens_namespace(cluster_id),
+        grafana_namespace=resolve_grafana_namespace(cluster_id, fallback=namespace),
+    )
+    return {"expected_dashboards": dashboard_configmap_names(cluster_id), "dashboard_manifests": manifests}
+
+
+_DASHBOARD_CHECKSUM = "llm-d-prism.io/dashboard-checksum"
+_DASHBOARD_APPLY = ["kubectl", "apply", "--server-side", "--field-manager=lens-grafana-dashboards"]
+
+
+def _dashboard_digest(data: dict[str, str]) -> str:
+    return hashlib.sha256(next(iter(data.values())).encode()).hexdigest()
+
+
+def _dashboard_write(manifest: dict[str, Any], current: dict[str, Any] | None) -> list[str]:
+    metadata = manifest["metadata"]
+    labels = metadata["labels"]
+    checksum = _DASHBOARD_CHECKSUM
+    command = _DASHBOARD_APPLY.copy()
+
+    if current is not None:
+        live = current["metadata"]
+        annotations = live.get("annotations", {})
+        owners = (
+            "app.kubernetes.io/managed-by",
+            "llm-d-prism.io/monitoring",
+            "llm-d-prism.io/component",
+            "llm-d-prism.io/cluster-id",
+        )
+
+        def matches(candidate):
+            return all(candidate.get(key) == metadata[key] for key in ("name", "namespace")) and all(
+                labels.get(key) and candidate.get("labels", {}).get(key) == labels[key] for key in owners
+            )
+
+        if not matches(live) or live.get("ownerReferences") or not live.get("resourceVersion"):
+            raise ValueError("cannot confirm Lens cluster ownership")
+        data = current.get("data", {})
+        if data.keys() != manifest["data"].keys() or current.get("binaryData"):
+            raise ValueError("unexpected dashboard keys")
+        if checksum in annotations and annotations[checksum] != _dashboard_digest(data):
+            raise ValueError("dashboard content was modified")
+        legacy = any(
+            entry.get("manager") == "kubectl-client-side-apply"
+            and entry.get("operation") == "Update"
+            and all("f:" + key in entry.get("fieldsV1", {}).get("f:data", {}) for key in data)
+            for entry in live.get("managedFields", [])
+        )
+        placement_changed = any(
+            live.get(field, {}).get(key) != value
+            for field in ("labels", "annotations")
+            for key, value in metadata.get(field, {}).items()
+        )
+        if checksum not in annotations or (legacy and (data != manifest["data"] or placement_changed)):
+            previous = json.loads(annotations.get("kubectl.kubernetes.io/last-applied-configuration", "{}"))
+            prior = previous.get("metadata", {})
+            if not legacy or not matches(prior) or previous.get("data") != data:
+                raise ValueError("cannot verify previous Lens dashboard content")
+            for field in ("labels", "annotations"):
+                for key, value in metadata.get(field, {}).items():
+                    actual = live.get(field, {}).get(key)
+                    if actual is not None and actual not in (value, prior.get(field, {}).get(key)):
+                        raise ValueError("dashboard placement was modified")
+            command.append("--force-conflicts")
+        metadata["resourceVersion"] = live["resourceVersion"]
+    metadata.setdefault("annotations", {})[checksum] = _dashboard_digest(manifest["data"])
+    return [*command, "-f", "-"]
+
+
+def _dashboard_read(metadata: dict[str, Any]) -> list[str]:
+    return [
+        "kubectl",
+        "get",
+        "configmap",
+        metadata["name"],
+        "-n",
+        metadata["namespace"],
+        "--ignore-not-found",
+        "--show-managed-fields",
+        "-o",
+        "json",
+    ]
+
+
+def _dashboard_script(manifests: list[dict[str, Any]]) -> str:
+    lines = [
+        r"""lens_dashboard() {
+    local template=$3 prior=$4 desired_checksum=$5 version checksum legacy actual snapshot
+    local -a force=() get=(kubectl get configmap "$1" -n "$2" --show-managed-fields)
+    local live="$TMP_DIR/dashboard.live" desired="$TMP_DIR/dashboard.yaml"
+    base64 -d > "$desired" || return 1
+    "${get[@]}" --ignore-not-found -o "go-template=$template" > "$live" || return 1
+    if [[ -s "$live" ]]; then
+        read -r version checksum legacy < "$live" || return 1
+        [[ $version =~ ^[0-9]+$ ]] || return 1
+        actual=$(tail -n +2 "$live" | sha256sum) || return 1
+        [[ $checksum == - || $checksum == "${actual%% *}" ]] || return 1
+        if [[ $legacy == *CSA* && $checksum != "$desired_checksum" ]]; then
+            snapshot="{{if eq .metadata.resourceVersion \"$version\"}}"
+            snapshot+='{{index .metadata.annotations "kubectl.kubernetes.io/last-applied-configuration"}}{{end}}'
+            "${get[@]}" -o "go-template=$snapshot" |
+                kubectl create --dry-run=client --validate=false -f - -o "go-template=$prior" \
+                    > "$live.previous" || return 1
+            [[ $(sha256sum < "$live.previous") == "$actual" ]] || return 1
+            force=(--force-conflicts)
+        elif [[ $checksum == - ]]; then
+            return 1
+        fi
+        sed -i "/^metadata:$/a\\  resourceVersion: \"$version\"" "$desired" || return 1
+    fi""",
+        f'  {shlex.join(_DASHBOARD_APPLY)} "${{force[@]}}" -f - < "$desired"',
+        "}",
+        "dashboard_failed=0",
+    ]
+    for manifest in manifests:
+        metadata = manifest["metadata"]
+        name, namespace = metadata["name"], metadata["namespace"]
+        key = next(iter(manifest["data"]))
+        _dashboard_write(manifest, None)
+        conditions = [
+            f'(eq .metadata.name "{name}")',
+            f'(eq .metadata.namespace "{namespace}")',
+            "(not .metadata.ownerReferences)",
+            "(not .binaryData)",
+            "(eq (len .data) 1)",
+            f'(index .data "{key}")',
+        ]
+        conditions.extend(
+            f'(eq (index .metadata.labels "{label}") "{value}")' for label, value in metadata["labels"].items()
+        )
+        if "llm-d-prism.io/cluster-id" not in metadata["labels"]:
+            conditions.append("false")
+        guard = "{{if and " + " ".join(conditions) + "}}"
+        content = '{{index .data "' + key + '"}}{{else}}UNVERIFIED{{end}}'
+        template = (
+            guard
+            + '{{.metadata.resourceVersion}} {{with .metadata.annotations}}{{with index . "'
+            + _DASHBOARD_CHECKSUM
+            + '"}}{{.}}{{else}}-{{end}}{{else}}-{{end}} '
+            '{{range .metadata.managedFields}}{{if and (eq .manager "kubectl-client-side-apply") '
+            '(eq .operation "Update")}}{{range $field, $_ := index .fieldsV1 "f:data"}}{{if eq $field "f:'
+            + key
+            + '"}}CSA{{end}}{{end}}{{end}}{{end}}\n'
+            + content
+        )
+        encoded = base64.b64encode(yaml_dumps(manifest, sort_keys=False).encode()).decode()
+        command = shlex.join(
+            ["lens_dashboard", name, namespace, template, guard + content, metadata["annotations"][_DASHBOARD_CHECKSUM]]
+        )
+        lines.extend(
+            [
+                f"{command} <<'LENS_DASHBOARDS' || {{",
+                encoded,
+                "LENS_DASHBOARDS",
+                f"  echo 'Dashboard not updated: {namespace}/{name} (check access, ownership and content)' >&2",
+                "  dashboard_failed=1",
+                "}",
+            ]
+        )
+    return "\n".join([*lines, "[[ $dashboard_failed == 0 ]] || exit 1"])
+
+
 async def apply_cluster_dashboards(
     cluster_id: str | None,
     *,
@@ -1691,11 +1899,21 @@ async def apply_cluster_dashboards(
             placement.reason or "the Grafana dashboard sidecar is not discoverable",
         )
         return placement
-    document = yaml_dumps_all(manifests, sort_keys=False)
-    result = await runner.run(["kubectl", "apply", "-f", "-"], input=document, timeout=60)
-    if getattr(result, "returncode", 1) != 0:
-        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
-        raise RuntimeError(detail or "Could not apply Lens Grafana dashboards")
+    errors = []
+    for manifest in manifests:
+        metadata = manifest["metadata"]
+        try:
+            result = await runner.run(_dashboard_read(metadata), timeout=10)
+            if result.returncode:
+                raise ValueError(result.stderr or "cannot read ConfigMap")
+            command = _dashboard_write(manifest, json.loads(result.stdout) if result.stdout.strip() else None)
+            result = await runner.run(command, input=yaml_dumps(manifest, sort_keys=False), timeout=60)
+            if result.returncode:
+                raise ValueError(result.stderr or "cannot apply ConfigMap")
+        except (ValueError, KeyError, TypeError, AttributeError, TimeoutError) as exc:
+            errors.append(f"{metadata['namespace']}/{metadata['name']}: {exc}")
+    if errors:
+        raise RuntimeError("Grafana dashboards not updated: " + "; ".join(errors))
     return placement
 
 
@@ -2058,6 +2276,7 @@ def render_grafana_script(
 
 def render_monitoring_stack_script(
     *,
+    cluster_id: str | None = None,
     namespace: str = "llm-d-monitoring",
     release: str = KUBE_PROMETHEUS_STACK_RELEASE,
     prometheus_node_port: int | None = None,
@@ -2109,9 +2328,8 @@ def render_monitoring_stack_script(
         else legacy_values_yaml
     )
     rbac_yaml = _metrics_reader_rbac_yaml(mon_ns)
-    overview_json = json.dumps(_overview_dashboard_manifest(mon_ns))
-
-    extra_dashboard_lines: list[str] = []
+    placement = GrafanaDashboardPlacement(namespace=mon_ns, label="grafana_dashboard", label_value="1")
+    dashboards = [_overview_dashboard_manifest(mon_ns, placement=placement, cluster_id=cluster_id)]
     if extra_dashboards:
         for dash_name, dash_content in sorted(extra_dashboards.items()):
             validated_name = validate_namespace(dash_name)
@@ -2125,13 +2343,12 @@ def render_monitoring_stack_script(
                     "namespace": mon_ns,
                     "labels": {
                         "grafana_dashboard": "1",
-                        "app.kubernetes.io/managed-by": "llm-d-prism",
+                        **placement.owned_labels(cluster_id),
                     },
                 },
                 "data": {"dashboard.json": dash_content},
             }
-            encoded = base64.b64encode(yaml_dumps(manifest, sort_keys=False).encode("utf-8")).decode("ascii")
-            extra_dashboard_lines.append(f"printf '%s\\n' {shlex.quote(encoded)} | base64 -d | kubectl apply -f -")
+            dashboards.append(manifest)
 
     sed_expr = (
         'sed -e "s/[\'\\"]*__OP_ENABLED__[\'\\"]*/${OP_ENABLED}/g" '
@@ -2389,10 +2606,7 @@ def render_monitoring_stack_script(
         rbac_yaml,
         "LENS_METRICS_READER_RBAC",
         "",
-        "kubectl apply -f - <<'LENS_OVERVIEW_DASHBOARD'",
-        overview_json,
-        "LENS_OVERVIEW_DASHBOARD",
-        *extra_dashboard_lines,
+        _dashboard_script(dashboards),
         "",
         (
             'PROM_SVC="$(kubectl get svc -n "$MONITORING_NS" '
@@ -3072,6 +3286,7 @@ def render_monitoring_bundle_script(
     sections: list[str] = ["#!/usr/bin/env bash", "set -euo pipefail", "umask 077"]
     if mode == "managed":
         stack_script = render_monitoring_stack_script(
+            cluster_id=cluster_id,
             namespace=mon_ns,
             prometheus_node_port=prometheus_node_port,
             grafana_node_port=None if not grafana_in_stack else grafana_node_port,

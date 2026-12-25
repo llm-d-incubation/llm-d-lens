@@ -200,6 +200,10 @@ import TabItem from '@theme/TabItem';
 
 ### 获取集群监控技术栈状态
 
+对于复用的监控栈，Grafana 健康时，管理员视图会检查边车目标命名空间的仪表盘 ConfigMap。清单不完整时会返回 `DASHBOARDS_PARTIAL` 或 `DASHBOARDS_MISSING`，并将原本 `ready` 的监控栈标记为 `degraded`。无权限或无法读取时，`llm_d_dashboards` 保持 `unknown`。
+
+对于托管和复用的监控栈，`DASHBOARDS_OUT_OF_SYNC` 表示 ConfigMap 的数据、校验值、归属或放置位置与 Lens 预期不符。这些仪表盘不计入 `ready` 数量。安装脚本需要 `sha256sum`，并使用服务端应用。只有通过验证的旧版 Lens 仪表盘才允许强制转移字段所有权。
+
 检查集群级别的 Prometheus/Grafana 监控技术栈（kube-prometheus-stack）是否已安装并就绪。复用的栈按组件类型发现，而不只依赖 Lens 的 `instance=llmd` 标签；Prometheus/Alertmanager 通过其 CR 管理的 StatefulSet/Pod 识别，dashboard 从 Grafana sidecar 的 placement 命名空间读取（回退到 Lens 命名空间），使用 sidecar 标签。无法判断的组件返回 `unknown`，不计入聚合状态的失败。
 
 <Tabs>

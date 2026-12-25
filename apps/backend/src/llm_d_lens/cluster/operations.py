@@ -2781,6 +2781,7 @@ def _monitoring_operations(plan: ProvisioningPlan, *, cluster_id: str | None = N
                     kind="command",
                     argv=("bash", "-s"),
                     stdin=render_monitoring_stack_script(
+                        cluster_id=cluster_id,
                         namespace=monitoring_ns,
                         release=KUBE_PROMETHEUS_STACK_RELEASE,
                         prometheus_node_port=prom_node_port,

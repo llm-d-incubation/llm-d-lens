@@ -22,6 +22,10 @@ Observability automatically detects your cluster permissions via Kubernetes `Sel
 
 ## Inspect cluster observability status
 
+For an existing stack, a healthy Grafana endpoint can still have missing Lens dashboards. With administrator access, Lens checks the ConfigMaps watched by the detected Grafana sidecar. A partial set shows **Degraded** and lists the missing dashboards. An unreadable inventory remains **Unknown**. Check the dashboard namespace and sidecar labels before reinstalling anything.
+
+Lens checks each dashboard before updating it. It preserves manual edits, resources belonging to another cluster and dashboards without verifiable ownership or history. For older dashboards, Lens compares the live data with the last-applied snapshot and checks Kubernetes field ownership. New writes record a content checksum. If a dashboard is reported as out of sync, ask the administrator to review the named ConfigMap and back up customizations before reconciling it. Rerunning the script does not override these checks.
+
 1. Open **Observability → Cluster**.
 2. Use **Target cluster** to choose the cluster you want to inspect.
 3. In **Namespace**, enter the namespace you want to check and click **Inspect**.

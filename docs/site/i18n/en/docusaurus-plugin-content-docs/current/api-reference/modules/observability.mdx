@@ -200,6 +200,10 @@ Install accelerator observability components for a supported accelerator family.
 
 ### Get cluster monitoring stack status
 
+For reused stacks, the administrator view checks dashboard ConfigMaps in the detected sidecar namespace when Grafana is healthy. An incomplete inventory produces `DASHBOARDS_PARTIAL` or `DASHBOARDS_MISSING` and changes an otherwise `ready` stack to `degraded`. Restricted or unavailable reads leave `llm_d_dashboards` as `unknown`.
+
+For managed and reused stacks, `DASHBOARDS_OUT_OF_SYNC` identifies ConfigMaps whose data, checksum, ownership or placement differs from the expected Lens dashboard. These dashboards do not count toward `ready`. Installation scripts require `sha256sum` and use server-side apply. Only verified legacy Lens dashboards can trigger forced field ownership transfer.
+
 Check whether the cluster-level Prometheus/Grafana monitoring stack (kube-prometheus-stack) is installed and ready. A reused stack is discovered by component type rather than only the Lens `instance=llmd` label; Prometheus/Alertmanager are recognized through their CR-managed StatefulSets/Pods, and dashboards are read from the Grafana placement namespace (falling back to the Lens namespace) using the sidecar's label. Components that cannot be determined are returned as `unknown` and are not counted as failures in the aggregate status.
 
 <Tabs>

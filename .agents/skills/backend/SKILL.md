@@ -79,6 +79,13 @@ force/grace/dry-run flags and legacy `auth-provider` credentials on CLI paths.
 Keep kubectl installed. Do not translate arbitrary scripts or replace client-side
 apply with server-side apply: field ownership and pruning semantics differ.
 
+Exception: Lens Grafana dashboard ConfigMaps use server-side apply with
+`lens-grafana-dashboards` to avoid duplicating large JSON in annotations.
+Only force conflicts for a verified legacy client-side migration: check the
+cluster owner labels, managed fields, last-applied data and any stored checksum,
+and bind the update to the observed resource version. Preserve unverifiable or
+edited objects. Apply these rules to both direct provisioning and admin scripts.
+
 ### Credentials, connections and errors
 
 - Reuse registry/session kubeconfig resolution. An unresolved explicit cluster

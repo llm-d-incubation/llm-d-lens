@@ -326,17 +326,50 @@ def _local_or_external_component(
 def _dashboard_component(
     dashboards: list[dict[str, Any]],
     expected_dashboards: list[str] | None,
+    manifests: list[dict[str, Any]] | None = None,
 ) -> ClusterStackComponent:
     present_names = {str((item.get("metadata") or {}).get("name") or "") for item in dashboards}
+    stale = []
+    if manifests:
+        from .service import _DASHBOARD_CHECKSUM, _dashboard_digest  # noqa: PLC0415
+
+        inventory = {item["metadata"]["name"]: item for item in dashboards}
+        for desired in manifests:
+            name = desired["metadata"]["name"]
+            if name not in inventory:
+                continue
+            live = inventory[name]
+            metadata = live["metadata"]
+            checksum = metadata.get("annotations", {}).get(_DASHBOARD_CHECKSUM)
+            if (
+                live.get("data") != desired["data"]
+                or metadata.get("namespace") != desired["metadata"]["namespace"]
+                or metadata.get("ownerReferences")
+                or live.get("binaryData")
+                or checksum not in (None, _dashboard_digest(desired["data"]))
+                or any(
+                    metadata.get(field, {}).get(key) != value
+                    for field in ("labels", "annotations")
+                    for key, value in desired["metadata"].get(field, {}).items()
+                )
+            ):
+                stale.append(name)
+        expected_dashboards = sorted(set(expected_dashboards or []) | {item["metadata"]["name"] for item in manifests})
     if expected_dashboards:
         expected = list(expected_dashboards)
         present = [name for name in expected if name in present_names]
         missing = [name for name in expected if name not in present_names]
-        ready = len(present)
+        ready = len(present) - len(stale)
         desired = len(expected)
-        if desired and ready == desired:
+        if stale:
+            status = "degraded"
+            message = "Dashboard content or ownership differs: " + ", ".join(sorted(stale))
+            if missing:
+                message += "; missing: " + ", ".join(missing)
+            diagnostics = [ComponentDiagnostic(severity="warning", code="DASHBOARDS_OUT_OF_SYNC", message=message)]
+        elif desired and ready == desired:
             status = "ready"
-            diagnostics: list[ComponentDiagnostic] = []
+            diagnostics = []
         elif ready == 0:
             status = "missing"
             diagnostics = [
@@ -435,6 +468,7 @@ async def discover_cluster_stack(
     *,
     active_operation_id: str | None = None,
     expected_dashboards: list[str] | None = None,
+    dashboard_manifests: list[dict[str, Any]] | None = None,
     reused: bool = False,
     cluster_id: str | None = None,
     dashboard_namespace: str | None = None,
@@ -766,7 +800,7 @@ async def discover_cluster_stack(
     )
     kube_state = _local_or_external_component("kube_state_metrics", local_kube_state, kube_state_resources)
     node_exporter = _local_or_external_component("node_exporter", local_node_exporter, node_exporter_resources)
-    dashboard_component = _dashboard_component(dashboards, expected_dashboards)
+    dashboard_component = _dashboard_component(dashboards, expected_dashboards, dashboard_manifests)
     crds = ClusterStackComponent(
         name="monitoring_crds",
         status=crd_status,
