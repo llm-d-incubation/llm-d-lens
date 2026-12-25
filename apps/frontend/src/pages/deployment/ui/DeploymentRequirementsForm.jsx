@@ -5,7 +5,7 @@ import { FormError } from '../../../shared/ui/FormError';
 import { defaultRequirements, OPTIMIZATION_CONTROLS, autoscalingRequested, withAutoscaling } from '../api/agenticDeploymentBackend';
 import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
-import { SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../model/simulationWorkloadDefaults';
+import { acceleratorLimitPlaceholder, SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../model/simulationWorkloadDefaults';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from './AgenticPlanningControls';
 import SimulationLoadField, { handleSimulationLoadTargetChange, simulationLoadError } from './SimulationLoadField';
 
@@ -91,7 +91,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         <AutoscalingControl checked={autoscaling} disabled={disabled}
                             onChange={checked => setValue(current => withAutoscaling(current, checked))} />
                         <div className="grid items-start gap-4 md:grid-cols-2">
-                            {number('maxAccelerators', 'Accelerator limit', 'Use available capacity')}
+                            {number('maxAccelerators', 'Accelerator limit', acceleratorLimitPlaceholder(resourceEstimate?.available_accelerators))}
                             <SimulationLoadField loadTarget={loadTarget} value={value[loadTarget]}
                                 onTargetChange={target => handleSimulationLoadTargetChange(target, { setLoadTarget, setValues: setValue, setError: setLoadError })}
                                 onChange={event => { setLoadError(''); patch(loadTarget)(event); }} />
@@ -130,7 +130,8 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                 </details>
                 {value.providerRef && <p role="status" className="text-sm">This saved plan pins a deployment method. <Button type="button" size="xs" variant="link" onClick={() => setValue(current => ({ ...current, providerRef: '' }))}>Remove method restriction</Button></p>}
                 <AgenticPlanningControls enabled={agentic} onEnabledChange={setAgentic} providers={providers} provider={provider} onProviderChange={setPreferredProvider}
-                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))} />
+                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))}
+                    preferenceHelp="Explicit ISL/OSL (tokens) and TTFT/TPOT (ms) here override the corresponding form values." />
                 <div id="deployment-generate" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border pt-4">
                     <p className="text-xs text-theme-muted">No live deployment is changed.</p>
                     <Button type="submit" isLoading={disabled} disabled={submitBlocked}>{submitLabel || (runtime ? 'Rebuild plan' : 'Generate plan')}<ArrowRight size={15} /></Button>

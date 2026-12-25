@@ -235,10 +235,12 @@ In addition to the Standard serving and active-session fields:
   P95 latency target in milliseconds, alongside `ttftMs` and `tpotMs`. Trial ranking
   requires every completed repetition to satisfy configured targets.
 - `planner_prompt`: optional AI goal. With an explicit `ai_provider_id`, missing
-  `prefixReuse` and `prefillHeavy` traits can be extracted from explicit statements
-  in any language. Structured values take precedence. Added traits set
+  `prefixReuse` and `prefillHeavy` traits as well as explicit `inputTokens`, `outputTokens`,
+  `ttftMs`, and `tpotMs` preferences can be extracted from statements in any language.
+  Extracted token lengths and latency targets override structured requirement values;
+  structured values take precedence for `prefixReuse` and `prefillHeavy`. Added traits set
   `workload.interpretationSource=ai_goal`; interpretation failure returns `422`.
-  Numeric limits are not inferred. Manual does not call an external AI provider.
+  Manual does not call an external AI provider.
 - `planning_facts.max_candidates`: Agentic retained-candidate limit, 1–10.
   Manual preserves each distinct supported capability family even for a smaller limit.
   Live free resources override client-supplied hardware facts.
@@ -595,10 +597,12 @@ source_endpoint=...)` after the HTTP endpoint has verified the review checksum.
 `SourceCompositionAdapter` in `deploy.providers.configuration_manifest` reuses
 the existing namespace-isolated deployment, cache preflight, readiness and cleanup.
 
-`OpenAICompatiblePlanner.interpret_workload(goal)` returns only `prefixReuse` and
-`prefillHeavy` as booleans or null. It raises `OpenAIPlannerError` on an invalid
-response or provider failure. Shared `create` fills only previously unknown traits;
-it does not replace explicit requirements or infer resource quantities.
+`OpenAICompatiblePlanner.interpret_workload(goal)` returns `prefixReuse` and
+`prefillHeavy` as booleans or null, along with `inputTokens`, `outputTokens`,
+`ttftMs`, and `tpotMs` as positive integers or null. It raises `OpenAIPlannerError`
+on an invalid response or provider failure. Shared `create` fills only previously
+unknown traits while applying extracted token lengths and latency targets as overrides;
+it does not infer resource quantities.
 
 ```python
 from llm_d_lens.agentic.planner import OpenAICompatiblePlanner
@@ -1104,9 +1108,11 @@ Unsupported or unavailable topologies remain unknown. Candidates with known esti
 the original latency targets are marked `not_satisfied`; among comparable misses, smaller
 relative target violations rank ahead of GPU savings. Unknown estimates are not treated as
 failures.
-When an external planner scores multiple candidates, its selection rationale explains why each
-lower-scored returned candidate ranks below the top choice using the supplied planning facts. Only
-the returned top three are scored; no reason is inferred for candidates outside that set.
+When an external planner scores candidates, `rationale` explains only the winner
+(**Why selected**), `alternative_reasons` maps each shortlisted non-winner ID to its
+trade-off against the winner (**Why not selected**), and `exclusion_reasons` covers
+candidates omitted from the shortlist using the supplied planning facts. Invalid
+responses, including missing or blank `alternative_reasons`, trigger validation retries.
 
 Planning-fact collection matches discovered accelerator models against registered hardware profiles
 to select one AIC system. Unknown, ambiguous, or mixed systems leave AIC evidence unavailable.

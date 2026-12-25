@@ -12,7 +12,6 @@ export function handleSimulationLoadTargetChange(target, { setLoadTarget, setVal
     setLoadTarget(target);
     setValues(current => ({ ...current, concurrency: '', requestRate: '' }));
 }
-
 export default function SimulationLoadField({ loadTarget, value, onTargetChange, onChange }) {
     const qps = loadTarget === 'requestRate';
     return <div className="text-sm text-theme-text">

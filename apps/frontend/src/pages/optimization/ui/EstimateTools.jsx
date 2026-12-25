@@ -164,15 +164,23 @@ const defaultBlisRouterSettings = JSON.stringify({
         ],
 }, null, 2);
 
-function initialEstimateDraft(engineSettings = {}, routerSettings = {}) {
+function initialEstimateDraft(engineSettings = {}, routerSettings = {}, workload = null) {
     const managedRouter = Object.keys(routerSettings).some(key => ['endpoint_picker_config', 'epp_flags', 'manifests'].includes(key));
+    const inputTokens = Number.isSafeInteger(Number(workload?.inputTokens)) && Number(workload.inputTokens) >= 1 ? Number(workload.inputTokens) : 4000;
+    const outputTokens = Number.isSafeInteger(Number(workload?.outputTokens)) && Number(workload.outputTokens) >= 1 ? Number(workload.outputTokens) : 1000;
+    const prefixTokens = Number.isSafeInteger(Number(workload?.prefixTokens)) && Number(workload.prefixTokens) >= 0 ? Number(workload.prefixTokens) : 0;
+    const requestRate = Number(workload?.requestRate);
+    const concurrency = Number(workload?.concurrency);
+    const hasRate = Number.isFinite(requestRate) && requestRate > 0;
+    const loadMode = hasRate ? 'rate' : 'concurrency';
+    const load = hasRate ? requestRate : (Number.isSafeInteger(concurrency) && concurrency >= 1 ? concurrency : 10);
     return {
         engineSettings: JSON.stringify(engineSettings, null, 2),
         blisRouterSettings: managedRouter ? JSON.stringify(routerSettings, null, 2) : defaultBlisRouterSettings,
-        distribution: 'constant', inputTokens: 4000, outputTokens: 1000,
-        inputLengthParams: initialBlisLengthParams(4000), outputLengthParams: initialBlisLengthParams(1000),
-        prefixTokens: 0, includesPrefix: true, randomRangeRatio: 0.75,
-        loadMode: 'rate', load: 1,
+        distribution: 'constant', inputTokens, outputTokens,
+        inputLengthParams: initialBlisLengthParams(inputTokens), outputLengthParams: initialBlisLengthParams(outputTokens),
+        prefixTokens, includesPrefix: workload?.includesPrefix ?? true, randomRangeRatio: 0.75,
+        loadMode, load,
         numRequests: 100, horizon: 300,
         deadline: '', timeout: '',
     };
@@ -719,7 +727,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         const router = initialConfiguration?.configuration?.router_settings ?? context.configuration.router_settings ?? {};
         return { native: {
             engineSettings: JSON.stringify(settings.native, null, 2),
-        }, blis: initialEstimateDraft(settings.blis, router) };
+        }, blis: initialEstimateDraft(settings.blis, router, initialConfiguration?.workload || context.workload) };
     });
     const draft = drafts.blis;
     const [comparisonEdits, setComparisonEdits] = useState({});

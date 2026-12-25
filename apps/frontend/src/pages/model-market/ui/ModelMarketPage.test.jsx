@@ -53,11 +53,11 @@ const authenticated = child => createElement(AuthContext.Provider, { value: { ca
 function assertSimulationDefaults(html) {
     assert.match(html, /aria-pressed="true"[^>]*>Concurrency</);
     assert.match(html, /<input(?=[^>]*aria-label="Concurrent requests")(?=[^>]*placeholder="10 \(recommended default\)")(?=[^>]*value="")(?![^>]* required)[^>]*>/);
-    assert.match(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*If blank, joint simulation starts with 4,000 input \/ 1,000 output tokens and 50% shared prefix/);
+    assert.match(html, /<summary[^>]*>(?:(?!<\/summary>)[\s\S])*If blank, joint simulation starts with 1,024 input \/ 128 output tokens and 0% shared prefix/);
     for (const [label, placeholder] of [
-        ['Mean input tokens', '4,000'],
-        ['Mean output tokens', '1,000'],
-        ['Shared input prefix \\(%\\)', '50%'],
+        ['Mean input tokens', '1,024'],
+        ['Mean output tokens', '128'],
+        ['Shared input prefix \\(%\\)', '0%'],
     ]) {
         assert.match(html, new RegExp(`${label}<input(?=[^>]*placeholder="${placeholder} \\(simulation default\\)")(?=[^>]*value="")`));
     }

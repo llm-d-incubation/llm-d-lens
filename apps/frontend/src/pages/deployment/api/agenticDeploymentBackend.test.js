@@ -287,6 +287,24 @@ test('notes do not become intent and natural language requires an AI provider', 
     assert.equal(requirementsFromRun({ request: { ...request, planner_prompt: 'balanced priority.' } }).plannerPrompt, '');
 });
 
+test('effective agentic workload replaces stale form inputs and round-trips into a new request', () => {
+    const values = { ...DEFAULT_REQUIREMENTS, inputTokens: '512', outputTokens: '128', ttftMs: '900', tpotMs: '25',
+        plannerPrompt: 'ISL 2048 OSL 256 TTFT 100' };
+    const request = deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'ai');
+    const effective = { ...request, requirements: {
+        ...request.requirements,
+        workload: { ...request.requirements.workload, inputTokens: 2048, outputTokens: 256 },
+        performance_targets: { ...request.requirements.performance_targets, ttftMs: 100 },
+    } };
+    const restored = requirementsFromRun({ request: effective });
+    assert.equal(restored.inputTokens, '2048');
+    assert.equal(restored.outputTokens, '256');
+    assert.equal(restored.ttftMs, '100');
+    assert.equal(restored.tpotMs, '25');
+    const next = deploymentPlanningRequest(draft, restored, 'session-a', 'agentic', 'ai');
+    assert.deepEqual(next.requirements, effective.requirements);
+});
+
 test('cleared values and unspecified traits remain unspecified', () => {
     const values = { ...DEFAULT_REQUIREMENTS, inputTokens: '', outputTokens: '', useCase: 'unknown', prefixReuse: 'unknown' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');

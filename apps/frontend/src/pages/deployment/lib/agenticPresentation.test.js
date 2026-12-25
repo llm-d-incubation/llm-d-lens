@@ -3,7 +3,7 @@ import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { RetrievalEvidenceSources } from '../ui/AgenticDeploymentWorkspace.jsx';
-import { aicCandidates, candidateAnalysis, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, jointSearchSummary, planningEvidenceLabel, publicRagMatchSummary, retrievalBranchSummaries } from './agenticPresentation.js';
+import { aicCandidates, deploymentPreflightHeading, generatorLabel, historicalBenchmarkLabel, historicalEvidenceSummary, jointSearchSummary, planningEvidenceLabel, publicRagMatchSummary, retrievalBranchSummaries } from './agenticPresentation.js';
 
 test('joint search describes only the dimensions reported by the simulator', () => {
     const summary = feature_search => jointSearchSummary({
@@ -229,27 +229,6 @@ test('generator presentation distinguishes AI MCP and deterministic candidate ge
     assert.equal(generatorLabel('unknown'), 'Deterministic generator');
 });
 
-test('AIC search configs display exact baseline and PD predictions', () => {
-    const configs = [
-        { mode: 'agg', tp: 1, replicas: 1, ttft_ms: 190.228, tpot_ms: 28.95, throughput_tokens_per_sec: 777.412 },
-        { mode: 'disagg', decode_tp: 1, decode_replicas: 3, prefill_tp: 1, prefill_replicas: 1,
-            ttft_ms: 95.767, tpot_ms: 12.784, throughput_tokens_per_sec: 1691.64 },
-    ];
-    const predictions = aicCandidates({ planning_evidence: [
-        { id: 'aic:search', status: 'available', details: { configs, candidates: { candidates: [] } } },
-    ] });
-    assert.deepEqual(predictions, configs);
-    const baseline = { provider_ref: 'optimized-baseline', tensor_parallel_size: 1, replicas: 1 };
-    const pd = { provider_ref: 'pd-disaggregation', tensor_parallel_size: 1, replicas: 3,
-        prefill_tensor_parallel_size: 1, prefill_replicas: 1 };
-    assert.equal(candidateAnalysis(baseline, 0, predictions, [], null).performance,
-        'AIC estimate: TTFT 190.2 ms, TPOT 28.9 ms, throughput 777.4 tokens/s.');
-    assert.equal(candidateAnalysis(pd, 1, predictions, [], null).performance,
-        'AIC estimate: TTFT 95.8 ms, TPOT 12.8 ms, throughput 1691.6 tokens/s.');
-    assert.match(candidateAnalysis({ ...pd, prefill_replicas: 2 }, 1, predictions, [], null).performance,
-        /No exact AIC topology prediction is available/);
-});
-
 test('AIC candidates preserve legacy records and handle absent predictions', () => {
     const candidates = [{ topologyMode: 'agg', decodeTp: 1, decodeReplicas: 1, predicted: { ttftMs: 44.872 } }];
     assert.deepEqual(aicCandidates({ planning_evidence: [
@@ -261,21 +240,6 @@ test('AIC candidates preserve legacy records and handle absent predictions', () 
         assert.deepEqual(aicCandidates(run), []);
     }
 });
-
-test('candidate analysis displays a fixed-topology AIC estimate when search returned no candidates', () => {
-    const candidate = {
-        provider_ref: 'baseline-vllm', replicas: 1, tensor_parallel_size: 1, required_gpus: 1,
-        slo_status: 'not_satisfied', performance_estimate_source: 'aic_estimate',
-        performance_estimate: { ttft_ms: 222.535, tpot_ms: 47.497, throughput_tokens_per_sec: 20.674 },
-    };
-    const analysis = candidateAnalysis(candidate, 0, [], [], null);
-
-    assert.match(analysis.performance, /AIC estimate \(exact topology; original SLO not met\): TTFT 222\.5 ms, TPOT 47\.5 ms, throughput 20\.7 tokens\/s/);
-    assert.match(analysis.ranking, /fixed-topology estimate informs the SLO assessment/);
-    assert.match(candidateAnalysis({ ...candidate, performance_estimate: null }, 0, [], [], null).performance,
-        /No exact AIC topology prediction is available/);
-});
-
 test('deployment preflight heading distinguishes acknowledged constraints from a pending deployment', () => {
     assert.equal(deploymentPreflightHeading('unknown', false), 'Deployment not started: scheduling constraints need review');
     assert.equal(

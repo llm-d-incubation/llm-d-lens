@@ -265,8 +265,8 @@ test('BLIS defaults include required controls while deadlines and execution time
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /<select[^>]*aria-label="Accelerator"[^>]*>.*<option[^>]*selected="">device<\/option>/);
     assert.doesNotMatch(html, /aria-label="Device model"|Unspecified model/);
-    assert.match(html, /<option value="rate" selected="">Requests \/ second<\/option>/);
-    for (const [label, value] of [['Requests', '100'], ['Simulation duration \\(s\\)', '300'], ['Requests / second', '1']]) {
+    assert.match(html, /<option value="concurrency" selected="">Concurrency<\/option>/);
+    for (const [label, value] of [['Requests', '100'], ['Simulation duration \\(s\\)', '300'], ['Concurrency', '10']]) {
         assert.match(html, new RegExp(`aria-label="${label}"[^>]*value="${value}"`));
     }
     for (const label of ['Request deadline \\(s\\)', 'Wall timeout \\(s\\)']) {

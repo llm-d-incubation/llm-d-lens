@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from aisim.config.engine import HostOffloadConfig
 
 from .models import (
+    DEFAULT_CONCURRENCY,
     AICEstimateRequest,
     AICPlanningSearchResponse,
     AICRequest,
@@ -838,12 +839,14 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                 **(
                     {"request_rate": payload.target_request_rate}
                     if payload.target_request_rate is not None
-                    else {"concurrency": payload.target_concurrency or 1}
+                    else {"concurrency": payload.target_concurrency or DEFAULT_CONCURRENCY}
                 ),
                 "random_range_ratio": payload.random_range_ratio,
             },
             goal={},
-            concurrency=None if payload.target_request_rate is not None else payload.target_concurrency or 1,
+            concurrency=(
+                None if payload.target_request_rate is not None else payload.target_concurrency or DEFAULT_CONCURRENCY
+            ),
         )
         runner = EngineReplayRunner(
             worker_id=0,

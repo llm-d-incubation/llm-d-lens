@@ -87,13 +87,13 @@ test('P/D CPU offload remains selectable while source validation is pending', ()
     const candidate = { provider_ref: 'pd-disaggregation', prefill_replicas: 1, replicas: 1, native_cpu_cache_gib: 8 };
     const pending = { ...plan, validation: { status: 'planning_checked' } };
     const row = optimizationRows(pending, candidate).find(item => item.id === 'external_kv_cache');
-    assert.equal(row.checked, false);
+    assert.equal(row.checked, true);
     assert.equal(row.state, 'Checks pending');
     assert.equal(row.toggleable, true);
     assert.notEqual(row.configurable, false);
     assert.deepEqual(row.parameters, [['CPU cache', '8 GiB per replica']]);
     const html = renderToStaticMarkup(<OptimizationTable plan={pending} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
-    assert.match(html, /aria-label="Enable KV cache offload"/);
+    assert.match(html, /aria-label="Disable KV cache offload"/);
     assert.match(html, /aria-label="Adjust KV cache offload"/);
     assert.doesNotMatch(html, /automatically disabled for P\/D deployments/);
     assert.equal(optimizationRows(plan, { replicas: 1, native_cpu_cache_gib: 8 }).find(item => item.id === 'external_kv_cache').toggleable, true);
@@ -174,4 +174,44 @@ test('automatic scaling is excluded from the optimizations table and tracked via
         assert.ok(!ids.includes('autoscaling') && !ids.includes('scaling') && !ids.some(id => id.startsWith('guide:workload-autoscaling/')));
         assert.equal(isPlanAutoscalingEnabled(scaledPlan), autoscalingEnabled);
     }
+});
+
+test('Agentic default draft aligns planned optimizations with candidate before resource checks', () => {
+    const candidate = { id: 'draft-1', provider_ref: 'optimized-baseline', replicas: 1, tensor_parallel_size: 1, prefix_routing: true, native_cpu_cache_gib: 8 };
+    const draftPlan = {
+        validation: { status: 'planning_checked' },
+        requirements: { forbidden_features: [] },
+        decisions: [
+            { capability_id: 'prefix_routing', status: 'enabled', reason: 'Included in the selected provider configuration.' },
+            { capability_id: 'prefix_cache', status: 'unknown', reason: 'Pinned source runtime flags must be inspected during resource generation.' },
+            { capability_id: 'chunked_prefill', status: 'unknown', reason: 'Pinned source runtime flags must be inspected during resource generation.' },
+            { capability_id: 'external_kv_cache', status: 'unknown', reason: 'Planned within the discovered host-memory budget.' },
+            { capability_id: 'pd_disaggregation', status: 'alternative', reason: 'Available in a candidate alternative.' },
+        ],
+    };
+    const rows = Object.fromEntries(optimizationRows(draftPlan, candidate, 'agentic').map(row => [row.id, row]));
+    assert.equal(rows.prefix_routing.checked, true);
+    assert.equal(rows.prefix_routing.state, 'Enabled');
+    assert.equal(rows.prefix_cache.checked, true);
+    assert.equal(rows.prefix_cache.state, 'Checks pending');
+    assert.equal(rows.chunked_prefill.checked, true);
+    assert.equal(rows.chunked_prefill.state, 'Checks pending');
+    assert.equal(rows.external_kv_cache.checked, true);
+    assert.equal(rows.external_kv_cache.state, 'Checks pending');
+    assert.deepEqual(rows.external_kv_cache.parameters, [['CPU cache', '8 GiB per replica']]);
+    assert.equal(rows.pd_disaggregation.checked, false);
+    assert.equal(rows.pd_disaggregation.state, 'Not selected');
+
+    const html = renderToStaticMarkup(<OptimizationTable plan={draftPlan} candidate={candidate} mode="agentic" onOpen={() => {}} onToggle={async () => true} />);
+    assert.match(html, /4 of 5 optimizations planned \(checks pending\)\./);
+    assert.match(html, /aria-label="Disable KV cache offload"[^>]*checked=""|checked=""[^>]*aria-label="Disable KV cache offload"/);
+
+    const forbiddenPlan = {
+        ...draftPlan,
+        requirements: { forbidden_features: ['prefix_cache'] },
+        decisions: draftPlan.decisions.map(item => item.capability_id === 'prefix_cache' ? { ...item, status: 'user_disabled' } : item),
+    };
+    const forbiddenRow = optimizationRows(forbiddenPlan, candidate, 'agentic').find(row => row.id === 'prefix_cache');
+    assert.equal(forbiddenRow.checked, false);
+    assert.equal(forbiddenRow.state, 'Off');
 });

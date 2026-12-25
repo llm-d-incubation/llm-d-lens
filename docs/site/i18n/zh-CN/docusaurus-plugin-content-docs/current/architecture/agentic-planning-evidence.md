@@ -210,7 +210,7 @@ AI 的生成和评分是两个独立的阶段。生成器首先检索与模型�
 
 AI 评分首先会筛选出最多十个通过硬过滤的候选方案：按确定性顺序为每个 provider 保留最佳候选方案，然后按排名补足剩余名额。只有入选的候选方案才会进入 AI，每个候选方案最多附带五条按相似度排序的真实历史基准测试记录。原始基准测试记录描述的是实测的历史行为：AI 可以比较 TTFT、TPOT、吞吐量、结果和失败原因，例如避免选择之前在类似工作负载下导致 OOM 的候选方案。经过 ACL 过滤、有界、版本固定的 Guide/GitHub/论文特征包尚未集成到 AI 评分中。未来的特征包只能用于提示方法前提条件、版本兼容性和操作者偏好；它们不是实测数据，不能用来确立 TTFT、TPOT、吞吐量、SLO 或置信度。
 
-AI 不能生成新的候选方案，也不能将非结构化特征解读为性能实测数据。响应只能从服务端提供的候选方案 ID 中选择。无效、超时或不可用的响应会回退到确定性路径。
+AI 不能生成新的候选方案，也不能将非结构化特征解读为性能实测数据。响应只能从服务端提供的候选方案 ID 中选择。无效、超时或不可用的响应会触发重试；若重试后仍失败，Agentic 计划创建直接报错中止。
 
 ### 生成器 Prompt 的构建与示例
 
@@ -222,7 +222,7 @@ AI 不能生成新的候选方案，也不能将非结构化特征解读为性�
 
 评分是一个单次的、仅做选择的调用。服务端会移除诸如 `planning_facts.performance_score_inputs` 之类的内部聚合字段，随后根据 `planning_facts`、`deployable=true` 的 `valid_candidates` 以及可选的 `operator_preference` 构建 JSON 上下文。每个候选方案仅包含经过校验的拓扑、所需 GPU、Guide、精确匹配的 AIC `performance_estimate`，以及最多五条按 `match_similarity` 降序排列的 `historical_benchmarks`。显式标注为 `not_applicable` 的 AIC 状态不得降低排名；缺失预测并不等同于零。聚合的 `PerformanceScoreInput`、置信度、$N_{eff}$、阻断性失败、确定性排名以及内部 SLO 结论永远不会传递给评分器。
 
-系统 prompt 要求仅从 `valid_candidates` 中进行选择，首先遵守硬性约束，并将操作者偏好作为主要评分条件，同时参考 TTFT、TPOT、吞吐量、资源、AIC 以及不可变的历史记录。系统 prompt 会说明 `match_confidence` 表示的是历史相关性，而非成功概率或性能保证。模型不能改写指标、结果、配置或该分数。响应必须满足针对 `candidate_id`、`candidate_ids`、`scores`、`confidence` 和 `rationale` 的 JSON schema：返回三个候选方案（不足三个时返回全部），分数位于 $[0, 1]$ 区间内，且 `candidate_id` 为所提供 ID 中得分最高的一个。服务端会校验 ID/分数集合以及最高分一致性；一旦失败则使用确定性回退。
+系统 prompt 要求仅从 `valid_candidates` 中进行选择，首先遵守硬性约束，并将操作者偏好作为主要评分条件，同时参考 TTFT、TPOT、吞吐量、资源、AIC 以及不可变的历史记录。系统 prompt 会说明 `match_confidence` 表示的是历史相关性，而非成功概率或性能保证。模型不能改写指标、结果、配置或该分数。响应必须满足针对 `candidate_id`、`candidate_ids`、`scores`、`confidence`、`rationale`、`alternative_reasons` 和 `exclusion_reasons` 的 JSON schema：分数位于 $[0, 1]$ 区间内，`candidate_id` 为所提供 ID 中得分最高的一个；`rationale` 仅解释胜出者，`alternative_reasons` 为除胜出者外每个入围候选提供非空理由，`exclusion_reasons` 覆盖被排除在入围名单之外的候选方案。服务端会校验 ID/分数集合、最高分一致性以及理由字段，校验失败时触发重试；若重试后仍失败则直接报错。
 
 评分上下文中的候选方案示例：历史值为实测数据。当前的 `match_confidence` 仅表达配置、工作负载、时间和运行时相关性，不包含聚合 SLO 结论。将 SLO 性能匹配度纳入 `match_similarity` 已在此定义，但仍属于后续实现工作：
 

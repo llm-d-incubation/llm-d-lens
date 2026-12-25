@@ -153,19 +153,19 @@ Those guides are not filtered or down-ranked because of it, and cross-guide orde
 user preference and workload/guide fit first. AIC is only a secondary positive signal within
 applicable and comparable topologies.
 
-`DeterministicPlanner` continues to provide generation fallback when AI is absent,
-provider/MCP is unavailable, AI output is invalid/empty, or all AI proposals are invalid, and it
-always provides a stable scoring fallback.
+Agentic mode requires a configured AI provider for proposal generation and candidate ranking.
+Manual mode uses deterministic rules and search directly without calling an external AI provider.
 
-`OpenAICompatiblePlanner` is an optional scoring layer. It does not generate, modify, or expand
-candidate space. When configured and available, it receives every candidate passing provider/topology
-and live-resource hard constraints, with at most five raw historical benchmark samples per candidate.
-It must return the top three candidates (or all if fewer than three) with scores. The server validates
-candidate bounds, uniqueness, score completeness, and that the winner belongs to the scored shortlist
-and has the highest score. The server puts the winner first and orders alternatives by descending score,
-regardless of the returned ID order. The external layer receives no `PerformanceScoreInput`,
-aggregate confidence, $N_{eff}$, benchmark SLO conclusions,
-or deterministic ranking. On failure, use the deterministic result directly.
+`OpenAICompatiblePlanner` scores candidates passing provider/topology and live-resource hard
+constraints in Agentic mode, with at most five raw historical benchmark samples per candidate.
+It returns shortlisted candidates with scores, winner `rationale`, `alternative_reasons` for
+shortlisted non-winners, and `exclusion_reasons` for omitted candidates. The server validates
+candidate bounds, uniqueness, score completeness, highest-score consistency, and non-blank
+reasons, retrying on validation failures. The server puts the winner first and orders alternatives
+by descending score, regardless of the returned ID order. The external layer receives no
+`PerformanceScoreInput`, aggregate confidence, $N_{eff}$, benchmark SLO conclusions, or
+deterministic ranking. If generation or scoring still fails after retry, Agentic plan creation
+raises an error rather than falling back to deterministic scoring.
 
 Live cluster capacity is always the highest-priority hard constraint. External AI may propose
 candidates, but AIC, historical Simulation, and external AI cannot override the validator,
@@ -186,33 +186,28 @@ configuration contract, or approval, and cannot directly trigger deployment.
                                 │
                                 ▼
 ┌────────────────────────────────────────────────────────────────┐
-│ AI Generator autonomous MCP evidence collection                │
+│ AI Generator autonomous MCP evidence collection (retry once)   │
 └───────────────────────────────┬────────────────────────────────┘
-         │                      │ failure
-         │                      ▼
-         │     ┌─────────────────────────────────────────────────┐
-         │     │ Internally refresh facts & deterministic        │◄───┐
-         │     │ fallback                                        │    │
-         │     └─────────────────────────────────────────────────┘    │
-         ▼                                                            │
-┌────────────────────────────────────────────────────────────────┐    │
-│ Deterministic validator                                        │    │
-└───────────────────────────────┬────────────────────────────────┘    │
-                                │                                     │
-                                ▼                                     │
-┌────────────────────────────────────────────────────────────────┐    │
-│ External scorer (deterministic fallback when needed)           │    │
-└───────────────────────────────┬────────────────────────────────┘    │
-                                │                                     │
-                                ▼                                     │
-┌────────────────────────────────────────────────────────────────┐    │
-│ Show awaiting_approval recommendation                          │    │
-└───────┬───────────────────────────────────────┬────────────────┘    │
-        │                                       │                     │
-        ▼                                       ▼                     │
-┌─────────────────────────────┐  ┌───────────────────────────────┐    │
-│ User selects validated      │  │ Start a new plan with updated │    │
-│ candidate                   │  │ requirements or preferences   ├────┘
+                                │
+                                ▼
+┌────────────────────────────────────────────────────────────────┐
+│ Deterministic validator                                        │
+└───────────────────────────────┬────────────────────────────────┘
+                                │
+                                ▼
+┌────────────────────────────────────────────────────────────────┐
+│ AI scorer (Agentic) / Deterministic scorer (Manual)            │
+└───────────────────────────────┬────────────────────────────────┘
+                                │
+                                ▼
+┌────────────────────────────────────────────────────────────────┐
+│ Show awaiting_approval recommendation                          │
+└───────┬───────────────────────────────────────┬────────────────┘
+        │                                       │
+        ▼                                       ▼
+┌─────────────────────────────┐  ┌───────────────────────────────┐
+│ User selects validated      │  │ Start a new plan with updated │
+│ candidate                   │  │ requirements or preferences   │
 └───────┬─────────────────────┘  └───────────────────────────────┘
         │
         ▼
@@ -247,8 +242,10 @@ configuration contract, or approval, and cannot directly trigger deployment.
    the same evidence. A second failure stops plan creation. Manual mode runs the same
    deployment search directly, without calling an AI provider.
 5. Only validated search or historical candidates can support an Agentic recommendation. AI
-   proposals may corroborate those candidates but cannot add deployable options. An explicit
-   operator preference can trigger AI reranking of the eligible candidates.
+   proposals may corroborate those candidates but cannot add deployable options. The configured
+   AI provider always ranks the eligible candidates; an explicit operator preference additionally
+   guides that ranking. For each candidate it reviews but omits from the shortlist, the scorer must return
+   a candidate-specific reason, which is displayed with the excluded candidate.
 6. The recommendation remains in `awaiting_approval`. The user may select a different validated
    candidate or start a new plan with different requirements or preferences. A new plan
    reloads live facts and does not modify the previous plan.
@@ -275,10 +272,14 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   independent general-chat requests and remain editable. Cluster inventory is backend-discovered. Manual builds
   immediately without Notes or a workload questionnaire. Workload traits guide
   benefits and tuning, never exclude technically compatible combinations.
-  An explicitly selected AI provider can interpret missing prefix-reuse and
-  prefill-heavy traits from a goal in any language; structured facts take precedence.
-  The interpretation is displayed and editable, never used to invent numeric limits.
-  Interpretation failure is explicit rather than a silently ignored goal.
+  An explicitly selected AI provider can interpret preferences in any language.
+  Explicit mean ISL/OSL (whole tokens) and P95 TTFT/TPOT targets (whole
+  milliseconds) override the corresponding form values before joint search,
+  historical matching and scoring. Unspecified fields are unchanged. Prefix
+  reuse and prefill-heavy traits still only fill unknowns; hardware and other
+  constraints cannot be overridden by this step. The effective requirements
+  are saved with the run and prefill the editable form. Interpretation failure
+  is explicit rather than silently ignoring the preference.
 - Manual can pin `requirements.hard_constraints.providerRef`; candidate filtering,
   revision checks and approval enforce it without substituting another provider.
   Mean input length and optional P95 input length remain independent. TTFT, TPOT
@@ -294,13 +295,15 @@ both modes; `ManualDeploymentWorkspace.jsx` selects deterministic mode.
   ranking is the default; ties favor more compatible optimizations, then fewer
   accelerators. Agentic requires the corresponding MCP search tool and can
   change the ranking for an explicit operator preference without breaking hard
-  constraints. Placeable capacity adaptations proposed by the Agentic generator
-  are simulated as fixed joint variants with the original workload and objective.
-  Only exact simulator results that satisfy the same performance constraints enter
-  the ranking; planning evidence records adaptation attempts and failures.
+  constraints. Placeable capacity adaptations proposed by the
+  Agentic generator are simulated as fixed joint variants with the original
+  workload and objective. Only exact simulator results that satisfy the same
+  performance constraints enter the ranking; planning evidence records
+  adaptation attempts and failures.
   If search produces no usable ranking, consider validated
-  historical configurations. Only Manual can offer a minimum aggregated draft
-  when no recommendation is supported, and the draft is labelled as such.
+  historical configurations. If neither supports a recommendation, both modes
+  can offer a minimum aggregated draft that meets the hard constraints. It is
+  not ranked or validated by simulation, and displays the reason search failed.
   Agentic selectively recommends among compatible combinations. Cache capacity is
   initially at most 8 GiB per serving replica and 25% of observed free host memory in total;
   source compatibility remains pending until rendering. No uncomposed performance
@@ -778,23 +781,24 @@ and 200 KB of combined results. Names pass both catalog filtering and pre-execut
 checks. No create/update/delete/deploy/approve/port-forward tools are exposed. Although
 `search_candidates` uses POST, it is a reviewed exception with no persistence side effects.
 
-### Fallback rules
+### Failure and relaxation rules
 
-| Condition | Generator behavior |
+| Condition | Behavior |
 | --- | --- |
-| External AI not configured | Fail the planning request; no built-in candidate fallback |
-| Some AI candidates valid | Retain valid candidates; no fallback |
+| Manual mode selected | Run deterministic search and scoring directly without calling an AI provider |
+| External AI not configured (Agentic mode) | Reject plan creation (`ValueError`); no built-in candidate fallback |
+| Some AI candidates valid | Retain valid candidates |
 | One AI candidate valid | Accept; diversity is not required |
 | AIC unavailable, empty, incomplete, or failing explicit SLOs | Candidates passing cluster hard constraints may still be accepted without proven SLO compliance, but extrapolation is not prediction |
 | Invalid first tool batch | Give one corrective retry; if the retry also violates the contract, fail the run |
 | Provider unavailable or timed out | Fail the run; record `provider_unavailable` |
 | Required cluster MCP call fails | Fail the run; record `mcp_unavailable` |
-| Empty response, invalid structure, or empty candidates | Fail the run; record `invalid_response` |
+| Empty response, invalid structure, or empty candidates | Retry once on validation/submission failure; if still invalid, fail the run and record `invalid_response` |
 | Validator rejects every proposal | Fail the run; record `all_ai_candidates_invalid` |
 | AI does not obtain valid cluster overview | Treat as invalid response and fail the run |
 
-Generator and Scorer record their sources and fallbacks separately. AI scoring failure switches
-to deterministic scoring without triggering generation again.
+Agentic planning requires AI generation and AI scoring to succeed (after at most one retry) and
+does not fall back to deterministic scoring on AI failure.
 
 ### Data contract
 
@@ -1039,7 +1043,7 @@ Temporary records passing stage two and local persisted records undergo identica
 
 #### Deterministic path
 
-The deterministic path becomes the final decision path only when AI is unconfigured, generation/scoring fails, or the response is invalid. For each hard-valid candidate it computes $D_{time}$, $D_{runtime}$, and $W$ over all matched samples, then builds `PerformanceScoreInput`.
+The deterministic path is used in Manual mode (`planning_mode=manual`). For each hard-valid candidate it computes $D_{time}$, $D_{runtime}$, and $W$ over all matched samples, then builds `PerformanceScoreInput`.
 
 Aggregated history has only two roles:
 
@@ -1058,7 +1062,7 @@ For each feasible provider, AI Generator must first propose the minimum-resource
 
 AI scoring first shortlists at most ten hard-valid candidates: retain the best candidate per provider in deterministic order, then fill remaining places by rank. Only shortlisted candidates reach AI, each with at most five real historical benchmarks ordered by similarity. Raw benchmarks describe measured historical behavior: AI may compare TTFT, TPOT, throughput, outcome, and failure reason, for example avoiding candidates that previously caused OOM under similar workloads. ACL-filtered, bounded, version-pinned Guide/GitHub/paper feature packets are not yet integrated into AI scoring. Future packets may inform method prerequisites, version compatibility, and operator preference only; they are not measurements and cannot establish TTFT, TPOT, throughput, SLOs, or confidence.
 
-AI cannot generate new candidates or interpret unstructured features as performance measurements. Responses may select only server-provided candidate IDs. Invalid, timed-out, or unavailable responses fall back to the deterministic path.
+AI cannot generate new candidates or interpret unstructured features as performance measurements. Responses may select only server-provided candidate IDs. Invalid, timed-out, or unavailable responses trigger validation/submission retries and raise an error if they still fail.
 
 #### Generator prompt construction and example
 
@@ -1110,7 +1114,13 @@ This example promises neither resource availability nor performance. `aic:search
 
 Scoring is a single selection-only call. The server removes aggregate internal fields such as `planning_facts.performance_score_inputs`, then builds JSON context from `planning_facts`, `valid_candidates` with `deployable=true`, and optional `operator_preference`. Each candidate contains only validated topology, required GPUs, guide, exactly matched AIC `performance_estimate`, and at most five `historical_benchmarks` ordered by descending `match_similarity`. Explicit `not_applicable` AIC status must not reduce rank; a missing prediction is not zero. Aggregate `PerformanceScoreInput`, confidence, $N_{eff}$, blocking failures, deterministic rank, and internal SLO conclusions never reach the scorer.
 
-The system prompt requires selection only from `valid_candidates`, respecting hard constraints first and treating operator preference as the primary scoring condition, informed by TTFT, TPOT, throughput, resources, AIC, and immutable history. It explains that `match_confidence` is historical relevance, not success probability or a performance guarantee. The model cannot rewrite metrics, outcome, configuration, or that score. Responses must satisfy the JSON schema for `candidate_id`, `candidate_ids`, `scores`, `confidence`, and `rationale`: return three candidates (all if fewer than three), scores in $[0, 1]$, and a highest-scoring provided ID as `candidate_id`. The server validates ID/score sets and highest-score consistency; failure uses deterministic fallback.
+The system prompt requires selection only from `valid_candidates`, respecting hard constraints first and treating operator preference as the primary scoring condition, informed by TTFT, TPOT, throughput, resources, AIC, and immutable history. It explains that `match_confidence` is historical relevance, not success probability or a performance guarantee. The model cannot rewrite metrics, outcome, configuration, or that score. The AI returns `candidate_id`, shortlisted `candidate_ids`, `scores` in $[0, 1]$, and `confidence`. The server validates ID/score sets and highest-score consistency.
+
+The AI's `rationale` explains only the winner (**Why selected**). `alternative_reasons` maps each shortlisted non-winner ID to its trade-off against the winner (**Why not selected**). `exclusion_reasons` is for IDs outside the shortlist and must cover every omission when ranking server search or historical candidates. The server retries invalid responses, including missing, extra, or blank alternative reasons. The UI displays reasons by ID without splitting prose. If the user or source checks change the winner, previous comparisons against the original winner no longer apply and are cleared. Older snapshots without `alternative_reasons` remain readable.
+
+Candidate comparison labels latency percentiles and throughput units from the retained estimate, not from the candidate's ranking evidence. A reviewed joint-search candidate can retain its original ranking evidence even when its displayed estimate comes from a different AIC path.
+
+Fixed-topology fallback replay uses the plan's concurrency or request-rate target. It does not retry at a different load. If no estimate is available, comparison reports that explicitly. The fallback runs in the bounded AISimulate worker; timeout and cancellation terminate and reap its process group.
 
 Example candidate in scoring context: historical values are measurements. The current `match_confidence` expresses configuration, workload, time, and runtime relevance without aggregate SLO conclusions. Incorporating SLO-performance fit into `match_similarity` is defined here but remains future implementation work:
 
@@ -1187,7 +1197,7 @@ Logs, traces, artifacts, and snapshots remain diagnostic. All unstructured evide
 
 - Historical-to-candidate similarity computes base $S$ and time/runtime decay to produce `match_similarity` $W$. AI scoring selects and orders bounded raw history per candidate using $W$.
 - Historical benchmarks can be appended and filtered by current deployment conditions. Repeated failures or sufficiently supported stable performance conclusions inform deterministic fallback.
-- AI scoring receives bounded raw history during plan creation; unavailable or invalid AI results use separate aggregated-history deterministic decisions.
+- AI scoring receives bounded raw history during Agentic plan creation and raises an error if AI ranking fails after retry; Manual mode uses separate aggregated-history deterministic decisions.
 - Candidate priors can be extracted from fully validated history, but do not affect generation by default. Enabling them first observes or validates before admitting candidates.
 - Traceable planning snapshots retain the complete original `planner_prompt` and resolved
   `operator_preference`, and resources are checked again before approval. Generator and planner

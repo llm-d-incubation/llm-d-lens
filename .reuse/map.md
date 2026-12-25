@@ -509,7 +509,7 @@ Entry: [apps/frontend/src/pages/deployment/ui/AgenticDeploymentWorkspace.jsx](..
 ## agentic-history-presentation
 
 Presentation helpers for historical benchmarks, candidate estimates and generator provenance.
-Entry: [apps/frontend/src/pages/deployment/lib/agenticPresentation.js](../apps/frontend/src/pages/deployment/lib/agenticPresentation.js) — `historicalEvidenceSummary`, `historicalBenchmarkLabel`, `generatorLabel`, `candidateAnalysis`
+Entry: [apps/frontend/src/pages/deployment/lib/agenticPresentation.js](../apps/frontend/src/pages/deployment/lib/agenticPresentation.js) — `historicalEvidenceSummary`, `historicalBenchmarkLabel`, `generatorLabel`
 
 ## model-access-token
 

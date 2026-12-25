@@ -100,6 +100,8 @@ def test_joint_candidate_rejects_changed_topology_missing_cache_and_imprecise_ro
         gpu_memory_utilization=0.9,
         native_cpu_cache_gib=2,
         prefix_routing=True,
+        performance_estimate={"ttft_ms": 120},
+        performance_estimate_source="aic_search",
         evidence_ids=[source.JOINT_SEARCH_ID],
     )
     manifest = bundle(features=("prefix", "affinity"))
@@ -113,7 +115,10 @@ def test_joint_candidate_rejects_changed_topology_missing_cache_and_imprecise_ro
     with pytest.raises(ValueError, match="precise prefix-aware routing"):
         source.candidate_from_bundle(candidate, manifest)
     monkeypatch.setattr(source, "has_precise_router_policy", lambda _docs: True)
-    assert source.candidate_from_bundle(candidate, manifest).evidence_ids == [source.JOINT_SEARCH_ID]
+    rendered_candidate = source.candidate_from_bundle(candidate, manifest)
+    assert rendered_candidate.evidence_ids == [source.JOINT_SEARCH_ID]
+    assert rendered_candidate.performance_estimate == candidate.performance_estimate
+    assert rendered_candidate.performance_estimate_source == "aic_search"
     with pytest.raises(ValueError, match="changed a topology"):
         source.candidate_from_bundle(candidate.model_copy(update={"replicas": 2}), manifest)
 
@@ -577,6 +582,7 @@ def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_ch
         fallback_candidate_ids=["b"],
         confidence=0.9,
         rationale="AI prefers candidate a based on its benchmark.",
+        alternative_reasons={"b": "Candidate b has less benchmark support."},
         evidence_ids=["benchmark:first"],
         reference_material_ids=["case:first"],
     )
@@ -594,6 +600,7 @@ def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_ch
         assert result.selected_candidate.id == "b"
         assert "Source checks selected compatible alternative b." in result.decision.rationale
         assert run.decision.rationale not in result.decision.rationale
+        assert result.decision.alternative_reasons == {}
         assert result.decision.evidence_ids == result.decision_evidence_ids == []
         assert result.decision.reference_material_ids == []
         assert result.decision.confidence == 0
@@ -607,8 +614,12 @@ def test_agentic_source_review_keeps_ai_reason_and_evidence_only_for_original_ch
     else:
         assert result.selected_candidate.id == "a"
         assert result.decision.rationale == run.decision.rationale
+        assert result.decision.alternative_reasons == {"b": "Candidate b has less benchmark support."}
         assert result.decision.evidence_ids == run.decision.evidence_ids
         assert result.decision_evidence_ids == run.decision_evidence_ids
+        reselected = service.select_candidate(run.id, "b")
+        assert reselected.decision.rationale == "Selected by the user from this plan's validated alternatives."
+        assert reselected.decision.alternative_reasons == {}
 
 
 def test_memory_and_required_exclusion_use_final_manifest(workflow):
@@ -625,7 +636,14 @@ def test_memory_and_required_exclusion_use_final_manifest(workflow):
 
 def test_final_edits_update_candidate_sizes_and_invalidate_old_predictions(workflow):
     _, run, _ = workflow
-    candidate = run.candidates[0].model_copy(update={"slo_status": "satisfied", "score": 0.9})
+    candidate = run.candidates[0].model_copy(
+        update={
+            "slo_status": "satisfied",
+            "score": 0.9,
+            "performance_estimate": {"ttft_ms": 120},
+            "performance_estimate_source": "aic_search",
+        }
+    )
     rendered = bundle()
     parsed = source.bundle_documents(rendered)
     parsed[1]["spec"]["replicas"] = 2
@@ -637,6 +655,8 @@ def test_final_edits_update_candidate_sizes_and_invalidate_old_predictions(workf
     assert updated.required_gpus == 2
     assert updated.slo_status == "unknown"
     assert updated.score is None
+    assert updated.performance_estimate is None
+    assert updated.performance_estimate_source is None
     assert candidate.slo_status == "satisfied"
 
 
