@@ -28,6 +28,9 @@ def utcnow() -> datetime:
 class AgenticDeploymentStatus(StrEnum):
     AWAITING_APPROVAL = "awaiting_approval"
     DEPLOYING = "deploying"
+    SUCCEEDED = "succeeded"
+    PARTIALLY_SUCCEEDED = "partially_succeeded"
+    CLEANED = "cleaned"
     OPTIMIZING = "optimizing"
     RECOMMENDED = "recommended"
     CANCELLED = "cancelled"

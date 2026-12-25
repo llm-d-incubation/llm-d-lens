@@ -112,6 +112,8 @@ not a network isolation boundary.
 
 ## Find a deployment in the list
 
+The workspace keeps refreshing a submitted plan after rollout success or failure so you can see recovery and cleanup without reloading the page. Refreshes stop once the plan and its linked deployment both show `cleaned`. Reopening the plan after a backend restart restores the saved workflow without starting another deployment. Use the deployment details to check current pod readiness.
+
 1. Review the summary cards at the top of the page: **Total**, **Ready**, **In progress**, **Failed**, and **Cleaned**.
 2. In the list toolbar, type in **Search deployments** to match a deployment by name, description, model, namespace, guide, or ID.
 3. Open **Status** to filter by deployment state.

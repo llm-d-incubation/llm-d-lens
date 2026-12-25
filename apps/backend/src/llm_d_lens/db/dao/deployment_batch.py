@@ -16,6 +16,7 @@ from llm_d_lens.deploy.contracts import (
     DeploymentMetadata,
     DeploymentMetadataUpdateRequest,
     DeploymentRun,
+    DeploymentRunStatus,
     VersionedPayload,
     utcnow,
 )
@@ -47,6 +48,27 @@ class DeploymentBatchDao(BaseDao):
             )
             row = session.scalars(stmt).one_or_none()
             return row.to_dto() if row else None
+
+    def agentic_plan_links(self) -> set[tuple[str, str]]:
+        """Identify approved plan and batch pairs recorded by this instance."""
+        plan_id = DeploymentRunRow.provenance["agentic_deployment_run_id"].as_string()
+        with self._read_only() as session:
+            query = select(plan_id, DeploymentRunRow.id).where(plan_id.is_not(None))
+            return {(plan, batch) for plan, batch in session.execute(query)}
+
+    def statuses(self, run_ids: set[str]) -> dict[str, DeploymentRunStatus]:
+        """Read only the batch states, without loading jobs or configuration artifacts."""
+        if not run_ids:
+            return {}
+        ids = sorted(run_ids)
+        result = {}
+        with self._read_only() as session:
+            for offset in range(0, len(ids), 500):
+                query = select(DeploymentRunRow.id, DeploymentRunRow.status).where(
+                    DeploymentRunRow.id.in_(ids[offset : offset + 500])
+                )
+                result.update((key, DeploymentRunStatus(status)) for key, status in session.execute(query))
+        return result
 
     def list(self) -> list[DeploymentRun]:
         with self._read_only() as session:

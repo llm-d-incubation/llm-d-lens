@@ -1201,7 +1201,7 @@ Logs, traces, artifacts, and snapshots remain diagnostic. All unstructured evide
   type. All transport and output-format retries are retained, including invalid responses.
   Generator tool traces retain complete arguments/results, not only hashes.
 - Stage audits are written before sending and after response/failure to
-  `session-artifacts/agentic-planning/<run_id>/requests/<timestamp>-<stage>-<uuid>.json`.
+  `LENS_DATA_DIR/metadata/agentic-planning/<run_id>/requests/<timestamp>-<stage>-<uuid>.json`.
   They survive cancellation, fallback, or failure before a run is created. Final snapshots
   remain append-only. Files are atomically replaced
   with mode `0600`. Prompt content is not redacted; authentication headers and API keys are not

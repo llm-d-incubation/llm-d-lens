@@ -17,9 +17,12 @@ from pydantic import TypeAdapter
 
 from llm_d_lens.ai_providers.client import AIRequestRecord, capture_ai_requests
 from llm_d_lens.infrastructure.hostos import current_host
+from llm_d_lens.infrastructure.storage.paths import storage_path
 
 from .models import AgenticDeploymentRun, AgenticDeploymentStatus
 from .planner import PlanningFacts
+
+_LEGACY_ROOT = Path(__file__).parents[2] / "session-artifacts" / "agentic-planning"
 
 
 @dataclass(frozen=True)
@@ -33,7 +36,8 @@ class PlanningSnapshotStore:
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
         root = base_dir or os.getenv("AGENTIC_PLANNING_SNAPSHOT_DIR")
-        self._base_dir = Path(root) if root else Path(__file__).parents[2] / "session-artifacts" / "agentic-planning"
+        self._base_dir = Path(root) if root else storage_path("data", "metadata", "agentic-planning")
+        self.legacy_root = None if root else _LEGACY_ROOT
 
     def save(self, run: AgenticDeploymentRun, facts: PlanningFacts, *, event: str) -> PlanningSnapshotReference:
         snapshot_id = str(uuid4())
@@ -97,20 +101,36 @@ class PlanningSnapshotStore:
                 result.append(run)
         return result
 
+    def run_ids(self) -> set[str]:
+        """Find candidate workflow directories without loading their snapshot contents."""
+        if not self._base_dir.is_dir():
+            return set()
+        return {entry.name for entry in self._base_dir.iterdir() if not entry.is_symlink() and entry.is_dir()}
+
     def load_run(self, run_id: str) -> AgenticDeploymentRun | None:
         try:
             UUID(run_id)
         except ValueError:
             return None
         directory = self._base_dir / run_id
-        snapshots = sorted(directory.glob("*.json"), reverse=True)
-        if not snapshots:
+        if directory.is_symlink():
             return None
-        payload = json.loads(snapshots[0].read_text(encoding="utf-8"))
-        saved = payload.get("workflow_run") or payload.get("optimization_run")
-        if saved is None:
+        try:
+            latest = max(directory.glob("*.json"), default=None)
+            if latest is None or latest.is_symlink():
+                return None
+            payload = json.loads(latest.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return None
+            saved = payload.get("workflow_run") or payload.get("optimization_run")
+            if saved is None:
+                return None
+            run = AgenticDeploymentRun.model_validate(saved)
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("Skipping unreadable plan snapshot in %s", run_id)
             return None
-        run = AgenticDeploymentRun.model_validate(saved)
+        if run.id != run_id:
+            return None
         if run.status == AgenticDeploymentStatus.OPTIMIZING:
             run.status = AgenticDeploymentStatus.FAILED
             run.error = "Testing was interrupted. Clean up the recorded trial resources before retrying."

@@ -170,6 +170,10 @@ Python 路由函数是 `llm_d_lens.deploy.guide_planning.prepare(request)` 和 `
 
 ### Manual / Agentic 共享规划
 
+`GET /api/agentic-deployments` 和 `GET /api/agentic-deployments/{run_id}` 会恢复已保存的工作流，并反映关联部署批次的状态。排队、执行和取消过程中状态保持为 `deploying`。当批次状态为 `succeeded`、`partially_succeeded`、`failed`、`cancelled` 或 `cleaned` 时，计划会显示相同的状态。后续查询可能返回更新后的状态，例如部署恢复后从 `failed` 变为 `succeeded`，或清理后从 `succeeded` 变为 `cleaned`。
+
+新快照默认保存在 `LENS_DATA_DIR/metadata/agentic-planning`。显式配置的 `AGENTIC_PLANNING_SNAPSHOT_DIR` 仍优先使用。使用默认路径时，如果计划 ID 与批次 ID 均与本实例的数据库记录匹配，Lens 也会从 `apps/backend/src/session-artifacts/agentic-planning` 读取旧版已提交的计划。若需保留旧草稿，请在后端停止期间，仅将本实例所属的草稿目录复制到新的快照目录。
+
 新的创建界面在两种决策模式下都使用现有 Agentic 运行生命周期。
 不携带 `requirements` 的旧请求保留兼容行为。
 
@@ -800,7 +804,7 @@ Agentic 的生成器和规划器用户消息均以完整用户偏好开头，随
 运行记录的 `generator_requests` 和 `planner_requests` 保存每一次实际 HTTP 尝试
 最终发送的提供方原生请求体、原始响应、时间戳、HTTP 状态与错误类型，包括重试。
 快照中对应字段为 `generator.requests` 和 `planner.requests`。
-阶段审计文件位于 `session-artifacts/agentic-planning/<run_id>/requests/`，
+阶段审计文件位于 `LENS_DATA_DIR/metadata/agentic-planning/<run_id>/requests/`，
 在发送前和完成后落盘，因此取消、失败或未生成最终运行记录时仍可排查。
 不记录认证头和 API Key；完整提示词和工具上下文属于私有应用数据。
 审计只适用于修改后的新请求，无法补回过去没有记录的交互。

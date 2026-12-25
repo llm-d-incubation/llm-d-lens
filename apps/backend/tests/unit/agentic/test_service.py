@@ -3613,3 +3613,95 @@ def test_manual_joint_search_rejects_negative_concurrency_and_insufficient_requi
                 require_cpu_offload=True,
             )
         )
+
+
+def test_restarted_plan_list_restores_history_without_fetch_by_id(monkeypatch, tmp_path):
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENTIC_PLANNING_SNAPSHOT_DIR", raising=False)
+    # Exercise the real instance root instead of the module fixture's fixed path.
+    monkeypatch.setattr("llm_d_lens.agentic.service.PlanningSnapshotStore", PlanningSnapshotStore)
+    service = _shared_service(monkeypatch)
+    _stub_structured_candidates(monkeypatch, service)
+    run = asyncio.run(service.create(_shared_request(workload={"prefillHeavy": True})))
+
+    restarted = AgenticDeploymentService()
+    assert [item.id for item in restarted.list()] == [run.id]
+    assert restarted.get(run.id).selected_candidate == run.selected_candidate
+    assert (tmp_path / "metadata" / "agentic-planning" / run.planning_snapshot_path).is_file()
+
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path / "second-instance"))
+    assert AgenticDeploymentService().list() == []
+
+
+def test_plan_history_skips_unreadable_snapshots_and_preserves_live_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTIC_PLANNING_SNAPSHOT_DIR", str(tmp_path))
+    service = _shared_service(monkeypatch)
+    _stub_structured_candidates(monkeypatch, service)
+    run = asyncio.run(service.create(_shared_request(workload={"prefillHeavy": True})))
+    bad_dir = tmp_path / "8de154ae-d516-4ccc-904b-ed2f52192ff5"
+    bad_dir.mkdir()
+    (bad_dir / "broken.json").write_text("{", encoding="utf-8")
+    run.status = AgenticDeploymentStatus.CANCELLED
+    assert service.list() == [run]
+    assert service.get(run.id).status == AgenticDeploymentStatus.CANCELLED
+    assert [item.id for item in AgenticDeploymentService().list()] == [run.id]
+
+
+def test_plan_reads_follow_authoritative_deployment_status(monkeypatch, tmp_path):
+    from llm_d_lens.db.dao.deployment_batch import DeploymentBatchDao
+    from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRun, DeploymentRunStatus
+
+    monkeypatch.setenv("AGENTIC_PLANNING_SNAPSHOT_DIR", str(tmp_path))
+    service = _shared_service(monkeypatch)
+    _stub_structured_candidates(monkeypatch, service)
+    plan = asyncio.run(service.create(_shared_request(workload={"prefillHeavy": True})))
+    config = DeployableConfiguration(type="test", format="json", provider_ref="pd-disaggregation", checksum="test")
+    batches = DeploymentBatchDao()
+    batch = batches.create(DeploymentRun(source_configurations=[config]))
+    plan.deployment_run_id = batch.id
+    plan.status = AgenticDeploymentStatus.DEPLOYING
+    service._snapshot_store.save(plan, plan.request.planning_facts, event="source-deployment-approved")
+    assert service.get(plan.id).status == "deploying"
+    for status in ("running", "succeeded", "partially_succeeded", "failed", "cancelling", "cancelled", "cleaned"):
+        batch.status = DeploymentRunStatus(status)
+        batches.save(batch)
+        expected = "deploying" if status in {"running", "cancelling"} else status
+        assert service.get(plan.id).status == expected
+        assert service.list()[0].status == expected
+    assert AgenticDeploymentService().list()[0].status == "cleaned"
+
+
+def test_upgrade_recovers_only_legacy_plans_linked_to_this_database(monkeypatch, tmp_path):
+    from llm_d_lens.agentic import planning_snapshot
+    from llm_d_lens.db.dao.deployment_batch import DeploymentBatchDao
+    from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRun, DeploymentRunStatus
+
+    monkeypatch.setattr("llm_d_lens.agentic.service.PlanningSnapshotStore", PlanningSnapshotStore)
+    monkeypatch.setenv("LENS_DATA_DIR", str(tmp_path / "instance"))
+    legacy = tmp_path / "legacy"
+    monkeypatch.setattr(planning_snapshot, "_LEGACY_ROOT", legacy)
+    monkeypatch.setenv("AGENTIC_PLANNING_SNAPSHOT_DIR", str(legacy))
+    service = _shared_service(monkeypatch)
+    _stub_structured_candidates(monkeypatch, service)
+    run = asyncio.run(service.create(_shared_request(workload={"prefillHeavy": True})))
+    foreign = asyncio.run(service.create(_shared_request(workload={"prefillHeavy": True})))
+    config = DeployableConfiguration(type="test", format="json", provider_ref="pd-disaggregation", checksum="test")
+    batch = DeploymentBatchDao().create(
+        DeploymentRun(
+            source_configurations=[config],
+            status=DeploymentRunStatus.SUCCEEDED,
+            provenance={"agentic_deployment_run_id": run.id},
+        )
+    )
+    for plan in (run, foreign):
+        plan.status = AgenticDeploymentStatus.DEPLOYING
+        plan.deployment_run_id = batch.id
+        service._snapshot_store.save(plan, plan.request.planning_facts, event="source-deployment-approved")
+
+    monkeypatch.delenv("AGENTIC_PLANNING_SNAPSHOT_DIR")
+    restored = AgenticDeploymentService()
+    assert [item.id for item in restored.list()] == [run.id]
+    assert AgenticDeploymentService().get(run.id).status == "succeeded"
+    assert restored.get(foreign.id) is None
+    monkeypatch.setenv("AGENTIC_PLANNING_SNAPSHOT_DIR", str(tmp_path / "override"))
+    assert AgenticDeploymentService().get(run.id) is None

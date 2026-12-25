@@ -893,6 +893,48 @@ function jsonResponse(body, status = 200) {
     });
 }
 
+test('DeploymentWorkflow tracks rollout recovery and stops polling only after both records show cleanup', async (t) => {
+    const plan = { ...makeRestoredPlanRun(), status: 'failed', deployment_run_id: 'exec-run-1' };
+    const execution = { id: plan.deployment_run_id, status: 'failed', cases: [] };
+    await withWorkflowDom(t, async (url) => {
+        if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(plan);
+        if (url === '/api/v1/deployments/runs/exec-run-1') return jsonResponse(execution);
+        throw new Error('Unexpected fetch ' + url);
+    }, async ({ root, doc, win }) => {
+        doc.hidden = false;
+        let poll;
+        win.setInterval = (tick, ms) => {
+            assert.equal(ms, 15000);
+            poll = tick;
+            return tick;
+        };
+        win.clearInterval = () => { poll = null; };
+        await act(async () => {
+            root.render(
+                <AuthContext.Provider value={{ can: () => true }}>
+                    <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                </AuthContext.Provider>,
+            );
+        });
+        assert.match(doc.body.textContent, /failed/);
+        for (const status of ['partially_succeeded', 'succeeded']) {
+            assert.equal(typeof poll, 'function', 'Keep polling after ' + execution.status);
+            plan.status = status;
+            execution.status = status;
+            await act(async () => { await poll(); });
+            assert.ok(findElements(doc.body, element => element.textContent === status).length > 0);
+        }
+
+        plan.status = 'cleaned';
+        await act(async () => { await poll(); });
+        assert.equal(typeof poll, 'function');
+        execution.status = 'cleaned';
+        await act(async () => { await poll(); });
+        assert.match(doc.body.textContent, /cleaned/);
+        assert.equal(poll, null);
+    });
+});
+
 test('DeploymentWorkflow verifyBootstrapAndDeploy forwards verified namespace and initialized endpoint to approve', async (t) => {
     const planRun = makeRestoredPlanRun();
     const approvePayloads = [];

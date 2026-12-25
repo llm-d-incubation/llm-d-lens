@@ -10,6 +10,7 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from functools import cached_property
 from typing import Any
 from uuid import uuid4
 
@@ -44,13 +45,19 @@ from llm_d_lens.configuration.decision_engine import (
 from llm_d_lens.configuration.manifest_facts import validate_manifest_facts
 from llm_d_lens.configuration.models import ModelSecretConfiguration
 from llm_d_lens.configuration.plan_models import DeploymentRequirements, OptimizationDecision
+from llm_d_lens.db.dao.deployment_batch import DeploymentBatchDao
 from llm_d_lens.deploy.application import deployment_run_manager
 from llm_d_lens.deploy.capabilities import (
     DeploymentAdminSetupRequiredError,
     DeploymentCapabilityUnavailableError,
     DeploymentClusterAuthError,
 )
-from llm_d_lens.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, RuntimeBinding
+from llm_d_lens.deploy.contracts import (
+    DeployableConfiguration,
+    DeploymentRunCreateRequest,
+    DeploymentRunStatus,
+    RuntimeBinding,
+)
 from llm_d_lens.deploy.providers.hardware_profile import cluster_accelerator, resolve_cluster_vllm_image
 from llm_d_lens.deploy.providers.target_node import validate_placement
 from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
@@ -1836,15 +1843,65 @@ class AgenticDeploymentService:
         # Prompt budgets must not prune authorized history used by deterministic guardrails.
         return facts, public, internal, bundle
 
+    @staticmethod
+    def _with_deployment_status(runs: list[AgenticDeploymentRun]) -> list[AgenticDeploymentRun]:
+        # Approval snapshots describe the handoff. Project the durable batch state
+        # on reads so retries and cleanup remain visible without rewriting history.
+        ids = {
+            run.deployment_run_id
+            for run in runs
+            if run.deployment_run_id and run.status == AgenticDeploymentStatus.DEPLOYING
+        }
+        if not ids:
+            return runs
+        statuses = DeploymentBatchDao().statuses(ids)
+        terminal = {
+            DeploymentRunStatus.SUCCEEDED: AgenticDeploymentStatus.SUCCEEDED,
+            DeploymentRunStatus.PARTIALLY_SUCCEEDED: AgenticDeploymentStatus.PARTIALLY_SUCCEEDED,
+            DeploymentRunStatus.FAILED: AgenticDeploymentStatus.FAILED,
+            DeploymentRunStatus.CANCELLED: AgenticDeploymentStatus.CANCELLED,
+            DeploymentRunStatus.CLEANED: AgenticDeploymentStatus.CLEANED,
+        }
+        result = []
+        for run in runs:
+            status = terminal.get(statuses.get(run.deployment_run_id))
+            if status and run.status == AgenticDeploymentStatus.DEPLOYING:
+                run = run.model_copy(update={"status": status})
+            result.append(run)
+        return result
+
+    @cached_property
+    def _legacy_links(self) -> dict[str, set[str]]:
+        # Older instances could share a checkout. Only consider plan IDs that
+        # this database links to an approved deployment, never every directory.
+        root = self._snapshot_store.legacy_root
+        links: dict[str, set[str]] = {}
+        if root and root.is_dir():
+            for plan, batch in DeploymentBatchDao().agentic_plan_links():
+                links.setdefault(plan, set()).add(batch)
+        return links
+
+    def _restore(self, run_id: str) -> None:
+        run = self._snapshot_store.load_run(run_id)
+        if run is None and run_id in self._legacy_links:
+            old = PlanningSnapshotStore(self._snapshot_store.legacy_root).load_run(run_id)
+            if old and old.deployment_run_id in self._legacy_links[run_id]:
+                run = old
+        if run:
+            self._runs.setdefault(run.id, run)
+
     def list(self) -> list[AgenticDeploymentRun]:
-        return sorted(self._runs.values(), key=lambda run: run.created_at, reverse=True)
+        saved_ids = self._snapshot_store.run_ids() | self._legacy_links.keys()
+        for run_id in saved_ids - self._runs.keys():
+            self._restore(run_id)
+        ordered = sorted(self._runs.values(), key=lambda run: run.created_at, reverse=True)
+        return self._with_deployment_status(ordered)
 
     def get(self, run_id: str) -> AgenticDeploymentRun | None:
         if run_id not in self._runs:
-            restored = self._snapshot_store.load_run(run_id)
-            if restored is not None:
-                self._runs[run_id] = restored
-        return self._runs.get(run_id)
+            self._restore(run_id)
+        run = self._runs.get(run_id)
+        return self._with_deployment_status([run])[0] if run is not None else None
 
     @staticmethod
     def _refresh_configuration_plan(run: AgenticDeploymentRun) -> None:

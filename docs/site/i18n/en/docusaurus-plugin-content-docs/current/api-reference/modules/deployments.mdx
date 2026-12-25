@@ -197,6 +197,10 @@ are no longer supported.
 
 ### Shared Manual / Agentic planning
 
+`GET /api/agentic-deployments` and `GET /api/agentic-deployments/{run_id}` restore saved workflows and reflect the linked deployment batch. The status stays `deploying` during queueing, execution and cancellation. When the batch reports `succeeded`, `partially_succeeded`, `failed`, `cancelled` or `cleaned`, the plan reflects that status. Later reads can show a change, for example from `failed` to `succeeded` after recovery or from `succeeded` to `cleaned` after cleanup.
+
+New snapshots default to `LENS_DATA_DIR/metadata/agentic-planning`. An explicit `AGENTIC_PLANNING_SNAPSHOT_DIR` still takes precedence. With the default location, Lens can also read previously submitted plans from `apps/backend/src/session-artifacts/agentic-planning` when the plan and batch IDs match this instance's database. To retain older drafts, copy only this instance's draft directories into its new snapshot directory while the backend is stopped.
+
 The new creation UI uses the existing Agentic run lifecycle for both decision
 modes. Legacy requests without `requirements` keep their existing behavior.
 
@@ -1081,7 +1085,7 @@ Planning snapshots (schema version 2) preserve `request.planner_prompt` without 
 Run fields `generator_requests` and `planner_requests` contain the actual provider-native
 request bodies, raw responses, timestamps, HTTP status, and error type for every HTTP attempt,
 including retries. Snapshots expose these under `generator.requests` and `planner.requests`.
-Stage audit files under `session-artifacts/agentic-planning/<run_id>/requests/` are persisted
+Stage audit files under `LENS_DATA_DIR/metadata/agentic-planning/<run_id>/requests/` are persisted
 before sending and after completion, including failed or cancelled planning with no final
 run. Authentication headers and API keys are excluded; full prompts and tool context are
 private application data. Auditing applies to new requests, not historical reconstruction.

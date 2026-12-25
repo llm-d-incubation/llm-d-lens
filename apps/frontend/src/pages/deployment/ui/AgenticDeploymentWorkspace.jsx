@@ -566,6 +566,9 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         sessionStorage.setItem(key, value.id);
     };
     const active = run?.status === 'optimizing' || run?.status === 'deploying';
+    // A rollout can recover or be cleaned up after reporting an outcome.
+    const executionCleaned = Boolean(run?.deployment_run_id && run.deployment_run_id === deploymentRun?.id
+        && run.status === 'cleaned' && deploymentRun.status === 'cleaned');
     usePolling(async () => {
         if (!run) return;
         const version = requestVersion.current;
@@ -577,7 +580,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                 if (mounted.current && version === requestVersion.current) setDeploymentRun(execution);
             }
         } catch (failure) { if (mounted.current && version === requestVersion.current) setError(failure.message); }
-    }, { enabled: Boolean(run) && !busy, intervalMs: active ? 5000 : 15000, immediate: true });
+    }, { enabled: Boolean(run) && !busy && !executionCleaned, intervalMs: active ? 5000 : 15000, immediate: true });
     const generate = async (value, planningMode = mode, aiProvider = provider) => {
         const version = ++requestVersion.current;
         if (!run) { setRequirements(value); setAttempt({ mode: planningMode, provider: aiProvider }); }
