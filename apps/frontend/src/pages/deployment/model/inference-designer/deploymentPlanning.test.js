@@ -85,19 +85,39 @@ test('joint candidates request a precise llm-d route and preserve the sized topo
         guides: [...catalog.guides, { id: precise, variables: {}, steps: { deploy: { main: [{ run: `kubectl apply -k \${REPO_ROOT}/${path}` }] } } }],
         assets: [...catalog.assets, { path, guide: precise, kind: 'kustomize' }],
     };
-    const body = compositionRequest(candidateCompositionDraft({ request }, joint, source, profile, entry, volume), 'session');
-    assert.equal(body.guideSelection.capabilities.index, true);
-    assert.equal(body.guideSelection.capabilities.affinity, true);
-    assert.equal(body.nativeCpuCacheGiB, 2);
-    assert.equal(body.runtimeConfiguration.tp, 2);
-    assert.equal(body.runtimeConfiguration.replicas, 2);
-    for (const [cache, routing] of [[2, false], [null, true], [null, false]]) {
-        const variant = { ...joint, native_cpu_cache_gib: cache, prefix_routing: routing };
-        const draft = candidateCompositionDraft({ request }, variant, source, profile, entry, volume);
-        assert.equal(draft.capabilityOverrides.affinity, routing);
-        assert.equal(draft.capabilityOverrides.index, routing);
-        if (cache == null) assert.equal(draft.capabilityOverrides.cache, false);
-        assert.equal(draft.nativeCpuCacheGiB, cache ?? undefined);
+    for (const [planningRun, evidence_ids] of [
+        [{ request }, joint.evidence_ids],
+        [{ request, recommendation_source: 'joint_search' }, ['estimate-recommend:agg']],
+    ]) {
+        for (const [cache, routing] of [[2, true], [2, false], [null, true], [null, false]]) {
+            const variant = { ...joint, evidence_ids, native_cpu_cache_gib: cache, prefix_routing: routing };
+            const draft = candidateCompositionDraft(planningRun, variant, source, profile, entry, volume);
+            const body = compositionRequest(draft, 'session');
+            assert.equal(body.guideSelection.capabilities.affinity, routing);
+            assert.equal(body.guideSelection.capabilities.index, routing);
+            if (routing) assert.equal(body.guideSelection.capabilities.prefix, true);
+            if (!routing) assert.ok(!draft.sourcePlan.enabledCapabilities.includes('index'));
+            if (cache == null) assert.equal(body.guideSelection.capabilities.cache, false);
+            assert.equal(body.nativeCpuCacheGiB, cache ?? undefined);
+            assert.equal(body.runtimeConfiguration.tp, 2);
+            assert.equal(body.runtimeConfiguration.replicas, 2);
+        }
+    }
+});
+
+test('joint routing cannot silently override explicit dependency requirements', () => {
+    for (const [routing, required_features, forbidden_features] of [
+        [false, ['prefix_routing'], []],
+        [false, ['index'], []],
+        [true, [], ['prefix_routing']],
+        [true, [], ['prefix_cache']],
+        [true, [], ['index']],
+    ]) {
+        const request = { ...run.request, requirements: { ...run.request.requirements, required_features, forbidden_features } };
+        const planningRun = { request, recommendation_source: 'joint_search' };
+        assert.throws(() => candidateCompositionDraft(
+            planningRun, { ...candidate, prefix_routing: routing }, catalog, profile, entry, volume,
+        ), /conflicts with explicit prefix-cache requirements/);
     }
 });
 
@@ -122,6 +142,10 @@ test('P/D toggles re-plan a joint candidate even when precise routing is active'
     assert.equal(designerRequirement('transfer', draft, precise, undefined), undefined);
     assert.equal(designerRequirement('transfer', draft, [], undefined), 'pd_disaggregation');
     assert.equal(designerRequirement('cache', draft, precise, jointCandidate), undefined);
+    const unified = { ...selected, evidence: ['estimate-recommend:agg'] };
+    assert.equal(deploymentEditorSnapshot({
+        configuration_plan, recommendation_source: 'joint_search', selected_candidate: unified,
+    }).jointCandidate, unified);
 });
 
 test('joint P/D layouts redistribute both role totals and only reconsider inferred placement', () => {

@@ -63,9 +63,23 @@ test('candidate comparison explains topology, optimizations and planner selectio
     assert.doesNotMatch(html, /0\.970|1\.000/);
     assert.doesNotMatch(html, /Review plan/);
     assert.match(html, /type="checkbox"[^>]*disabled=""[^>]*aria-label="Plan 1 selected"[^>]*checked=""/);
-    assert.match(html, /type="checkbox"[^>]*aria-label="Select plan 2"/);
-    assert.match(html, /type="checkbox"[^>]*aria-label="Select plan 3"/);
+    assert.match(html, /type="checkbox"(?:(?! disabled="")[^>])*aria-label="Select plan 2"/);
+    assert.match(html, /type="checkbox"[^>]*disabled=""[^>]*aria-label="Plan 3 unavailable"/);
     assert.match(html, /text-theme-muted/);
+});
+
+test('source-backed comparisons disable plans that do not have a reviewed resource bundle', () => {
+    const render = reviewedSourceCandidates => renderToStaticMarkup(<AgenticCandidateComparison
+        candidates={[selected, alternative]}
+        selectedCandidate={selected}
+        reviewedSourceCandidates={reviewedSourceCandidates}
+    />);
+    const unreviewed = render({ [selected.id]: {} });
+    assert.match(unreviewed, /type="checkbox"[^>]*disabled=""[^>]*aria-label="Plan 2 unavailable"/);
+    assert.match(unreviewed, /This plan has no reviewed source resources/);
+    for (const html of [render({ [selected.id]: {}, [alternative.id]: {} }), render(undefined)]) {
+        assert.match(html, /type="checkbox"(?:(?! disabled="")[^>])*aria-label="Select plan 2"/);
+    }
 });
 
 test('candidate comparison renders each structured AI reason on its own card', () => {

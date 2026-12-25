@@ -347,6 +347,9 @@ unspecified; saved constraints remain visible when reopened.
 Manual runs AISimulate joint search by default, comparing CPU KV offload and
 Dynamo prefix routing independently. Turn off one optimization to exclude it;
 turn off both, or disable engine prefix caching, to use regular Manual planning.
+Source composition preserves each joint-search candidate's routing choice.
+Routing-off candidates do not acquire precise routing automatically; routing-on
+candidates require both engine prefix caching and prefix-cache affinity.
 **Shared input prefix (%)** (1–99) optionally sets the simulated shared-prefix ratio.
 Both planning modes show AISimulate's defaults before submission:
 1,024 mean input tokens, 128 mean output tokens, and 0% shared input prefix.
@@ -530,6 +533,7 @@ In **Review & deploy**, **Enabled in this YAML** lists and counts each enabled i
 separately from its parent.
 
 The deployment plan provides **Alternatives** when multiple candidates are retained, and **Benchmark tests**. Alternatives compares reviewed source configurations and evidence.
+Candidates rejected during source validation or missing reviewed source resources remain visible with an explanation but cannot be selected.
 If source checks replace the original recommendation with a validated alternative,
 the decision explains the source-check selection instead of carrying over the original AI rationale or its evidence.
 

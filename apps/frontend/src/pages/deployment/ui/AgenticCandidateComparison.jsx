@@ -85,6 +85,7 @@ export function AgenticCandidateComparison({
     decision,
     hasLoadTarget = false,
     sourceRejections = [],
+    reviewedSourceCandidates,
     disabled = false,
     onChoose,
 }) {
@@ -99,21 +100,24 @@ export function AgenticCandidateComparison({
             {candidates.map((candidate, index) => {
                 const isSelected = candidate.id === selectedCandidate?.id;
                 const sourceRejection = rejections.find(item => item.candidate_id === candidate.id);
+                const unreviewed = reviewedSourceCandidates != null && !Object.hasOwn(reviewedSourceCandidates, candidate.id);
+                const unavailable = Boolean(sourceRejection) || unreviewed;
+                const selectionDisabled = disabled || isSelected || unavailable;
                 const estimate = aicEstimateSummary(candidate);
-                const reasonHeading = sourceRejection
+                const reasonHeading = unavailable
                     ? (isSelected ? 'Selected, but unavailable' : 'Why unavailable')
                     : (isSelected ? 'Why selected' : 'Why not selected');
                 const selectionControl = (
-                    <label className={`inline-flex items-center gap-1.5 text-xs font-medium text-theme-muted ${disabled || isSelected ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}>
+                    <label className={`inline-flex items-center gap-1.5 text-xs font-medium text-theme-muted ${selectionDisabled ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'}`}>
                         <input
                             type="checkbox"
                             className="h-4 w-4 cursor-pointer accent-slate-500 disabled:cursor-not-allowed"
                             checked={isSelected}
-                            disabled={disabled || isSelected}
-                            aria-label={isSelected ? `Plan ${index + 1} selected` : `Select plan ${index + 1}`}
-                            onChange={() => onChoose?.(candidate.id)}
+                            disabled={selectionDisabled}
+                            aria-label={isSelected ? `Plan ${index + 1} selected` : unavailable ? `Plan ${index + 1} unavailable` : `Select plan ${index + 1}`}
+                            onChange={() => { if (!selectionDisabled) onChoose?.(candidate.id); }}
                         />
-                        <span>{isSelected ? 'Selected' : 'Select'}</span>
+                        <span>{isSelected ? 'Selected' : unavailable ? 'Unavailable' : 'Select'}</span>
                     </label>
                 );
                 return <Panel key={candidate.id} title={`Plan ${index + 1}`} className="flex min-w-0 flex-col shadow-none" actions={selectionControl}>
@@ -131,7 +135,9 @@ export function AgenticCandidateComparison({
                         </ul>
                     </div>
                     <p className="mb-4 text-sm" aria-label={reasonHeading}>
-                        <strong>{reasonHeading}: </strong>{decisionExplanation(candidate, selectedCandidate, decision, sourceRejection)}
+                        <strong>{reasonHeading}: </strong>{unreviewed && !sourceRejection
+                            ? 'This plan has no reviewed source resources. Compose it before selection.'
+                            : decisionExplanation(candidate, selectedCandidate, decision, sourceRejection)}
                     </p>
                     <div className="mb-4 rounded-md border border-theme-border bg-theme-bg/50 p-3 text-sm" aria-label="AIC performance estimate">
                         <strong>{estimate.label}</strong>
