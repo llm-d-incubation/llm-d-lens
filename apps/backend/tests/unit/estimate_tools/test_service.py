@@ -1586,3 +1586,121 @@ async def test_run_blis_disagg_search_early_stops_on_global_unsupported(tmp_path
     assert calls == 1
     assert isinstance(result, Problem)
     assert result.code == "model_mapping_missing"
+
+
+@pytest.mark.asyncio
+async def test_prepare_blis_search_or_eval_request_fills_engine_and_router_defaults(tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis_mod
+
+    profile = blis_mod.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    profile.verified_request.configuration.engine_version = "0.34.0+0fda86a35419"
+    profile.verified_request.configuration.engine_settings = {
+        "block_size": 16,
+        "max_num_seqs": 64,
+        "max_num_batched_tokens": 8192,
+        "max_model_len": 262144,
+        "gpu_memory_utilization": 0.9,
+    }
+    agg_req = RecommendationRequest.model_validate(
+        {
+            **_step12_request().model_dump(),
+            "model": {"name": "Qwen/Qwen3-30B-A3B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA A100 80GB SXM4", "nodes": 1, "devices_per_node": 3},
+            "aisimulate_context_length": 40960,
+            "configuration": {"mode": "agg", "engine": "vllm", "engine_settings": {"enable_prefix_caching": True}},
+        }
+    )
+    prepared_agg = service._prepare_blis_search_or_eval_request(agg_req, profile)
+    assert prepared_agg.configuration.engine_version == "0.34.0+0fda86a35419"
+    assert prepared_agg.configuration.engine_settings["block_size"] == 16
+    assert prepared_agg.configuration.engine_settings["max_num_seqs"] == 64
+    assert prepared_agg.configuration.engine_settings["max_num_batched_tokens"] == 8192
+    assert prepared_agg.configuration.engine_settings["max_model_len"] == 40960
+    assert prepared_agg.configuration.engine_settings["gpu_memory_utilization"] == 0.9
+    assert prepared_agg.configuration.engine_settings["enable_prefix_caching"] is True
+    assert prepared_agg.configuration.router_settings == {}
+
+    disagg_req = agg_req.model_copy(deep=True)
+    disagg_req.configuration.mode = "disagg"
+    disagg_req.configuration.roles = [
+        {"role": "prefill", "tp": 2, "replicas": 1},
+        {"role": "decode", "tp": 1, "replicas": 1},
+    ]
+    prepared_disagg = service._prepare_blis_search_or_eval_request(disagg_req, profile)
+    assert prepared_disagg.configuration.router_settings["epp_flags"]
+    assert any("disagg-profile-handler" in str(f) for f in prepared_disagg.configuration.router_settings["epp_flags"])
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluate_one_adapts_aisimulate_engine_version_and_disagg_router(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis_mod
+
+    profile = blis_mod.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    profile.verified_request.configuration.engine_version = "0.34.0+0fda86a35419"
+    profile.verified_request.configuration.engine_settings = {
+        "block_size": 16,
+        "max_num_seqs": 64,
+        "max_num_batched_tokens": 8192,
+        "max_model_len": 262144,
+        "gpu_memory_utilization": 0.9,
+    }
+    base_req = _step12_request()
+    request = RecommendationRequest.model_validate(
+        {
+            **base_req.model_dump(),
+            "model": {"name": "Qwen/Qwen3-30B-A3B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA A100 80GB SXM4", "nodes": 1, "devices_per_node": 3},
+            "aisimulate_context_length": 40960,
+            "configuration": {
+                "mode": "disagg",
+                "engine": "vllm",
+                "roles": [{"role": "prefill", "tp": 2, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+            },
+        }
+    )
+    aisim_eff = EffectiveConfiguration.model_validate(
+        {
+            "model": request.model.model_dump(),
+            "hardware": request.hardware.model_dump(),
+            "configuration": {
+                "mode": "disagg",
+                "engine": "vllm",
+                "engine_version": "0.15.1",
+                "roles": [{"role": "prefill", "tp": 2, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+            },
+        }
+    )
+    cand = Candidate(
+        effective_configuration=aisim_eff,
+        generated_by=["aisimulate"],
+        evaluations=[
+            Evaluation(
+                tool="aisimulate",
+                strategy="engine_replay",
+                configuration_fingerprint=aisim_eff.fingerprint,
+                status="succeeded",
+            )
+        ],
+    )
+    seen: dict[str, object] = {}
+
+    async def fake_one(self, child_req, tool, deadline):
+        seen["req"] = child_req
+        return Evaluation(
+            tool="blis",
+            strategy="exact",
+            configuration_fingerprint=EffectiveConfiguration.from_request(child_req).fingerprint,
+            status="succeeded",
+        )
+
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+    svc = service.EstimateService(blis_profiles=(profile,))
+    ev = await svc._cross_evaluate_blis(request, cand, asyncio.get_running_loop().time() + 10.0)
+    assert ev.status == "succeeded"
+    assert ev.configuration_fingerprint == aisim_eff.fingerprint
+    assert seen["req"].configuration.engine_version == "0.34.0+0fda86a35419"
+    assert seen["req"].configuration.engine_settings["block_size"] == 16
+    assert seen["req"].configuration.engine_settings["max_model_len"] == 40960
+    assert seen["req"].configuration.router_settings["epp_flags"]
+    assert seen["req"].run.seed == 7
+    assert seen["req"].run.request_deadline_s == profile.verified_request.run.request_deadline_s

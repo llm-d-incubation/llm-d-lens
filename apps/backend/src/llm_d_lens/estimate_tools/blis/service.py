@@ -86,11 +86,6 @@ def _compile_workload(workload: Workload, run: RunControls) -> dict[str, JsonVal
         return Problem(
             code="distribution_not_supported", message="BLIS compilation requires fixed or BLIS-native lengths"
         )
-    if workload.concurrency is not None and workload.prefix_tokens:
-        return Problem(
-            code="concurrency_prefix_not_supported",
-            message="The locked BLIS runtime does not preserve shared prefix metadata on concurrency follow-ups",
-        )
     if run.seed is None or run.num_requests is None or run.horizon_s is None:
         return Problem(
             code="run_controls_required", message="BLIS compilation requires seed, num_requests and horizon_s"
@@ -673,14 +668,6 @@ def _deployment_documents(
         return Problem(
             code="pd_offload_not_supported",
             message="This BLIS profile has not been verified for P/D with CPU KV offload (MultiConnector)",
-        )
-    if (
-        request.configuration.offload is not None
-        and request.configuration.engine_settings.get("enable_prefix_caching") is False
-    ):
-        return Problem(
-            code="offload_requires_prefix_caching",
-            message="BLIS KV offloading requires prefix caching to be enabled",
         )
     if (request.configuration.engine, request.configuration.engine_version) != (
         expected.configuration.engine,

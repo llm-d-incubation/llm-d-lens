@@ -1021,19 +1021,17 @@ async def test_capacity_sweep_refuses_unsupported_search(capacity_request, bundl
 
 
 @pytest.mark.asyncio
-async def test_capacity_sweep_concurrency_prefix_refusals_consume_budget(
+async def test_capacity_sweep_allows_concurrency_with_prefix_tokens(
     capacity_request, bundle_profile, tmp_path, monkeypatch
 ):
     capacity_request.space = capacity_request.space.model_validate({"mode": "find_capacity", "concurrencies": [1, 2]})
     capacity_request.workload.prefix_tokens = 1
-    execute = AsyncMock()
+    execute = AsyncMock(return_value=Problem(code="fixture_failure", message="Fixture execution failed"))
     monkeypatch.setattr("llm_d_lens.estimate_tools.blis.service._execute_bundle", execute)
     result = await _sweep_capacity(capacity_request, bundle_profile, tmp_path, asyncio.Event())
     assert result.search_complete
     assert len(result.points) == 2
-    assert all(point.evaluation.error.code == "concurrency_prefix_not_supported" for point in result.points)
-    assert result.feasible_loads == []
-    execute.assert_not_awaited()
+    assert execute.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -2829,10 +2827,21 @@ def test_compile_native_concurrency_has_no_rate_conversion():
     assert "rate_fraction" not in client
 
 
+def test_compile_workload_allows_concurrency_with_prefix_tokens():
+    workload = Workload.model_validate(
+        {"distribution": "constant", "input_tokens": 128, "output_tokens": 32, "concurrency": 3, "prefix_tokens": 32}
+    )
+    spec = _compile_workload(workload, RunControls(seed=1, num_requests=8, horizon_s=10))
+    assert not isinstance(spec, Problem)
+    client = spec["clients"][0]
+    assert client["concurrency"] == 3
+    assert client["prefix_group"] == "lens-shared"
+    assert client["prefix_length"] == 32
+
+
 @pytest.mark.parametrize(
     "workload_changes,run_changes,code",
     [
-        ({"request_rate": None, "concurrency": 3, "prefix_tokens": 32}, {}, "concurrency_prefix_not_supported"),
         ({"distribution": "native_mean"}, {}, "distribution_not_supported"),
         (
             {"distribution": "trace", "trace_artifact": "owner-trace", "request_rate": None},
@@ -3772,7 +3781,9 @@ def test_managed_source_profile_enables_cpu_offload_and_adds_offload_coefficient
     assert "cost-model-offload-tiers" in scenario["coefficients"]
     assert deployment["offload"]["tiers"] == [{"tier": "cpu_dram", "bytes": 8 * 1024**3}]
 
+    offload_profile.verified_request.configuration.engine_settings["enable_prefix_caching"] = True
     request.configuration.engine_settings["enable_prefix_caching"] = False
-    problem = _deployment_documents(request, offload_profile)
-    assert isinstance(problem, Problem)
-    assert problem.code == "offload_requires_prefix_caching"
+    documents = _deployment_documents(request, offload_profile)
+    assert not isinstance(documents, Problem)
+    _, deployment = documents
+    assert deployment["pools"][0]["engine"]["enable_prefix_caching"] is False

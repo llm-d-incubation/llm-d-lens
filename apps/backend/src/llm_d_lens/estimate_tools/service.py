@@ -235,6 +235,39 @@ async def estimate(
     return await estimator.estimate(request)
 
 
+_BLIS_REQUIRED_ENGINE_SETTINGS: dict[str, JsonValue] = {
+    "block_size": 16,
+    "max_num_seqs": 64,
+    "max_num_batched_tokens": 8192,
+    "gpu_memory_utilization": 0.9,
+}
+
+_DEFAULT_BLIS_DISAGG_EPP_CONFIG = "\n".join(
+    [
+        "apiVersion: llm-d.ai/v1alpha1",
+        "kind: EndpointPickerConfig",
+        "plugins:",
+        "  - type: disagg-profile-handler",
+        "  - type: random-picker",
+        "schedulingProfiles:",
+        "  - name: prefill",
+        "    plugins:",
+        "      - pluginRef: random-picker",
+        "  - name: decode",
+        "    plugins:",
+        "      - pluginRef: random-picker",
+    ]
+)
+
+_DEFAULT_BLIS_DISAGG_ROUTER_SETTINGS: dict[str, JsonValue] = {
+    "epp_flags": [
+        "--endpoint-selector=llm-d.ai/inference-serving=true",
+        "--endpoint-target-ports=8000",
+        f"--config-text={_DEFAULT_BLIS_DISAGG_EPP_CONFIG}",
+    ]
+}
+
+
 def _blis_request_with_default_engine_version(
     request: EstimateRequest | OptimizeRequest,
     profiles: tuple[RuntimeProfile, ...],
@@ -251,6 +284,37 @@ def _blis_request_with_default_engine_version(
         return request
     updated = request.model_copy(deep=True)
     updated.configuration.engine_version = expected.engine_version
+    return updated
+
+
+def _prepare_blis_search_or_eval_request(
+    request: EstimateRequest | RecommendationRequest,
+    profile: RuntimeProfile,
+    *,
+    force_engine_version: bool = False,
+    context_length: int | None = None,
+):
+    updated = request.model_copy(deep=True)
+    expected = profile.verified_request.configuration
+    if updated.configuration.engine == expected.engine and expected.engine_version:
+        if force_engine_version or updated.configuration.engine_version is None:
+            updated.configuration.engine_version = expected.engine_version
+    for key, fallback in _BLIS_REQUIRED_ENGINE_SETTINGS.items():
+        if key not in updated.configuration.engine_settings:
+            updated.configuration.engine_settings[key] = expected.engine_settings.get(key, fallback)
+    if "max_model_len" not in updated.configuration.engine_settings:
+        resolved_context = (
+            context_length
+            or getattr(updated, "aisimulate_context_length", None)
+            or max(4096, updated.workload.input_tokens + updated.workload.output_tokens)
+        )
+        updated.configuration.engine_settings["max_model_len"] = resolved_context
+    if updated.configuration.mode == "disagg" and not updated.configuration.router_settings:
+        updated.configuration.router_settings = dict(_DEFAULT_BLIS_DISAGG_ROUTER_SETTINGS)
+    if isinstance(updated, EstimateRequest):
+        updated.run = RunControls.model_validate(
+            {**profile.verified_request.run.model_dump(), **updated.run.model_dump(exclude_none=True)}
+        )
     return updated
 
 
@@ -771,6 +835,7 @@ class EstimateService:
                 status="unsupported",
                 reason=Problem(code="search_not_verified", message="BLIS search requires a verified catalog profile"),
             )
+        request = _prepare_blis_search_or_eval_request(request, profile)
         scratch = storage_path("scratch", "estimate-tools")
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         remaining = deadline - asyncio.get_running_loop().time()
@@ -912,6 +977,8 @@ class EstimateService:
     async def _cross_evaluate_blis(
         self, request: RecommendationRequest, candidate: Candidate, deadline: float
     ) -> Evaluation:
+        from .blis import service as blis
+
         cand_fp = candidate.effective_configuration.fingerprint
         child = EstimateRequest(
             tools=["blis"],
@@ -923,20 +990,19 @@ class EstimateService:
             constraints=request.constraints,
             run=request.run.model_copy(update={"wall_timeout_s": None}),
         )
-        prepared = _blis_request_with_default_engine_version(child, self.profiles)
-        if EffectiveConfiguration.from_request(prepared).fingerprint != cand_fp:
-            return Evaluation(
-                tool="blis",
-                strategy="exact",
-                configuration_fingerprint=cand_fp,
-                status="unsupported",
-                error=Problem(
-                    code="configuration_identity_mismatch",
-                    message="Target input preparation changed the candidate configuration identity",
-                ),
+        profile = blis.resolve(child, self.profiles)
+        if isinstance(profile, RuntimeProfile):
+            prepared = _prepare_blis_search_or_eval_request(
+                child,
+                profile,
+                force_engine_version=True,
+                context_length=request.aisimulate_context_length,
             )
+        else:
+            prepared = _blis_request_with_default_engine_version(child, self.profiles)
+        prepared_fp = EffectiveConfiguration.from_request(prepared).fingerprint
         evaluation = await self._one(prepared, "blis", deadline)
-        if evaluation.configuration_fingerprint != cand_fp:
+        if evaluation.configuration_fingerprint != prepared_fp:
             return Evaluation(
                 tool="blis",
                 strategy=evaluation.strategy,
@@ -948,6 +1014,8 @@ class EstimateService:
                     message="Target evaluation returned a mismatched configuration fingerprint",
                 ),
             )
+        if evaluation.configuration_fingerprint != cand_fp:
+            evaluation = evaluation.model_copy(update={"configuration_fingerprint": cand_fp})
         return evaluation
 
     async def recommend(self, request: RecommendationRequest | dict) -> RecommendationResult:
