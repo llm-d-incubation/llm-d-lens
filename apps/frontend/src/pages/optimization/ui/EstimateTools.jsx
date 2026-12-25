@@ -5,7 +5,7 @@ import { Button } from '../../../shared/ui/Button';
 import { Checkbox, Input, Label, Select, Textarea } from '../../../shared/ui/FormControls';
 import { usePolling } from '../../../shared/lib/usePolling';
 import { profileForKey } from '@repo/shared/hardware/profiles';
-import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadEstimateTools } from './OptimizationWorkspace/configurationBackend';
+import { checkEstimateSupport, estimateConfiguration, installManagedBlis, loadBlisEngineDefaults } from './OptimizationWorkspace/configurationBackend';
 
 const TOOLS = [{ id: 'blis', label: 'BLIS' }, { id: 'aisimulate', label: 'AISimulate' }];
 const WORKLOAD_CHECKBOX_LABEL_CLASS = 'text-xs font-semibold text-slate-600 dark:text-slate-400';
@@ -246,30 +246,21 @@ export function prefillEstimateHardware(current, discovered, edited = new Set())
     return { ...emptyHardware, ...discovered, ...Object.fromEntries(Object.entries(current).filter(([key]) => edited.has(key))) };
 }
 
-function blisEstimateEngineVersion(engine, discovery, runtimeProfile) {
-    const profiles = discovery.filter(item => item.tool === 'blis' && item.available && (!runtimeProfile || item.runtime_profile === runtimeProfile));
-    if (profiles.length !== 1) return null;
-    const versions = [...new Set((profiles[0].approved_inputs || [])
-        .map(input => input.configuration)
-        .filter(input => input?.engine === engine && input.engine_version)
-        .map(input => input.engine_version))];
-    return versions.length === 1 ? versions[0] : null;
+function blisEstimateEngineVersion(engine, profileDefaults) {
+    return profileDefaults?.engine === engine ? profileDefaults.engine_version ?? null : null;
 }
 
-export function prefillEstimateSettings(settings, configuration, discovery, runtimeProfile, edited = false, workload) {
+export function prefillEstimateSettings(settings, configuration, profileDefaults, edited = false, workload) {
     if (edited || !settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
-    const profiles = discovery.filter(item => item.tool === 'blis' && item.available && (!runtimeProfile || item.runtime_profile === runtimeProfile));
-    if (profiles.length !== 1) return settings;
-    const approved = (profiles[0].approved_inputs || []).map(input => input.configuration)
-        .filter(input => input?.engine === configuration.engine && (!configuration.engine_version || input.engine_version === configuration.engine_version));
-    if (!approved.length) return settings;
+    if (profileDefaults?.engine !== configuration.engine
+        || (configuration.engine_version && profileDefaults.engine_version !== configuration.engine_version)) return settings;
     const defaults = {};
     for (const key of ['block_size', 'max_num_seqs', 'max_num_batched_tokens', 'gpu_memory_utilization']) {
-        const values = [...new Set(approved.map(input => input.engine_settings?.[key]))];
+        const value = profileDefaults.engine_settings?.[key];
         const valid = key === 'gpu_memory_utilization'
-            ? Number.isFinite(values[0]) && values[0] > 0 && values[0] <= 1
-            : Number.isInteger(values[0]) && values[0] > 0;
-        if (!Object.hasOwn(settings, key) && values.length === 1 && valid) defaults[key] = values[0];
+            ? Number.isFinite(value) && value > 0 && value <= 1
+            : Number.isInteger(value) && value > 0;
+        if (!Object.hasOwn(settings, key) && valid) defaults[key] = value;
     }
     if (workload && !Object.hasOwn(settings, 'max_model_len')) {
         const window = Number(workload.inputTokens) + Number(workload.outputTokens) + (workload.includesPrefix ? 0 : Number(workload.prefixTokens));
@@ -278,8 +269,8 @@ export function prefillEstimateSettings(settings, configuration, discovery, runt
     return Object.keys(defaults).length ? { ...defaults, ...settings } : settings;
 }
 
-export function sharedEstimateSettings(planSettings, configuration, discovery, runtimeProfile, workload) {
-    return selectSharedSettings(prefillEstimateSettings(planSettings, configuration, discovery, runtimeProfile, false, workload), true);
+export function sharedEstimateSettings(planSettings, configuration, profileDefaults, workload) {
+    return selectSharedSettings(prefillEstimateSettings(planSettings, configuration, profileDefaults, false, workload), true);
 }
 
 export function estimateHardwareOptions(profiles, clusterHardware, current) {
@@ -483,7 +474,7 @@ export function buildEstimateRequest(effective, selection, draft, mode = 'deploy
     return request;
 }
 
-export function buildEstimateRequests(effective, selection, draft, nativeDraft, discovery = []) {
+export function buildEstimateRequests(effective, selection, draft, nativeDraft, profileDefaults) {
     if (!selection.tools.length) throw new Error('Select at least one estimate tool.');
     const blisNativeLengths = usesBlisNativeLengths(selection, draft);
     const randomLengths = draft.distribution === 'native_random' && selection.tools.length === 1 && selection.tools[0] === 'aisimulate';
@@ -503,7 +494,7 @@ export function buildEstimateRequests(effective, selection, draft, nativeDraft, 
     if (randomLengths && !(Number(draft.randomRangeRatio) > 0 && Number(draft.randomRangeRatio) < 1)) throw new Error('Minimum length ratio must be between 0 and 1.');
     return Object.fromEntries(selection.tools.map(tool => [tool, buildEstimateRequest({ ...effective, configuration: {
         ...effective.configuration,
-        engine_version: tool === 'blis' ? blisEstimateEngineVersion(estimateEngine(effective.configuration.engine), discovery, selection.runtime_profiles?.blis) : null,
+        engine_version: tool === 'blis' ? blisEstimateEngineVersion(estimateEngine(effective.configuration.engine), profileDefaults) : null,
     } }, {
         tools: [tool], runtime_profiles: selection.runtime_profiles?.[tool] ? { [tool]: selection.runtime_profiles[tool] } : {},
     }, tool === 'aisimulate' ? {
@@ -691,14 +682,14 @@ export function EstimateOutcome({ tool, state, result, support, request, explici
     </article>;
 }
 
-export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false, initialDiscovery = [], alignSharedEngineSettings = false }) {
+export default function EstimateTools({ context, initialSelection, initialConfiguration, clusterHardware, hardwareProfiles = [], onChange, disabled = false, embedded = false, initialBlisDefaults, alignSharedEngineSettings = false }) {
     const [selection] = useState(() => ({
         tools: ['blis'],
         runtime_profiles: initialSelection?.runtime_profiles?.blis ? { blis: initialSelection.runtime_profiles.blis } : {},
     }));
     const hasBlis = true;
     const fieldId = useId();
-    const editedEngineSettings = useRef(false);
+    const [editedEngineSettings, setEditedEngineSettings] = useState(false);
     const editedHardware = useRef(new Set(Object.entries(initialConfiguration?.hardware || context.hardware || {})
         .filter(([, value]) => value !== '' && value != null).map(([key]) => key)));
     const [effective, setEffective] = useState(() => {
@@ -729,24 +720,25 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             engineSettings: JSON.stringify(settings.native, null, 2),
         }, blis: initialEstimateDraft(settings.blis, router, initialConfiguration?.workload || context.workload) };
     });
-    const draft = drafts.blis;
     const [comparisonEdits, setComparisonEdits] = useState({});
     const setDraft = update => setDrafts(current => ({ ...current, blis: update(current.blis) }));
-    const [discovery, setDiscovery] = useState(initialDiscovery);
+    const [profileDefaults, setProfileDefaults] = useState(initialBlisDefaults);
+    const [discoveryError, setDiscoveryError] = useState('');
+    const awaitingBlisDiscovery = hasBlis && profileDefaults === undefined;
     const engine = effective.configuration.engine;
-    const blisVersion = hasBlis ? blisEstimateEngineVersion(engine, discovery, selection.runtime_profiles?.blis) : null;
-    const blisProfile = discovery.find(item => item.tool === 'blis');
-    const blisInstalled = blisProfile ? Boolean(blisProfile.available) : null;
-    const blisInstalledVersion = blisProfile?.available
-        ? (blisProfile.revisions?.simulator
-            || blisVersion
-            || [...new Set((blisProfile.approved_inputs || []).map(input => input?.configuration?.engine_version).filter(Boolean))].join(', ')
-            || null)
-        : null;
+    const blisVersion = hasBlis ? blisEstimateEngineVersion(engine, profileDefaults) : null;
+    const declaredSettings = parseEngineSettings(drafts.blis.engineSettings);
+    const resolvedSettings = prefillEstimateSettings(
+        declaredSettings, { engine, engine_version: blisVersion }, profileDefaults, editedEngineSettings, drafts.blis,
+    );
+    const formSettings = !editedEngineSettings && resolvedSettings && !Object.hasOwn(resolvedSettings, 'block_size')
+        ? { block_size: 16, ...resolvedSettings } : resolvedSettings;
+    const draft = formSettings === declaredSettings
+        ? drafts.blis : { ...drafts.blis, engineSettings: JSON.stringify(formSettings, null, 2) };
     const alignSettings = alignSharedEngineSettings && engine === 'vllm' && hasBlis && selection.tools.includes('aisimulate');
     const planSettings = context.comparisonEngineSettings ?? context.configuration.engine_settings ?? {};
     const sharedDefaults = alignSettings ? sharedEstimateSettings(
-        planSettings, { engine, engine_version: blisVersion }, discovery, selection.runtime_profiles?.blis, draft,
+        planSettings, { engine, engine_version: blisVersion }, profileDefaults, draft,
     ) : null;
     const setComparisonEdit = (key, text) => setComparisonEdits(current => editComparisonEngineSettings(current, key, text, sharedDefaults));
     const comparisonDraft = (key, toolDraft) => alignSettings ? {
@@ -755,7 +747,6 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     } : toolDraft;
     const blisDraft = comparisonDraft('blis', draft);
     const nativeDraft = comparisonDraft('native', drafts.native);
-    const [discoveryError, setDiscoveryError] = useState('');
     const [states, setStates] = useState({});
     const [support, setSupport] = useState([]);
     const [explicitSupportCheck, setExplicitSupportCheck] = useState(false);
@@ -774,18 +765,10 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         setEffective(current => ({ ...current, hardware: prefillEstimateHardware(current.hardware, discovered, editedHardware.current) }));
     }, [hardwareKey]);
     useEffect(() => {
-        if (!hasBlis) return;
-        setDrafts(current => {
-            let settings;
-            try { settings = JSON.parse(current.blis.engineSettings); } catch { return current; }
-            const prefilled = prefillEstimateSettings(settings, { engine, engine_version: blisVersion }, discovery, selection.runtime_profiles?.blis, editedEngineSettings.current, current.blis);
-            return prefilled === settings ? current : { ...current, blis: { ...current.blis, engineSettings: JSON.stringify(prefilled, null, 2) } };
-        });
-    }, [discovery, hasBlis, engine, blisVersion, selection.runtime_profiles?.blis, contextKey, drafts.blis.engineSettings]);
-    useEffect(() => {
         if (previousContext.current === contextKey) return;
         previousContext.current = contextKey;
         setComparisonEdits({});
+        setEditedEngineSettings(false);
         setEffective(current => ({ ...current, model: { ...current.model, ...context.model }, configuration: {
             ...current.configuration, ...context.configuration, engine: estimateEngine(context.configuration.engine),
             roles: context.configuration.roles.map(role => ({ ...current.configuration.roles.find(item => item.role === role.role), ...role })),
@@ -798,7 +781,8 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             blis: { ...current.blis, engineSettings: JSON.stringify(settings.blis, null, 2) },
         }));
     }, [contextKey]);
-    const requestKey = JSON.stringify({ requestContext, selection, draft: blisDraft, nativeDraft, cardMode, cardCount, cardError, blisVersion });
+    // Requests keep the settings captured at click time. Background defaults are not a user edit.
+    const inputKey = JSON.stringify({ requestContext, selection, drafts, comparisonEdits, cardMode, cardCount, cardError });
     useEffect(() => {
         active.current?.abort();
         active.current = null;
@@ -809,6 +793,10 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         setResults([]);
         setLastRequest(null);
         setError('');
+        return () => { active.current?.abort(); active.current = null; };
+    }, [inputKey]);
+    const snapshotKey = JSON.stringify({ requestContext, selection, draft, cardError, blisVersion });
+    useEffect(() => {
         let configuration = null;
         let configurationError = '';
         try {
@@ -820,8 +808,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             configuration = { model: request.model, hardware: request.hardware, configuration: request.configuration };
         } catch (failure) { configurationError = failure.message; }
         onChange?.({ selection, configuration, error: configurationError });
-        return () => { active.current?.abort(); active.current = null; };
-    }, [requestKey, onChange]);
+    }, [snapshotKey, onChange]);
     const refresh = async ({ force = false } = {}) => {
         if (discoveryActive.current) {
             if (!force) return false;
@@ -830,9 +817,9 @@ export default function EstimateTools({ context, initialSelection, initialConfig
         const controller = new AbortController();
         discoveryActive.current = controller;
         try {
-            const items = await loadEstimateTools({ signal: controller.signal });
+            const defaults = await loadBlisEngineDefaults({ runtimeProfile: selection.runtime_profiles?.blis, signal: controller.signal });
             if (!controller.signal.aborted) {
-                setDiscovery(items);
+                setProfileDefaults(defaults);
                 setDiscoveryError('');
                 return true;
             }
@@ -847,23 +834,15 @@ export default function EstimateTools({ context, initialSelection, initialConfig
     useEffect(() => () => { discoveryActive.current?.abort(); }, []);
     useEffect(() => {
         if (!pendingSupportRecheck) return;
-        if (hasBlis && !alignSettings) {
-            try {
-                const settings = JSON.parse(drafts.blis.engineSettings);
-                if (prefillEstimateSettings(settings, { engine, engine_version: blisVersion }, discovery, selection.runtime_profiles?.blis, editedEngineSettings.current, drafts.blis) !== settings) {
-                    return;
-                }
-            } catch { /* ignore invalid JSON */ }
-        }
         setPendingSupportRecheck(false);
         void run(true);
-    }, [pendingSupportRecheck, requestKey]);
+    }, [pendingSupportRecheck]);
     const run = async (probeOnly = false) => {
         if (active.current) return;
         let requests;
         try {
             if (cardError) throw new Error(cardError);
-            requests = buildEstimateRequests(requestContext, selection, blisDraft, nativeDraft, discovery);
+            requests = buildEstimateRequests(requestContext, selection, blisDraft, nativeDraft, profileDefaults);
         }
         catch (failure) { setError(failure.message); return; }
         setLastRequest(requests);
@@ -941,18 +920,19 @@ export default function EstimateTools({ context, initialSelection, initialConfig
             <div className="flex flex-wrap items-center gap-2 text-xs text-theme-text" aria-label="Simulator">
                 <span className="text-theme-muted">Simulator:</span>
                 <span className="font-semibold text-theme-text">BLIS (llm-d-supported)</span>
-                {blisInstalled === true && <Badge tone="success">Installed</Badge>}
-                {blisInstalled === false && <Badge tone="warning" title={blisProfile?.reason?.message || undefined}>Not installed</Badge>}
-                {blisInstalled === null && <Badge tone="neutral">Checking</Badge>}
-                {blisInstalled === true && <span className="text-theme-muted">Version: <code className="font-mono text-theme-text">{blisInstalledVersion || 'Unknown'}</code></span>}
+                {profileDefaults && <Badge tone="neutral" title="Use Check support to verify this runtime.">Configured</Badge>}
+                {profileDefaults === null && <Badge tone="warning">No matching profile</Badge>}
+                {awaitingBlisDiscovery && !discoveryError && <Badge tone="neutral">Checking</Badge>}
+                {profileDefaults && <span className="text-theme-muted">Version: <code className="font-mono text-theme-text">{profileDefaults.engine_version || 'Unknown'}</code></span>}
             </div>
         </div>
+        {awaitingBlisDiscovery && !discoveryError && <p role="status" className="my-3 text-xs text-theme-muted">Loading BLIS engine defaults...</p>}
         {discoveryError && <p role="alert" className="my-3 break-words text-xs text-theme-muted">Tool discovery: {discoveryError}</p>}
         {dual && <h4 className="my-3 text-xs font-semibold text-theme-text">Common inputs</h4>}
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9.5rem),1fr))] gap-3">
             <div className="min-w-0"><Label htmlFor={`${fieldId}-engine`}>Engine</Label><Select id={`${fieldId}-engine`} aria-label="Engine" value={engine} disabled={disabled || busy} onChange={event => {
                 const nextEngine = event.target.value;
-                editedEngineSettings.current = false;
+                setEditedEngineSettings(false);
                 setComparisonEdits({});
                 setEffective(current => ({ ...current, configuration: { ...current.configuration, engine: nextEngine } }));
                 setDrafts(current => ({
@@ -1075,7 +1055,7 @@ export default function EstimateTools({ context, initialSelection, initialConfig
                 {hasBlis && <Label>BLIS engine settings (JSON)<Textarea aria-label="BLIS engine settings (JSON)" rows={5} value={blisDraft.engineSettings} disabled={disabled || busy} onChange={event => {
                     const text = event.target.value;
                     if (alignSettings) { setComparisonEdit('blis', text); return; }
-                    editedEngineSettings.current = true;
+                    setEditedEngineSettings(true);
                     setDraft(current => ({ ...current, engineSettings: text }));
                 }} /></Label>}
                 {selection.tools.includes('aisimulate') && <div>

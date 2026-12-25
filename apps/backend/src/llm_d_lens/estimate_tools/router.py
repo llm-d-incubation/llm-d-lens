@@ -11,11 +11,12 @@ from llm_d_lens.core.exceptions import ForbiddenError
 from .blis import install
 from .models import (
     BatchResult,
+    BlisEngineDefaults,
     EstimateRequest,
     OptimizeRequest,
     ToolSupport,
 )
-from .service import activate_managed_blis, default_estimator
+from .service import activate_managed_blis, blis_engine_defaults, default_estimator
 
 router = APIRouter(prefix="/api/v1/estimate-tools", tags=["estimate-tools"])
 _managed_install_lock = asyncio.Lock()
@@ -64,6 +65,21 @@ async def _connected(request: Request, operation):
 )
 async def discover_endpoint() -> list[ToolSupport]:
     return default_estimator().discover()
+
+
+@router.get(
+    "/blis/defaults",
+    response_model=BlisEngineDefaults | None,
+    operation_id="get_blis_engine_defaults",
+    summary="Read declared BLIS engine defaults without verifying runtime availability.",
+    description="Return engine settings for one configured profile, or null if none can be selected. "
+    "Use the support endpoint to verify runtime integrity and request compatibility.",
+)
+def blis_defaults_endpoint(runtime_profile: str | None = None) -> BlisEngineDefaults | None:
+    try:
+        return blis_engine_defaults(runtime_profile)
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail="Could not read BLIS runtime declarations") from error
 
 
 @router.post(
