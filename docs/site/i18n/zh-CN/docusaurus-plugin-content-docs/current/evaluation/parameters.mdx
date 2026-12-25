@@ -39,9 +39,20 @@ displayed_sidebar: docsSidebar
 | 选项 | 用途 |
 | --- | --- |
 | **Fixed input / output lengths** | 比较固定输入输出长度和不同并发 |
+| **Real dataset → sharegpt** | 将真实对话发送到聊天补全接口 |
 | **Prefix cache reuse** | 随请求速率增加测试重复前缀；支持的 Guide 推荐中会提供此选项 |
 | **Customize → Inline YAML** | 自定义数据集和负载 |
 | **Customize → File in benchmark repository** | 使用所选压测仓库内的负载文件 |
+
+### 使用 inference-perf 评测 ShareGPT
+
+设置 **Max input tokens** 和 **Max output tokens** 时，两者之和应不超过所选模型中最小的上下文上限。
+压测工具会按模型的聊天模板计算完整对话的输入长度，跳过超长对话，并限制生成长度。
+例如，上下文为 512 个 token 时，可将输入上限设为 256、输出上限设为 128。
+关闭 **Ignore EOS token** 后，模型可以提前结束生成。
+
+设置 **Dataset concurrency** 时，每个实例按 **Dataset requests** 指定的请求数运行。
+清空并发数后，按设置的流量时长运行。
 
 ## 测试不同并发
 
@@ -108,6 +119,10 @@ displayed_sidebar: docsSidebar
 例如，TTFT 上限填 `1000`、选择 **P99**，表示要求 99% 的实测首 token 延迟不超过一秒。
 延迟留空表示只测量；任务完成不代表性能目标一定通过。
 
+如果某个测点实际发出的压测请求全部失败，即使压测进程正常退出，Evaluation 也会将该测点、
+本次运行和所属工作流标为 **Failed（失败）**，并保留报告。使用 inference-perf 评测 ShareGPT 时，
+如果实测成功率低于 **Minimum success rate (%)**，任务也会标为失败。可在 **Requests** 查看逐条错误信息。
+
 ## 调整压测资源
 
 需要时展开 **Advanced execution settings（高级执行设置）**。
@@ -135,6 +150,8 @@ displayed_sidebar: docsSidebar
 | **Max sequences** | 引擎并发序列上限 |
 | **GPU/XPU memory utilization** | 引擎可使用的设备内存比例 |
 | **CPU cache capacity per pod (GiB)** | 支持的分层缓存变体的 CPU 缓存容量 |
-| **RDMA NICs per pod** | P/D RDMA 变体使用的网卡数 |
+| **RDMA NICs per pod** | 适用于已申请 RDMA 网卡的 P/D 和 Wide-EP 源配置。填写正整数或留空保留源配置数量。若网卡分组申请，数量必须能被分组数整除。 |
+| **RDMA NIC MTU** | 适用于支持该属性的 Wide-EP RDMA 源配置。填写正整数可按网卡现有的 MTU 筛选。留空时，Lens 会在节点 MTU 不同的情况下尝试自动选择。 |
+| **CPU cache per pod (GiB)** | 同时选择 Wide-EP 和 Tiered Prefix Cache 后，每个模型 Pod 额外预留的主机内存，默认 16 GiB。 |
 
 没有明确调参目标时，保留 Guide 的高级参数默认值。修改后保存为新配置，再创建评估测试。

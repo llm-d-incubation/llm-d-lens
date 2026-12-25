@@ -83,7 +83,7 @@ test('restoring a saved plan preserves requirements, unknowns and trial limits',
         DEFAULT_REQUIREMENTS,
         { ...DEFAULT_REQUIREMENTS, objective: 'latency', maxAccelerators: '8', ttftMs: '200', tpotMs: '40',
             inputTokens: '1024', outputTokens: '256', requestRate: '0.5', prefixReuse: 'no',
-            useCase: 'summarization', requiredFeatures: ['pd_disaggregation'],
+            useCase: 'long-inputs', requiredFeatures: ['pd_disaggregation'],
             forbiddenFeatures: ['external_kv_cache'], maxCandidates: '5', maxDuration: '20', allowTrial: true },
     ]) {
         const request = deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider-a');
@@ -126,9 +126,9 @@ test('both modes leave workload traits unspecified by default', () => {
         const request = deploymentPlanningRequest(draft, defaultRequirements(mode), 'session-a', mode, 'provider');
         assert.equal(request.planning_mode, mode);
         assert.equal(request.max_model_len, 40960);
-        assert.equal(request.planning_facts.workload_profile.mean_input_tokens, null);
-        assert.equal(request.planning_facts.workload_profile.mean_output_tokens, null);
-        assert.equal(request.planning_facts.workload_profile.shared_prefix_ratio, null);
+        for (const field of ['workload_profile', 'shared_prefix_ratio', 'prefill_heavy', 'use_case']) {
+            assert.equal(Object.hasOwn(request.planning_facts, field), false);
+        }
         assert.equal(request.planning_facts.ttft_slo_ms, null);
         assert.equal(request.requirements.workload.prefixReuse, null);
         assert.equal(request.requirements.workload.prefillHeavy, null);
@@ -150,10 +150,11 @@ test('both modes leave core optimizations automatic rather than required by defa
     }
 });
 
-test('both modes preserve shared-prefix inputs and Manual joint search enforces latency targets for cost objectives', () => {
-    const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '2', ttftMs: '250' };
+test('both modes preserve shared-prefix inputs and Manual joint search accepts default workload values', () => {
+    const values = { ...DEFAULT_REQUIREMENTS, sharedPrefixPercent: '60', inputTokens: '1024', outputTokens: '16', requestRate: '0.001', ttftMs: '250' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'manual');
     assert.equal(request.requirements.workload.sharedPrefixPercent, 60);
+    assert.equal(request.requirements.workload.requestRate, 0.001);
     assert.equal(requirementsFromRun({ request }).sharedPrefixPercent, '60');
     assert.equal(deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'provider').requirements.workload.sharedPrefixPercent, 60);
     assert.equal(deploymentPlanningRequest(draft, { ...values, requestRate: '' }, 'session-a', 'manual').requirements.workload.requestRate, null);
@@ -169,12 +170,17 @@ test('both modes preserve shared-prefix inputs and Manual joint search enforces 
     const defaultWorkloadRequest = deploymentPlanningRequest(draft, defaultWorkloadValues, 'session-a', 'manual');
     assert.equal(defaultWorkloadRequest.requirements.workload.inputTokens, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.outputTokens, null);
+    assert.equal(defaultWorkloadRequest.requirements.workload.concurrency, null);
     assert.equal(defaultWorkloadRequest.requirements.workload.sharedPrefixPercent, undefined);
     assert.deepEqual(defaultWorkloadRequest.requirements.required_features, []);
-    assert.throws(
-        () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective: 'cost' }, 'session-a', 'manual'),
-        /TTFT or TPOT target/,
-    );
+    for (const objective of ['cost', 'reliability']) {
+        assert.throws(
+            () => deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective }, 'session-a', 'manual'),
+            /TTFT or TPOT target/,
+        );
+        const withTpot = deploymentPlanningRequest(draft, { ...defaultWorkloadValues, objective, tpotMs: '20' }, 'session-a', 'manual');
+        assert.equal(withTpot.requirements.performance_targets.tpotMs, 20);
+    }
     assert.throws(
         () => deploymentPlanningRequest(
             draft,
@@ -206,6 +212,27 @@ test('both modes preserve shared-prefix inputs and Manual joint search enforces 
         assert.equal(requestWithoutSla.requirements.objective, objective);
         assert.equal(requestWithoutSla.requirements.performance_targets.ttftMs, null);
     }
+});
+
+test('Manual footprint targets are required only when the emitted request is eligible for joint search', () => {
+    const values = { ...defaultRequirements(), objective: 'cost' };
+    const manual = patch => deploymentPlanningRequest(draft, { ...values, ...patch }, 'session-a', 'manual');
+    const admission = { allowStreamingAdmission: true, requestTtftMs: '500', requestTpotMs: '25' };
+    assert.deepEqual(manual(admission).planning_facts.streaming_admission, { ttft_ms: 500, tpot_ms: 25 });
+    for (const providerRef of ['tiered-prefix-cache', 'predicted-latency-routing', 'precise-prefix-cache-routing']) {
+        assert.equal(manual({ providerRef }).requirements.hard_constraints.providerRef, providerRef);
+    }
+    for (const feature of ['predicted_latency_routing', 'latency']) {
+        assert.deepEqual(manual({ requiredFeatures: [feature] }).requirements.required_features, [feature]);
+    }
+    for (const providerRef of ['optimized-baseline', 'pd-disaggregation']) {
+        assert.throws(() => manual({ providerRef }), /TTFT or TPOT target/);
+    }
+    const scaling = { ...admission, providerRef: 'predicted-latency-routing', requiredFeatures: ['autoscaling'] };
+    const scaled = manual({ ...scaling, ttftMs: '250' });
+    assert.equal(scaled.requirements.hard_constraints.providerRef, undefined);
+    assert.equal(scaled.planning_facts.streaming_admission, undefined);
+    assert.throws(() => manual(scaling), /TTFT or TPOT target/);
 });
 
 test('Manual and Agentic send the same workload, request shape and SLA fields', () => {
@@ -258,6 +285,24 @@ test('notes do not become intent and natural language requires an AI provider', 
     assert.deepEqual(manual.requirements, request.requirements);
     assert.equal(requirementsFromRun({ request }).plannerPrompt, values.plannerPrompt);
     assert.equal(requirementsFromRun({ request: { ...request, planner_prompt: 'balanced priority.' } }).plannerPrompt, '');
+});
+
+test('effective agentic workload replaces stale form inputs and round-trips into a new request', () => {
+    const values = { ...DEFAULT_REQUIREMENTS, inputTokens: '512', outputTokens: '128', ttftMs: '900', tpotMs: '25',
+        plannerPrompt: 'ISL 2048 OSL 256 TTFT 100' };
+    const request = deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'ai');
+    const effective = { ...request, requirements: {
+        ...request.requirements,
+        workload: { ...request.requirements.workload, inputTokens: 2048, outputTokens: 256 },
+        performance_targets: { ...request.requirements.performance_targets, ttftMs: 100 },
+    } };
+    const restored = requirementsFromRun({ request: effective });
+    assert.equal(restored.inputTokens, '2048');
+    assert.equal(restored.outputTokens, '256');
+    assert.equal(restored.ttftMs, '100');
+    assert.equal(restored.tpotMs, '25');
+    const next = deploymentPlanningRequest(draft, restored, 'session-a', 'agentic', 'ai');
+    assert.deepEqual(next.requirements, effective.requirements);
 });
 
 test('cleared values and unspecified traits remain unspecified', () => {
@@ -344,7 +389,7 @@ test('explicit method and SLOs survive planning and restoration', () => {
         plannerPrompt: 'Prefer simpler operations.' };
     const request = deploymentPlanningRequest(draft, values, 'session-a', 'agentic', 'ai');
     assert.equal(request.requirements.hard_constraints.providerRef, 'optimized-baseline');
-    assert.equal(request.planning_facts.workload_profile.mean_input_tokens, null);
+    assert.equal(request.requirements.workload.inputTokens, null);
     assert.equal(request.planning_facts.tpot_slo_ms, 40);
     assert.deepEqual(requirementsFromRun({ request }), values);
     for (const invalid of [{ tpotMs: '0' }, { plannerPrompt: 'x'.repeat(1801) }]) {

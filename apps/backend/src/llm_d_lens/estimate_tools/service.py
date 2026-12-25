@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import logging
 import os
 import signal
@@ -12,12 +13,14 @@ from collections import Counter
 from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from pydantic import JsonValue, TypeAdapter
 
 from llm_d_lens.infrastructure.process import spawn
 from llm_d_lens.infrastructure.storage.paths import storage_path
 
+from .aic.models import AICEstimateRequest
 from .blis import RuntimeProfile
 from .models import (
     BatchResult,
@@ -46,7 +49,7 @@ from .models import (
 )
 
 
-async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, operation: str):
+async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest | AICEstimateRequest, operation: str):
     if os.name != "posix":
         raise ValueError("Bounded exact evaluation requires POSIX process groups")
     encoded = request.model_dump_json(exclude_unset=operation == "recommend").encode()
@@ -80,7 +83,7 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
     readers: list[asyncio.Task] = []
     diagnostics = bytearray()
     stderr_reader = None
-    result = None
+    status = None
 
     async def collect_stderr(process):
         while chunk := await process.stderr.read(64 * 1024):
@@ -144,8 +147,13 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
         output = await reader
         if await process.wait() != 0:
             raise ValueError("AISimulate worker failed")
+        if operation == "topology":
+            result = TypeAdapter(dict[str, Any]).validate_json(output)
+            status = "succeeded"
+            return result
         result_type = {"estimate": Evaluation, "support": ToolSupport, "recommend": ToolRecommendations}[operation]
         result = result_type.model_validate_json(output)
+        status = result.status
         return result
     finally:
         cleaning = asyncio.create_task(cleanup())
@@ -156,15 +164,19 @@ async def _isolated_aisimulate(request: EstimateRequest | OptimizeRequest, opera
             except asyncio.CancelledError:
                 interrupted = True
         cleaning.result()
-        if diagnostics and (result is None or result.status not in {"succeeded", "supported"}):
+        if diagnostics and status not in {"succeeded", "supported"}:
             logging.getLogger(__name__).warning(
                 "AISimulate %s diagnostics (status=%s): %s",
                 operation,
-                result.status if result is not None else "incomplete",
+                status or "incomplete",
                 diagnostics.decode(errors="replace").rstrip(),
             )
         if interrupted:
             raise asyncio.CancelledError
+
+
+async def estimate_aic_topology(request: AICEstimateRequest) -> dict[str, Any]:
+    return await _isolated_aisimulate(request, "topology")
 
 
 def _profiles(profiles: tuple[RuntimeProfile, ...]) -> tuple[RuntimeProfile, ...]:
@@ -1078,13 +1090,19 @@ if __name__ == "__main__":
     from .aic import adapter
 
     operation = sys.argv[1]
-    if operation not in {"estimate", "support", "recommend"}:
+    if operation not in {"estimate", "support", "recommend", "topology"}:
         raise SystemExit(2)
     payload = sys.stdin.buffer.read(1024 * 1024 + 1)
     with redirect_stdout(sys.stderr):
-        if operation == "recommend":
+        if operation == "topology":
+            from .aic.service import estimate_sync
+
+            output = json.dumps(estimate_sync(AICEstimateRequest.model_validate_json(payload)), allow_nan=False)
+        elif operation == "recommend":
             result = asyncio.run(adapter.recommend(RecommendationRequest.model_validate_json(payload)))
+            output = result.model_dump_json()
         else:
             request = TypeAdapter(EstimateRequest | OptimizeRequest).validate_json(payload)
             result = asyncio.run(adapter.estimate(request) if operation == "estimate" else adapter.support(request))
-    sys.stdout.write(result.model_dump_json())
+            output = result.model_dump_json()
+    sys.stdout.write(output)

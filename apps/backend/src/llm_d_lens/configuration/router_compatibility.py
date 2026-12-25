@@ -10,6 +10,15 @@ import yaml
 from llm_d_lens.infrastructure import yaml_dumps
 
 
+def plan_wide_ep_target_ports(values: dict, ranks_per_pod: int) -> None:
+    """Route Wide-EP traffic to the planned data-parallel rank ports of each pod."""
+    servers = values.get("router", {}).get("modelServers", {})
+    ports = servers.get("targetPorts")
+    # Single-port variants (AMD, XPU) front every rank on 8000 and keep their target.
+    if isinstance(ports, list) and len(ports) > 1:
+        servers["targetPorts"] = [{"number": 8000 + rank} for rank in range(ranks_per_pod)]
+
+
 def compose_prefix_routing(values: dict, donor: dict | None, enabled: bool) -> dict:
     """Compose source-established affinity plugins without replacing P/D profiles."""
     result = deepcopy(values)

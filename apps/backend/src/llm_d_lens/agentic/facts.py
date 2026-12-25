@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from math import isfinite
 from typing import Any, TypedDict
 
+from aisim.config.traffic import SyntheticSessionSource, SyntheticSource, TrafficPredictionLoad
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -47,6 +48,7 @@ from llm_d_lens.estimate_tools.aic.service import (
     AICError,
     AICPlanningPolicyError,
     check_support,
+    dynamo_recommend,
     search,
 )
 from llm_d_lens.hardware.models import HardwareProfile
@@ -55,15 +57,16 @@ from llm_d_lens.hardware.registry import all_profiles
 from .planner import (
     CPU_CACHE_BUFFER_SHARE,
     AICCandidatePrediction,
+    PlannedCandidate,
     PlanningFacts,
     public_rag_workload,
-    resolve_workload_signals,
+    validate_workload_profile,
 )
 from .planning_requirements import NumericRequirement, enrich_planning_requirements
 
 _GIB = 1024**3
 _MIN_SHARED_PREFIX_TOKENS = 16
-_DEFAULT_SHARED_PREFIX_RATIO = 0.5
+DEFAULT_PLANNING_TRAFFIC = SyntheticSource()
 JOINT_SEARCH_ID = "aic:dynamo-joint-search"
 JOINT_TOPOLOGY_FIELDS = (
     "provider_ref",
@@ -90,7 +93,7 @@ class ResolvedPlanningFacts(BaseModel):
 
 
 class PlanningHardwareSnapshot:
-    """One discovery attempt shared only by a single create/refine operation."""
+    """One discovery attempt shared by a single plan creation."""
 
     def __init__(self, cluster_id: str) -> None:
         self.cluster_id = cluster_id
@@ -580,7 +583,7 @@ async def resolve_planning_facts(
     hardware_snapshot: PlanningHardwareSnapshot | None = None,
 ) -> ResolvedPlanningFacts:
     """Use a live cluster overview for hard constraints and record other evidence."""
-    requested = resolve_workload_signals(requested)
+    validate_workload_profile(requested)
     cluster = registry.require_cluster(cluster_server_id)
     overview = (
         await hardware_snapshot.get(cluster_server_id)
@@ -644,38 +647,33 @@ async def resolve_planning_facts(
         if item.id == "aic:search" and item.status == "available"
         for prediction in _aic_predictions(item.details.get("configs", []))
     )
-    facts = resolve_workload_signals(
-        PlanningFacts(
-            model_weight_gib=requested.model_weight_gib,
-            vram_per_gpu_gib=vram_per_gpu_gib,
-            free_gpu_count=selected_gpu_count,
-            cpu_buffer_gib=cpu_buffer_gib,
-            required_cpu_buffer_gib=requested.required_cpu_buffer_gib,
-            context_length=requested.context_length,
-            gpu_memory_utilization=requested.gpu_memory_utilization,
-            shared_prefix_ratio=requested.shared_prefix_ratio,
-            prefill_heavy=requested.prefill_heavy,
-            use_case=requested.use_case,
-            streaming_admission=requested.streaming_admission,
-            ttft_slo_ms=requested.ttft_slo_ms,
-            tpot_slo_ms=requested.tpot_slo_ms,
-            end_to_end_latency_slo_ms=requested.end_to_end_latency_slo_ms,
-            operator_preference=requested.operator_preference,
-            vllm_arguments=requested.vllm_arguments,
-            evidence_ids=tuple(item.id for item in evidence),
-            workload_profile=requested.workload_profile,
-            aic_predictions=aic_predictions,
-            hardware_capacity_mode=requested.hardware_capacity_mode,
-            custom_gpu_count=requested.custom_gpu_count,
-            model_name=model_name or requested.model_name,
-            model_config_dict=model_config_dict,
-            public_rag_evidence=requested.public_rag_evidence,
-            configuration_cases=requested.configuration_cases,
-            configuration_case_status=requested.configuration_case_status,
-            requirements=requested.requirements,
-            objective=requested.objective,
-            max_num_seqs=requested.max_num_seqs,
-        )
+    facts = PlanningFacts(
+        model_weight_gib=requested.model_weight_gib,
+        vram_per_gpu_gib=vram_per_gpu_gib,
+        free_gpu_count=selected_gpu_count,
+        cpu_buffer_gib=cpu_buffer_gib,
+        required_cpu_buffer_gib=requested.required_cpu_buffer_gib,
+        context_length=requested.context_length,
+        gpu_memory_utilization=requested.gpu_memory_utilization,
+        streaming_admission=requested.streaming_admission,
+        ttft_slo_ms=requested.ttft_slo_ms,
+        tpot_slo_ms=requested.tpot_slo_ms,
+        end_to_end_latency_slo_ms=requested.end_to_end_latency_slo_ms,
+        operator_preference=requested.operator_preference,
+        vllm_arguments=requested.vllm_arguments,
+        evidence_ids=tuple(item.id for item in evidence),
+        workload_profile=requested.workload_profile,
+        aic_predictions=aic_predictions,
+        hardware_capacity_mode=requested.hardware_capacity_mode,
+        custom_gpu_count=requested.custom_gpu_count,
+        model_name=model_name or requested.model_name,
+        model_config_dict=model_config_dict,
+        public_rag_evidence=requested.public_rag_evidence,
+        configuration_cases=requested.configuration_cases,
+        configuration_case_status=requested.configuration_case_status,
+        requirements=requested.requirements,
+        objective=requested.objective,
+        max_num_seqs=requested.max_num_seqs,
     )
     discovered = _public_rag_hardware(overview)
     facts = enrich_planning_requirements(
@@ -717,10 +715,10 @@ async def resolve_planning_facts(
                     "gpu_count": max(selected_gpu_count, 1),
                     "mean_input_tokens": int(facts.workload_profile.mean_input_tokens)
                     if facts.workload_profile and facts.workload_profile.mean_input_tokens
-                    else DEFAULT_INPUT_TOKENS,
+                    else DEFAULT_PLANNING_TRAFFIC.input_tokens,
                     "mean_output_tokens": int(facts.workload_profile.mean_output_tokens)
                     if facts.workload_profile and facts.workload_profile.mean_output_tokens
-                    else DEFAULT_OUTPUT_TOKENS,
+                    else DEFAULT_PLANNING_TRAFFIC.output_tokens,
                     "target_concurrency": facts.workload_profile.concurrency if facts.workload_profile else None,
                     "target_request_rate": facts.workload_profile.request_rate if facts.workload_profile else None,
                     "ttft_target_ms": facts.ttft_slo_ms,
@@ -767,6 +765,302 @@ def _aic_system(hardware: dict[str, Any]) -> str:
     return systems[0]
 
 
+class _JointCandidate(TypedDict):
+    provider_ref: str
+    tensor_parallel_size: int
+    replicas: int
+    prefill_tensor_parallel_size: int | None
+    prefill_replicas: int | None
+    cache_gib: float | None
+    prefix_routing: bool
+    used_gpus: int
+    optimization_score: float
+    metrics: dict[str, float | None]
+
+
+def _joint_offload_budget(facts: PlanningFacts) -> float:
+    return min(8.0, facts.cpu_buffer_gib * CPU_CACHE_BUFFER_SHARE / facts.free_gpu_count)
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        return None
+    return float(value)
+
+
+def _joint_performance_failures(metrics: dict[str, Any], targets: dict[str, float], qps: float | None) -> list[str]:
+    failures = [
+        f"{key} must be at most {limit:g} (observed: {metrics.get(key)})"
+        for key, limit in targets.items()
+        if (value := _finite_number(metrics.get(key))) is None or value > limit
+    ]
+    rate_metric = "goodput_request_throughput_rps" if targets else "request_throughput_rps"
+    if qps is not None and ((rate := _finite_number(metrics.get(rate_metric))) is None or rate < qps):
+        failures.append(f"{rate_metric} must be at least {qps:g} (observed: {metrics.get(rate_metric)})")
+    return failures
+
+
+def _joint_report_candidates(
+    report: dict[str, Any],
+    config: dict[str, Any],
+    replicas_by_tp: dict[int, list[int]],
+    kv_by_tp: dict[int, int],
+    targets: dict[str, float],
+    qps: float | None,
+) -> tuple[list[_JointCandidate], str | None]:
+    engine = config["engine"]
+    roles = tuple(engine["workers"])
+    planned_worker = engine["workers"][roles[0]]
+    tensor_choices = planned_worker["parallelism"]["tensor"]["choices"]
+    kv_cache = planned_worker["kv_cache"]
+    block_size = kv_cache["block_size"]
+    host_blocks = kv_cache.get("host_offload", {}).get("num_host_blocks")
+    router = config["router"]["policy"]
+    allowed_routers = router["choices"] if isinstance(router, dict) else [router]
+    candidates: dict[tuple[int, ...], _JointCandidate] = {}
+    raw_scores: dict[tuple[int, ...], float] = {}
+    for row in report["candidates"]:
+        if row["status"] != "feasible":
+            continue
+        prediction = row["prediction_config"]
+        workers = {role: prediction["engine"]["workers"][role] for role in roles}
+        router_policy = prediction["router"]["policy"]
+        if router_policy not in allowed_routers:
+            raise ValueError("Joint recommendation result returned a router policy outside the search space.")
+        if any(
+            worker["kv_cache"].get("host_offload", {}).get("num_host_blocks") != host_blocks
+            if host_blocks is not None
+            else "host_offload" in worker["kv_cache"]
+            for worker in workers.values()
+        ):
+            raise ValueError("Joint recommendation result lost its CPU KV offload configuration.")
+        worker_tps = {worker["parallelism"]["tensor"] for worker in workers.values()}
+        if not worker_tps.issubset(tensor_choices):
+            raise ValueError("Joint recommendation returned tensor parallelism outside the search space.")
+        if (
+            host_blocks is not None
+            and len(tensor_choices) > 1
+            and any(
+                worker["kv_cache"]["block_size"] != block_size
+                or worker["kv_cache"]["bytes_per_token"] != kv_by_tp[worker["parallelism"]["tensor"]]
+                for worker in workers.values()
+            )
+        ):
+            return [], "Automatic KV geometry differs from the per-TP cache calculation."
+        # Keep the symmetric P/D and per-TP replica search space.
+        if len(worker_tps) != 1:
+            continue
+        tp = next(iter(worker_tps))
+        replicas = {role: worker["parallelism"]["replicas"] for role, worker in workers.items()}
+        if any(count not in replicas_by_tp[tp] for count in replicas.values()):
+            continue
+        metrics = row["metrics"]
+        if _joint_performance_failures(metrics, targets, qps):
+            continue
+        used_gpus = _finite_number(row.get("used_gpus"))
+        score = _finite_number(row.get("score"))
+        if used_gpus is None or used_gpus < 1 or not used_gpus.is_integer() or score is None:
+            continue
+        aggregated = engine["mode"] == "aggregated"
+        prefix_routing = router_policy == "kv_router"
+        key = (tp, *replicas.values(), prefix_routing)
+        existing = candidates.get(key)
+        if existing is not None and (score, -used_gpus) <= (raw_scores[key], -existing["used_gpus"]):
+            continue
+        raw_scores[key] = score
+        candidates[key] = {
+            "provider_ref": "optimized-baseline" if aggregated else "pd-disaggregation",
+            "tensor_parallel_size": tp,
+            "replicas": replicas["aggregated" if aggregated else "decode"],
+            "prefill_tensor_parallel_size": None if aggregated else tp,
+            "prefill_replicas": replicas.get("prefill"),
+            "cache_gib": host_blocks * block_size * kv_by_tp[tp] * tp / _GIB if host_blocks is not None else None,
+            "prefix_routing": prefix_routing,
+            "used_gpus": int(used_gpus),
+            "optimization_score": score,
+            "metrics": {
+                key: _finite_number(metrics.get(key))
+                for key in (
+                    "p95_ttft_ms",
+                    "p95_tpot_ms",
+                    "p95_e2e_latency_ms",
+                    "request_throughput_rps",
+                    "goodput_request_throughput_rps",
+                )
+            },
+        }
+    return list(candidates.values()), None
+
+
+async def simulate_joint_adaptation(
+    evidence: PlanningEvidence, facts: PlanningFacts, candidate: PlannedCandidate
+) -> tuple[dict[str, Any], _JointCandidate | None]:
+    """Evaluate one placeable variant with the original joint workload and objective."""
+    attempt: dict[str, Any] = {"candidate_id": candidate.id}
+    mode = {"optimized-baseline": "aggregated", "pd-disaggregation": "disaggregated"}.get(candidate.provider_ref)
+    tp = candidate.tensor_parallel_size
+    requested_cache = candidate.native_cpu_cache_gib
+    offload = requested_cache is not None
+    feature_search = evidence.details["feature_search"]
+    if (
+        mode is None
+        or tp not in (1, 2, 4, 8)
+        or (
+            mode == "disaggregated"
+            and (candidate.prefill_tensor_parallel_size != tp or candidate.prefill_replicas is None)
+        )
+        or (offload and not feature_search["cpu_kv_offload"])
+        or (candidate.prefix_routing and not feature_search["prefix_routing"])
+    ):
+        return {**attempt, "failure": "Configuration is outside the supported joint simulation space."}, None
+
+    template = next(
+        (run["input"] for run in evidence.details.get("runs", []) if run["input"]["engine"]["mode"] == mode),
+        None,
+    )
+    if template is None and not evidence.details.get("runs"):
+        roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
+        worker_template = {
+            "kv_cache": {"block_size": 16},
+            "parallelism": {
+                "preset": False,
+                "replicas": {"choices": [1]},
+                "tensor": {"choices": [tp]},
+                "pipeline": {"choices": [1]},
+                "attention_data": {"choices": [1]},
+            },
+        }
+        profile = facts.workload_profile
+        input_tokens = int(profile.mean_input_tokens) if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
+        output_tokens = int(profile.mean_output_tokens) if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
+        shared_prefix_ratio = (
+            profile.shared_prefix_ratio
+            if profile and profile.shared_prefix_ratio is not None
+            else min(1.0, max(0.5, 16 / input_tokens))
+        )
+        load = (
+            {"type": "constant_rate", "sessions_per_second": profile.request_rate * 1.05 / 2}
+            if profile and profile.request_rate is not None
+            else {"type": "concurrency", "concurrency": int(profile.concurrency) if profile and profile.concurrency is not None else 10}
+        )
+        template = {
+            "engine": {
+                "mode": mode,
+                "model": evidence.details.get("model_name") or "model",
+                "workers": dict.fromkeys(roles, worker_template),
+            },
+            "router": {"policy": {"choices": ["round_robin"]}},
+            "optimization": {
+                "target": {
+                    "balanced": "throughput_per_gpu",
+                    "latency": "e2e_latency",
+                    "throughput": "throughput",
+                    "cost": "min_gpus",
+                    "reliability": "min_gpus",
+                }[facts.objective],
+                "constraints": {"max_candidate_gpus": facts.free_gpu_count},
+            },
+            "optimizer": {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 42},
+            "traffic": {
+                "load": load,
+                "stop": {"sessions": max(64, 4 * int(profile.concurrency)) if profile and profile.concurrency is not None else 64},
+                "source": {
+                    "type": "synthetic-session",
+                    "new_input_tokens_per_turn": input_tokens,
+                    "output_tokens_per_turn": output_tokens,
+                    "session": {"turns": 2, "shared_prefix_ratio": shared_prefix_ratio, "prefix_groups": 8},
+                },
+            },
+        }
+        sla: dict[str, float] = {}
+        if facts.end_to_end_latency_slo_ms is not None:
+            sla["e2e_ms"] = float(facts.end_to_end_latency_slo_ms)
+        else:
+            if facts.ttft_slo_ms is not None:
+                sla["ttft_ms"] = float(facts.ttft_slo_ms)
+            if facts.tpot_slo_ms is not None:
+                sla["tpot_ms"] = float(facts.tpot_slo_ms)
+        if sla:
+            template["evaluation"] = {"sla": sla}
+    if template is None:
+        return {**attempt, "failure": "No joint simulation input exists for this serving mode."}, None
+    config = deepcopy(template)
+    workers = config["engine"]["workers"]
+    # Merged search inputs can share one worker dict across both roles.
+    config["engine"]["workers"] = {role: deepcopy(worker) for role, worker in workers.items()}
+    block_size = next(iter(workers.values()))["kv_cache"]["block_size"]
+    kv_by_tp: dict[int, int] = {}
+    host_blocks = None
+    try:
+        if requested_cache is not None:
+            from aisim.capacity import estimate_kv_bytes_per_token
+
+            kv_bytes = await asyncio.to_thread(
+                estimate_kv_bytes_per_token, config["engine"]["model"], tp_size=tp, pp_size=1
+            )
+            kv_by_tp[tp] = kv_bytes
+            budget = min(requested_cache, _joint_offload_budget(facts))
+            host_blocks = int(budget * _GIB) // (block_size * kv_bytes * tp)
+            if not host_blocks:
+                return {**attempt, "failure": "CPU KV offload budget does not fit one cache block."}, None
+        role_replicas = {
+            role: candidate.prefill_replicas if role == "prefill" else candidate.replicas for role in workers
+        }
+        for role, worker in config["engine"]["workers"].items():
+            worker["parallelism"]["tensor"]["choices"] = [tp]
+            worker["parallelism"]["replicas"]["choices"] = [role_replicas[role]]
+            cache = worker["kv_cache"]
+            previous_offload = cache.pop("host_offload", None)
+            cache["bytes_per_token"] = kv_by_tp[tp] if host_blocks is not None else "auto"
+            if host_blocks is not None:
+                cache["host_offload"] = {
+                    **(previous_offload or {}),
+                    "scope": "dp_rank_local",
+                    "num_host_blocks": host_blocks,
+                    "d2h_bandwidth_gbps": 32,
+                    "h2d_bandwidth_gbps": 32,
+                }
+        policy = "kv_router" if candidate.prefix_routing else "round_robin"
+        config["router"]["policy"] = {"choices": [policy]}
+        config["optimizer"]["max_trials"] = 1
+        attempt["input"] = config
+        report = await dynamo_recommend(config)
+        attempt["counts"] = report.get("counts")
+        rows, fallback = _joint_report_candidates(
+            report,
+            config,
+            {tp: [count for count in role_replicas.values() if count is not None]},
+            kv_by_tp,
+            {},
+            None,
+        )
+    except (AICError, TimeoutError, ValueError, KeyError, TypeError) as error:
+        logger.info("Joint adaptation simulation failed for %s: %s", candidate.id, error)
+        return {**attempt, "failure": str(error) or type(error).__name__}, None
+
+    row = next(
+        (
+            row
+            for row in rows
+            if all(row[field] == getattr(candidate, field) for field in JOINT_TOPOLOGY_FIELDS)
+            and row["used_gpus"] == candidate.required_gpus
+            and row["prefix_routing"] == bool(candidate.prefix_routing)
+        ),
+        None,
+    )
+    if row is None:
+        return {**attempt, "failure": fallback or "No feasible simulation result matched the exact variant."}, None
+    attempt["result"] = row
+    failures = _joint_performance_failures(
+        row["metrics"],
+        evidence.details["simulated_p95_targets"],
+        facts.workload_profile.request_rate if facts.workload_profile else None,
+    )
+    if failures:
+        return {**attempt, "failure": "; ".join(failures)}, None
+    return attempt, row
+
+
 async def _supplementary_evidence(
     model_name: str,
     facts: PlanningFacts,
@@ -782,10 +1076,10 @@ async def _supplementary_evidence(
             gpu_count=max(gpu_count, 1),
             mean_input_tokens=int(facts.workload_profile.mean_input_tokens)
             if facts.workload_profile and facts.workload_profile.mean_input_tokens
-            else DEFAULT_INPUT_TOKENS,
+            else DEFAULT_PLANNING_TRAFFIC.input_tokens,
             mean_output_tokens=int(facts.workload_profile.mean_output_tokens)
             if facts.workload_profile and facts.workload_profile.mean_output_tokens
-            else DEFAULT_OUTPUT_TOKENS,
+            else DEFAULT_PLANNING_TRAFFIC.output_tokens,
             target_concurrency=facts.workload_profile.concurrency if facts.workload_profile else None,
             target_request_rate=facts.workload_profile.request_rate if facts.workload_profile else None,
             ttft_target_ms=facts.ttft_slo_ms,

@@ -1,4 +1,4 @@
-"""Domain-local SSE delivery for Agentic planning and refinement."""
+"""Domain-local SSE delivery for Agentic planning."""
 
 from __future__ import annotations
 

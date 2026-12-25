@@ -66,6 +66,11 @@ CENTRAL_NAMESPACE = "llm-d-monitoring"
 
 EPP_METRICS_PORT = "http-metrics"
 MODELSERVER_PORT = "modelserver"
+# Wide-EP pods expose one vLLM API server per data-parallel rank on ports named
+# rankN (decode vLLM: vllm-rankN). The decode routing-proxy sidecar reuses the
+# rankN names and forwards /metrics, so it is dropped to avoid double counting.
+DATA_PARALLEL_RANK_PORT_REGEX = "(vllm-)?rank[0-9]+"
+ROUTING_PROXY_CONTAINER = "routing-proxy"
 # How often the central Prometheus scrapes each managed monitor. Kept short
 # (5s) so the Flow Map's request/token rates track live traffic instead of a
 # slow 15s average. Prometheus rate queries need two samples, so the profiling
@@ -483,7 +488,23 @@ def _modelserver_pod_monitor(namespace: str, *, extra_labels: Mapping[str, str] 
                     "port": MODELSERVER_PORT,
                     "path": "/metrics",
                     "interval": SCRAPE_INTERVAL,
-                }
+                },
+                {
+                    "path": "/metrics",
+                    "interval": SCRAPE_INTERVAL,
+                    "relabelings": [
+                        {
+                            "action": "keep",
+                            "sourceLabels": ["__meta_kubernetes_pod_container_port_name"],
+                            "regex": DATA_PARALLEL_RANK_PORT_REGEX,
+                        },
+                        {
+                            "action": "drop",
+                            "sourceLabels": ["__meta_kubernetes_pod_container_name"],
+                            "regex": ROUTING_PROXY_CONTAINER,
+                        },
+                    ],
+                },
             ],
         },
     }

@@ -3,10 +3,25 @@ title: 模型目录
 description: 通过统一规划流程创建部署，并在审批前审阅配置。
 ---
 
-打开 **Model Catalog（模型目录）**选择模型。搜索与分类筛选共同生效，不区分大小写，
-每个搜索词都必须匹配模型元数据。**Clear filters** 同时清空两种筛选。
+打开 **Model Catalog（模型目录）**选择模型。工具栏左侧依次是 **Search**、**Publisher** 和 **Tasks** 筛选，右侧是 **All filters** 和模型数量。**Tasks** 按模型类型筛选（例如 `text-generation` 或 `image-text-to-text`）。任何搜索或筛选生效时，模型数量显示 `X of Y models`，否则显示目录中的模型总数。搜索不区分大小写，要求每个词都匹配，并匹配模型名称、发布方、仓库、模型类型、模态标签、精度及其他模型元数据。
 
-每个分类内可按 **Publisher / organization（发布方 / 组织）**筛选。**Sort by（排序）**默认按发布时间从新到旧，也支持从旧到新和名称排序。缺少发布日期的模型在两种日期排序中均置于末尾。搜索、分类和发布方筛选同时生效，**Clear filters（清除筛选）**会重置三项筛选。
+每个 **Publisher** 选项显示匹配的模型数量（例如 `Qwen (17 models)`），统计时应用当前搜索、任务筛选和高级筛选，但不包含发布方筛选本身。**All filters** 打开抽屉。**Input type** 和 **Output type** 是多选下拉框（默认全部类型），**Precision** 是单选下拉框，**Context window**、**Token limits** 和 **Parameters** 各自使用双柄范围滑块选择分桶范围；完整默认范围不应用筛选，缩窄范围会排除缺少该值的模型。**Sort** 默认按发布时间从新到旧（也支持从旧到新和名称排序）；缺少发布日期的模型在两种日期排序中均置于末尾。**Clear all** 重置搜索、发布方、任务和所有筛选条件，但保留已选排序。点击 **Done** 关闭抽屉。
+
+模型卡片显示内联 SVG 发布方图标（识别到发布方时显示其标志，否则显示字母标记），图标中不显示发布方文字，也不发起外部图片请求；同时显示模型名称，名称下方以小字显示模型类型。属性按两列标签 / 值排列：Input type、Output type、Context window、Token limits、Precision 和 Parameters（例如 `6B`、`70B`）。Token limits 显示模型公布的输出上限（例如 `128K output`），未公布时显示 `Not listed`；不会从上下文窗口推断。
+
+**Cluster** 和 **Model cache** 选择器位于页面标题行下方的全宽控件面板中。这些选择器的可访问名称分别为 **Cluster** 和 **Model cache**。面板左侧是 **Cluster** 和 **Model cache**，每个标签显示在其控件左侧；右侧是 **Add custom model**，按钮高度与 **Model cache** 选择器一致。用户没有创建目录条目的权限时，**Add custom model** 会被隐藏，面板仍占满全宽。从 Clusters 页点击 **Deploy a model** 进入时会预选该集群，并将其保留在入口 URL 中；如果该集群已不存在或未就绪，Model Catalog 会回退到第一个就绪集群。否则默认选中第一个就绪集群和第一个就绪的模型缓存存储。没有可选项时保持为空。更改 **Cluster** 会重新加载存储列表，并选中其中第一个就绪的存储。
+
+同时选中集群和就绪的模型缓存存储后，页面会对照该存储中的缓存条目检查每个模型卡片。模型在缓存中已就绪且已同步的卡片可点击：选择后会打开创建部署设置表单，并预选该集群和模型缓存；点击 **Generate plan** 会将它们带入方案。每张卡片会在左下角显示模型缓存状态标签，与右下角的 **Built-in** 或 **Custom** 标签位于同一行；标签值为：`Checking model cache…`、`In model cache`、`Needs sync to new nodes`、`Downloading…`、`Download failed`、`Removing from model cache`、`Model cache unavailable` 或 `Not in model cache`。模型不可用的卡片仍留在页面上，但不能打开设置表单。缓存状态在成功加载后的定时刷新失败时，卡片继续显示上次已知的状态，并保持相应排序和可用性限制，同时页面显示错误；首次加载失败则显示 `Model cache unavailable`。未选择集群或没有就绪的模型缓存存储时，所有卡片显示 `Model cache unavailable` 且不可用；集群或存储卷加载期间，卡片显示 `Checking model cache…` 且不可用。
+
+选中模型缓存存储并加载其条目后，在该缓存中已就绪的模型会排在卡片网格前面；**Sort** 仍在已缓存和其余模型组内生效。未选择缓存或缓存条目不可用时，顺序保持不变。
+
+卡片操作按钮位于 **Copy & customize** 或 **Edit defaults** 图标正下方：
+
+- 当模型不在所选缓存中且可以下载时（`Not in model cache`、`Download failed`、`Removing from model cache`、`Model cache unavailable`，或未选择模型缓存），卡片显示 **Download** 图标按钮（可访问名称为 `Download <模型名称>`）。该操作需要模型缓存条目的创建和读取权限。
+- `Needs sync to new nodes` 卡片会在同一操作位置显示 **Sync** 图标按钮（可访问名称为 `Sync <模型名称>`）。该操作需要模型缓存条目的同步和读取权限。点击后会打开 [Model Cache](/user-guide/model-cache) 页面，显示对应的已缓存模型，并启动与该条目按钮相同的 **Sync new nodes** 操作；错误会显示在该页面，返回 **Model Catalog** 时会刷新缓存状态。
+- 模型已在缓存中、正在检查缓存或正在下载的卡片不显示上述任一操作。
+
+点击被缓存状态阻止的卡片会让当前显示的 **Download** 或 **Sync** 按钮闪烁三次作为提示（启用减少动态效果时显示短暂的静态高亮），随后恢复。点击 **Download** 会打开 [Model Cache](/user-guide/model-cache) 页面及其预填的 **Download a model** 对话框，带入卡片的模型仓库和版本以及当前选中的集群和存储；请在对话框中确认 **Start download**。尚未选择集群或存储时也可使用：在对话框中选择即可。未选择集群或没有就绪的模型缓存存储时，卡片不可用，不能打开设置表单；**Download** 仍然可用。**Generate plan** 仍要求模型在所选模型缓存中就绪。从 **Model Cache** 返回 **Model Catalog** 时会保留已选集群和存储，并刷新缓存状态。
 
 ## 管理自定义模型
 
@@ -14,6 +29,12 @@ description: 通过统一规划流程创建部署，并在审批前审阅配置�
 内置模型只读，使用 **Copy & customize（复制并自定义）**创建副本；自定义条目使用 **Edit defaults（编辑默认值）**修改。
 删除目录条目会保留缓存权重和已有部署。自定义模型保存到服务端，也会出现在 Model Cache 的目录选择器中。
 缓存匹配同时检查仓库和 revision。自定义模型表单要求填写规划所需的权重大小，上下文信息为可选项；模型兼容性与资源可行性在规划时检查。
+
+三个表单共用可选的 **Model capabilities（模型能力）**区域：**Input type** 和 **Output type** 复选框、
+**Maximum output tokens** 和 **Parameters (B)**。模态组留空时按模型类型推导；**Reset to model type**
+清除已选内容。**Copy & customize** 会用内置模型的解析值预填这些字段。自定义条目会保留你保存的显式值，
+即使仓库与内置模型匹配，也不会继承内置元数据。**Maximum output tokens** 不能超过
+**Maximum context (tokens)**；**Parameters (B)** 必须大于 `0` 且不超过 `100000`。
 
 每个新方案保存模型条目版本和最终参数。多人同时编辑目录时，需要重新加载并核对默认值再生成方案。
 后续修改目录不会影响已有方案或部署。
@@ -30,12 +51,12 @@ API 模式名仍为 `manual` 和 `agentic`。
 
 ## 选择目标
 
-1. 选择模型后，顶部的部署设置卡片直接提供集群、部署名称、模型缓存和 Pod 放置的编辑控件：有就绪集群时自动预选，部署名称自动生成。
+1. 在页面标题行下方的控件面板中选择目标 **Cluster** 和 **Model cache**，然后选择模型。顶部部署设置卡片直接提供集群、部署名称、模型缓存和 Pod 放置的编辑控件；其中的 **Cluster** 和 **Model cache** 与目录选择器保持同步。有就绪集群和第一个就绪的模型缓存存储时会自动预选，部署名称自动生成。
    没有集群时可点击 **Connect cluster**。
-2. 在 **Optimize for** 中选择 Balanced、Low latency 或 High throughput。表单默认使用 Manual。
-3. Manual 点击 **Generate plan**，Agentic 点击 **Generate plan with AI**。上述目标无需填写数值参数即可开始规划。
+2. 在 **Optimize for** 中选择 Balanced、Low latency 或 High throughput，Manual 和 Agentic 规划都会使用该目标：Manual 由目标决定拓扑，Agentic 还会据此选择优化。表单默认使用 Manual；在 **Deployment planner** 中开启 **Try Agentic**，即可使用 **AI provider** 和可选的 **User preference**。没有可用提供方时，点击 **Configure AI providers**，它会在新标签页中打开 **External providers**。**Workload & limits** 可见且可选，占位符显示计算出的默认值。
+3. 点击 **Generate plan**；开启 **Try Agentic** 时使用所选 AI 提供方。页面会直接打开生成的方案，所选集群和模型缓存会带入方案，无需填写数值参数。
 
-模型文件缺失时使用 **Prepare model cache**。
+模型文件缺失时使用 **Prepare model cache**；它使用相同的下载对话框，并且仅对有创建和读取模型缓存条目权限的用户显示。
 参阅[模型缓存](/user-guide/model-cache)和[存储](/user-guide/storage)。
 
 初始上下文长度使用模型卡片的准确 `contextLength`，仅缺失时使用 `4096`。
@@ -44,10 +65,11 @@ API 模式名仍为 `manual` 和 `agentic`。
 
 ## 填写需求
 
-点击 **Generate plan** 或 **Generate plan with AI**，无需选择 Guide。
+使用 **Generate plan**（Manual 或 Agentic），无需选择 Guide。
 可选 **Workload & limits** 字段包括上下文长度、加速器上限、一个负载目标
 （**Concurrency（并发）**或 **QPS** 二选一）、平均输入与输出 token、共享前缀比例及
-P95 TTFT/TPOT 目标。留空时会使用并标明合成默认值；共享前缀比例未填写时优先使用负载画像中的比例，否则使用 0%。
+P95 TTFT/TPOT 目标。留空时会使用并标明合成默认值；联合搜索优先使用负载画像中的共享前缀比例，
+否则不假定存在共享前缀。
 模型上下文不代表真实请求长度，估算也不是实测结果。规划后可在
 **Deployment settings** 中修正前缀及 prefill 假设。
 
@@ -90,7 +112,7 @@ Manual 默认使用 AISimulate 联合搜索，即使未填写负载也会使用�
 `--max-num-seqs` 估算单副本可承载的请求数，并优先选择副本总量能承载该目标的拓扑。
 两种模式下，AIC 支持当前模型与硬件时都使用其负载目标推荐来确定拓扑规模；
 不支持时继续使用上述 KV 容量估算。
-请求速率（QPS）需要当前使用的仿真工具（AIC 或 AISimulate）提供支持。
+请求速率（QPS）在 Agentic 和 Manual 联合搜索中需要 AIC 或 AISimulate 支持。
 
 **Model parameters（模型参数）**统一显示模型默认值：工具调用开关、工具解析器、推理解析器、运行 dtype、聊天模板和其他引擎参数。
 已配置解析器的内置模型默认开启工具调用；新建自定义模型默认关闭，开启时必须指定解析器。
@@ -152,8 +174,7 @@ Agentic 使用同一张部署表单。没有可用提供方时，点击 **Config
   原生 CPU 缓存禁用后保留容量，供再次启用。没有新增独立部署通道。
 - **Apply changes and check resources（应用修改并检查资源）**保存并校验新快照。
   未应用编辑会阻止部署，自动推荐保留用户明确选择。编辑器尽量覆盖兼容优化，但仍检查
-  外部前置条件、未确定选项及资源上限；
-  两种模式都考虑负载预设之外的兼容源码优化。
+  外部前置条件、未确定选项及资源上限。
 
 源码加载失败时展示真实原因并可重试。旧运行可通过
 **Load Guides and build source configuration（加载指南并构建源码配置）**升级，不局限于原预览。

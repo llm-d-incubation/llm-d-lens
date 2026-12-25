@@ -60,4 +60,6 @@ test('sameRuntimeImage requires exact match when both carry tags/digests and fal
     assert.equal(matchesEvaluationSetup(artifact('a', { image: profileImage }), { ...setup, image: profileRepo }), true);
     assert.equal(matchesEvaluationSetup(artifact('a', { image: profileRepo }), { ...setup, image: customTag }), true);
     assert.equal(matchesEvaluationSetup(artifact('a', { image: 'registry.corp/vllm:v1' }), { ...setup, image: 'registry.corp/vllm' }), false);
+    assert.equal(matchesEvaluationSetup(artifact('a', { image: `${profileRepo}:v9.9.9`, guideImageAdopted: true }), { ...setup, image: profileImage, imageOverride: false }), true);
+    assert.equal(matchesEvaluationSetup(artifact('a', { image: `${profileRepo}:v9.9.9`, guideImageAdopted: true }), { ...setup, image: customTag, imageOverride: true }), false);
 });

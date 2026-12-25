@@ -998,7 +998,7 @@ async def estimate(request: EstimateRequest) -> Evaluation:
         },
         revisions={"aisimulate": revision},
         warnings=[
-            "Engine replay uses constant token lengths, 32 requests and concurrency 1 unless explicitly supplied; "
+            "Engine replay uses constant token lengths, 32 requests and concurrency 10 unless explicitly supplied; "
             "constraints remain unknown"
         ],
     )

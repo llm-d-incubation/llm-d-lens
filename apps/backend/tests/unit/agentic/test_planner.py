@@ -166,9 +166,7 @@ def test_planner_sends_semantic_technique_hints_without_source_or_case_markers(m
     monkeypatch.setattr(planner, "_complete_with_progress", complete)
     decision, _ = asyncio.run(planner.recommend(facts, candidates))
     (request,) = requests
-    context = json.loads(
-        request["user_content"].split("Planning context (JSON):\n", 1)[1].split("\n\nDeployment use case", 1)[0]
-    )
+    context = json.loads(request["user_content"].split("Planning context (JSON):\n", 1)[1])
     (hint,) = context["configuration_cases"][0]["configuration"]["technique_hints"]
     assert hint == {
         "related_provider_ref": "precise-prefix-cache-routing",
@@ -188,7 +186,7 @@ def test_planner_sends_semantic_technique_hints_without_source_or_case_markers(m
         "public_rag_evidence_ids",
     ):
         assert internal not in serialized
-    assert "adopted or excluded" in request["system_prompt"]
+    assert "that candidate's own reason field" in request["system_prompt"]
     assert "not among the top three" in request["system_prompt"]
     assert "never relabel" in request["system_prompt"]
     assert "inapplicable AIC estimate" in request["system_prompt"]
@@ -211,6 +209,7 @@ def test_ai_shortlist_places_winner_first_then_sorts_fallbacks_by_score(monkeypa
     ][:3]
     winner, runner_up, third = (item.id for item in candidates)
     planner = OpenAICompatiblePlanner("http://provider", "planner")
+    reasons = {runner_up: "Less cache headroom.", third: "No prefix routing."}
 
     async def complete(_client, **_kwargs):
         return json.dumps(
@@ -220,6 +219,7 @@ def test_ai_shortlist_places_winner_first_then_sorts_fallbacks_by_score(monkeypa
                 "scores": dict(zip((winner, runner_up, third), scores_by_rank, strict=True)),
                 "confidence": 0.8,
                 "rationale": "Selected the first configuration.",
+                "alternative_reasons": reasons,
             }
         )
 
@@ -230,8 +230,78 @@ def test_ai_shortlist_places_winner_first_then_sorts_fallbacks_by_score(monkeypa
     fallbacks = [third, runner_up] if scores_by_rank[0] == 0 else [runner_up, third]
     assert decision.candidate_id == winner
     assert decision.fallback_candidate_ids == fallbacks
+    assert decision.alternative_reasons == reasons
     assert [item.id for item in ranked] == [winner, *fallbacks]
     assert ranked[0].score == 1
+
+
+@pytest.mark.parametrize("invalid_reason", [None, " ", "wrong-id"])
+def test_ai_ranked_search_retries_invalid_alternative_reasons(monkeypatch, invalid_reason):
+    facts = PlanningFacts(8, 80, 5)
+    candidates = [item for item in DeterministicPlanner().candidates(facts) if item.deployable][:3]
+    winner, alternative, omitted = (item.id for item in candidates)
+    attempts = []
+    planner = OpenAICompatiblePlanner("http://provider", "planner")
+    expected = {alternative: "Less cache headroom than the top choice."}
+    invalid = {
+        None: {},
+        " ": {alternative: " "},
+        "wrong-id": {**expected, omitted: "Not shortlisted."},
+    }[invalid_reason]
+
+    async def complete(_client, *, system_prompt, user_content, json_schema, **_kwargs):
+        assert "explain only why the top candidate was selected" in system_prompt
+        assert "alternative_reasons" in json_schema["properties"]
+        attempts.append(user_content)
+        return json.dumps(
+            {
+                "candidate_id": winner,
+                "candidate_ids": [winner, alternative],
+                "scores": {winner: 1, alternative: 0.8},
+                "confidence": 0.8,
+                "rationale": "Selected for more cache headroom.",
+                "alternative_reasons": invalid if len(attempts) == 1 else expected,
+                "exclusion_reasons": {omitted: "Uses more accelerators."},
+            }
+        )
+
+    monkeypatch.setattr(planner, "_complete_with_progress", complete)
+    decision, _ = asyncio.run(planner.recommend(facts, candidates, ranked_context="search rank"))
+    assert len(attempts) == 2
+    assert "non-blank alternative_reasons" in attempts[1]
+    assert decision.rationale == "Selected for more cache headroom."
+    assert decision.alternative_reasons == expected
+    assert decision.exclusion_reasons == {omitted: "Uses more accelerators."}
+
+
+def test_ai_ranked_search_retries_missing_exclusion_reasons(monkeypatch):
+    facts = PlanningFacts(8, 80, 5)
+    candidates = [item for item in DeterministicPlanner().candidates(facts) if item.deployable][:2]
+    winner, omitted = (item.id for item in candidates)
+    reason = "The alternative uses more accelerators without a matching performance gain."
+    attempts = []
+    planner = OpenAICompatiblePlanner("http://provider", "planner")
+
+    async def complete(_client, *, system_prompt, user_content, **_kwargs):
+        assert "exclusion_reasons" in system_prompt
+        attempts.append(user_content)
+        return json.dumps(
+            {
+                "candidate_id": winner,
+                "candidate_ids": [winner],
+                "scores": {winner: 1},
+                "confidence": 0.8,
+                "rationale": "Selected the first configuration.",
+                **({"exclusion_reasons": {omitted: reason}} if len(attempts) == 2 else {}),
+            }
+        )
+
+    monkeypatch.setattr(planner, "_complete_with_progress", complete)
+    decision, ranked = asyncio.run(planner.recommend(facts, candidates, ranked_context="search rank"))
+    assert len(attempts) == 2
+    assert "exactly the omitted candidate IDs" in attempts[1]
+    assert [item.id for item in ranked] == [winner]
+    assert decision.exclusion_reasons == {omitted: reason}
 
 
 def test_ai_rejects_winner_missing_from_the_scored_shortlist(monkeypatch):
@@ -524,9 +594,7 @@ def test_planner_records_only_reference_material_in_actual_budgeted_request(monk
             **{key: value for key, value in kwargs.items() if key not in {"max_tokens", "on_progress"}},
         }
         validate_request_context_budget(planner.settings, request, completion_tokens=8192)
-        context = json.loads(
-            kwargs["user_content"].split("Planning context (JSON):\n", 1)[1].split("\n\nDeployment use case", 1)[0]
-        )
+        context = json.loads(kwargs["user_content"].split("Planning context (JSON):\n", 1)[1])
         requests.append(context)
         return json.dumps(
             {
@@ -669,6 +737,7 @@ def test_public_rag_precedes_aic_ordering_only_with_supplied_usable_measurements
                     "scores": {candidates[1].id: 0.9, candidates[0].id: 0.7},
                     "confidence": 0.7,
                     "rationale": "Relevant published measurements favor TP2 despite the contrary AIC estimates.",
+                    "alternative_reasons": {candidates[0].id: "Less support from the published measurements."},
                 }
             )
 
@@ -720,6 +789,7 @@ def test_planner_selects_the_smallest_feasible_standard_vllm_topology():
     [
         '{"prefixReuse": true, "prefillHeavy": null}',
         '{"prefixReuse": null, "prefillHeavy": false}',
+        '{"prefixReuse": null, "prefillHeavy": null, "inputTokens": 2048, "outputTokens": 256, "ttftMs": 100, "tpotMs": 20}',
     ],
 )
 def test_goal_interpretation_preserves_explicit_traits_and_unknowns(monkeypatch, result):
@@ -727,6 +797,7 @@ def test_goal_interpretation_preserves_explicit_traits_and_unknowns(monkeypatch,
         async def complete(self, **kwargs):
             assert kwargs["user_content"] == "The user goal"
             assert kwargs["json_schema"]["additionalProperties"] is False
+            assert {"inputTokens", "outputTokens", "ttftMs", "tpotMs"} <= set(kwargs["json_schema"]["required"])
             return result
 
     monkeypatch.setattr("llm_d_lens.agentic.planner.client_for", lambda **_kwargs: Client())
@@ -740,6 +811,8 @@ def test_goal_interpretation_preserves_explicit_traits_and_unknowns(monkeypatch,
         '{"prefixReuse": "yes", "prefillHeavy": false}',
         '{"prefixReuse": 1, "prefillHeavy": false}',
         '{"prefixReuse": true, "prefillHeavy": null, "maxAccelerators": 100}',
+        '{"prefixReuse": null, "prefillHeavy": null, "inputTokens": true}',
+        '{"prefixReuse": null, "prefillHeavy": null, "ttftMs": 0}',
         "not JSON",
     ],
 )
@@ -873,6 +946,45 @@ def test_planner_maps_exact_aggregated_aic_predictions_to_optimized_baseline():
     assert prediction.throughput_tokens_per_sec == 1000
 
 
+def test_aic_prediction_applies_to_non_routed_candidates_but_not_active_variants():
+    facts = PlanningFacts(
+        model_weight_gib=8,
+        vram_per_gpu_gib=32,
+        free_gpu_count=2,
+        aic_predictions=(
+            AICCandidatePrediction(
+                mode="agg",
+                tensor_parallel_size=1,
+                replicas=1,
+                ttft_ms=100,
+                tpot_ms=10,
+                throughput_tokens_per_sec=1000,
+            ),
+        ),
+    )
+    candidate = next(
+        candidate
+        for candidate in DeterministicPlanner().candidates(facts)
+        if candidate.provider_ref == "optimized-baseline"
+        and candidate.tensor_parallel_size == 1
+        and candidate.replicas == 1
+    )
+    non_routed = candidate.model_copy(update={"prefix_routing": False})
+
+    assert DeterministicPlanner._aic_prediction(facts, non_routed) is facts.aic_predictions[0]
+    context = OpenAICompatiblePlanner._candidate_context(facts, non_routed)
+    assert context["performance_estimate_source"] == "aic_search"
+    assert context["performance_estimate"] == {
+        "ttft_ms": 100,
+        "tpot_ms": 10,
+        "throughput_tokens_per_sec": 1000,
+    }
+    assert DeterministicPlanner._aic_prediction(facts, candidate.model_copy(update={"prefix_routing": True})) is None
+    assert (
+        DeterministicPlanner._aic_prediction(facts, non_routed.model_copy(update={"native_cpu_cache_gib": 4})) is None
+    )
+
+
 def test_balanced_policy_selects_the_smallest_resource_candidate_when_extra_capacity_is_not_proportional():
     facts = PlanningFacts(
         model_weight_gib=8,
@@ -934,7 +1046,7 @@ def test_prefill_heavy_workload_prioritizes_pd_over_default_minimum_gpu_policy()
         model_weight_gib=8,
         vram_per_gpu_gib=32,
         free_gpu_count=4,
-        prefill_heavy=True,
+        workload_profile=WorkloadProfile(prefill_heavy=True),
         aic_predictions=(
             AICCandidatePrediction(mode="agg", tensor_parallel_size=1, replicas=1, throughput_tokens_per_sec=100),
             AICCandidatePrediction(
@@ -1022,7 +1134,7 @@ def test_planner_generates_registered_guides_independently_of_workload_shape():
             model_weight_gib=8,
             vram_per_gpu_gib=32,
             free_gpu_count=8,
-            prefill_heavy=True,
+            workload_profile=WorkloadProfile(prefill_heavy=True),
         )
     )
 
@@ -1033,13 +1145,13 @@ def test_planner_generates_registered_guides_independently_of_workload_shape():
     }
     assert any(candidate.provider_ref == "pd-disaggregation" for candidate in prefill_heavy)
     decision = planner.decide(
-        PlanningFacts(model_weight_gib=8, vram_per_gpu_gib=32, free_gpu_count=8, shared_prefix_ratio=0.8),
+        PlanningFacts(8, 32, 8, workload_profile=WorkloadProfile(shared_prefix_ratio=0.8)),
         planner.candidates(
             PlanningFacts(
                 model_weight_gib=8,
                 vram_per_gpu_gib=32,
                 free_gpu_count=8,
-                shared_prefix_ratio=0.8,
+                workload_profile=WorkloadProfile(shared_prefix_ratio=0.8),
             )
         ),
     )
@@ -1192,28 +1304,13 @@ def test_planner_derives_heuristics_from_measured_workload_profile():
     assert planner.decide(facts, candidates).candidate_id.startswith("tiered-prefix-cache")
 
 
-def test_planner_uses_case_defaults_when_workload_profile_is_missing_or_empty():
+@pytest.mark.parametrize(
+    "profile", [None, WorkloadProfile(), WorkloadProfile(shared_prefix_ratio=0, prefill_heavy=False)]
+)
+def test_planner_does_not_assume_prefix_reuse_or_heavy_prefill(profile):
     planner = DeterministicPlanner()
-    common = {"model_weight_gib": 8, "vram_per_gpu_gib": 32, "free_gpu_count": 8}
-
-    code_candidates = planner.candidates(PlanningFacts(use_case="code-generation", **common))
-    long_input_candidates = planner.candidates(
-        PlanningFacts(
-            use_case="long-inputs",
-            workload_profile=WorkloadProfile(),
-            **common,
-        )
-    )
-
-    assert planner.decide(PlanningFacts(use_case="code-generation", **common), code_candidates).candidate_id.startswith(
-        "tiered-prefix-cache"
-    )
-    assert planner.decide(
-        PlanningFacts(use_case="long-inputs", **common), long_input_candidates
-    ).candidate_id.startswith("pd-disaggregation")
-    assert {candidate.provider_ref for candidate in code_candidates} == {
-        candidate.provider_ref for candidate in planner.candidates(PlanningFacts(use_case="general-chat", **common))
-    }
+    facts = PlanningFacts(8, 32, 8, workload_profile=profile)
+    assert planner.decide(facts, planner.candidates(facts)).candidate_id.startswith("optimized-baseline")
 
 
 def test_planner_rejects_incomplete_measured_prefill_profile():
@@ -1266,7 +1363,7 @@ def test_planner_does_not_demote_aic_unsupported_guide_without_latency_slos():
         model_weight_gib=8,
         vram_per_gpu_gib=32,
         free_gpu_count=4,
-        use_case="code-generation",
+        workload_profile=WorkloadProfile(shared_prefix_ratio=0.6),
         aic_predictions=(
             AICCandidatePrediction(
                 mode="agg",
@@ -1782,7 +1879,8 @@ def test_openai_compatible_planner_sends_all_validated_candidates_without_resour
                                 '{"candidate_id":"optimized-baseline-tp2-r1",'
                                 '"candidate_ids":["optimized-baseline-tp2-r1","optimized-baseline-tp1-r1"],'
                                 '"scores":{"optimized-baseline-tp2-r1":0.9,"optimized-baseline-tp1-r1":0.8},'
-                                '"confidence":0.9,"rationale":"AIC-backed choice"}'
+                                '"confidence":0.9,"rationale":"AIC-backed choice",'
+                                '"alternative_reasons":{"optimized-baseline-tp1-r1":"Weaker AIC estimate."}}'
                             )
                         }
                     }
@@ -1813,7 +1911,10 @@ def test_openai_compatible_planner_sends_all_validated_candidates_without_resour
             operator_prompt="prioritize AIC recommendation",
         )
     )
-    assert "name every other returned candidate ID" in captured["json"]["messages"][0]["content"]
+    assert (
+        "alternative_reasons as an object keyed by every ID in candidate_ids except candidate_id"
+        in (captured["json"]["messages"][0]["content"])
+    )
     supplied = json.loads(
         captured["json"]["messages"][1]["content"].split("Planning context (JSON):\n", 1)[1].partition("\n\n")[0]
     )["valid_candidates"]
@@ -2138,7 +2239,8 @@ def test_openai_compatible_planner_accepts_a_valid_preference_choice(monkeypatch
                                 '{"candidate_id":"tiered-prefix-cache-tp1-r1",'
                                 '"candidate_ids":["tiered-prefix-cache-tp1-r1","optimized-baseline-tp1-r1"],'
                                 '"scores":{"tiered-prefix-cache-tp1-r1":0.9,"optimized-baseline-tp1-r1":0.8},'
-                                '"confidence":0.9,"rationale":"preference"}'
+                                '"confidence":0.9,"rationale":"preference",'
+                                '"alternative_reasons":{"optimized-baseline-tp1-r1":"Does not favor prefix reuse."}}'
                             )
                         }
                     }
@@ -2292,7 +2394,7 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     assert system_prompt.index("explicit operator requirements") < system_prompt.index("Provider semantics:")
     assert "Never pad the result with a forbidden topology" in system_prompt
     assert "operator_preference must be the primary scoring criterion" in system_prompt
-    assert "deployment use case and planning_facts workload signals" in system_prompt
+    assert "planning_facts workload signals as scenario-specific ranking guidance" in system_prompt
     assert (
         "Do not let minimum GPU usage override a candidate that better fits significant workload signals"
         in system_prompt
@@ -2319,11 +2421,11 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     assert "native_cpu_cache_gib" in system_prompt
     assert "prefix_routing" in system_prompt
     assert "historical_benchmarks are immutable measurements from past runs" in system_prompt
-    assert "name every other returned candidate ID" in system_prompt
+    assert "alternative_reasons as an object keyed by every ID in candidate_ids except candidate_id" in system_prompt
     assert "candidate-specific reason" in system_prompt
-    assert "relative to the top candidate" in system_prompt
+    assert "it was not selected over the top candidate" in system_prompt
     assert "do not invent measurements or claim that an unknown estimate fails an SLO" in system_prompt
-    assert "If only one candidate is returned" in system_prompt
+    assert "or {} if only one is shortlisted" in system_prompt
     assert "unnecessary exact values" in system_prompt
     assert captured["json"]["response_format"]["json_schema"]["schema"]["additionalProperties"] is False
     assert (
@@ -2337,15 +2439,13 @@ def test_openai_compatible_planner_uses_anthropic_messages_api_when_configured(m
     assert "Operator preference" in captured["json"]["messages"][1]["content"]
     assert "primary scoring criterion after hard constraints" in captured["json"]["messages"][1]["content"]
     assert "Prefer prefix cache routing when feasible." in captured["json"]["messages"][1]["content"]
-    assert (
-        "Deployment use case (important scenario-specific planning input):"
-        in captured["json"]["messages"][1]["content"]
-    )
-    assert "general-chat" in captured["json"]["messages"][1]["content"]
     facts_content = (
         captured["json"]["messages"][1]["content"].split("Planning context (JSON):\n", 1)[1].partition("\n\n")[0]
     )
-    valid_candidate = json.loads(facts_content)["valid_candidates"][0]
+    context = json.loads(facts_content)
+    assert not {"use_case", "shared_prefix_ratio", "prefill_heavy"} & context["planning_facts"].keys()
+    assert context["explicit_workload"] == {"mean_input_tokens": 4096}
+    valid_candidate = context["valid_candidates"][0]
     assert valid_candidate["id"] == candidate.id
     assert "resource_policy" not in valid_candidate
     assert valid_candidate["performance_estimate"] == {

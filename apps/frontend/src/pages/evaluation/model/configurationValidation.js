@@ -11,8 +11,10 @@ export function validateConfigurationInputs(input) {
         if (!errors.some(error => error.field === field && error.message === message)) errors.push({ field, message });
     };
     const isPd = guide === 'pd-disaggregation';
+    const isFixedTopology = guide === 'wide-ep';
+    const supportsDualRoles = isPd || Boolean(input.supportsDualRoles);
     if (runtime.image !== undefined && !runtime.image.trim()) add('image', 'Select a runtime image before generating a configuration.');
-    for (const field of ['cacheCpuGiB', 'rdmaNicCount', 'routerValues']) {
+    for (const field of ['cacheCpuGiB', 'rdmaNicCount', 'rdmaNicMtu', 'routerValues']) {
         try { normalizeGuideSettings(guide, guideVariant, { [field]: guideSettings[field] }); }
         catch (error) { add(field, error.message); }
     }
@@ -30,7 +32,7 @@ export function validateConfigurationInputs(input) {
         analyzeConfigurationSweep(input.sweep, input.maxConfigurations).errors.forEach(error => add(error.field, error.message));
     } else if (input.topologies !== undefined) {
         configurationTopologyErrors(input).forEach(error => add(error.field, error.message));
-    } else {
+    } else if (!isFixedTopology) {
         const topologyFields = ['tensorParallelVariants', ...(isPd ? ['prefillTensorParallelVariants'] : []), ...(!isPd || !input.pdTopologyVariants?.trim() ? ['replicaVariants', ...(isPd ? ['prefillReplicaVariants'] : [])] : [])];
         for (const field of topologyFields) {
             if (String(input[field]).split(',').some(value => !value.trim() || !Number.isSafeInteger(Number(value)) || Number(value) < 1)) add(field, 'Enter positive integers separated by commas.');
@@ -46,7 +48,7 @@ export function validateConfigurationInputs(input) {
     customRows.forEach((item, index) => {
         const field = part => `custom.${index}.${part}`;
         if (!['prefill', 'decode', 'both'].includes(item.target)) add(field('target'), 'Select a target.');
-        else if (!isPd && item.target === 'prefill') add(field('target'), 'Prefill is only available with the P/D Guide.');
+        else if (!supportsDualRoles && item.target === 'prefill') add(field('target'), 'Prefill is only available with the P/D Guide.');
         if (!['argument', 'environment'].includes(item.kind)) add(field('kind'), 'Select Argument or Environment.');
         if (!item.name?.trim()) add(field('name'), 'Enter a parameter name.');
         else if (!(item.kind === 'environment' ? /^[A-Za-z_][A-Za-z0-9_]*$/ : /^[A-Za-z_][A-Za-z0-9_-]*$/).test(item.name)) add(field('name'), item.kind === 'environment' ? 'Use letters, digits and underscores; start with a letter or underscore.' : 'Omit --; use letters, digits, underscores or hyphens.');
@@ -59,7 +61,7 @@ export function validateConfigurationInputs(input) {
     overrides.forEach((item, index) => {
         if (!item.name?.trim()) return;
         overrides.slice(0, index).forEach(previous => {
-            if (previous.kind === item.kind && previous.name === item.name && (!isPd || previous.target === item.target || previous.target === 'both' || item.target === 'both')) {
+            if (previous.kind === item.kind && previous.name === item.name && (!supportsDualRoles || previous.target === item.target || previous.target === 'both' || item.target === 'both')) {
                 add(item.field, `Conflicts with ${previous.label}. Keep one value per role.`);
                 add(previous.field, `Conflicts with ${item.label}. Keep one value per role.`);
             }
@@ -85,6 +87,7 @@ export function configurationServerErrors(messages, { customRows = [], sweepEnab
         let field;
         if (/router|EPP|token-producer|precise-prefix-cache plugin/i.test(text)) field = 'routerValues';
         else if (/CPU cache|cacheCpuGiB/i.test(text)) field = 'cacheCpuGiB';
+        else if (/MTU/i.test(text)) field = 'rdmaNicMtu';
         else if (/NIC|rdmaNicCount/i.test(text)) field = 'rdmaNicCount';
         else if (custom >= 0) field = `custom.${custom}.name`;
         else if (Object.values(RUNTIME_CONTROL_FIELDS).some(name => text.includes(name))) field = Object.keys(RUNTIME_CONTROL_FIELDS).find(key => text.includes(RUNTIME_CONTROL_FIELDS[key]));

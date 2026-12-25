@@ -9,6 +9,7 @@ import math
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
@@ -22,9 +23,18 @@ from llm_d_lens.configuration.disaggregated_set import (
     apply_disaggregated_set,
     normalize_disaggregated_set,
     validate_disaggregated_sets,
+    workload_pods,
     workload_summary,
 )
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, workload_roles
+from llm_d_lens.configuration.guide_settings import rdma_mtu_selector
+from llm_d_lens.configuration.manifest_facts import (
+    _invocation_tokens,
+    is_model_server_container,
+    manifest_data_parallel_size,
+    manifest_tensor_parallel_size,
+    vllm_argument_value,
+    workload_roles,
+)
 from llm_d_lens.configuration.optimization_policy import resolve_optimization_policy
 from llm_d_lens.core.exceptions import DomainError
 from llm_d_lens.deploy.providers.hardware_profile import pin_runtime_image, resolve_cluster_vllm_image, runtime_image
@@ -249,9 +259,7 @@ def validate_manifest_capacity(documents: list[dict], budget: float, basis: str,
         resources = container.get("resources") or {}
         return accelerator_total({**(resources.get("limits") or {}), **(resources.get("requests") or {})})
 
-    for workload in workload_roles(documents):
-        document = workload["document"]
-        pod = workload["pod"]
+    def pod_demand(document, pod, effective_requests=None):
         containers = pod.get("containers", [])
         regular = sum(container_demand(container) for container in containers)
         persistent, peak = 0, 0
@@ -289,17 +297,26 @@ def validate_manifest_capacity(documents: list[dict], budget: float, basis: str,
                     ]
                 )
         model_tp = sum(
-            float(runtime_argument(container, "tensor-parallel-size") or 1)
-            for container in containers
-            if container.get("name") == "modelserver"
+            manifest_tensor_parallel_size(container) for container in containers if is_model_server_container(container)
         )
+        resource_demand = max(regular + persistent, peak, accelerator_total(effective_requests or {}))
+        return max(resource_demand + claim_demand, model_tp)
+
+    expanded = set()
+    for workload in workload_roles(documents):
+        document = workload["document"]
+        if document.get("kind") in {"DisaggregatedSet", "LeaderWorkerSet"}:
+            if id(document) not in expanded:
+                demand += sum(
+                    pod_demand(document, member["pod"], member["requests"]) for member in workload_pods([document])
+                )
+                expanded.add(id(document))
+            continue
         demand += (
             float(workload.get("replicas", 1))
             * float(workload.get("slices", 1))
-            * max(max(regular + persistent, peak) + claim_demand, model_tp)
+            * pod_demand(document, workload["pod"])
         )
-    if any(workload["document"].get("kind") == "DisaggregatedSet" for workload in workload_roles(documents)):
-        demand = accelerator_total(workload_summary(documents)["resourceRequests"])
     errors[:] = [error for error in errors if not error.startswith("Insufficient resources:")]
     if not math.isfinite(demand) or demand > budget or (budget == 0 and demand == 0):
         label = "physical" if basis == "total" else "currently available"
@@ -367,14 +384,15 @@ def quantity_number(value) -> float:
     return number
 
 
-def estimate_model(model: str) -> dict:
+def estimate_model(model: str, *, fp8: bool = False) -> dict:
     match = re.search(r"(?:^|[-_])(\d+(?:\.\d+)?)b(?:[-_]|$)", model, re.IGNORECASE)
     billions = float(match[1]) if match else None
+    precision, weight_bytes = ("FP8", 1) if fp8 else ("BF16/FP16", 2)
     return {
         "id": model,
         "parametersBillions": billions,
-        "estimatedWeightMemoryGiB": round(billions * 2 * 1.2 * 1e9 / 1024**3, 1) if billions else None,
-        "assumption": "BF16/FP16 weights plus 20% runtime overhead"
+        "estimatedWeightMemoryGiB": round(billions * weight_bytes * 1.2 * 1e9 / 1024**3, 1) if billions else None,
+        "assumption": f"{precision} weights plus 20% runtime overhead"
         if billions
         else "Model size could not be inferred from its ID",
     }
@@ -385,27 +403,35 @@ def normalize_guide_settings(guide: str, settings) -> dict:
 
     if not isinstance(settings, dict):
         raise ValueError("Guide settings must be an object.")
-    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "routerValues", "predictedLatencyMode"}:
+    if set(settings) - {"cacheCpuGiB", "rdmaNicCount", "rdmaNicMtu", "routerValues", "predictedLatencyMode"}:
         raise ValueError("Unknown Guide setting.")
     result = {}
     if "predictedLatencyMode" in settings:
         result["predictedLatencyMode"] = predicted_latency_mode(guide, settings)
-    for field in ("cacheCpuGiB", "rdmaNicCount"):
+    for field in ("cacheCpuGiB", "rdmaNicCount", "rdmaNicMtu"):
         raw = settings.get(field)
         if raw is None or str(raw).strip() == "":
             continue
         try:
+            if isinstance(raw, bool):
+                raise ValueError
             value = float(raw)
-            if not math.isfinite(value) or value <= 0 or (field == "rdmaNicCount" and not value.is_integer()):
+            if (
+                not math.isfinite(value)
+                or value <= 0
+                or (field != "cacheCpuGiB" and (not value.is_integer() or value > 2**53 - 1))
+            ):
                 raise ValueError
         except (TypeError, ValueError) as error:
-            label = "integer" if field == "rdmaNicCount" else "number"
+            label = "number" if field == "cacheCpuGiB" else "integer"
             raise ValueError(f"{field} must be a positive {label}.") from error
         result[field] = int(value) if value.is_integer() else value
     if "cacheCpuGiB" in result and guide != "tiered-prefix-cache":
         raise ValueError("CPU cache capacity requires a supported CPU offload variant.")
-    if "rdmaNicCount" in result and guide != "pd-disaggregation":
-        raise ValueError("NIC count requires the P/D RDMA variant.")
+    if "rdmaNicCount" in result and guide not in {"pd-disaggregation", "wide-ep"}:
+        raise ValueError("NIC count requires a P/D or Wide-EP source with RDMA NIC requests.")
+    if "rdmaNicMtu" in result and guide != "wide-ep":
+        raise ValueError("RDMA NIC MTU requires Wide-EP.")
     values = settings.get("routerValues")
     if values is not None and not isinstance(values, str):
         raise ValueError("Router values must be YAML text.")
@@ -633,6 +659,53 @@ def _matching_nodes_for_pod(
         if slice_nodes:
             candidates = [n for n in candidates if (n.get("metadata") or {}).get("name") in slice_nodes]
     return _prefer_non_control_plane_healthy_nodes(candidates)
+
+
+def _wide_ep_mtu(cluster, profile, workloads, template, cards, nics, warnings):
+    """Prefer a common advertised NIC MTU across the nodes needed by this worker group."""
+    size = max(
+        (
+            workload["spec"]["leaderWorkerTemplate"].get("size", 1)
+            for workload in workloads
+            if workload["kind"] == "LeaderWorkerSet"
+            and any(
+                (
+                    workload["document"].get("metadata", {}).get("namespace", "default"),
+                    ref.get("resourceClaimTemplateName"),
+                )
+                == template
+                for ref in workload["pod"].get("resourceClaims", [])
+            )
+        ),
+        default=1,
+    )
+    if not isinstance(size, int) or size < 2:
+        return None
+    inventory = {}
+    for item in cluster.get("resourceSlices") or []:
+        if item.get("driver") == profile.placement.nic_driver and item.get("nodeName"):
+            inventory.setdefault(item["nodeName"], Counter()).update(item.get("rdmaMtus", []))
+    if len({mtu for counts in inventory.values() for mtu in counts}) < 2:
+        return None
+    nodes = {node["name"]: node for node in cluster.get("nodes") or []}
+    candidates = Counter()
+    for name, counts in inventory.items():
+        node = nodes.get(name, {})
+        free = node.get("freeAccelerators", {}).get(profile.id)
+        if free is None:
+            free = node.get("accelerators", {}).get(profile.id)
+        if node.get("unschedulable") or (free is not None and free < cards):
+            continue
+        candidates.update(mtu for mtu, count in counts.items() if count >= nics)
+    eligible = [mtu for mtu, count in candidates.items() if count >= size]
+    if not eligible:
+        warnings.append(
+            f"No common RDMA NIC MTU verified across {size} available nodes. Check the network before running Wide-EP."
+        )
+        return None
+    mtu = max(eligible, key=lambda value: (candidates[value], value))
+    warnings.append(f"Wide-EP selected RDMA NIC MTU {mtu} across {candidates[mtu]} candidate nodes with matching NICs.")
+    return mtu
 
 
 def _requested_model_source(requested: Mapping[str, Any]) -> str:
@@ -880,7 +953,6 @@ def plan_documents(
             f"Recommendations include all {total} physical cards; scheduling remains restricted to the "
             f"{len(devices)}-card allowlist until its scope is expanded."
         )
-    model_estimate = estimate_model(model)
     model_source = _requested_model_source(requested)
     host_path = str(requested.get("modelPath") or "").strip()
     if host_path and (not host_path.startswith("/") or ".." in host_path.split("/") or re.search(r"[\r\n]", host_path)):
@@ -900,10 +972,20 @@ def plan_documents(
         errors.append("Model cache storage volume was not resolved; regenerate the plan.")
     model_argument = "/model-cache" if model_source == "shared-path" and host_path else model
     dual = requested.get("guide") == "pd-disaggregation"
+    fixed_topology = requested.get("guide") == "wide-ep"
+    wide_ep_defaults = {}
+    wide_ep_rdma_defaults = {}
+    if fixed_topology and profile:
+        device_model = (cluster_accel if cluster is not None else machine_accel).get("model") or ""
+        for rule in profile.planning.wide_ep_environment:
+            if device_model and rule.get("pattern") and re.search(rule["pattern"], device_model, re.IGNORECASE):
+                wide_ep_defaults.update(rule["env"])
+                wide_ep_rdma_defaults.update(rule.get("rdma_env", {}))
     claims, tp_by_role, guide_by_role, planned_by_role = {}, {}, {}, {}
-    guide_replicas = planned_replicas = accelerators_per_replica = cpu_per_replica = memory_per_replica = (
-        nic_requests
-    ) = 0
+    dp_by_role, expert_dp_by_role = {}, {}
+    fp8_weights = []
+    nic_templates = set()
+    guide_replicas = planned_replicas = accelerators_per_replica = cpu_per_replica = memory_per_replica = 0
     tensor_parallel = 1
 
     def replace(target, key, value, pointer, reason):
@@ -918,12 +1000,84 @@ def plan_documents(
     def selected_value(role, suffix, flat):
         return float(requested.get(role + suffix) or (requested.get(flat) if role == "serving" or not dual else 0) or 0)
 
+    reported = cluster_accel.get("memoryGiB") or machine_accel.get("memoryGiB") or 0
+    accelerator_model = cluster_accel.get("model") or machine_accel.get("model") or ""
+    # Plugin-only clusters expose accelerator details through node labels, not DRA.
+    if fixed_topology and profile and cluster and not cluster_accel:
+        models, memories = set(), []
+        for node in cluster.get("nodes") or []:
+            if not (node.get("accelerators") or {}).get(profile.id):
+                continue
+            labels = node.get("labels") or {}
+            name = next((labels[key] for key in profile.planning.model_label_keys if labels.get(key)), None)
+            if name:
+                models.add(name)
+            memory = profile.planning.node_memory
+            if memory and str(value := labels.get(memory["per_device_label"])).isdecimal():
+                memories.append(quantity_number(f"{value}{memory['unit']}"))
+        if models:
+            accelerator_model = ", ".join(sorted(models))
+        if memories:
+            reported = min(memories)
+    accelerator_memory = reported or next(
+        (
+            entry["gib"]
+            for registered in all_profiles()
+            for entry in registered.planning.memory_models
+            if re.search(entry["pattern"], accelerator_model, re.IGNORECASE)
+        ),
+        0,
+    )
+    memory_source = "cluster-reported" if reported else "known-model-fallback" if accelerator_memory else None
+    if memory_source == "known-model-fallback":
+        warnings.append(
+            f"Accelerator memory was not reported by DRA; using the known {accelerator_memory} GiB "
+            f"capacity for {accelerator_model}."
+        )
+    wide_ep_plan = None
+    if fixed_topology:
+        from llm_d_lens.deploy.providers.wide_ep import plan_wide_ep_topology
+
+        nodes = []
+        for node in (cluster or {}).get("nodes") or []:
+            if not profile or (target_node and node.get("name") != target_node):
+                continue
+            capacity = (node.get("accelerators") or {}).get(profile.id)
+            if not capacity:
+                continue
+            free = (node.get("freeAccelerators") or {}).get(profile.id)
+            count = capacity if basis == "total" or free is None else free
+            if node.get("conditions") and not _prefer_non_control_plane_healthy_nodes(
+                [_k8s_node_from_cluster_entry(node)]
+            ):
+                conditions = extract_node_conditions(_k8s_node_from_cluster_entry(node))
+                reasons = [key for key, value in conditions.items() if value and key != "ready"]
+                warnings.append(
+                    f"Wide-EP node {node['name']} is not schedulable ({', '.join(reasons) or 'not ready'})."
+                )
+                if basis != "total":
+                    count = 0
+            nodes.append({"name": node["name"], "count": min(count, len(devices)) if devices else count})
+        wide_ep_plan = plan_wide_ep_topology(
+            workloads,
+            documents,
+            requested,
+            profile,
+            model,
+            accelerator_model,
+            accelerator_memory,
+            nodes,
+            available,
+            replace,
+            errors,
+            warnings,
+        )
     unverified_device_classes: set[str] = set()
     for document_index, document in enumerate(documents):
         if document.get("kind") != "ResourceClaimTemplate":
             continue
         role = resource_role(document)
-        tp = selected_value(role, "TensorParallelSize", "tensorParallelSize")
+        tp = 0 if fixed_topology else selected_value(role, "TensorParallelSize", "tensorParallelSize")
         requests = document.get("spec", {}).get("spec", {}).get("devices", {}).get("requests", [])
         name = document.get("metadata", {}).get("name", document_index)
         if not requests:
@@ -961,6 +1115,31 @@ def plan_documents(
                 )
             else:
                 nic_request_share = requested_nics // len(nic_claim_requests)
+        template = (document.get("metadata", {}).get("namespace", "default"), name)
+        mtu_selector = None
+        if fixed_topology and nic_claim_requests:
+            attribute = profile.placement.nic_mtu_attribute if profile.placement else None
+            mtu = settings.get("rdmaNicMtu")
+            if mtu and not attribute:
+                errors.append("The selected hardware profile does not support RDMA NIC MTU selection.")
+            if attribute:
+                source_selectors = [
+                    selector
+                    for req in nic_claim_requests
+                    for selector in (req["exactly"].get("selectors") or [])
+                    if attribute.split("/")[-1] in selector.get("cel", {}).get("expression", "")
+                ]
+                if not mtu and cluster and not source_selectors:
+                    cards = sum(req["exactly"].get("count", 1) for req in accelerator_requests)
+                    nics = settings.get("rdmaNicCount") or sum(
+                        req["exactly"].get("count", 1) for req in nic_claim_requests
+                    )
+                    mtu = _wide_ep_mtu(cluster, profile, workloads, template, cards, nics, warnings)
+                if mtu:
+                    mtu_selector = rdma_mtu_selector(attribute, mtu)
+                    if source_selectors and mtu_selector not in source_selectors:
+                        errors.append("RDMA NIC MTU conflicts with the source selector.")
+                        mtu_selector = None
         template_accelerators = 0
         for request_index, request in enumerate(requests):
             exactly = request.get("exactly")
@@ -978,8 +1157,17 @@ def plan_documents(
                         f"Could not verify DRA device class {device_class} in the selected cluster "
                         "(cluster-scoped DeviceClass read returned 403 Forbidden)."
                     )
-            if profile and device_class == profile.dranet_device_class:
-                nic_requests += 1
+            if profile and profile.dranet_device_class and device_class == profile.dranet_device_class:
+                nic_templates.add(template)
+                selectors = exactly.get("selectors") or []
+                if mtu_selector and mtu_selector not in selectors:
+                    replace(
+                        exactly,
+                        "selectors",
+                        [*selectors, mtu_selector],
+                        pointer + "/selectors",
+                        "select RDMA NICs with the same MTU for Wide-EP workers",
+                    )
                 if "rdmaNicCount" in settings and (nic_request_share is not None or len(nic_claim_requests) <= 1):
                     replace(
                         exactly,
@@ -1040,8 +1228,9 @@ def plan_documents(
                 "allow accelerator allocation and model initialization to complete",
             )
         guide_count = spec.get("replicas") or 1
-        guide_replicas += guide_count * slices
-        guide_by_role[role] = guide_by_role.get(role, 0) + guide_count * slices
+        original_count = workload["replicas"] if wide_ep_plan else guide_count
+        guide_replicas += original_count * slices
+        guide_by_role[role] = guide_by_role.get(role, 0) + original_count * slices
         pod = workload["pod"]
         if profile and profile.deployment.node_selector:
             replace(
@@ -1054,7 +1243,7 @@ def plan_documents(
         per_replica = cpu = memory = 0
         for container_index, container in enumerate(pod.get("containers", [])):
             container_pointer = pod_pointer + f"/containers/{container_index}"
-            if container.get("name") == "modelserver":
+            if is_model_server_container(container):
                 if resolved_model_image:
                     replace(
                         container,
@@ -1095,9 +1284,11 @@ def plan_documents(
                             for value in environment
                             if value.get("valueFrom", {}).get("secretKeyRef", {}).get("name") != "llm-d-hf-token"
                         ]
-                    injected = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+                    from .providers.model_cache_environment import model_cache_environment
+
+                    injected = model_cache_environment(model_source)
                     if model_source == "auto-cache":
-                        injected.update(HF_HOME="/model-cache", HF_HUB_DISABLE_XET="1")
+                        injected["HF_HUB_DISABLE_XET"] = "1"
                     for key, value in injected.items():
                         entry = next((entry for entry in environment if entry.get("name") == key), None)
                         if entry is not None:
@@ -1160,6 +1351,10 @@ def plan_documents(
             max(memory_per_replica, memory),
         )
         replicas = selected_value(role, "Replicas", "replicas")
+        if fixed_topology:
+            if replicas and replicas != guide_count:
+                errors.append(f"Wide-EP requires {guide_count} {role} replica(s) in the selected source topology.")
+            replicas = guide_count
         allocatable = (cluster or {}).get("allocatable") or {}
         capacity = math.inf
         if cpu > 0:
@@ -1215,12 +1410,33 @@ def plan_documents(
         for workload in workloads:
             role = workload["role"]
             pod_pointer = workload["pod_pointer"]
+            defaults = wide_ep_defaults
+            if wide_ep_rdma_defaults:
+                namespace = workload["document"].get("metadata", {}).get("namespace", "default")
+                if any(
+                    (namespace, ref.get("resourceClaimTemplateName")) in nic_templates
+                    for ref in workload["pod"].get("resourceClaims", [])
+                ):
+                    defaults = wide_ep_defaults | wide_ep_rdma_defaults
             for container_index, container in enumerate(workload["pod"].get("containers", [])):
-                if container.get("name") != "modelserver":
+                if not is_model_server_container(container):
                     continue
                 selected = [item for item in overrides if item["target"] in {"both", role if dual else "decode"}]
                 before = deepcopy(container)
                 tp = selected_value(role, "TensorParallelSize", "tensorParallelSize")
+                if fixed_topology:
+                    source_tp = manifest_tensor_parallel_size(container)
+                    if tp and tp != source_tp:
+                        errors.append(f"Wide-EP requires {role} TP={source_tp} in the selected source topology.")
+                    tp_by_role[role] = tensor_parallel = source_tp
+                    tp = 0
+                    # Collective algorithms also apply over RDMA. Keep the Guide's transport and explicit values.
+                    if defaults:
+                        environment = container.setdefault("env", [])
+                        existing = {entry["name"] for entry in environment}
+                        environment.extend(
+                            {"name": key, "value": str(value)} for key, value in defaults.items() if key not in existing
+                        )
                 if profile and tp > 0:
                     for group in ("limits", "requests"):
                         for key in container.get("resources", {}).get(group, {}):
@@ -1233,6 +1449,14 @@ def plan_documents(
                     tensor_parallel = int(tp)
                     tp_by_role[role] = int(tp)
                 apply_runtime_overrides(container, selected)
+                if fixed_topology:
+                    dp = manifest_data_parallel_size(workload, container, workload["name"])
+                    dp_by_role[role] = dp
+                    ep = vllm_argument_value(container, {"--enable-expert-parallel"}, workload["name"])
+                    expert_dp_by_role[role] = dp if ep in {"", "true"} else 1
+                    fp8_weights.append(
+                        vllm_argument_value(container, {"--quantization", "-q"}, workload["name"]) == "fp8"
+                    )
                 if requested.get("guide") == "precise-prefix-cache-routing":
                     events = json.loads(runtime_argument(container, "kv-events-config") or "{}")
                     topic = events.get("topic")
@@ -1264,10 +1488,10 @@ def plan_documents(
     except (ValueError, TypeError, KeyError):
         logger.warning("Invalid model-server runtime configuration", exc_info=True)
         errors.append("Invalid model-server runtime configuration; check arguments, environment and cache settings.")
-    if "rdmaNicCount" in settings and not nic_requests:
+    if {"rdmaNicCount", "rdmaNicMtu"} & settings.keys() and not nic_templates:
         errors.append("The selected Guide has no supported RDMA NIC request.")
     if not any(
-        container.get("name") == "modelserver"
+        is_model_server_container(container)
         for workload in workloads
         for container in workload["pod"].get("containers", [])
     ):
@@ -1287,28 +1511,28 @@ def plan_documents(
         errors.append(
             f"Requested TP={tensor_parallel}, but the selected Guide has no usable DRA ResourceClaimTemplate."
         )
-    reported = cluster_accel.get("memoryGiB") or machine_accel.get("memoryGiB") or 0
-    accelerator_model = cluster_accel.get("model") or machine_accel.get("model") or ""
-    accelerator_memory = reported or next(
-        (
-            entry["gib"]
-            for registered in all_profiles()
-            for entry in registered.planning.memory_models
-            if re.search(entry["pattern"], accelerator_model, re.IGNORECASE)
-        ),
-        0,
-    )
-    memory_source = "cluster-reported" if reported else "known-model-fallback" if accelerator_memory else None
-    if memory_source == "known-model-fallback":
-        warnings.append(
-            f"Accelerator memory was not reported by DRA; using the known {accelerator_memory} GiB "
-            f"capacity for {accelerator_model}."
-        )
+    model_estimate = estimate_model(model, fp8=bool(fp8_weights) and all(fp8_weights))
     weight_memory = model_estimate["estimatedWeightMemoryGiB"]
     recommended_tp = (
         max(1, math.ceil(weight_memory / (accelerator_memory * 0.9))) if weight_memory and accelerator_memory else None
     )
-    if recommended_tp:
+    if recommended_tp and fixed_topology:
+        # Expert weights can span DP ranks, but independent replicas cannot pool memory.
+        if any(dp > 1 for dp in expert_dp_by_role.values()):
+            warnings.append(
+                "Wide-EP estimates assume evenly sharded expert weights. Replicated weights and KV cache "
+                "can increase memory use. Verify per-device usage after loading the model."
+            )
+        for role, tp in tp_by_role.items():
+            dp = expert_dp_by_role.get(role, 1)
+            if tp * dp < recommended_tp:
+                errors.append(
+                    f"Wide-EP {role} has {tp * dp} accelerators for weights (TP={tp}, expert DP={dp}). "
+                    f"The estimated {weight_memory} GiB footprint requires at least {recommended_tp} "
+                    f"accelerators with {accelerator_memory} GiB each."
+                )
+        recommended_tp = None
+    elif recommended_tp:
         roles = ("prefill", "decode") if dual else ("serving",)
         for role in roles:
             role_tp = (
@@ -1399,6 +1623,7 @@ def plan_documents(
             "plannedReplicas": planned_replicas or guide_replicas or None,
             "tensorParallelSize": tensor_parallel,
             "tensorParallelSizeByRole": tp_by_role,
+            **({"dataParallelSizeByRole": dp_by_role, "wideEp": wide_ep_plan} if fixed_topology else {}),
             "guideReplicasByRole": guide_by_role,
             "plannedReplicasByRole": planned_by_role,
             "acceleratorsPerReplica": accelerators_per_replica,
@@ -1800,6 +2025,10 @@ async def prepare(request: Request):
             "commit": manifest["source"]["commit"],
             "capabilities": guide_settings_capabilities(documents, profile.dranet_device_class if profile else None),
         }
+        if body["guide"] == "wide-ep" and body["modelServer"] == "vllm":
+            from llm_d_lens.configuration.guide_composition import wide_ep_composition
+
+            response["capabilities"]["wideEpComposition"] = wide_ep_composition(documents)
         if response["capabilities"].get("disaggregatedSet"):
             try:
                 response["recommendation"] = await _slice_recommendation(
@@ -1934,6 +2163,8 @@ async def plan_resources(request: Request, body: dict):
             from llm_d_lens.configuration.guide_composition import (
                 compose_native_cpu_cache,
                 compose_precise_routing_servers,
+                composition_servers,
+                wide_ep_composition,
             )
 
             allowed_composition_keys = {"nativeCpuCacheGiB", "precisePrefixRouting"}
@@ -1941,6 +2172,14 @@ async def plan_resources(request: Request, body: dict):
                 raise GuideError("Unknown Guide composition; select supported composable Guide optimizations.")
             if body.get("modelServer") != "vllm" or (body.get("source") or {}).get("mode", "official") != "official":
                 raise GuideError("Guide composition requires a pinned official vLLM source.")
+            if guide == "wide-ep":
+                blockers = wide_ep_composition(planned["documents"])["blocked"]
+                for field, feature in (
+                    ("precisePrefixRouting", "precise-prefix-cache-routing"),
+                    ("nativeCpuCacheGiB", "tiered-prefix-cache"),
+                ):
+                    if composition.get(field) and feature in blockers:
+                        raise GuideError(blockers[feature])
             if composition.get("precisePrefixRouting") is True and guide != "precise-prefix-cache-routing":
                 precise_request = {
                     **body,
@@ -1993,10 +2232,26 @@ async def plan_resources(request: Request, body: dict):
                     donor = await load_selected_manifests(request, {**donor_request, "guideVariant": "native/cpu/base"})
                 if donor["source"]["commit"] != manifest["source"]["commit"]:
                     raise GuideError("Composed Guides must come from the same source revision.")
+                cache_documents = list(yaml.safe_load_all(donor["rendered"]))
+                if guide == "wide-ep" and not body.get("runtimeImageOverride"):
+                    # The two official templates can pin different tags of a managed runtime.
+                    # Compare their effective images, leaving unmanaged images untouched.
+                    source_images = {
+                        server.get("image")
+                        for _, server in composition_servers(list(yaml.safe_load_all(manifest["rendered"])))
+                    }
+                    planned_images = {server.get("image") for _, server in composition_servers(planned["documents"])}
+                    for _, server in composition_servers(cache_documents):
+                        if source_images == {server.get("image")} and len(planned_images) == 1:
+                            server["image"] = next(iter(planned_images))
+                        elif server.get("image"):
+                            server["image"] = pin_model_server_image(
+                                server["image"], accelerator=resolved, cluster_vllm_image=cluster_vllm_image
+                            )
                 try:
                     planned["documents"] = compose_native_cpu_cache(
                         planned["documents"],
-                        list(yaml.safe_load_all(donor["rendered"])),
+                        cache_documents,
                         guide=guide,
                         capacity_gib=composition["nativeCpuCacheGiB"],
                     )
@@ -2011,10 +2266,9 @@ async def plan_resources(request: Request, body: dict):
                         "label": "Native CPU KV cache",
                         "status": "composed",
                         "reason": (
-                            f"Composed from the same source revision; {composition['nativeCpuCacheGiB']} GiB of "
-                            "additional host memory requested per model replica. Performance awaits measurement; "
-                            "NIXL P/D uses ordered transport and per-role local cache connectors, checked in the "
-                            "runtime image before startup."
+                            f"Each model pod requests {composition['nativeCpuCacheGiB']} GiB of additional host "
+                            "memory for the CPU cache from the same source revision. For NIXL P/D, the runtime "
+                            "image checks the transport and local cache connectors before startup."
                         ),
                     }
                 )
@@ -2082,7 +2336,7 @@ async def plan_resources(request: Request, body: dict):
                 container
                 for workload in modelserver_workloads
                 for container in workload["pod"].get("containers", [])
-                if container.get("name") == "modelserver"
+                if is_model_server_container(container)
             ]
             block_sizes = [
                 int(value) for container in servers if (value := runtime_argument(container, "block-size")) is not None
@@ -2105,6 +2359,7 @@ async def plan_resources(request: Request, body: dict):
                         prefix_routing=body.get("prefixRouting"),
                         slice_routing=ds_settings.get("sliceRouting", "inherit"),
                         precise_routing=precise_composed,
+                        router_target_ports=(planned["summary"].get("wideEp") or {}).get("routerTargetPorts"),
                         modelserver_pod=modelserver_workloads[0]["pod"] if modelserver_workloads else None,
                         **(
                             {"latency_mode": settings["predictedLatencyMode"]}

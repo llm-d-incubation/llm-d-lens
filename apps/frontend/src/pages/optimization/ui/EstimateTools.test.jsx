@@ -207,9 +207,15 @@ test('BLIS P/D sends an explicit managed router independently of AISimulate', ()
     const deployment = { ...context, configuration: { ...context.configuration, mode: 'disagg', roles: [{ role: 'prefill', tp: 1 }, { role: 'decode', tp: 1 }] } };
     const selection = { tools: ['aisimulate', 'blis'] };
     const router = { endpoint_picker_config: 'router/epp.yaml' };
-    const requests = buildEstimateRequests(deployment, selection, { ...draft, blisRouterSettings: JSON.stringify(router) });
+    const blisDraft = { ...draft, blisRouterSettings: JSON.stringify(router) };
+    const requests = buildEstimateRequests(deployment, selection, blisDraft);
     assert.deepEqual(requests.blis.configuration.router_settings, router);
     assert.deepEqual(requests.aisimulate.configuration.router_settings, {});
+    const snapshot = buildEstimateRequest(deployment, selection, blisDraft, 'deployment_snapshot');
+    assert.equal(snapshot.configuration.router_settings, undefined);
+    assert.deepEqual(snapshot.configuration.roles, deployment.configuration.roles);
+    const declared = { ...deployment, configuration: { ...deployment.configuration, router_settings: { declared_values: 'router: {}' } } };
+    assert.deepEqual(buildEstimateRequest(declared, selection, blisDraft, 'deployment_snapshot').configuration.router_settings, declared.configuration.router_settings);
     assert.equal(deployment.configuration.router_settings, undefined);
     assert.throws(() => buildEstimateRequests(deployment, selection, { ...draft, blisRouterSettings: '[]' }), /non-empty JSON object/);
     const html = renderToStaticMarkup(createElement(EstimateTools, { context: deployment, initialSelection: selection }));
@@ -234,6 +240,12 @@ test('editor mapping retains explicit overrides instead of silently dropping uns
     assert.equal(effective.model.quantization, 'nvfp4');
     assert.equal(effective.configuration.engine_settings.max_num_seqs, 64);
     assert.equal(effective.configuration.engine_settings.explicit_overrides[0].name, 'CUSTOM');
+    const deployment = { ...effective, hardware: context.hardware };
+    const settings = { ...draft, engineSettings: JSON.stringify(effective.configuration.engine_settings) };
+    const selection = { tools: ['blis'] };
+    const snapshot = buildEstimateRequest(deployment, selection, settings, 'deployment_snapshot');
+    assert.deepEqual(snapshot.configuration.engine_settings, { max_num_seqs: 64 });
+    assert.equal(buildEstimateRequests(deployment, selection, settings).blis.configuration.engine_settings.explicit_overrides[0].name, 'CUSTOM');
     assert.throws(() => buildEstimateRequest(context, { tools: ['blis'] }, { ...draft, timeout: 'invalid' }), /finite/);
 });
 
@@ -253,8 +265,8 @@ test('BLIS defaults include required controls while deadlines and execution time
     assert.doesNotMatch(html, /aria-label="aisimulate estimate result"/);
     assert.match(html, /<select[^>]*aria-label="Accelerator"[^>]*>.*<option[^>]*selected="">device<\/option>/);
     assert.doesNotMatch(html, /aria-label="Device model"|Unspecified model/);
-    assert.match(html, /<option value="rate" selected="">Requests \/ second<\/option>/);
-    for (const [label, value] of [['Requests', '100'], ['Simulation duration \\(s\\)', '300'], ['Requests / second', '1']]) {
+    assert.match(html, /<option value="concurrency" selected="">Concurrency<\/option>/);
+    for (const [label, value] of [['Requests', '100'], ['Simulation duration \\(s\\)', '300'], ['Concurrency', '10']]) {
         assert.match(html, new RegExp(`aria-label="${label}"[^>]*value="${value}"`));
     }
     for (const label of ['Request deadline \\(s\\)', 'Wall timeout \\(s\\)']) {

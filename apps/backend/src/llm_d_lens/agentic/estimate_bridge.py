@@ -130,11 +130,7 @@ def build_estimate_workload(facts: PlanningFacts) -> Workload:
     shared_prefix_ratio = (
         profile.shared_prefix_ratio
         if profile and profile.shared_prefix_ratio is not None
-        else (
-            facts.shared_prefix_ratio
-            if facts.shared_prefix_ratio > 0
-            else min(1.0, max(0.5, 16 / input_tokens))
-        )
+        else min(1.0, max(0.5, 16 / input_tokens))
     )
     prefix_tokens = int(round(input_tokens * shared_prefix_ratio)) if shared_prefix_ratio > 0 else 0
     if input_tokens > 1:
@@ -144,7 +140,7 @@ def build_estimate_workload(facts: PlanningFacts) -> Workload:
     request_rate = profile.request_rate if profile else None
     concurrency = int(profile.concurrency) if profile and profile.concurrency is not None else None
     if request_rate is None and concurrency is None:
-        concurrency = 1
+        concurrency = 10
     return Workload(
         distribution="constant",
         input_tokens=input_tokens,

@@ -16,7 +16,12 @@ from pydantic import BaseModel, ValidationError
 
 from llm_d_lens.auth.context import require_route_permission
 from llm_d_lens.estimate_tools.aic import service as aic_service
-from llm_d_lens.estimate_tools.aic.models import AICEstimateRequest, AICRequest
+from llm_d_lens.estimate_tools.aic.models import (
+    DEFAULT_INPUT_TOKENS,
+    DEFAULT_OUTPUT_TOKENS,
+    AICEstimateRequest,
+    AICRequest,
+)
 
 router = APIRouter(include_in_schema=False)
 logger = logging.getLogger(__name__)
@@ -68,8 +73,8 @@ def predict_payload(workload: dict, config: dict) -> dict:
     return {
         "model_name": str(workload.get("model") or ""),
         "gpu_count": positive_integer(config.get("totalGpus"), 8, 64),
-        "mean_input_tokens": positive_integer(workload.get("isl"), 4000, 1_000_000),
-        "mean_output_tokens": positive_integer(workload.get("osl"), 1000, 1_000_000),
+        "mean_input_tokens": positive_integer(workload.get("isl"), DEFAULT_INPUT_TOKENS, 1_000_000),
+        "mean_output_tokens": positive_integer(workload.get("osl"), DEFAULT_OUTPUT_TOKENS, 1_000_000),
         "target_concurrency": workload.get("concurrency"),
         "target_request_rate": workload.get("request_rate"),
         "ttft_target_ms": number_field(workload, "ttftMs"),

@@ -38,6 +38,7 @@ import { Activity, AlertTriangle, ArrowLeft, ChevronDown, ChevronLeft, ChevronRi
 
 import { evaluationReportFilename } from "../../../shared/lib/evaluationReport";
 import { guideResultProfile } from "./benchmark-results/guideProfiles";
+import { configurationSummary } from "../model/capabilities.js";
 import { cn } from "../../../shared/lib/cn";
 
 const ANSI_PATTERN = /\u001b\[[0-9;]*[a-zA-Z]/g;
@@ -701,6 +702,11 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         onNavigate('optimization-evaluate-new');
     };
     const guideProfile = useMemo(() => guideResultProfile(guideType), [guideType]);
+    const guideNames = [...new Set((details?.cases || [])
+        .filter(entry => entry.case?.kind !== 'baseline')
+        .map(entry => entry.case?.deployment_configuration)
+        .filter(configuration => configuration?.provider_ref)
+        .map(configuration => configurationSummary({ deployable_configuration: configuration }, guideResultProfile(configuration.provider_ref)).guide))];
     const caseSummary = useMemo(() => ({
         failed: cases.filter((item) => ["failed", "cancelled"].includes(item.status)).length,
         active: cases.filter((item) => ["queued", "rendering", "deploying", "running", "benchmarking"].includes(item.status)).length,
@@ -961,7 +967,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         <header className="grid gap-4 border-b border-theme-border p-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-start">
             <div className="flex min-w-0 flex-1 items-start gap-3">
                 <button title="Back to evaluations" onClick={() => onNavigate("optimization-evaluate")} className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-theme-border bg-theme-bg text-theme-text hover:border-sky-500 hover:text-sky-600 dark:hover:text-cyan-200"><ArrowLeft className="h-4 w-4" /></button>
-                <div className="min-w-0">{details && <><div className="flex flex-wrap items-center gap-3 text-xs"><span data-status={details.workflow.status} className={`evaluation-status-label rounded-full border px-2.5 py-1 ${evaluationStatusTone(details.workflow.status)}`}>{details.workflow.status}</span><span className="text-theme-muted">{details.cases?.length ?? cases.length} cases</span><span className="text-theme-muted">{guideProfile.label}</span></div><dl className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-theme-muted"><div className="flex min-w-0 gap-2"><dt>Task ID</dt><dd className="break-all font-mono text-theme-text">{details.workflow.id}</dd></div><div className="flex gap-2"><dt>Created</dt><dd className="text-theme-text">{details.workflow.created_at || '—'}</dd></div></dl></>}</div>
+                <div className="min-w-0">{details && <><div className="flex flex-wrap items-center gap-3 text-xs"><span data-status={details.workflow.status} className={`evaluation-status-label rounded-full border px-2.5 py-1 ${evaluationStatusTone(details.workflow.status)}`}>{details.workflow.status}</span><span className="text-theme-muted">{details.cases?.length ?? cases.length} cases</span><span className="text-theme-muted">{guideNames.join(' · ') || guideProfile.label}</span></div><dl className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-theme-muted"><div className="flex min-w-0 gap-2"><dt>Task ID</dt><dd className="break-all font-mono text-theme-text">{details.workflow.id}</dd></div><div className="flex gap-2"><dt>Created</dt><dd className="text-theme-text">{details.workflow.created_at || '—'}</dd></div></dl></>}</div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
                 <button title="Clone this evaluation into the wizard" disabled={!details} onClick={cloneEvaluation} className="details-header-action inline-flex h-9 items-center gap-2 rounded-lg border border-theme-border bg-theme-bg px-3 text-xs font-semibold text-theme-text hover:border-sky-500 hover:text-sky-600 dark:hover:text-cyan-200 disabled:opacity-40"><Copy className="h-4 w-4" /> Clone</button>

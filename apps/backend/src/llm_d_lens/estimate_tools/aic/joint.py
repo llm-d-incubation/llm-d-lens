@@ -326,11 +326,14 @@ async def recommend_joint(
 
     try:
         backend_version = resolve_backend_version(hardware, "vllm")
-    except NoPerfDatabase as error:
+    except NoPerfDatabase:
         return ToolRecommendations(
             tool="aisimulate",
             status="unsupported",
-            reason=Problem(code="hardware_mapping_missing", message=str(error)),
+            reason=Problem(
+                code="hardware_mapping_missing",
+                message=f"No AISimulate vLLM performance database is available for {hardware}.",
+            ),
         )
 
     workload = request.workload

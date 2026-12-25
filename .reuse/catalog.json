@@ -1384,7 +1384,7 @@
         "AgenticDeploymentService"
       ],
       "purpose": "Orchestrate Agentic planning and expose per-stage trace alongside the approval-pending run.",
-      "boundaries": "The run model retains input, facts, generation, validation, deterministic ranking, scoring and selection; refinement replaces the latest trace. After AI candidate validation, AIC-eligible candidates without exact search predictions receive a best-effort exact-topology estimate before scoring. Failed estimates remain unknown. Stage logs are summaries, not raw prompts or secrets.",
+      "boundaries": "The run model retains input, facts, generation, validation, ranking, scoring and selection. AI proposals may corroborate but cannot add deployable candidates. Changed requirements or preferences create a new plan. Stage logs are summaries, not raw prompts or secrets.",
       "examples": [
         "apps/backend/src/llm_d_lens/agentic/models.py",
         "apps/backend/src/llm_d_lens/agentic/router.py"
@@ -1825,8 +1825,7 @@
       "symbols": [
         "historicalEvidenceSummary",
         "historicalBenchmarkLabel",
-        "generatorLabel",
-        "candidateAnalysis"
+        "generatorLabel"
       ],
       "purpose": "Presentation helpers for historical benchmarks, candidate estimates and generator provenance.",
       "boundaries": "Presentation only. It formats server-provided measurements, relevance and outcomes without aggregating metrics, calculating confidence, or changing candidate eligibility.",
@@ -2778,7 +2777,7 @@
       "symbols": [
         "planning_stream_response"
       ],
-      "purpose": "Deliver Agentic planning/refinement progress and terminal SSE events.",
+      "purpose": "Deliver Agentic planning progress and terminal SSE events.",
       "boundaries": "Routes retain their own expected exceptions, generic messages, logging and principal resolution. Closing the stream cancels and awaits unfinished planning. Gateway log streams keep their distinct domain contract.",
       "examples": [
         "apps/backend/src/llm_d_lens/agentic/router.py"

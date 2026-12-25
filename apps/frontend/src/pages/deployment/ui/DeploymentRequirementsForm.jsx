@@ -1,10 +1,13 @@
 import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { Badge, Button, Checkbox, Input, Panel, ToggleGroup } from '../../../shared/ui';
+import { FormError } from '../../../shared/ui/FormError';
 import { defaultRequirements, OPTIMIZATION_CONTROLS, autoscalingRequested, withAutoscaling } from '../api/agenticDeploymentBackend';
 import { optimizationChoiceState } from '../model/deploymentPlan';
 import { OPTIMIZATION_OBJECTIVES } from '../model/inference-designer/optimizationPolicy';
+import { acceleratorLimitPlaceholder, SIMULATION_WORKLOAD_DEFAULTS, SIMULATION_WORKLOAD_DEFAULTS_HINT, SIMULATION_WORKLOAD_DEFAULTS_SUMMARY } from '../model/simulationWorkloadDefaults';
 import AgenticPlanningControls, { selectedPlanningProvider, usePlanningProviders } from './AgenticPlanningControls';
+import SimulationLoadField, { handleSimulationLoadTargetChange, simulationLoadError } from './SimulationLoadField';
 
 export function AutoscalingControl({ checked = false, onChange, disabled = false, className }) {
     return (
@@ -51,6 +54,7 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
     const provider = selectedPlanningProvider(providers, preferredProvider);
     const submitBlocked = disabled || (agentic && !provider);
     const [loadTarget, setLoadTarget] = useState(initialValue?.requestRate ? 'requestRate' : 'concurrency');
+    const [loadError, setLoadError] = useState('');
     const patch = key => event => setValue(current => ({ ...current, [key]: event.target.value }));
     const hasValues = keys => keys.some(key => initialValue?.[key] !== '' && initialValue?.[key] != null);
     const number = (key, label, placeholder, max) => <label className="block text-sm text-theme-text">{label}
@@ -67,7 +71,10 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
     const autoscaling = autoscalingRequested(value);
     return <form id="deployment-requirements" className="space-y-4" onInvalid={event => event.target.closest('details')?.setAttribute('open', '')} onSubmit={event => {
         event.preventDefault();
-        if (!submitBlocked) onSubmit({ ...value, plannerPrompt: agentic ? value.plannerPrompt : '' }, agentic ? 'agentic' : 'manual', agentic ? provider : '');
+        if (submitBlocked) return;
+        const error = simulationLoadError(loadTarget, value.requestRate);
+        setLoadError(error);
+        if (!error) onSubmit({ ...value, plannerPrompt: agentic ? value.plannerPrompt : '' }, agentic ? 'agentic' : 'manual', agentic ? provider : '');
     }}>
         <Panel title={agentic ? 'Agentic setup' : 'Manual setup'} actions={<Badge tone="info">Workload details optional</Badge>}>
             <fieldset disabled={disabled} className="space-y-5">
@@ -84,24 +91,24 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                         <AutoscalingControl checked={autoscaling} disabled={disabled}
                             onChange={checked => setValue(current => withAutoscaling(current, checked))} />
                         <div className="grid items-start gap-4 md:grid-cols-2">
-                            {number('maxAccelerators', 'Accelerator limit', 'Use available capacity')}
-                            <div className="text-sm text-theme-text">
-                                <div className="flex flex-wrap items-center justify-between gap-2"><span>Load target</span><ToggleGroup size="xs" value={loadTarget} options={[{ value: 'concurrency', label: 'Concurrency' }, { value: 'requestRate', label: 'QPS' }]} onChange={target => { setLoadTarget(target); setValue(current => ({ ...current, concurrency: '', requestRate: '' })); }} /></div>
-                                <Input className="mt-1.5" type="number" aria-label={loadTarget === 'concurrency' ? 'Concurrent requests' : 'Request rate (QPS)'} min={loadTarget === 'requestRate' ? '0.01' : '1'} step={loadTarget === 'requestRate' ? 'any' : '1'} value={value[loadTarget]} placeholder="Not set" onChange={patch(loadTarget)} />
-                            </div>
+                            {number('maxAccelerators', 'Accelerator limit', acceleratorLimitPlaceholder(resourceEstimate?.available_accelerators))}
+                            <SimulationLoadField loadTarget={loadTarget} value={value[loadTarget]}
+                                onTargetChange={target => handleSimulationLoadTargetChange(target, { setLoadTarget, setValues: setValue, setError: setLoadError })}
+                                onChange={event => { setLoadError(''); patch(loadTarget)(event); }} />
                         </div>
+                        <FormError message={loadError} />
                         <p className="text-xs text-theme-muted">Concurrency sizes serving replicas from per-replica KV capacity; QPS requires AIC prediction support. The resource limit constrains the topology.</p>
                     </div>
                 </details>
                 <details open={hasValues(['inputTokens', 'outputTokens', 'sharedPrefixPercent'])}>
-                    <summary className="cursor-pointer text-sm font-medium">Request shape <span className="font-normal text-theme-muted">/ optional size hints</span></summary>
+                    <summary className="cursor-pointer text-sm font-medium">Request shape <span className="font-normal text-theme-muted">/ {SIMULATION_WORKLOAD_DEFAULTS_SUMMARY}</span></summary>
                     <div className="mt-3 grid gap-4 md:grid-cols-2">
-                        {number('inputTokens', 'Mean input tokens', 'Optional estimate')}
-                        {number('outputTokens', 'Mean output tokens', 'Optional estimate')}
-                        {number('sharedPrefixPercent', 'Shared input prefix (%)', 'No shared prefix assumed', 99)}
+                        {number('inputTokens', 'Mean input tokens', `${SIMULATION_WORKLOAD_DEFAULTS.inputTokens} (simulation default)`)}
+                        {number('outputTokens', 'Mean output tokens', `${SIMULATION_WORKLOAD_DEFAULTS.outputTokens} (simulation default)`)}
+                        {number('sharedPrefixPercent', 'Shared input prefix (%)', `${SIMULATION_WORKLOAD_DEFAULTS.sharedPrefixPercent} (simulation default)`, 99)}
                     </div>
-                    <p className="mt-3 text-xs text-theme-muted">Joint search uses synthetic defaults for omitted workload values. Enter 1–99% to simulate shared-prefix reuse across requests. Simulation does not verify the deployment SLA.</p>
-                    {!agentic && <p className="mt-2 text-xs text-theme-muted">{autoscaling ? 'With automatic scaling, AISimulate evaluates only aggregated serving.' : 'When both topologies are allowed, AISimulate compares aggregated and disaggregated serving.'} Joint search evaluates CPU KV offload and prefix-aware routing. Turning off one keeps the other in the search; turning off both or engine prefix caching returns to regular Manual planning.</p>}
+                    <p className="mt-3 text-xs text-theme-muted">{SIMULATION_WORKLOAD_DEFAULTS_HINT} {!agentic && (autoscaling ? 'With automatic scaling, AIC only evaluates aggregated serving.' : 'When both topologies are allowed, AIC compares aggregated and disaggregated serving.')}</p>
+                    <p className="mt-2 text-xs text-theme-muted">Both planning modes default to joint search. Turning off one optimization keeps the other in the search; turning off both uses non-joint topology search. If search has no usable result, planning looks for compatible historical configurations. Simulation does not verify the deployment SLA.</p>
                 </details>
                 <details open={hasValues(['ttftMs', 'tpotMs'])}>
                     <summary className="cursor-pointer text-sm font-medium">SLA targets <span className="font-normal text-theme-muted">/ optional P95 latency</span></summary>
@@ -123,7 +130,8 @@ export function DeploymentRequirementsForm({ mode = 'manual', initialValue, init
                 </details>
                 {value.providerRef && <p role="status" className="text-sm">This saved plan pins a deployment method. <Button type="button" size="xs" variant="link" onClick={() => setValue(current => ({ ...current, providerRef: '' }))}>Remove method restriction</Button></p>}
                 <AgenticPlanningControls enabled={agentic} onEnabledChange={setAgentic} providers={providers} provider={provider} onProviderChange={setPreferredProvider}
-                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))} />
+                    preference={value.plannerPrompt} onPreferenceChange={plannerPrompt => setValue(current => ({ ...current, plannerPrompt }))}
+                    preferenceHelp="Explicit ISL/OSL (tokens) and TTFT/TPOT (ms) here override the corresponding form values." />
                 <div id="deployment-generate" className="flex flex-wrap items-center justify-between gap-3 border-t border-theme-border pt-4">
                     <p className="text-xs text-theme-muted">No live deployment is changed.</p>
                     <Button type="submit" isLoading={disabled} disabled={submitBlocked}>{submitLabel || (runtime ? 'Rebuild plan' : 'Generate plan')}<ArrowRight size={15} /></Button>

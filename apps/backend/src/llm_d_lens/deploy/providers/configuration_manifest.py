@@ -21,6 +21,7 @@ from llm_d_lens.configuration.disaggregated_set import validate_disaggregated_se
 from llm_d_lens.configuration.manifest_facts import (
     _invocation_tokens,
     _option,
+    is_model_server_container,
     vllm_argument_value,
     workload_roles,
 )
@@ -627,7 +628,7 @@ def _model_cache_volumes(
         if not isinstance(volumes, list):
             raise ValueError(f"model server {name} storage is ambiguous; regenerate this Configuration")
         for container in containers:
-            if not isinstance(container, dict) or container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             mounts = container.get("volumeMounts") or []
             if not isinstance(mounts, list):

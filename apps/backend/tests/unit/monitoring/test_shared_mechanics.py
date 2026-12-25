@@ -2339,6 +2339,26 @@ def test_deployment_monitors_copy_the_reused_prometheus_selector_labels():
     assert pod_monitor["metadata"]["labels"]["release"] == "monitoring"
 
 
+def test_modelserver_pod_monitor_scrapes_wide_ep_rank_ports_without_the_routing_proxy():
+    import re
+
+    from llm_d_lens.monitoring.deployment import service as deployment_service
+
+    endpoints = deployment_service._modelserver_pod_monitor("team-ns")["spec"]["podMetricsEndpoints"]
+    assert endpoints[0]["port"] == "modelserver"
+    keep, drop = endpoints[1]["relabelings"]
+    assert "port" not in endpoints[1]
+    for name in ("rank0", "rank7", "vllm-rank1"):
+        assert re.fullmatch(keep["regex"], name)
+    for name in ("modelserver", "supervisor", "nixl"):
+        assert not re.fullmatch(keep["regex"], name)
+    assert drop == {
+        "action": "drop",
+        "sourceLabels": ["__meta_kubernetes_pod_container_name"],
+        "regex": "routing-proxy",
+    }
+
+
 @pytest.mark.asyncio
 async def test_has_completed_bootstrap_marker_uses_shared_rule_and_epp_coverage(monkeypatch):
     from llm_d_lens.deploy import capabilities as deploy_caps

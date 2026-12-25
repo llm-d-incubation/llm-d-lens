@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from aisim.config.engine import HostOffloadConfig
 
 from .models import (
+    DEFAULT_CONCURRENCY,
     AICEstimateRequest,
     AICPlanningSearchResponse,
     AICRequest,
@@ -57,6 +58,10 @@ class AICPlanningPolicyError(AICError):
 
 class AICDynamoUnsupportedTopologyError(AICError):
     """The Dynamo CLI rejected the requested topology before starting replay."""
+
+
+class AICDynamoRuntimeMissingError(AICError):
+    """The isolated Dynamo interpreter is missing."""
 
 
 PLANNING_SEARCH_ENV = "LENS_AISIMULATE_PLANNING_OPTIONS"
@@ -638,12 +643,11 @@ async def dynamo_recommend(config: dict[str, Any]) -> dict[str, Any]:
                 )
             raise AICError("AISimulate Dynamo could not complete the joint search. Check simulator logs.", public=True)
         except FileNotFoundError as error:
-            message = (
-                "The isolated AISimulate Dynamo runtime is not installed."
-                if error.filename == python
-                else "AISimulate Dynamo did not write a recommendation ledger."
-            )
-            raise AICError(message, public=True) from error
+            if error.filename == python:
+                raise AICDynamoRuntimeMissingError(
+                    "The isolated AISimulate Dynamo runtime is not installed.", public=True
+                ) from error
+            raise AICError("AISimulate Dynamo did not write a recommendation ledger.", public=True) from error
         except TimeoutError as error:
             raise AICError("AISimulate Dynamo joint search timed out.", public=True) from error
         except (OSError, ValueError) as error:
@@ -835,12 +839,14 @@ def estimate_sync(payload: AICEstimateRequest) -> dict[str, Any]:
                 **(
                     {"request_rate": payload.target_request_rate}
                     if payload.target_request_rate is not None
-                    else {"concurrency": payload.target_concurrency or 1}
+                    else {"concurrency": payload.target_concurrency or DEFAULT_CONCURRENCY}
                 ),
                 "random_range_ratio": payload.random_range_ratio,
             },
             goal={},
-            concurrency=None if payload.target_request_rate is not None else payload.target_concurrency or 1,
+            concurrency=(
+                None if payload.target_request_rate is not None else payload.target_concurrency or DEFAULT_CONCURRENCY
+            ),
         )
         runner = EngineReplayRunner(
             worker_id=0,

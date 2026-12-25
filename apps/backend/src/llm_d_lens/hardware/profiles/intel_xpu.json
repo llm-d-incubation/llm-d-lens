@@ -153,13 +153,33 @@
     "memory_models": [
       { "pattern": "\\bb60\\b", "gib": 24 },
       { "pattern": "max[\\s_]*(1550|1100)", "gib": 48 }
+    ],
+    "wide_ep_environment": [
+      {
+        "pattern": "\\bb60\\b",
+        "env": {
+          "CCL_SYCL_ALLGATHERV_TMP_BUF": "1",
+          "CCL_SYCL_REDUCE_SCATTER_TMP_BUF": "1",
+          "CCL_SYCL_ALLTOALL_TMP_BUF": "1",
+          "CCL_ALLGATHERV": "direct",
+          "CCL_REDUCE_SCATTER": "direct",
+          "CCL_ALLREDUCE": "direct",
+          "CCL_ALLGATHERV_SCALEOUT": "direct",
+          "CCL_REDUCE_SCATTER_SCALEOUT": "direct",
+          "CCL_ALLREDUCE_SCALEOUT": "direct"
+        },
+        "rdma_env": {
+          "CCL_ENABLE_SYCL_KERNELS": "0"
+        }
+      }
     ]
   },
   "placement": {
     "root_attribute": "resource.kubernetes.io/pcieRoot",
     "nic_driver": "dra.net",
     "nic_rdma_attribute": "dra.net/rdma",
-    "nic_numa_attribute": "dra.net/numaNode"
+    "nic_numa_attribute": "dra.net/numaNode",
+    "nic_mtu_attribute": "dra.net/mtu"
   },
   "ui": {
     "icon": "Cpu",

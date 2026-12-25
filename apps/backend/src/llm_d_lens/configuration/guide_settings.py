@@ -11,19 +11,24 @@ import yaml
 
 from llm_d_lens.infrastructure import yaml_dumps
 
-from .manifest_facts import _invocation_tokens, _option
-from .router_compatibility import compatible_router_values, compose_prefix_routing, configure_slice_routing
+from .manifest_facts import _invocation_tokens, _option, is_model_server_container, workload_roles
+from .router_compatibility import (
+    compatible_router_values,
+    compose_prefix_routing,
+    configure_slice_routing,
+    plan_wide_ep_target_ports,
+)
 
 
-def _rdma_device_class(content: dict) -> str | None:
-    from llm_d_lens.hardware.resolver import resolve_configuration_profile
-
-    profile = resolve_configuration_profile(content)
-    return profile.dranet_device_class if profile else None
+def rdma_mtu_selector(attribute: str, mtu: int) -> dict:
+    domain, key = attribute.split("/", 1)
+    return {"cel": {"expression": f"device.attributes[{json.dumps(domain)}].{key} == {int(mtu)}"}}
 
 
-def _mapping(text: str) -> dict:
+def _mapping(text: str, *, allow_empty: bool = False) -> dict:
     value = yaml.safe_load(text)
+    if value is None and allow_empty and not any(line.split("#", 1)[0].strip() for line in text.splitlines()):
+        return {}
     if not isinstance(value, dict):
         raise ValueError("Router values must be a YAML mapping")
     return value
@@ -55,6 +60,7 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
     if not isinstance(settings, dict) or set(settings) - {
         "cacheCpuGiB",
         "rdmaNicCount",
+        "rdmaNicMtu",
         "routerValues",
         "predictedLatencyMode",
     }:
@@ -63,29 +69,27 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
     bundle = (content.get("officialGuide") or {}).get("deploymentBundle") or {}
     if guide == "predicted-latency-routing" and bundle.get("predictedLatencyMode", "routing-only") != mode:
         raise ValueError("Saved router bundle does not match the requested predicted latency mode")
-    for key in ("cacheCpuGiB", "rdmaNicCount"):
+    for key in ("cacheCpuGiB", "rdmaNicCount", "rdmaNicMtu"):
         value = settings.get(key)
         if value is not None and (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
             or not math.isfinite(value)
             or value <= 0
-            or (key == "rdmaNicCount" and int(value) != value)
+            or (key != "cacheCpuGiB" and (int(value) != value or value > 2**53 - 1))
         ):
             raise ValueError(f"Invalid Guide setting {key}")
     capacity = settings.get("cacheCpuGiB")
     nic_count = settings.get("rdmaNicCount")
     if capacity is not None and guide != "tiered-prefix-cache":
         raise ValueError("CPU cache capacity requires a supported offload variant")
-    if nic_count is not None and not _rdma_device_class(content):
-        raise ValueError("NIC count requires the P/D RDMA variant")
     documents = [doc for doc in yaml.safe_load_all(manifest) if isinstance(doc, dict)]
     servers = [
         container
         for doc in documents
         if doc.get("kind") == "Deployment"
         for container in doc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
-        if container.get("name") == "modelserver"
+        if is_model_server_container(container)
     ]
     if capacity is not None:
         if not servers:
@@ -106,15 +110,43 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
                     or float(environment.get("LMCACHE_MAX_LOCAL_CPU_SIZE") or 0) != capacity
                 ):
                     raise ValueError("CPU cache capacity does not match LMCache configuration")
-    if nic_count is not None:
-        requests = [
-            request
-            for doc in documents
-            if doc.get("kind") == "ResourceClaimTemplate"
-            for request in doc.get("spec", {}).get("spec", {}).get("devices", {}).get("requests", [])
-            if request.get("exactly", {}).get("deviceClassName") == _rdma_device_class(content)
-        ]
-        if not requests or any(request["exactly"].get("count") != nic_count for request in requests):
+    mtu = settings.get("rdmaNicMtu")
+    if nic_count is not None or mtu is not None:
+        from llm_d_lens.hardware.resolver import resolve_configuration_profile
+
+        profile = resolve_configuration_profile(content)
+        device_class = profile.dranet_device_class if profile else None
+        attribute = profile.placement.nic_mtu_attribute if profile and profile.placement else None
+        if mtu is not None and (guide != "wide-ep" or not attribute or not device_class):
+            raise ValueError("RDMA NIC MTU requires a supported Wide-EP RDMA source")
+        if guide not in {"pd-disaggregation", "wide-ep"} or not device_class:
+            raise ValueError("NIC count requires a P/D or Wide-EP source with RDMA NIC requests")
+        matched = False
+        for doc in documents:
+            if doc.get("kind") != "ResourceClaimTemplate":
+                continue
+            requests = doc.get("spec", {}).get("spec", {}).get("devices", {}).get("requests", [])
+            nics = [
+                request["exactly"]
+                for request in requests
+                if request.get("exactly", {}).get("deviceClassName") == device_class
+            ]
+            if not nics:
+                continue
+            matched = True
+            if mtu is not None and any(
+                rdma_mtu_selector(attribute, mtu) not in nic.get("selectors", []) for nic in nics
+            ):
+                raise ValueError("RDMA NIC MTU does not match the rendered RDMA requests")
+            if nic_count is None:
+                continue
+            # The planner splits the per-pod count evenly across aligned requests.
+            counts = [nic.get("count", 1) for nic in nics]
+            if any(type(count) is not int or count <= 0 or count * len(counts) != nic_count for count in counts):
+                raise ValueError("NIC count does not match the rendered RDMA requests")
+        if not matched:
+            if mtu is not None:
+                raise ValueError("RDMA NIC MTU requires an RDMA NIC request")
             raise ValueError("NIC count does not match the rendered RDMA requests")
     router_values = settings.get("routerValues", "")
     if not isinstance(router_values, str):
@@ -130,6 +162,21 @@ def validate_guide_settings(content: dict[str, Any], manifest: str, guide: str) 
     if not {"router-base.yaml", "router-guide.yaml", "router-effective.yaml"}.issubset(layers):
         raise ValueError("Deployment bundle requires original and effective router values")
     expected = _merge(_mapping(layers["router-base.yaml"]), _mapping(layers["router-guide.yaml"]))
+    if guide == "wide-ep":
+        if "router-accelerator.yaml" in layers:
+            _merge(expected, _mapping(layers["router-accelerator.yaml"], allow_empty=True))
+        # Saved multi-port bundles can have fewer local ranks than the upstream guide.
+        ports = expected.get("router", {}).get("modelServers", {}).get("targetPorts") or []
+        local_sizes = [
+            int(entry["value"])
+            for workload in workload_roles(documents)
+            for container in workload["pod"].get("containers", [])
+            if is_model_server_container(container)
+            for entry in container.get("env") or []
+            if entry.get("name") == "DP_SIZE_LOCAL" and str(entry.get("value", "")).isdecimal()
+        ]
+        if local_sizes and 0 < min(local_sizes) < len(ports):
+            plan_wide_ep_target_ports(expected, min(local_sizes))
     if router_values.strip():
         _merge(expected, _mapping(router_values))
     if guide == "precise-prefix-cache-routing":
@@ -233,6 +280,7 @@ def validate_configuration_extensions(content: dict[str, Any], manifest: str) ->
                     "precise-prefix-cache-routing",
                     "pd-disaggregation",
                     "tiered-prefix-cache",
+                    "wide-ep",
                 }:
                     raise ValueError("Unsupported Guide composition")
                 for _, server in servers:
@@ -245,6 +293,7 @@ def validate_configuration_extensions(content: dict[str, Any], manifest: str) ->
                 "precise-prefix-cache-routing",
                 "predicted-latency-routing",
                 "pd-disaggregation",
+                "wide-ep",
             }:
                 raise ValueError("Unsupported Guide composition")
             capacity = composition["nativeCpuCacheGiB"]
@@ -255,7 +304,9 @@ def validate_configuration_extensions(content: dict[str, Any], manifest: str) ->
                 or not 0 < capacity <= 1024
             ):
                 raise ValueError("Invalid composed CPU cache budget")
-            pd = source.get("guide") == "pd-disaggregation"
+            pd = source.get("guide") == "pd-disaggregation" or (
+                source.get("guide") == "wide-ep" and any(w["role"] == "prefill" for w, _ in servers)
+            )
             if pd and {w["role"] for w, _ in servers} != {"prefill", "decode"}:
                 raise ValueError("P/D composition requires both prefill and decode roles")
             for workload, server in servers:

@@ -68,6 +68,31 @@ def test_router_values_require_a_saved_deployment_bundle():
         validate_guide_settings({"guideSettings": {"routerValues": "router: {}"}}, manifest(), "optimized-baseline")
 
 
+def test_wide_ep_saved_rank_ports_match_local_ranks():
+    worker = {
+        "name": "vllm",
+        "env": [{"name": "DP_SIZE_LOCAL", "value": "2"}],
+    }
+    group = {"size": 2, "workerTemplate": {"spec": {"containers": [worker]}}}
+    rendered = yaml.safe_dump({"kind": "LeaderWorkerSet", "spec": {"leaderWorkerTemplate": group}})
+
+    def ports(count):
+        return yaml.safe_dump(
+            {"router": {"modelServers": {"targetPorts": [{"number": 8000 + i} for i in range(count)]}}}
+        )
+
+    layers = [
+        {"name": "router-base.yaml", "content": "{}"},
+        {"name": "router-guide.yaml", "content": ports(8)},
+        {"name": "router-effective.yaml", "content": ports(2)},
+    ]
+    content = {"officialGuide": {"deploymentBundle": {"helm": {"version": "1.1.0", "values": layers}}}}
+    validate_guide_settings(content, rendered, "wide-ep")
+    layers[-1]["content"] = ports(4)
+    with pytest.raises(ValueError, match="Effective router values"):
+        validate_guide_settings(content, rendered, "wide-ep")
+
+
 @pytest.mark.parametrize("settings", [{"unexpected": True}, {"cacheCpuGiB": -1}, {"rdmaNicCount": True}])
 def test_unknown_or_invalid_guide_settings_are_rejected(settings):
     with pytest.raises(ValueError):

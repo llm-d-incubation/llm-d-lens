@@ -149,6 +149,7 @@
     },
     "default_backend": "vllm",
     "device_class_allow_pattern": "^(gpu\\.nvidia\\.com|nvidia\\.com)",
+    "wide_ep_kernel_models": ["\\b(?:h100|h200|h800|h20|gh200|b200|b300|gb200|gb300)\\b"],
     "discovery": {
       "command": ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
       "format": "csv",

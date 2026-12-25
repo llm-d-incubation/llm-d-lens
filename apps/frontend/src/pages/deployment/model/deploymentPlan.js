@@ -2,6 +2,7 @@ import yaml from 'js-yaml';
 import { OPTIMIZATIONS } from '@repo/shared/inference/optimizations';
 import { OPTIMIZATION_CONTROLS } from '../api/agenticDeploymentBackend';
 import { capabilityTogglePatch } from './inference-designer/deploymentSelection';
+import { requirementCapability } from './inference-designer/deploymentPlanning';
 
 /** Presentation of one optimization choice from the intent preview API. */
 export function optimizationChoiceState(choice, checked = choice?.checked ?? true) {
@@ -32,6 +33,23 @@ function optimizationParameters(id, candidate) {
     return [];
 }
 
+function isCandidateOptimizationPlanned(id, candidate, decision, forbidden) {
+    if (forbidden.has(id) || decision?.status === 'user_disabled') return false;
+    if (ACTIVE_DECISIONS.has(decision?.status)) return true;
+    if (!candidate) return false;
+    if (id === 'pd_disaggregation') return Boolean(candidate.prefill_replicas) || candidate.provider_ref === 'pd-disaggregation';
+    if (id === 'prefix_routing') {
+        return candidate.prefix_routing != null ? Boolean(candidate.prefix_routing) : candidate.provider_ref === 'precise-prefix-cache-routing';
+    }
+    if (id === 'external_kv_cache') {
+        return candidate.native_cpu_cache_gib != null ? Number(candidate.native_cpu_cache_gib) > 0 : candidate.provider_ref === 'tiered-prefix-cache';
+    }
+    if (id === 'prefix_cache' || id === 'chunked_prefill') {
+        return !decision || decision.status === 'unknown';
+    }
+    return false;
+}
+
 /** One row per user-selectable optimization, plus other optimizations the plan enabled. */
 export function optimizationRows(plan, candidate, mode = 'manual') {
     const decisions = plan?.decisions || [];
@@ -42,31 +60,44 @@ export function optimizationRows(plan, candidate, mode = 'manual') {
         const choice = choices.get(id);
         const decision = decisions.find(item => item.capability_id === id);
         const applied = ACTIVE_DECISIONS.has(decision?.status);
+        const planned = !checked && isCandidateOptimizationPlanned(id, candidate, decision, forbidden);
         const row = {
             id,
             label: fallbackLabel,
             selectable: true,
             toggleable: true,
-            checked: applied,
+            checked: checked ? applied : (applied || planned),
             parameters: optimizationParameters(id, candidate),
         };
         if (applied) return { ...row, state: 'Enabled', tone: 'success', reason: decision.reason };
+        if (forbidden.has(id)) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || decision?.reason || 'Turned off by you.' };
+        if (mode === 'manual' && choice?.auto && !choice.intended && !planned) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
+        if (!checked && (planned || !decision || decision.status === 'unknown')) {
+            if (mode === 'agentic' && !planned && decision?.status !== 'unknown') {
+                return { ...row, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
+            }
+            return { ...row, state: 'Checks pending', tone: 'info', reason: decision?.reason || choice?.reason || 'Resource checks have not run yet.' };
+        }
         if (mode === 'agentic') return { ...row, state: 'Not selected', tone: 'neutral', reason: decision?.reason || 'The AI recommendation does not include it.' };
-        if (forbidden.has(id)) return { ...row, state: 'Off', tone: 'neutral', reason: choice?.reason || 'Turned off by you.' };
-        if (mode === 'manual' && choice?.auto && !choice.intended) return { ...row, state: 'Auto: off', tone: 'neutral', reason: choice.reason };
-        if (!checked && (!decision || decision.status === 'unknown')) return { ...row, state: 'Checks pending', tone: 'info', reason: decision?.reason || choice?.reason || 'Resource checks have not run yet.' };
         return { ...row, state: 'Degraded', tone: 'warning', reason: decision?.reason || choice?.reason || 'Not established by the checked configuration.' };
     });
-    const selectable = new Set(rows.map(row => row.id));
+    const byId = new Map(rows.map(row => [row.id, row]));
     // Other optimizations are toggled in the source flow; keep turned-off ones listed so they can be re-enabled.
-    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !selectable.has(item.capability_id) && !isAutoscalingDecision(item))
+    const others = decisions.filter(item => (ACTIVE_DECISIONS.has(item.status) || item.status === 'user_disabled') && !byId.has(item.capability_id) && !isAutoscalingDecision(item))
         .map(item => {
             const on = ACTIVE_DECISIONS.has(item.status);
             const option = OPTIMIZATIONS.find(option => option.id === (item.catalog_id || item.capability_id));
             const toggleable = Boolean(capabilityTogglePatch({ ...option, id: option?.id || item.capability_id, enabled: on }, plan?.source_draft || {}));
-            return { id: item.capability_id, label: item.label, selectable: false, toggleable, checked: on, state: on ? 'Enabled' : 'Off', tone: on ? 'success' : 'neutral', reason: item.reason, parameters: [], detail: option?.detail };
+            const parentId = requirementCapability(item.catalog_id || item.capability_id);
+            return { id: item.capability_id, label: item.label, selectable: false, toggleable, checked: on, state: on ? 'Enabled' : 'Off', tone: on ? 'success' : 'neutral', reason: item.reason, parameters: [], detail: option?.detail, parentId };
         });
-    return [...rows, ...others];
+    const standalone = [];
+    for (const item of others) {
+        const parent = item.parentId && byId.get(item.parentId);
+        if (parent?.state === 'Enabled') (parent.children ??= []).push(item);
+        else standalone.push(item);
+    }
+    return [...rows, ...standalone];
 }
 
 /** Graph identities include scope; edges are derived from resource references, never invented traffic. */

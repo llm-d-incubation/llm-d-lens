@@ -912,10 +912,12 @@ async def test_real_worker_logs_bounded_stderr(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-async def test_real_worker_cancellation_reaps_process_group(monkeypatch):
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_real_worker_cancellation_reaps_process_group(monkeypatch, timeout):
     import signal
     import sys
 
+    from llm_d_lens.estimate_tools.aic.models import AICEstimateRequest
     from llm_d_lens.infrastructure.process import spawn
 
     launched = asyncio.Event()
@@ -936,12 +938,28 @@ async def test_real_worker_cancellation_reaps_process_group(monkeypatch):
         return child
 
     monkeypatch.setattr(service, "spawn", launch)
-    task = asyncio.create_task(service._isolated_aisimulate(EstimateRequest.model_validate(payload()), "estimate"))
+    if timeout:
+        task = asyncio.create_task(
+            service.estimate_aic_topology(
+                AICEstimateRequest(
+                    model_name="example/model",
+                    scenario="inference_scheduling",
+                    gpu_count=1,
+                    aic_system_name="h100_sxm",
+                )
+            )
+        )
+    else:
+        task = asyncio.create_task(service._isolated_aisimulate(EstimateRequest.model_validate(payload()), "estimate"))
     await asyncio.wait_for(launched.wait(), 2)
-    task.cancel()
     async with asyncio.timeout(4):
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        if timeout:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(task, 0.01)
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
     assert child.returncode == -signal.SIGKILL
 
 

@@ -12,7 +12,15 @@ from llm_d_lens.configuration.managed_environment import (
     admin_managed_environment_error,
     is_admin_managed_environment_variable,
 )
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _shell_tokens, workload_roles
+from llm_d_lens.configuration.manifest_facts import (
+    _invocation_tokens,
+    _shell_tokens,
+    is_model_server_container,
+    mask_arithmetic,
+    model_server_command_span,
+    unmask_arithmetic,
+    workload_roles,
+)
 
 _SHELL_WORD = re.compile(r"""(?:[^\s'"\\]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\[\s\S])+""")
 DEDICATED = {"model", "model-path", "served-model-name", "tensor-parallel-size", "tensor_parallel_size", "tp_size"}
@@ -101,15 +109,22 @@ def shell_script(container: dict):
 
 def shell_words(script: str):
     _shell_tokens(script, "guide")
+    start, end = model_server_command_span(script)
+    # Placeholders keep each $((...)) expansion one word; equal lengths keep spans aligned.
+    masked = script
+    for match in reversed(list(re.finditer(r"\$\(\([^()]*\)\)", script[start:end]))):
+        left, right = start + match.start(), start + match.end()
+        masked = masked[:left] + "_" * (right - left) + masked[right:]
     words = []
-    for match in _SHELL_WORD.finditer(script):
+    for match in _SHELL_WORD.finditer(masked, start, end):
         raw = match.group().replace("\\\n", "")
         if not raw:
             continue
-        values = shlex.split(raw)
+        text, originals = mask_arithmetic(script[match.start() : match.end()].replace("\\\n", ""))
+        values = shlex.split(text)
         if len(values) != 1:
             raise ValueError("Ambiguous model-server shell argument.")
-        words.append((values[0], match.start(), match.end()))
+        words.append((unmask_arithmetic(values[0], originals), match.start(), match.end()))
     return words
 
 
@@ -125,6 +140,53 @@ def runtime_argument(container: dict, name: str):
     return found[0] if found else None
 
 
+def remove_runtime_argument(container: dict, name: str) -> bool:
+    """Remove every ``--name`` (with its value, if any) from the model-server invocation."""
+    script = shell_script(container)
+    if not script:
+        removed = False
+        for key in ("command", "args"):
+            parts = container.get(key) or []
+            index = len(parts) - 1
+            while index >= 0:
+                token = str(parts[index])
+                if token == f"--{name}":
+                    has_value = index + 1 < len(parts) and not str(parts[index + 1]).startswith("--")
+                    del parts[index : index + (2 if has_value else 1)]
+                    removed = True
+                elif token.startswith(f"--{name}="):
+                    del parts[index]
+                    removed = True
+                index -= 1
+        return removed
+    parts, script_index = script
+    text = parts[script_index]
+    words = shell_words(text)
+    spans = []
+    for word_index, (word, start, end) in enumerate(words):
+        if word.startswith(f"--{name}="):
+            spans.append((start, end))
+        elif word == f"--{name}":
+            following = words[word_index + 1] if word_index + 1 < len(words) else None
+            has_value = following and not following[0].startswith("--")
+            spans.append((start, following[2] if has_value else end))
+    for start, end in reversed(spans):
+        line_start = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", end)
+        line_end = len(text) if line_end < 0 else line_end
+        rest = text[end:line_end].strip()
+        if not text[line_start:start].strip() and rest in {"", "\\"}:
+            # The flag owns the whole line: drop it, and keep the previous line's continuation valid.
+            head = text[:line_start]
+            if rest == "" and head.rstrip().endswith("\\"):
+                head = head.rstrip()[:-1].rstrip() + "\n"
+            text = head + text[line_end + 1 :]
+        else:
+            text = text[:start].rstrip(" ") + " " + text[end:].lstrip(" ")
+    parts[script_index] = text
+    return bool(spans)
+
+
 def apply_runtime_overrides(container: dict, overrides: list[dict]):
     for item in overrides:
         name, value = item["name"], item["value"]
@@ -137,7 +199,9 @@ def apply_runtime_overrides(container: dict, overrides: list[dict]):
         if base_name in boolean_names and value in {"true", "false"}:
             negated = name.startswith("no-") == (value == "true")
             name, value = (f"no-{base_name}" if negated else base_name), ""
-        aliases = {name}
+        # Official Wide-EP templates use both vLLM spellings. Replace the existing
+        # connector in place so the original transport cannot override the new one.
+        aliases = {name, "kv_transfer_config"} if name == "kv-transfer-config" else {name}
         if base_name in boolean_names and value == "":
             aliases = {base_name, f"no-{base_name}"}
         script = shell_script(container)
@@ -167,8 +231,9 @@ def apply_runtime_overrides(container: dict, overrides: list[dict]):
                 start, end = spans[0]
                 parts[index] = text[:start] + flag + text[end:]
             else:
-                tail = text.rstrip()
-                parts[index] = tail + ("\n" if tail.endswith("\\") else " ") + " " + flag
+                end = model_server_command_span(text)[1]
+                tail = text[:end].rstrip()
+                parts[index] = tail + ("\n" if tail.endswith("\\") else " ") + " " + flag + text[end:]
         else:
             command, args = container.get("command") or [], container.get("args") or []
             for parts in (command, args):
@@ -277,7 +342,7 @@ def guide_settings_capabilities(documents: list[dict], device_class: str | None 
         container
         for workload in workload_roles(documents)
         for container in workload["pod"].get("containers", [])
-        if container.get("name") == "modelserver"
+        if is_model_server_container(container)
     ]
     cpu = bool(servers)
     for container in servers:

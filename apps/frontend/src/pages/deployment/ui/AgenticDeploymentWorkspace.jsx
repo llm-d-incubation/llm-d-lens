@@ -53,6 +53,33 @@ import { loadClusterOverviewWithHardware } from '../../optimization/ui/Optimizat
 
 const InferenceDesigner = lazy(() => import('./inference-designer/InferenceDesigner').then(module => ({ default: module.InferenceDesigner })));
 
+function positiveNumber(value) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function positiveWholeNumber(value) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+}
+
+function planEstimateWorkload(run) {
+    const profile = run.request?.planning_facts?.workload_profile;
+    const reqWorkload = run.request?.requirements?.workload;
+    const inputTokens = positiveWholeNumber(profile?.mean_input_tokens ?? reqWorkload?.inputTokens) ?? 1024;
+    const outputTokens = positiveWholeNumber(profile?.mean_output_tokens ?? reqWorkload?.outputTokens) ?? 128;
+    const requestRate = positiveNumber(profile?.request_rate ?? reqWorkload?.requestRate);
+    const concurrency = requestRate ? null : (positiveWholeNumber(profile?.concurrency ?? reqWorkload?.concurrency) ?? 10);
+    const sharedPrefixPercent = Number(reqWorkload?.sharedPrefixPercent);
+    const sharedPrefixRatio = Number.isFinite(sharedPrefixPercent) && sharedPrefixPercent >= 0
+        ? Math.min(99, sharedPrefixPercent) / 100
+        : (Number.isFinite(Number(profile?.shared_prefix_ratio)) && Number(profile.shared_prefix_ratio) > 0 && Number(profile.shared_prefix_ratio) < 1
+            ? Number(profile.shared_prefix_ratio)
+            : 0);
+    const prefixTokens = sharedPrefixRatio > 0 ? Math.min(inputTokens - 1, Math.floor(inputTokens * sharedPrefixRatio)) : 0;
+    return { inputTokens, outputTokens, prefixTokens, includesPrefix: true, concurrency, requestRate };
+}
+
 export function manualPlanEstimateContext(run) {
     const candidate = run.selected_candidate;
     const source = run.configuration_plan?.source_draft;
@@ -96,6 +123,7 @@ export function manualPlanEstimateContext(run) {
         context.configuration.pod_placement = runtime?.podPlacement
             ?? run.request.placement_replicas ?? 'prefer-same-node';
     }
+    context.workload = planEstimateWorkload(run);
     return context;
 }
 
@@ -312,7 +340,11 @@ export function DeploymentSummary({
         [null, 'Readiness does not verify workload performance'],
     ];
     const endpointMissing = checked && Boolean(plan.source_bundle) && !plan.endpoints?.some(item => item.value === endpoint);
-    const enabledOptimizations = plan?.decisions?.length ? optimizationRows(plan, candidate).filter(row => row.state === 'Enabled') : null;
+    const enabledOptimizations = plan?.decisions?.length
+        ? optimizationRows(plan, candidate)
+            .flatMap(row => [row, ...(row.children ?? [])])
+            .filter(row => (checked ? row.state === 'Enabled' : row.checked))
+        : null;
     const preflightNotes = preflightScopeNotes(plan);
     // The Deploy button and readiness checks already say a checked plan awaits confirmation.
     const showHero = submitted || cleanupRequired || busy || editing || !checked;
@@ -331,9 +363,9 @@ export function DeploymentSummary({
                 <Badge tone="info" size="md">KEDA · in-flight</Badge>
             </div>}
             {enabledOptimizations && <div aria-label="Enabled optimizations" className="rounded-xl border border-theme-border p-3">
-                <p className="text-xs text-theme-muted">Enabled in this YAML ({enabledOptimizations.length})</p>
+                <p className="text-xs text-theme-muted">{checked ? `Enabled in this YAML (${enabledOptimizations.length})` : `Planned optimizations (${enabledOptimizations.length})`}</p>
                 {enabledOptimizations.length ? <ul className="mt-2 flex flex-wrap gap-1.5">{enabledOptimizations.map(row => <li key={row.id}><Badge tone="info" size="md">{row.label}</Badge></li>)}</ul>
-                    : <p className="mt-1 text-sm">No optimizations are enabled.</p>}
+                    : <p className="mt-1 text-sm">{checked ? 'No optimizations are enabled.' : 'No optimizations are planned.'}</p>}
             </div>}
             <ul className="grid gap-2" aria-label="Deployment readiness">{checks.map(([state, label]) => <li key={label} className={cn('deployment-check', `deployment-tone-${state ? 'success' : state === null ? 'neutral' : 'warning'}`)}>
                 {state ? <CheckCircle2 size={16} aria-hidden="true" /> : state === null ? <Info size={16} aria-hidden="true" /> : <Circle size={16} aria-hidden="true" />}<span>{label}</span>
@@ -498,7 +530,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         ...(run?.excluded_candidates || []),
         ...overflowCandidates.map(candidate => ({
             candidate,
-            reason: 'Excluded from display because only the top 3 plans are shown.',
+            reason: run?.decision?.exclusion_reasons?.[candidate.id] || 'No candidate-specific exclusion reason was recorded.',
         })),
     ];
     const [busy, setBusy] = useState(false), [building, setBuilding] = useState(false), [error, setError] = useState(''), [events, setEvents] = useState([]);
@@ -562,6 +594,9 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         sessionStorage.setItem(key, value.id);
     };
     const active = run?.status === 'optimizing' || run?.status === 'deploying';
+    // A rollout can recover or be cleaned up after reporting an outcome.
+    const executionCleaned = Boolean(run?.deployment_run_id && run.deployment_run_id === deploymentRun?.id
+        && run.status === 'cleaned' && deploymentRun.status === 'cleaned');
     usePolling(async () => {
         if (!run) return;
         const version = requestVersion.current;
@@ -573,7 +608,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                 if (mounted.current && version === requestVersion.current) setDeploymentRun(execution);
             }
         } catch (failure) { if (mounted.current && version === requestVersion.current) setError(failure.message); }
-    }, { enabled: Boolean(run) && !busy, intervalMs: active ? 5000 : 15000, immediate: true });
+    }, { enabled: Boolean(run) && !busy && !executionCleaned, intervalMs: active ? 5000 : 15000, immediate: true });
     const generate = async (value, planningMode = mode, aiProvider = provider) => {
         const version = ++requestVersion.current;
         if (!run) { setRequirements(value); setAttempt({ mode: planningMode, provider: aiProvider }); }
@@ -1003,6 +1038,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
         return true;
     };
     const plan = run?.configuration_plan;
+    const draftSearchFailure = run?.planning_trace?.find(event => event.phase === 'generation')?.search_failure;
     const autoscalingOn = isPlanAutoscalingEnabled(plan, run);
     const manifest = deploymentPlanManifest(plan);
     const checked = Boolean(manifest) && plan?.validation?.status === 'resources_checked';
@@ -1026,6 +1062,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     : run.status !== 'awaiting_approval' ? `Plan status: ${String(run.status).replaceAll('_', ' ')}.`
                         : editing ? 'Apply or discard your changes first.' : !plan ? 'No configuration generated yet.' : '';
     const enabled = plan?.decisions?.filter(item => ['enabled', 'dependency'].includes(item.status) && item.capability_id !== 'autoscaling' && item.capability_id !== 'scaling') || [];
+    const plannedOptimizationCount = checked ? enabled.length : optimizationRows(plan, run?.selected_candidate, mode).filter(row => row.checked).length;
     const sourceReview = Boolean(plan?.source_bundle && plan.source_draft);
     const frozenPlan = approval?.prepared;
     const preflightStatus = frozenPlan?.preflight?.status;
@@ -1100,7 +1137,7 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                 ? `Prefill ${run.selected_candidate.prefill_replicas} × TP ${run.selected_candidate.prefill_tensor_parallel_size || 1} · Decode ${run.selected_candidate.replicas || 1} × TP ${run.selected_candidate.tensor_parallel_size || 1}${plan?.source_draft?.runtimeConfiguration?.slices > 1 ? ` · ${plan.source_draft.runtimeConfiguration.slices} slices` : ''}`
                 : `${run.selected_candidate?.replicas || 1} serving replicas · TP ${run.selected_candidate?.tensor_parallel_size || 1}${autoscalingOn ? ' · KEDA (in-flight)' : ''}` },
             { icon: Cpu, tone: 'brand', label: 'Accelerators', value: `${plan?.resource_estimate?.accelerators ?? '?'} of ${plan?.resource_estimate?.available_accelerators ?? '?'} free`, detail: draft.clusterName || draft.clusterId },
-            { icon: Sparkles, tone: 'violet', label: 'Optimizations', value: `${enabled.length} enabled`, detail: mode === 'manual' ? 'Compatible defaults' : `Objective: ${requirements.objective}` },
+            { icon: Sparkles, tone: 'violet', label: 'Optimizations', value: checked ? `${enabled.length} enabled` : `${plannedOptimizationCount} planned`, detail: mode === 'manual' ? 'Compatible defaults' : `Objective: ${requirements.objective}` },
             { icon: editing ? AlertTriangle : checked ? ShieldCheck : AlertTriangle, tone: editing || !checked ? 'warning' : 'success', label: 'Status', value: editing ? 'Unapplied changes' : checked ? 'Ready to deploy' : 'Checks pending', detail: slaSummary(run) },
         ]} />}
         {error && <div className="space-y-2"><p className="text-sm font-semibold text-theme-text">{run?.deployment_run_id ? 'Deployment update needs attention' : run ? 'Your saved plan is preserved' : 'Unable to prepare the deployment plan'}</p><FormError message={error} /><p className="text-sm text-theme-muted">{run?.deployment_run_id ? 'The deployment may still be running. Check its execution status before taking further action.' : run ? 'Review the message, retry resource checks or adjust the workload and limits. No deployment starts without confirmation.' : 'Check the target and inputs, then build the plan again.'}</p></div>}
@@ -1138,13 +1175,14 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
             <div className="min-w-0 space-y-4">
             {workspaceView === 'review' && (sourceReview
                 ? (() => {
+                    const editor = deploymentEditorSnapshot(run);
                     const pip = !run.deployment_run_id, flowSmall = pip && primaryPanel === 'optimizations';
                     const table = compact => <OptimizationTable compact={compact} plan={plan} candidate={run.selected_candidate} mode={mode} disabled={locked || editing}
                         onToggle={sourceReview ? toggleRow : toggleOptimization} onOpen={id => { setPrimaryPanel('flow'); setFocus(catalogCapability(id)); }} onExpand={() => setPrimaryPanel('optimizations')} />;
                     return <div className="relative">
                         <div className={flowSmall ? 'relative mb-3 h-44 w-72 overflow-hidden rounded-xl border border-theme-border bg-theme-card shadow-lg ring-1 ring-[color-mix(in_srgb,var(--brand-accent)_25%,transparent)] lg:absolute lg:right-0 lg:top-0 lg:z-10 lg:mb-0' : undefined}>
                             <div inert={flowSmall} style={flowSmall ? { width: '400%', transform: 'scale(0.25)', transformOrigin: 'top left' } : undefined}>
-                                <Suspense fallback={<LoadingState label="Loading deployment designer" />}><InferenceDesigner key={`${run.id}:${run.revision}:${plan.configuration?.checksum}`} initialDraft={deploymentEditorSnapshot(run).draft} initialResult={deploymentEditorSnapshot(run).result} clusterName={draft.clusterName || draft.clusterId} disabled={locked} onReview={renderSource} onEditingChange={setEditing} focus={focus} onFocusOpened={() => setFocus('')}
+                                <Suspense fallback={<LoadingState label="Loading deployment designer" />}><InferenceDesigner key={`${run.id}:${run.revision}:${plan.configuration?.checksum}`} initialDraft={editor.draft} initialResult={editor.result} jointCandidate={editor.jointCandidate} clusterName={draft.clusterName || draft.clusterId} disabled={locked} onReview={renderSource} onEditingChange={setEditing} focus={focus} onFocusOpened={() => setFocus('')}
                                     configuredCount={enabled.length} onToggleRequirement={toggleOptimization} toggleRequest={flowToggle} onToggleHandled={() => setFlowToggle(null)} flowOverlay={pip && !flowSmall ? table(true) : null} capacityContext={deploymentCapacityContext(run)} review={{ open: Boolean(approval), tab: reviewTab, onTab: setReviewTab, onClose: () => { setApproval(null); setAdminHandoff(null); }, overview: summary, footer: reviewFooter }} /></Suspense>
                             </div>
                             {flowSmall && <button type="button" className="group absolute inset-0 flex cursor-zoom-in items-start justify-between bg-gradient-to-b from-[var(--bg-card)] via-transparent to-transparent p-2 text-left" aria-label="Show serving flow in the center" title="Show serving flow" onClick={() => setPrimaryPanel('flow')}>
@@ -1165,7 +1203,10 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     <details><summary className="cursor-pointer text-sm text-theme-muted">Legacy plan preview</summary><DeploymentPlanReview content={manifest} candidate={run.selected_candidate} model={draft.model} mode={mode} decisions={plan?.decisions || []} onEdit={edit} onEditingChange={setEditing} onRequirementsChange={value => generate({ ...requirements, ...value })} onCheck={render} onWorkload={reset} requirements={requirements} disabled={locked} validation={plan?.validation} revision={run.revision} runtime={run.request} maxAccelerators={plan?.requirements?.hard_constraints?.maxAccelerators} resourceEstimate={plan?.resource_estimate} evidence={candidateEvidence(run)} rationale={run.decision?.rationale} /></details>
                 </>)}
             {run.recommendation_source === 'default_draft' && <Panel title="No recommendation available">
-                <p role="status" className="text-sm text-theme-muted">This minimum aggregated configuration is a default draft, not a recommendation. Review its settings and run the resource checks before using it.</p>
+                <p role="status" className="text-sm text-theme-muted">This minimum aggregated draft has not been validated by simulation. Review its settings and run the resource checks before using it.</p>
+                {draftSearchFailure && <p className="mt-2 text-sm text-theme-muted">
+                    Search failure: {draftSearchFailure}
+                </p>}
             </Panel>}
             {(run.generator_fallback_reason || run.planner_fallback_reason) && <details className="text-sm text-theme-muted"><summary className="cursor-pointer">Rules were used for part of this recommendation</summary><p role="status" className="mt-2">An AI step was unavailable. Resource checks and confirmation are still required; this is not a performance guarantee.</p><p className="mt-2">{run.generator_fallback_reason || run.planner_fallback_reason}</p></details>}
             {workspaceView === 'compare' && <>
@@ -1173,6 +1214,8 @@ export function DeploymentWorkflow({ draft, mode: initialMode = 'manual', embedd
                     candidates={displayedCandidates}
                     selectedCandidate={run.selected_candidate}
                     decision={run.decision}
+                    hasLoadTarget={Boolean(run.request?.planning_facts?.workload_profile?.concurrency
+                        || run.request?.planning_facts?.workload_profile?.request_rate)}
                     sourceRejections={plan?.validation?.coverage?.rejected || []}
                     disabled={locked || editing}
                     onChoose={choose}

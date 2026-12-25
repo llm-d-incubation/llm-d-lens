@@ -31,11 +31,15 @@ export function matchesEvaluationSetup(artifact, setup) {
         || runtime.mountPath === setup.modelPath;
     const sameBuildSource = setup.imageMode !== 'build-from-source'
         || runtime.buildSourceUrl === setup.buildSourceUrl;
+    const adoptedGuideImage = Boolean(runtime.guideImageAdopted)
+        && !setup.imageOverride
+        && isDefaultRuntimeImage(setup.image)
+        && runtimeImageRepository(runtime.image) === runtimeImageRepository(setup.image);
 
     return cluster.id === setup.cluster.id
         && content.model?.name === setup.model.trim()
         && String(runtime.modelServer || '').toLowerCase() === String(setup.modelServer || '').toLowerCase()
-        && sameRuntimeImage(runtime.image, setup.image)
+        && (sameRuntimeImage(runtime.image, setup.image) || adoptedGuideImage)
         && modelSource === setupModelSource
         && (runtime.imageMode || 'use-upstream-image') === setup.imageMode
         && sameStorage

@@ -125,12 +125,36 @@ def _pin_runtime_image(content: dict[str, Any], *, cluster_id: str | None = None
         validated_image = validate_container_image_ref(runtime.get("image"), field="runtime.image", allow_empty=False)
         cluster_vllm_image = resolve_cluster_vllm_image(cluster_id)
         explicit_override = bool(runtime.get("imageOverride") or runtime.get("runtimeImageOverride"))
-        runtime["image"] = pin_runtime_image(
+        pinned = pin_runtime_image(
             validated_image or "",
             accelerator=content.get("hardware_profile"),
             cluster_vllm_image=cluster_vllm_image,
             explicit_override=explicit_override,
         )
+        guide = content.get("officialGuide") or {}
+        if not explicit_override and (guide.get("source") or {}).get("guide") == "wide-ep":
+            import yaml  # noqa: PLC0415
+
+            from llm_d_lens.configuration.manifest_facts import is_model_server_container, workload_roles  # noqa: PLC0415
+            from llm_d_lens.deploy.providers.hardware_profile import _image_repository  # noqa: PLC0415
+            from llm_d_lens.deploy.providers.wide_ep import _release  # noqa: PLC0415
+
+            docs = [doc for doc in yaml.safe_load_all(guide.get("renderedManifest") or "") if isinstance(doc, dict)]
+            newer = [
+                str(container.get("image") or "")
+                for workload in workload_roles(docs)
+                for container in workload["pod"].get("containers", [])
+                if is_model_server_container(container)
+                and _image_repository(str(container.get("image") or "")) == _image_repository(pinned)
+                and _release(str(container.get("image") or ""))
+                and _release(pinned)
+                and _release(str(container.get("image") or "")) > _release(pinned)
+            ]
+            if newer:
+                # Preserve the newer same-repository Guide image chosen during Wide-EP planning.
+                pinned = max(newer, key=_release)
+                runtime["guideImageAdopted"] = True
+        runtime["image"] = pinned
 
 
 def render_configuration(request: RenderRequest) -> RenderResponse:

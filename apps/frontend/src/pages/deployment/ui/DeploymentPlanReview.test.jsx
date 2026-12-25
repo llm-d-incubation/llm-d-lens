@@ -149,6 +149,23 @@ test('source-backed summary uses the reviewed bundle and still requires an infer
     assert.match(renderToStaticMarkup(<DeploymentSummary run={run} draft={summaryDraft} endpoint="inference:80" />), /Resource checks required/);
 });
 
+test('the YAML summary counts enabled KV implementations alongside their parents', () => {
+    for (const [parent, child, label] of [
+        ['pd_disaggregation', 'kv-transport', 'KV transport implementation'],
+        ['external_kv_cache', 'cache-implementation', 'KV offload implementation'],
+    ]) {
+        const run = summaryRun();
+        if (parent === 'external_kv_cache') run.selected_candidate = { replicas: 1, tensor_parallel_size: 2, native_cpu_cache_gib: 4 };
+        run.configuration_plan.decisions = [
+            { capability_id: parent, status: 'enabled' },
+            { capability_id: child, label, status: 'dependency' },
+        ];
+        const html = renderToStaticMarkup(<DeploymentSummary run={run} draft={summaryDraft} />);
+        assert.match(html, /Enabled in this YAML \(2\)/);
+        assert.ok(html.includes(label));
+    }
+});
+
 test('capacity summary distinguishes a recorded snapshot from missing history', () => {
     const run = summaryRun();
     run.configuration_plan.resource_estimate = { accelerators: 1, available_accelerators: 0, checked_at: '2026-11-16T08:00:00Z' };
@@ -361,6 +378,7 @@ test('workload overrides display actual context and capacity without inventing t
     const html = renderToStaticMarkup(<DeploymentRequirementsForm runtime={{ max_model_len: 8192 }} resourceEstimate={{ available_accelerators: 4 }} initialValue={{ concurrency: '12' }} />);
     assert.match(html, /Context 8,192 tokens/);
     assert.match(html, /4 accelerators available/);
+    assert.match(html, /Accelerator limit<input(?=[^>]*placeholder="4 \(available capacity\)")(?=[^>]*value="")/);
     assert.match(html, /value="12"/);
     assert.match(html, /Rebuild plan/);
     assert.match(html, /Mean input tokens<input[^>]*value=""/);
@@ -875,6 +893,48 @@ function jsonResponse(body, status = 200) {
         headers: { 'Content-Type': 'application/json' },
     });
 }
+
+test('DeploymentWorkflow tracks rollout recovery and stops polling only after both records show cleanup', async (t) => {
+    const plan = { ...makeRestoredPlanRun(), status: 'failed', deployment_run_id: 'exec-run-1' };
+    const execution = { id: plan.deployment_run_id, status: 'failed', cases: [] };
+    await withWorkflowDom(t, async (url) => {
+        if (url === '/api/agentic-deployments/run-plan-1') return jsonResponse(plan);
+        if (url === '/api/v1/deployments/runs/exec-run-1') return jsonResponse(execution);
+        throw new Error('Unexpected fetch ' + url);
+    }, async ({ root, doc, win }) => {
+        doc.hidden = false;
+        let poll;
+        win.setInterval = (tick, ms) => {
+            assert.equal(ms, 15000);
+            poll = tick;
+            return tick;
+        };
+        win.clearInterval = () => { poll = null; };
+        await act(async () => {
+            root.render(
+                <AuthContext.Provider value={{ can: () => true }}>
+                    <DeploymentWorkflow draft={workflowDraft} mode="manual" embedded />
+                </AuthContext.Provider>,
+            );
+        });
+        assert.match(doc.body.textContent, /failed/);
+        for (const status of ['partially_succeeded', 'succeeded']) {
+            assert.equal(typeof poll, 'function', 'Keep polling after ' + execution.status);
+            plan.status = status;
+            execution.status = status;
+            await act(async () => { await poll(); });
+            assert.ok(findElements(doc.body, element => element.textContent === status).length > 0);
+        }
+
+        plan.status = 'cleaned';
+        await act(async () => { await poll(); });
+        assert.equal(typeof poll, 'function');
+        execution.status = 'cleaned';
+        await act(async () => { await poll(); });
+        assert.match(doc.body.textContent, /cleaned/);
+        assert.equal(poll, null);
+    });
+});
 
 test('DeploymentWorkflow verifyBootstrapAndDeploy forwards verified namespace and initialized endpoint to approve', async (t) => {
     const planRun = makeRestoredPlanRun();
@@ -1969,6 +2029,52 @@ test('ModelMarketPage syncs automatic scaling on return from plan and regenerate
     });
 });
 
+test('DeploymentWorkflow identifies a restored Agentic draft and displays why search failed', async t => {
+    const candidate = { id: 'draft-1', provider_ref: 'optimized-baseline', replicas: 1, tensor_parallel_size: 1, prefix_routing: true, native_cpu_cache_gib: 8 };
+    const failure = 'No AISimulate vLLM performance database is available for a100_pcie.';
+    const run = {
+        id: 'unverified-draft', status: 'awaiting_approval', revision: 1, recommendation_source: 'default_draft',
+        request: { cluster_id: 'cluster-a', deployment_name: 'demo', model: 'test/model', requirements: {} },
+        selected_candidate: candidate, candidates: [candidate],
+        configuration_plan: {
+            validation: { status: 'planning_checked' },
+            requirements: { forbidden_features: [] },
+            decisions: [
+                { capability_id: 'prefix_routing', status: 'enabled', reason: 'Included in the selected provider configuration.' },
+                { capability_id: 'prefix_cache', status: 'unknown', reason: 'Pinned source runtime flags must be inspected during resource generation.' },
+                { capability_id: 'chunked_prefill', status: 'unknown', reason: 'Pinned source runtime flags must be inspected during resource generation.' },
+                { capability_id: 'external_kv_cache', status: 'unknown', reason: 'Planned within the discovered host-memory budget.' },
+                { capability_id: 'pd_disaggregation', status: 'alternative', reason: 'Available in a candidate alternative.' },
+            ],
+        },
+        planning_trace: [{ phase: 'generation', search_failure: failure }],
+    };
+    await withWorkflowDom(t, async url => {
+        const path = new URL(url, 'http://localhost').pathname;
+        if (path === `/api/agentic-deployments/${run.id}`) return jsonResponse(run);
+        if (path === '/api/v1/hardware-profiles') return jsonResponse([]);
+        if (path === '/api/v1/namespaces/pool/claim') return jsonResponse({ namespace: 'ns-a', warnings: [] });
+        return jsonResponse({});
+    }, async ({ root, doc }) => {
+        await act(async () => root.render(
+            <AuthContext.Provider value={{ can: () => true }}>
+                <DeploymentWorkflow
+                    mode="agentic"
+                    draft={{ clusterId: 'cluster-a', deploymentName: 'demo', model: 'test/model', resumeRunId: run.id }}
+                    autoGenerate={false}
+                />
+            </AuthContext.Provider>,
+        ));
+        for (let i = 0; i < 6; i++) await act(async () => {});
+
+        assert.match(doc.body.textContent, /No recommendation available/);
+        assert.match(doc.body.textContent, /minimum aggregated draft has not been validated by simulation/);
+        assert.ok(doc.body.textContent.includes(`Search failure: ${failure}`));
+        assert.match(doc.body.textContent, /4 planned/);
+        assert.match(doc.body.textContent, /4 of 5 optimizations planned \(checks pending\)/);
+    });
+});
+
 test('DeploymentWorkflow replaces Benchmark tests tab with Estimate tab and pre-fills plan values', async t => {
     const run = {
         id: 'plan-estimate-tab',
@@ -1980,7 +2086,8 @@ test('DeploymentWorkflow replaces Benchmark tests tab with Estimate tab and pre-
             model: 'test/model',
             max_model_len: 4096,
             execution_policy: { allow_trials: false },
-            requirements: { objective: 'balanced' },
+            requirements: { objective: 'balanced', workload: { inputTokens: 2048, outputTokens: 256, concurrency: 16, sharedPrefixPercent: 50 } },
+            planning_facts: { workload_profile: { mean_input_tokens: 2048, mean_output_tokens: 256, concurrency: 16 } },
         },
         selected_candidate: {
             id: 'cand-1',
@@ -2032,6 +2139,10 @@ test('DeploymentWorkflow replaces Benchmark tests tab with Estimate tab and pre-
         const inputs = findElements(estimateSection, el => el.tagName === 'INPUT');
         assert.ok(inputs.some(el => reactProps(el).checked === true), 'Expected pre-filled CPU KV offload checkbox to be checked');
         assert.ok(inputs.some(el => String(reactProps(el).value ?? '') === '8'), 'Expected pre-filled CPU KV cache (GiB) value 8');
+        for (const [label, value] of [['Input tokens', '2048'], ['Output tokens', '256'], ['Prefix tokens', '1024'], ['Concurrency', '16']]) {
+            const input = inputs.find(el => el.getAttribute('aria-label') === label);
+            assert.equal(String(reactProps(input).value ?? ''), value, `Expected ${label} to inherit plan workload`);
+        }
     });
 });
 
@@ -2062,7 +2173,8 @@ test('DeploymentWorkflow Alternatives view removes bottom Review buttons and use
             model: 'test/model',
             max_model_len: 4096,
             execution_policy: { allow_trials: false },
-            requirements: { objective: 'balanced' },
+            requirements: { objective: 'balanced', workload: { inputTokens: 2048, outputTokens: 256, concurrency: 16, sharedPrefixPercent: 50 } },
+            planning_facts: { workload_profile: { mean_input_tokens: 2048, mean_output_tokens: 256, concurrency: 16 } },
         },
         selected_candidate: selectedCand,
         candidates: [selectedCand, altCand],

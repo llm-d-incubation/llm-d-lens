@@ -396,30 +396,66 @@ async def load_selected_manifests(request, body: dict) -> dict:
     ref = str(source.get("ref") or source.get("branch") or "main").strip()
     if not ref or re.search(r"[\s\x00-\x1f]", ref):
         raise GuideError("Remote branch/ref is invalid")
-    commit = json.loads(
-        await fetch_source(f"https://api.github.com/repos/{repository}/commits/{quote(ref, safe='')}")
-    ).get("sha", "")
+    git_url = f"https://github.com/{repository}.git"
+
+    async def github_api(url: str, accept="application/vnd.github+json") -> str | None:
+        # None means GitHub rate-limited the API, so the caller falls back to git.
+        try:
+            return await fetch_source(url, accept)
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            if status in {403, 429}:
+                return None
+            if status == 404:
+                raise GuideError(f"{repository}@{ref} has no {path}", 404) from error
+            raise GuideError(f"GitHub returned HTTP {status} for {repository}", 502) from error
+
+    commit_response = await github_api(f"https://api.github.com/repos/{repository}/commits/{quote(ref, safe='')}")
+    if commit_response is not None:
+        commit = json.loads(commit_response).get("sha", "")
+    elif re.fullmatch(r"[0-9a-f]{40}", ref):
+        commit = ref
+    else:
+        result = await ShellClient().run(["git", "ls-remote", git_url, ref], timeout=60)
+        commit = (result.stdout.split() or [""])[0] if result.ok else ""
+        if not commit:
+            raise GuideError(
+                "GitHub rate-limited the request and git could not resolve the branch/ref; "
+                "set GITHUB_TOKEN on the Lens backend or retry later",
+                503,
+            )
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise GuideError("Remote branch/ref could not be resolved to a commit", 404)
-    content = await fetch_source(github_content_url(repository, path, commit), "application/vnd.github.raw+json")
+    content = await github_api(github_content_url(repository, path, commit), "application/vnd.github.raw+json")
+    listing = json.loads(content) if content and content.lstrip().startswith("[") else None
+    if isinstance(listing, list) and all(isinstance(entry, dict) and "type" in entry for entry in listing):
+        # A directory path renders its kustomization.yaml.
+        path = f"{path.rstrip('/')}/kustomization.yaml"
+        content = await github_api(github_content_url(repository, path, commit), "application/vnd.github.raw+json")
     snapshot = None
     rendered = content
-    if Path(path).name.lower() in {"kustomization.yaml", "kustomization.yml", "kustomization"}:
+    if content is None or Path(path).name.lower() in {"kustomization.yaml", "kustomization.yml", "kustomization"}:
         cache = prism_temp_root("guide-source-snapshots")
         cache.mkdir(parents=True, exist_ok=True)
         checkout = Path(tempfile.mkdtemp(prefix="remote-", dir=cache))
         for arguments in (
             ["git", "init", str(checkout)],
-            ["git", "-C", str(checkout), "fetch", "--depth=1", f"https://github.com/{repository}.git", commit],
+            ["git", "-C", str(checkout), "fetch", "--depth=1", git_url, commit],
         ):
             result = await ShellClient().run(arguments, timeout=120)
             if not result.ok:
                 raise GuideError("Could not fetch the immutable custom Guide commit", 409)
         snapshot = await snapshot_guide_source(checkout, commit)
-        validate_kustomize_dependencies(snapshot, (snapshot / path).parent)
-        rendered = await command_output(["kubectl", "kustomize", str((snapshot / path).parent)], 60)
-        if not rendered:
-            raise GuideError("Could not render the frozen remote source", 409)
+        if (snapshot / path).is_dir():
+            path = f"{path.rstrip('/')}/kustomization.yaml"
+        if not (snapshot / path).is_file():
+            raise GuideError(f"{repository}@{ref} has no {path}", 404)
+        content = rendered = content if content is not None else (snapshot / path).read_text(encoding="utf-8")
+        if Path(path).name.lower() in {"kustomization.yaml", "kustomization.yml", "kustomization"}:
+            validate_kustomize_dependencies(snapshot, (snapshot / path).parent)
+            rendered = await command_output(["kubectl", "kustomize", str((snapshot / path).parent)], 60)
+            if not rendered:
+                raise GuideError("Could not render the frozen remote source", 409)
     return {
         "variant": "custom-remote",
         **({"localRoot": str(snapshot)} if snapshot else {}),
@@ -481,7 +517,19 @@ def cluster_profile(
     *,
     device_classes_verified: bool = True,
     runtime_classes_verified: bool = True,
+    pods=None,
+    claims=None,
+    claims_available: bool = False,
 ) -> dict:
+    from llm_d_lens.cluster.service import _slice_attribute, node_accelerator_inventory
+
+    inventory = node_accelerator_inventory(
+        nodes.get("items", []),
+        None if pods is None else pods.get("items", []),
+        (claims or {}).get("items", []),
+        (resource_slices or {}).get("items", []),
+        claims_available=claims_available,
+    )
     node_profiles, totals = [], {"cpu": 0, "memoryGiB": 0, "accelerators": {}}
     for node in nodes.get("items", []):
         status = node.get("status") or {}
@@ -495,6 +543,8 @@ def cluster_profile(
                 "conditions": status.get("conditions", []),
                 "unschedulable": bool(spec.get("unschedulable", False)),
                 "allocatable": allocatable,
+                "accelerators": inventory.get(node.get("metadata", {}).get("name"), {}).get("capacity", {}),
+                "freeAccelerators": inventory.get(node.get("metadata", {}).get("name"), {}).get("free", {}),
             }
         )
         totals["cpu"] += quantity_number(allocatable.get("cpu"))
@@ -502,6 +552,11 @@ def cluster_profile(
         for key, value in allocatable.items():
             if resolve_by_resource(key):
                 totals["accelerators"][key] = totals["accelerators"].get(key, 0) + quantity_number(value)
+    nic_placements = {
+        profile.placement.nic_driver: profile.placement
+        for profile in all_profiles()
+        if profile.placement and profile.placement.nic_driver and profile.placement.nic_mtu_attribute
+    }
     devices, slices = [], []
     for item in (resource_slices or {}).get("items", []):
         spec = item.get("spec", {})
@@ -513,6 +568,14 @@ def cluster_profile(
                 "deviceCount": len(spec.get("devices", [])),
             }
         )
+        if nic := nic_placements.get(spec.get("driver")):
+            slices[-1]["rdmaMtus"] = [
+                mtu
+                for device in spec.get("devices", [])
+                if _slice_attribute(device, nic.nic_rdma_attribute) is True
+                and type(mtu := _slice_attribute(device, nic.nic_mtu_attribute)) is int
+                and mtu > 0
+            ]
         if not resolve_by_device_class(spec.get("driver", "")):
             continue
         for device in spec.get("devices", []):
@@ -584,6 +647,8 @@ async def discover_local_cluster(request, session_id=None):
         (classes, classes_forbidden),
         (slices, slices_forbidden),
         (runtimes, runtimes_forbidden),
+        (pods, _pods_forbidden),
+        (claims, _claims_forbidden),
     ) = await asyncio.gather(
         *[
             query(argv)
@@ -593,6 +658,8 @@ async def discover_local_cluster(request, session_id=None):
                 ["get", "deviceclasses.resource.k8s.io", "-o", "json"],
                 ["get", "resourceslices.resource.k8s.io", "-o", "json"],
                 ["get", "runtimeclasses.node.k8s.io", "-o", "json"],
+                ["get", "pods", "-A", "-o", "json"],
+                ["get", "resourceclaims.resource.k8s.io", "-A", "-o", "json"],
             ]
         ]
     )
@@ -673,6 +740,9 @@ async def discover_local_cluster(request, session_id=None):
             runtimes,
             device_classes_verified=not classes_forbidden,
             runtime_classes_verified=not runtimes_forbidden,
+            pods=None if used_prometheus else pods,
+            claims=claims,
+            claims_available=claims is not None,
         )
         if version and nodes
         else None

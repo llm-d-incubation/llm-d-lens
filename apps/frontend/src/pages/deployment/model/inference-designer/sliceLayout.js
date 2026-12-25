@@ -12,9 +12,36 @@ export function sliceTopologyKeys(labels) {
 
 export const isDisaggregatedDraft = draft => Boolean(draft?.runtimeConfiguration?.prefillReplicas);
 
+const FIXED_TOPOLOGY_GUIDES = new Set(['wide-ep']);
+const SIZING_FIELDS = ['tp', 'replicas', 'prefillTp', 'prefillReplicas', 'slices', 'placementPolicy'];
+
+/** Drop planner sizing and slice fields when the selected Guide owns its replicas, TP and devices; the server ignores them. */
+export function withSourceOwnedTopology(runtime, guides) {
+    if (!runtime || !(guides || []).some(id => FIXED_TOPOLOGY_GUIDES.has(id)) || !SIZING_FIELDS.some(key => runtime[key] !== undefined)) return runtime;
+    return Object.fromEntries(Object.entries(runtime).filter(([key]) => !SIZING_FIELDS.includes(key)));
+}
+
 export function automaticSliceSizing(runtime) {
     const slices = runtime.slices ?? 1;
     return { slices: undefined, prefillReplicas: runtime.prefillReplicas == null ? undefined : runtime.prefillReplicas * slices, replicas: runtime.replicas == null ? undefined : runtime.replicas * slices };
+}
+
+/** Joint search records role totals. The manifest stores replicas per slice. */
+export function jointSliceLayouts(candidate, runtime, reviewedLayout) {
+    const prefill = candidate.prefill_replicas, decode = candidate.replicas;
+    // A larger slice may no longer fit the original node. Recompute only inferred placement.
+    const policy = runtime.placementPolicy;
+    const inferred = reviewedLayout?.explicit?.placementPolicy === false
+        && policy?.type === reviewedLayout.placementPolicy?.type
+        && policy?.topology === reviewedLayout.placementPolicy?.topology;
+    const placementPolicy = inferred ? undefined : policy;
+    const layouts = [{ slices: undefined, prefillReplicas: prefill, replicas: decode, placementPolicy }];
+    for (let slices = 1; slices <= Math.min(64, prefill, decode); slices++) {
+        if (prefill % slices === 0 && decode % slices === 0) {
+            layouts.push({ slices, prefillReplicas: prefill / slices, replicas: decode / slices, placementPolicy });
+        }
+    }
+    return layouts;
 }
 
 export function matchesSliceRecommendation(runtime, recommendation) {

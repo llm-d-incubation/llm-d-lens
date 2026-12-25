@@ -28,6 +28,9 @@ def utcnow() -> datetime:
 class AgenticDeploymentStatus(StrEnum):
     AWAITING_APPROVAL = "awaiting_approval"
     DEPLOYING = "deploying"
+    SUCCEEDED = "succeeded"
+    PARTIALLY_SUCCEEDED = "partially_succeeded"
+    CLEANED = "cleaned"
     OPTIMIZING = "optimizing"
     RECOMMENDED = "recommended"
     CANCELLED = "cancelled"
@@ -67,7 +70,7 @@ class AgenticDeploymentCreateRequest(StandardKubernetesServiceRequest):
         default="agentic",
         description=(
             "Structured requests use joint search by default or non-joint search when both search features are off. "
-            "Agentic uses an external AI provider; Manual does not. Unstructured requests retain legacy behavior."
+            "Agentic uses an external AI provider; Manual does not. Requests without requirements use non-joint search."
         ),
     )
     requirements: DeploymentRequirements | None = Field(

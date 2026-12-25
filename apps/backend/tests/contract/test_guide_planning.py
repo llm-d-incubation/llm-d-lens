@@ -140,6 +140,37 @@ def test_pd_plan_keeps_v1_sidecar_arguments_without_legacy_vllm_port():
     ]
 
 
+@pytest.mark.parametrize(
+    ("guide_id", "device", "expected"),
+    [("wide-ep", "B60", "direct"), ("wide-ep", "unknown", None), ("optimized-baseline", "B60", None)],
+)
+def test_wide_ep_environment_defaults_follow_target_hardware_and_preserve_overrides(guide_id, device, expected):
+    document = deployment(count=2)
+    server = document["spec"]["template"]["spec"]["containers"][0]
+    server["name"] = "vllm"
+    server["env"] = [{"name": "CCL_ALLREDUCE", "value": "source"}]
+    plan = guide.plan_documents(
+        [document],
+        "example/model",
+        {"accelerator": {"model": "B60"}},
+        {"accelerator": {"model": device, "count": 4}},
+        {
+            "guide": guide_id,
+            "accelerator": "xpu",
+            "customParameters": [
+                {"kind": "environment", "target": "both", "name": "CCL_ALLGATHERV", "value": "custom"}
+            ],
+        },
+    )
+    env = plan["documents"][0]["spec"]["template"]["spec"]["containers"][0]["env"]
+    values = {entry["name"]: entry["value"] for entry in env}
+    assert len(env) == len(values)
+    assert values.get("CCL_REDUCE_SCATTER") == expected
+    assert "CCL_ENABLE_SYCL_KERNELS" not in values
+    assert values["CCL_ALLREDUCE"] == "source"
+    assert values["CCL_ALLGATHERV"] == "custom"
+
+
 def test_disaggregated_set_is_planned_as_native_roles():
     machine = {"cpu": {"logicalCores": 32}, "memoryGiB": 128, "accelerator": {"count": 8}}
     plan = guide.plan_documents(
@@ -1047,6 +1078,57 @@ async def test_remote_bundle_falls_back_to_flat_router_path(monkeypatch):
     bundle = await guide_bundle.build_guide_deployment_bundle("optimized-baseline", manifest, "model", "gpu")
     assert bundle["sourceCommit"] == "a" * 40
     assert any("/router/optimized-baseline.values.yaml" in url for url in fetched)
+
+
+@pytest.mark.asyncio
+async def test_remote_source_reads_a_directory_and_falls_back_to_git_when_rate_limited(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    commit = "b" * 40
+    (tmp_path / "guides/custom").mkdir(parents=True)
+    (tmp_path / "guides/custom/kustomization.yaml").write_text("resources: []\n")
+
+    async def fetch(url, _accept):
+        if "/commits/" in url:
+            response = httpx.Response(403, request=httpx.Request("GET", url))
+            response.raise_for_status()
+        if url.split("?")[0].endswith("/guides/custom"):
+            return '[{"type": "file", "name": "kustomization.yaml"}]'
+        return "kind: ConfigMap\n"
+
+    shell = []
+
+    class Shell:
+        async def run(self, argv, timeout=None):
+            shell.append(argv)
+            return type("Result", (), {"ok": True, "stdout": f"{commit}\trefs/heads/main\n"})()
+
+    monkeypatch.setattr(sources, "fetch_source", fetch)
+    monkeypatch.setattr(sources, "ShellClient", Shell)
+    monkeypatch.setattr(sources, "prism_temp_root", lambda _name: tmp_path / "cache")
+    monkeypatch.setattr(sources, "snapshot_guide_source", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(sources, "validate_kustomize_dependencies", lambda *_args: {})
+    monkeypatch.setattr(sources, "command_output", AsyncMock(return_value="kind: Rendered\n"))
+    loaded = await sources.load_selected_manifests(
+        None, {"source": {"mode": "remote", "repository": "example/repo", "path": "guides/custom"}}
+    )
+    assert shell[0][:2] == ["git", "ls-remote"]
+    assert loaded["source"]["commit"] == commit
+    assert loaded["files"][0]["path"] == "guides/custom/kustomization.yaml"
+    assert loaded["rendered"] == "kind: Rendered\n"
+
+    class Failing(Shell):
+        async def run(self, argv, timeout=None):
+            return type("Result", (), {"ok": False, "stdout": ""})()
+
+    monkeypatch.setattr(sources, "ShellClient", Failing)
+    with pytest.raises(guide.GuideError) as error:
+        await sources.load_selected_manifests(
+            None, {"source": {"mode": "remote", "repository": "example/repo", "path": "guides/custom"}}
+        )
+    assert error.value.status == 503 and "GITHUB_TOKEN" in str(error.value)
 
 
 def _local_precise_tree(tmp_path) -> Path:
@@ -2216,6 +2298,146 @@ def test_plan_route_required_mode_allows_unverified_dra_device_classes_with_warn
     assert result["deploymentBundle"]
 
 
+@pytest.mark.parametrize("nic_count", [None, 2])
+def test_wide_ep_rdma_keeps_source_transport_and_sizes_worker_group(nic_count):
+    from llm_d_lens.configuration.guide_settings import validate_guide_settings
+    from llm_d_lens.deploy.providers.wide_ep import wide_ep_pod_demands
+
+    nic_class = guide.profile_for_key("xpu").dranet_device_class
+    claim = _dra_claim_template("group", "gpu.intel.com", nic_class)
+    devices = claim["spec"]["spec"]["devices"]["requests"]
+    devices[0]["exactly"]["count"] = 8
+    selectors = [{"cel": {"expression": 'device.attributes["dra.net"].rdma == true'}}]
+    devices[1]["exactly"]["selectors"] = deepcopy(selectors)
+    server = {
+        "name": "vllm",
+        "command": ["/bin/bash", "-c"],
+        "args": [
+            "exec vllm serve example/model --quantization fp8 --tensor-parallel-size ${TP_SIZE} "
+            "--data-parallel-size $((LWS_GROUP_SIZE * DP_SIZE_LOCAL)) --enable-expert-parallel"
+        ],
+        "env": [
+            {"name": "TP_SIZE", "value": "8"},
+            {"name": "DP_SIZE_LOCAL", "value": "1"},
+            {"name": "CCL_ATL_TRANSPORT", "value": "ofi"},
+            {"name": "FI_PROVIDER", "value": "verbs"},
+            {"name": "UCX_TLS", "value": "tcp,ze_copy"},
+        ],
+        "resources": {"claims": [{"name": "devices"}]},
+    }
+    pod = {"resourceClaims": [{"name": "devices", "resourceClaimTemplateName": "group"}], "containers": [server]}
+    lws = {
+        "kind": "LeaderWorkerSet",
+        "metadata": {"name": "wide-ep", "labels": {"llm-d.ai/role": "decode"}},
+        "spec": {"replicas": 1, "leaderWorkerTemplate": {"size": 2, "workerTemplate": {"spec": pod}}},
+    }
+    docs = [lws, claim]
+    cluster = {
+        "preflightPassed": True,
+        "accelerator": {"model": "B60", "count": 16, "memoryGiB": 24},
+        "deviceClasses": ["gpu.intel.com", nic_class],
+    }
+    settings = {} if nic_count is None else {"rdmaNicCount": nic_count}
+    request = {"guide": "wide-ep", "accelerator": "xpu", "guideSettings": settings}
+
+    def plan(source=docs, **options):
+        return guide.plan_documents(deepcopy(source), "Qwen/Qwen3-235B-A22B", {}, cluster, {**request, **options})
+
+    result = plan()
+    assert result["validation"]["errors"] == []
+    summary = result["summary"]
+    assert summary["dataParallelSizeByRole"] == {"decode": 2}
+    assert summary["tensorParallelSizeByRole"] == {"decode": 8}
+    assert summary["requestedAccelerators"] == 16
+    assert summary["modelEstimate"]["estimatedWeightMemoryGiB"] == 262.6
+    rendered = result["documents"]
+    assert wide_ep_pod_demands(rendered) == [("wide-ep", 8), ("wide-ep", 8)]
+    requests = rendered[1]["spec"]["spec"]["devices"]["requests"]
+    assert requests[0] == devices[0]
+    assert requests[1]["exactly"] == {**devices[1]["exactly"], "count": nic_count or 1}
+    worker = rendered[0]["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["containers"][0]
+    env = {item["name"]: item["value"] for item in worker["env"]}
+    assert env["CCL_ATL_TRANSPORT"] == "ofi"
+    assert env["FI_PROVIDER"] == "verbs"
+    assert env["UCX_TLS"] == "tcp,ze_copy"
+    assert env["CCL_ALLREDUCE"] == "direct"
+    assert env["CCL_ALLGATHERV_SCALEOUT"] == "direct"
+    assert env["CCL_SYCL_ALLGATHERV_TMP_BUF"] == "1"
+    assert env["CCL_ENABLE_SYCL_KERNELS"] == "0"
+    validate_guide_settings(
+        {"hardware_profile": "intel-xpu", "guideSettings": settings}, yaml.safe_dump_all(rendered), "wide-ep"
+    )
+    resized = plan(decodeDataParallelSize=4, decodeWideEpTensorParallelSize=4, decodeWideEpReplicas=1)
+    assert not resized["validation"]["errors"]
+    assert resized["summary"]["requestedAccelerators"] == 16
+    assert resized["summary"]["dataParallelSizeByRole"] == {"decode": 4}
+    assert resized["summary"]["tensorParallelSizeByRole"] == {"decode": 4}
+    assert wide_ep_pod_demands(resized["documents"]) == [("wide-ep", 4)] * 4
+    updated_claims = resized["documents"][1]["spec"]["spec"]["devices"]["requests"]
+    assert updated_claims[0]["exactly"]["count"] == 4
+    assert updated_claims[1] == requests[1]
+    assert any("no prefill role" in error for error in plan(prefillDataParallelSize=2)["validation"]["errors"])
+    assert plan(decodeWideEpRanksPerPod=2)["validation"]["errors"]
+    assert plan(decodeWideEpReplicas=True)["validation"]["errors"]
+    slices = [
+        {
+            "spec": {
+                "nodeName": name,
+                "driver": "dra.net",
+                "devices": [
+                    {"attributes": {"dra.net/rdma": {"bool": True}, "dra.net/mtu": {"int": mtu}}} for _ in range(2)
+                ],
+            }
+        }
+        for name, mtu in (("a", 1500), ("b", 9000), ("c", 9000))
+    ]
+    cluster["resourceSlices"] = sources.cluster_profile({}, {}, resource_slices={"items": slices})["resourceSlices"]
+    chosen = plan()
+    assert not chosen["validation"]["errors"]
+    nic = chosen["documents"][1]["spec"]["spec"]["devices"]["requests"][1]["exactly"]
+    assert nic["selectors"] == [*selectors, {"cel": {"expression": 'device.attributes["dra.net"].mtu == 9000'}}]
+    assert nic.get("count", 1) == (nic_count or 1)
+    cluster["nodes"] = [{"name": "b", "freeAccelerators": {"intel-xpu": 4}}]
+    unavailable = plan()
+    assert any("No common RDMA NIC MTU" in w for w in unavailable["validation"]["warnings"])
+    cluster.pop("nodes")
+    manual = {**settings, "rdmaNicMtu": 1500}
+    selected = plan(guideSettings=manual)
+    content = {"hardware_profile": "intel-xpu", "guideSettings": manual}
+    validate_guide_settings(content, yaml.safe_dump_all(selected["documents"]), "wide-ep")
+    with pytest.raises(ValueError, match="MTU"):
+        validate_guide_settings(content, yaml.safe_dump_all(chosen["documents"]), "wide-ep")
+    assert any("conflicts" in e for e in plan(chosen["documents"], guideSettings=manual)["validation"]["errors"])
+    cluster.pop("resourceSlices")
+    if nic_count is None:
+        explicit = plan(
+            customParameters=[
+                {"kind": "environment", "target": "both", "name": "CCL_ENABLE_SYCL_KERNELS", "value": "1"}
+            ]
+        )
+        container = explicit["documents"][0]["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["containers"][0]
+        assert [v["value"] for v in container["env"] if v["name"] == "CCL_ENABLE_SYCL_KERNELS"] == ["1"]
+        assert any("Insufficient resources" in e for e in plan(recommendationGpuCount=15)["validation"]["errors"])
+        for flag in (" --quantization fp8", " --enable-expert-parallel"):
+            smaller = deepcopy(docs)
+            command = smaller[0]["spec"]["leaderWorkerTemplate"]["workerTemplate"]["spec"]["containers"][0]["args"]
+            command[0] = command[0].replace(flag, "")
+            assert any("footprint" in e for e in plan(smaller)["validation"]["errors"])
+        cluster["deviceClasses"].remove(nic_class)
+        assert any(nic_class in e for e in plan()["validation"]["errors"])
+
+
+def test_wide_ep_rejects_nic_override_without_rdma_request():
+    request = {"guide": "wide-ep", "accelerator": "xpu", "guideSettings": {"rdmaNicCount": 1}}
+    result = guide.plan_documents([deployment()], "example/model", {}, None, request)
+    assert "The selected Guide has no supported RDMA NIC request." in result["validation"]["errors"]
+    for value in (False, True, 1.5, 0, -1):
+        with pytest.raises(ValueError, match="positive integer"):
+            guide.normalize_guide_settings("wide-ep", {"rdmaNicCount": value})
+    with pytest.raises(ValueError, match="NIC count"):
+        guide.normalize_guide_settings("optimized-baseline", {"rdmaNicCount": 1})
+
+
 def test_multi_request_dra_claim_splits_tp_and_rdma_nic_counts_evenly(monkeypatch):
     monkeypatch.delenv("PRISM_GPU_PCI_ALLOWLIST", raising=False)
     monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
@@ -2252,6 +2474,13 @@ def test_multi_request_dra_claim_splits_tp_and_rdma_nic_counts_evenly(monkeypatc
     assert [r["exactly"]["count"] for r in prefill_requests] == [2, 1, 2, 1]
     decode_requests = planned["documents"][2]["spec"]["spec"]["devices"]["requests"]
     assert [r["exactly"]["count"] for r in decode_requests] == [2, 2]
+    from llm_d_lens.configuration.guide_settings import validate_guide_settings
+
+    validate_guide_settings(
+        {"hardware_profile": "intel-xpu", "guideSettings": {"rdmaNicCount": 2}},
+        yaml.safe_dump_all(planned["documents"]),
+        "pd-disaggregation",
+    )
 
     indivisible = guide.plan_documents(
         deepcopy(docs),
@@ -2704,3 +2933,78 @@ async def test_discover_local_cluster_sets_runtime_classes_verified(
     assert profile is not None
     assert profile["runtimeClassesVerified"] is expected_verified
     assert profile["runtimeClasses"] == expected_classes
+
+
+def test_wide_ep_resizes_split_gpu_groups_and_respects_per_node_availability():
+    from llm_d_lens.deploy.providers.wide_ep import wide_ep_pod_demands
+
+    server = {
+        "name": "vllm",
+        "command": ["/bin/bash", "-c"],
+        "args": [
+            "exec vllm serve deepseek-ai/DeepSeek-R1 --tensor-parallel-size $TP_SIZE "
+            "--data-parallel-size $((LWS_GROUP_SIZE * DP_SIZE_LOCAL)) --enable-expert-parallel "
+            "--moe-backend deep_gemm --all2all-backend deepep_v2 --tool-call-parser deepseek_v3"
+        ],
+        "env": [{"name": "TP_SIZE", "value": "1"}, {"name": "DP_SIZE_LOCAL", "value": "8"}],
+        "resources": {"requests": {"nvidia.com/gpu": "8"}, "limits": {"nvidia.com/gpu": "8"}},
+        "ports": [{"name": f"rank{i}", "containerPort": 8000 + i} for i in range(8)],
+    }
+    proxy = {"name": "routing-proxy", "args": ["--data-parallel-size=8"]}
+    group = {"size": 2, "workerTemplate": {"spec": {"containers": [server], "initContainers": [proxy]}}}
+    roles = [
+        {"name": name, "spec": {"replicas": 1, "leaderWorkerTemplate": deepcopy(group)}}
+        for name in ("prefill", "decode")
+    ]
+    source = {"kind": "DisaggregatedSet", "metadata": {"name": "wide-ep"}, "spec": {"roles": roles}}
+    cluster = {
+        "preflightPassed": True,
+        "allocatable": {"accelerators": {"nvidia.com/gpu": 7}},
+        "nodes": [
+            {
+                "name": "node",
+                "accelerators": {"nvidia": 7},
+                "freeAccelerators": {"nvidia": 6},
+                "labels": {"nvidia.com/gpu.product": "NVIDIA-A100-80GB-PCIe", "nvidia.com/gpu.memory": "81920"},
+            }
+        ],
+    }
+
+    def plan(**options):
+        return guide.plan_documents(
+            [deepcopy(source)],
+            "Qwen/Qwen3-30B-A3B",
+            {},
+            cluster,
+            {"guide": "wide-ep", "accelerator": "gpu", **options},
+        )
+
+    assert plan()["summary"]["requestedAccelerators"] == 32
+    small = plan(wideEpObjective="min-accelerators")
+    assert not small["validation"]["errors"]
+    assert small["summary"]["requestedAccelerators"] == 4
+    assert small["summary"]["wideEp"]["routerTargetPorts"] == [8000, 8001]
+    assert small["summary"]["wideEp"]["roles"]["decode"]["placement"] == ["node"]
+    assert wide_ep_pod_demands(small["documents"]) == [("wide-ep", 2)] * 2
+    for role in small["documents"][0]["spec"]["roles"]:
+        group = role["spec"]["leaderWorkerTemplate"]
+        assert group["size"] == 1
+        pod = group["workerTemplate"]["spec"]
+        server = pod["containers"][0]
+        assert server["resources"]["limits"]["nvidia.com/gpu"] == "2"
+        assert len(server["ports"]) == 2
+        assert "--all2all-backend=allgather_reducescatter" in server["args"][0]
+        assert "deep_gemm" not in server["args"][0] and "deepseek_v3" not in server["args"][0]
+        assert pod["initContainers"][0]["args"] == ["--data-parallel-size=2"]
+    larger = plan(wideEpObjective="kv-headroom")
+    assert larger["summary"]["requestedAccelerators"] == 6
+    assert not larger["validation"]["errors"]
+    assert plan(wideEpObjective="invalid")["validation"]["errors"]
+    assert plan(prefillDataParallelSize=3, prefillWideEpRanksPerPod=2)["validation"]["errors"]
+    cluster["nodes"][0]["conditions"] = [
+        {"type": "Ready", "status": "True"},
+        {"type": "DiskPressure", "status": "True"},
+    ]
+    blocked = plan(wideEpObjective="min-accelerators")
+    assert any("diskPressure" in warning for warning in blocked["validation"]["warnings"])
+    assert any("node=0" in error for error in blocked["validation"]["errors"])

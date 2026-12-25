@@ -1,10 +1,11 @@
 import React from 'react';
 import { taskProgress } from './taskProgress';
+import { configurationSummary } from '../../model/capabilities.js';
 import { Activity, ArrowUpRight, CheckCircle2, CircleDashed, Clock3, Layers3, RotateCcw, Square, Trash2 } from 'lucide-react';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const active = new Set(['queued', 'running', 'rendering', 'deploying', 'benchmarking']);
-const guides = { 'optimized-baseline': 'Optimized baseline', 'pd-disaggregation': 'PD disaggregation', 'precise-prefix-cache-routing': 'Precise prefix routing', 'predicted-latency-routing': 'Predicted latency routing', 'predicted-latency-routing-slo': 'Predicted latency routing (SLO-aware)', 'tiered-prefix-cache': 'Tiered prefix cache' };
+const guides = { 'optimized-baseline': 'Optimized baseline', 'pd-disaggregation': 'PD disaggregation', 'precise-prefix-cache-routing': 'Precise prefix routing', 'predicted-latency-routing': 'Predicted latency routing', 'predicted-latency-routing-slo': 'Predicted latency routing (SLO-aware)', 'tiered-prefix-cache': 'Tiered prefix cache', 'wide-ep': 'Wide expert parallelism' };
 const finite = value => typeof value === 'number' && Number.isFinite(value);
 const number = value => new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 }).format(value);
 const unique = values => [...new Set(values.filter(Boolean))];
@@ -32,6 +33,7 @@ function facts(item) {
     const pReplica = config.prefill_replicas ?? prefill.replicaCount;
     return {
         guide: config.guide || item.deployment_configuration?.provider_ref,
+        deployment: item.deployment_configuration,
         model: modelName(config.model) || modelName(content.model),
         topology: pReplica != null ? `P ${pReplica}×TP${config.prefill_tensor_parallel_size ?? prefill.tensorParallelSize ?? '—'} · D ${replica ?? '—'}×TP${tp ?? '—'}` : replica != null || tp != null ? `${replica ?? '—'} replicas · TP${tp ?? '—'}` : null,
         benchmark: item.benchmark || config.benchmark || {},
@@ -52,7 +54,11 @@ export default function EvaluationTaskCard({ task, onOpen, onAction }) {
     const cases = Array.isArray(task.cases) ? task.cases : [];
     const configurationFacts = cases.filter(item => item.kind !== 'baseline').map(facts);
     const models = unique([...configurationFacts.map(item => item.model), modelName(task.model), modelName(task.model_name), ...cases.map(item => modelName(item.model_name) || modelName(item.model)), ...(task.readyDeployments || []).map(item => modelName(item.model) || modelName(item.model_name))]);
-    const guideNames = unique(configurationFacts.map(item => guides[item.guide] || item.guide));
+    const guideNames = unique(configurationFacts.map(({ guide, deployment }) => {
+        const label = guides[guide] || guide;
+        return deployment?.content?.guideComposition || guide === 'wide-ep'
+            ? configurationSummary({ deployable_configuration: deployment }, { label }).guide : label;
+    }));
     const benchmarks = workflow && cases.length ? cases.map(item => facts(item).benchmark) : [task.benchmark || task];
     const traffic = benchmarks.map(workloadFacts);
     const workloads = unique(traffic.map(item => item.label));

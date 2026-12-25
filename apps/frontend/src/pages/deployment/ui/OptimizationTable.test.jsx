@@ -14,7 +14,7 @@ const plan = {
         choice('prefix_cache'),
         choice('chunked_prefill', { label: 'Chunked prefill', checked: false, intended: false, reason: 'Turned off by you.' }),
         choice('external_kv_cache', { label: 'KV cache offload' }),
-        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts combined serving is faster.' }),
+        choice('pd_disaggregation', { auto: true, intended: false, reason: 'AIC predicts aggregated serving is faster.' }),
     ],
     decisions: [
         { capability_id: 'prefix_routing', status: 'enabled', reason: 'Established by final manifest.' },
@@ -65,8 +65,16 @@ test('P/D checkbox reflects whether the plan established the split topology', ()
 test('unchecked plans report pending checks and Agentic reports unselected optimizations neutrally', () => {
     const pending = optimizationRows({ ...plan, validation: { status: 'planning_checked' } }, null);
     assert.equal(pending.find(row => row.id === 'external_kv_cache').state, 'Checks pending');
-    const agentic = optimizationRows({ ...plan, decisions: [] }, null, 'agentic');
-    assert.equal(agentic.find(row => row.id === 'pd_disaggregation').state, 'Not selected');
+    const agenticPlan = { ...plan, decisions: [] };
+    const agentic = optimizationRows(agenticPlan, null, 'agentic');
+    for (const id of ['external_kv_cache', 'pd_disaggregation']) {
+        const row = agentic.find(item => item.id === id);
+        assert.equal(row.state, 'Not selected');
+        assert.equal(row.checked, false);
+    }
+    const html = renderToStaticMarkup(<OptimizationTable plan={agenticPlan} mode="agentic" candidate={null} onOpen={() => {}} onToggle={async () => true} />);
+    assert.match(html, /aria-label="Enable KV cache offload"/);
+    assert.doesNotMatch(html, /aria-label="Disable KV cache offload"/);
 });
 
 test('legacy plans without choices fall back to forbidden features', () => {
@@ -79,12 +87,13 @@ test('P/D CPU offload remains selectable while source validation is pending', ()
     const candidate = { provider_ref: 'pd-disaggregation', prefill_replicas: 1, replicas: 1, native_cpu_cache_gib: 8 };
     const pending = { ...plan, validation: { status: 'planning_checked' } };
     const row = optimizationRows(pending, candidate).find(item => item.id === 'external_kv_cache');
-    assert.equal(row.checked, false);
+    assert.equal(row.checked, true);
+    assert.equal(row.state, 'Checks pending');
     assert.equal(row.toggleable, true);
     assert.notEqual(row.configurable, false);
     assert.deepEqual(row.parameters, [['CPU cache', '8 GiB per replica']]);
     const html = renderToStaticMarkup(<OptimizationTable plan={pending} candidate={candidate} onOpen={() => {}} onToggle={async () => true} />);
-    assert.match(html, /aria-label="Enable KV cache offload"/);
+    assert.match(html, /aria-label="Disable KV cache offload"/);
     assert.match(html, /aria-label="Adjust KV cache offload"/);
     assert.doesNotMatch(html, /automatically disabled for P\/D deployments/);
     assert.equal(optimizationRows(plan, { replicas: 1, native_cpu_cache_gib: 8 }).find(item => item.id === 'external_kv_cache').toggleable, true);
@@ -103,7 +112,7 @@ test('the table lists every optimization with a checkbox and explains the ones n
     const cacheCheckbox = table.match(/<input[^>]*aria-label="Enable KV cache offload"[^>]*>/)?.[0];
     assert.ok(cacheCheckbox);
     assert.doesNotMatch(cacheCheckbox, /checked=""/);
-    assert.match(table, /Not needed[\s\S]*AIC predicts combined serving is faster\./);
+    assert.match(table, /Not needed[\s\S]*AIC predicts aggregated serving is faster\./);
     assert.doesNotMatch(table, />Status<|>Why<|Turn on/);
     assert.doesNotMatch(html, /is not used in this plan|role="dialog"/);
 });
@@ -114,6 +123,28 @@ test('the compact corner list shows only optimization names and settings', () =>
     assert.match(html, /aria-label="Adjust Chunked prefill"/);
     assert.match(html, /Show optimizations in the center/);
     assert.doesNotMatch(html, /<table|type="checkbox"|Parameters/);
+});
+
+test('enabled KV transport counts separately until Prefill / Decode separation is enabled', () => {
+    const transport = { capability_id: 'kv-transport', label: 'KV transport', status: 'enabled' };
+    const parent = 'pd_disaggregation';
+    for (const [state, selection] of [
+        ['Off', { requirements: { forbidden_features: [parent] } }],
+        ['Auto: off', { optimization_choices: [choice(parent, { auto: true, intended: false })] }],
+        ['Degraded', {}],
+    ]) {
+        const standalone = { validation: plan.validation, ...selection, decisions: [transport] };
+        const rows = optimizationRows(standalone, null);
+        assert.equal(rows.find(row => row.id === parent).state, state);
+        assert.equal(rows.find(row => row.id === transport.capability_id)?.state, 'Enabled');
+        assert.match(renderToStaticMarkup(<OptimizationTable compact plan={standalone} />), />1\/6</);
+    }
+
+    const grouped = { validation: plan.validation, decisions: [{ capability_id: parent, status: 'enabled' }, transport] };
+    const rows = optimizationRows(grouped, null);
+    assert.deepEqual(rows.find(row => row.id === parent).children.map(row => row.id), ['kv-transport']);
+    assert.match(renderToStaticMarkup(<OptimizationTable compact plan={grouped} />), />1\/5</);
+    assert.match(renderToStaticMarkup(<OptimizationTable plan={grouped} />), /1 of 5 optimizations enabled/);
 });
 
 test('recipe-controlled capabilities expose settings instead of enabled no-op checkboxes', () => {
@@ -143,4 +174,44 @@ test('automatic scaling is excluded from the optimizations table and tracked via
         assert.ok(!ids.includes('autoscaling') && !ids.includes('scaling') && !ids.some(id => id.startsWith('guide:workload-autoscaling/')));
         assert.equal(isPlanAutoscalingEnabled(scaledPlan), autoscalingEnabled);
     }
+});
+
+test('Agentic default draft aligns planned optimizations with candidate before resource checks', () => {
+    const candidate = { id: 'draft-1', provider_ref: 'optimized-baseline', replicas: 1, tensor_parallel_size: 1, prefix_routing: true, native_cpu_cache_gib: 8 };
+    const draftPlan = {
+        validation: { status: 'planning_checked' },
+        requirements: { forbidden_features: [] },
+        decisions: [
+            { capability_id: 'prefix_routing', status: 'enabled', reason: 'Included in the selected provider configuration.' },
+            { capability_id: 'prefix_cache', status: 'unknown', reason: 'Pinned source runtime flags must be inspected during resource generation.' },
+            { capability_id: 'chunked_prefill', status: 'unknown', reason: 'Pinned source runtime flags must be inspected during resource generation.' },
+            { capability_id: 'external_kv_cache', status: 'unknown', reason: 'Planned within the discovered host-memory budget.' },
+            { capability_id: 'pd_disaggregation', status: 'alternative', reason: 'Available in a candidate alternative.' },
+        ],
+    };
+    const rows = Object.fromEntries(optimizationRows(draftPlan, candidate, 'agentic').map(row => [row.id, row]));
+    assert.equal(rows.prefix_routing.checked, true);
+    assert.equal(rows.prefix_routing.state, 'Enabled');
+    assert.equal(rows.prefix_cache.checked, true);
+    assert.equal(rows.prefix_cache.state, 'Checks pending');
+    assert.equal(rows.chunked_prefill.checked, true);
+    assert.equal(rows.chunked_prefill.state, 'Checks pending');
+    assert.equal(rows.external_kv_cache.checked, true);
+    assert.equal(rows.external_kv_cache.state, 'Checks pending');
+    assert.deepEqual(rows.external_kv_cache.parameters, [['CPU cache', '8 GiB per replica']]);
+    assert.equal(rows.pd_disaggregation.checked, false);
+    assert.equal(rows.pd_disaggregation.state, 'Not selected');
+
+    const html = renderToStaticMarkup(<OptimizationTable plan={draftPlan} candidate={candidate} mode="agentic" onOpen={() => {}} onToggle={async () => true} />);
+    assert.match(html, /4 of 5 optimizations planned \(checks pending\)\./);
+    assert.match(html, /aria-label="Disable KV cache offload"[^>]*checked=""|checked=""[^>]*aria-label="Disable KV cache offload"/);
+
+    const forbiddenPlan = {
+        ...draftPlan,
+        requirements: { forbidden_features: ['prefix_cache'] },
+        decisions: draftPlan.decisions.map(item => item.capability_id === 'prefix_cache' ? { ...item, status: 'user_disabled' } : item),
+    };
+    const forbiddenRow = optimizationRows(forbiddenPlan, candidate, 'agentic').find(row => row.id === 'prefix_cache');
+    assert.equal(forbiddenRow.checked, false);
+    assert.equal(forbiddenRow.state, 'Off');
 });

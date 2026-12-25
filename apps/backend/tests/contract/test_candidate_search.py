@@ -216,8 +216,8 @@ def test_support_preserves_load_target_and_upstream_token_defaults(monkeypatch, 
     assert response.status_code == 200
     assert response.json() == result.model_dump(mode="json")
     payload = support.call_args.args[0]
-    assert payload.mean_input_tokens == 4000
-    assert payload.mean_output_tokens == 1000
+    assert payload.mean_input_tokens == 4096
+    assert payload.mean_output_tokens == 256
     assert getattr(payload, f"target_{field}") == 10
 
 

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from datetime import UTC, datetime
 
@@ -15,7 +16,12 @@ from llm_d_lens.cluster import registry
 from llm_d_lens.cluster.sessions import require_active_session
 from llm_d_lens.configuration.decision_engine import CAPABILITY_ALIASES, applied_optimization_choices, pd_auto_choice
 from llm_d_lens.configuration.guide_composition import has_precise_router_policy
-from llm_d_lens.configuration.manifest_facts import _invocation_tokens, _option, workload_roles
+from llm_d_lens.configuration.manifest_facts import (
+    _invocation_tokens,
+    _option,
+    is_model_server_container,
+    workload_roles,
+)
 from llm_d_lens.configuration.models import RenderRequest
 from llm_d_lens.configuration.plan_models import DeploymentRequirements, OptimizationDecision
 from llm_d_lens.configuration.service import render_configuration
@@ -58,6 +64,23 @@ class SourcePlanRequest(BaseModel):
     revision: int = Field(ge=1)
     candidates: list[SourceProposal] = Field(min_length=1, max_length=40)
     compare: bool = False
+
+
+_ENV_REFERENCE = re.compile(r"\$\{?([A-Z][A-Z0-9_]*)\}?")
+
+
+def _option_value(container, tokens, names, label):
+    """Read a model-server option, resolving a `$NAME` reference to the container's own literal env value."""
+    value = _option(tokens, names, label)
+    match = _ENV_REFERENCE.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return value
+    entries = [
+        item for item in container.get("env") or [] if isinstance(item, dict) and item.get("name") == match.group(1)
+    ]
+    if len(entries) != 1 or not isinstance(entries[0].get("value"), str):
+        raise ValueError(f"{label}: {value} must be defined once as a literal value in the container environment.")
+    return entries[0]["value"]
 
 
 def bundle_documents(bundle):
@@ -114,15 +137,15 @@ def validate_memory(run, parsed, facts):
     cache_bytes = 0
     for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             group = workload["spec"].get("leaderWorkerTemplate", {})
             if group.get("size", 1) != 1 or group.get("leaderTemplate"):
                 raise ValueError("Model-memory planning supports single-node roles without a leader.")
             tokens = _invocation_tokens(container, "deployment capacity")
 
-            def number(flag, default, convert=int, tokens=tokens):
-                value = _option(tokens, {f"--{flag}"}, "deployment capacity")
+            def number(flag, default, convert=int, tokens=tokens, container=container):
+                value = _option_value(container, tokens, {f"--{flag}"}, "deployment capacity")
                 return convert(value) if value is not None else default
 
             result = evaluate_capacity(
@@ -259,13 +282,13 @@ def candidate_from_bundle(candidate: PlannedCandidate, bundle, *, parsed=None) -
         parsed = bundle_documents(bundle)
     for workload in workload_roles(parsed):
         for container in workload["pod"].get("containers", []):
-            if container.get("name") != "modelserver":
+            if not is_model_server_container(container):
                 continue
             role = "prefill" if workload["role"] == "prefill" else "decode"
             if role in roles:
                 raise ValueError("A shared deployment plan supports one serving workload per role.")
             tokens = _invocation_tokens(container, "rendered candidate")
-            roles[role] = (workload, tokens)
+            roles[role] = (workload, tokens, container)
             connector = json.loads(_option(tokens, {"--kv-transfer-config"}, "rendered candidate") or "{}")
             children = connector.get("kv_connector_extra_config", {}).get("connectors", [connector])
             for child in children:
@@ -285,36 +308,50 @@ def candidate_from_bundle(candidate: PlannedCandidate, bundle, *, parsed=None) -
         raise ValueError("A shared deployment plan requires an unambiguous source recipe matching the rendered roles.")
     for role in ("prefill", "decode"):
         prefix = "prefill_" if role == "prefill" else ""
-        workload, tokens = roles.get(role, ({}, []))
+        workload, tokens, container = roles.get(role, ({}, [], {}))
         values[f"{prefix}replicas"] = int(workload["replicas"]) * int(workload["slices"]) if workload else None
         values[f"{prefix}tensor_parallel_size"] = (
-            int(_option(tokens, {"--tensor-parallel-size"}, "rendered candidate") or 1) if workload else None
+            int(_option_value(container, tokens, {"--tensor-parallel-size"}, "rendered candidate") or 1)
+            if workload
+            else None
         )
-    tokens = roles["decode"][1]
+    tokens, container = roles["decode"][1], roles["decode"][2]
     values.update(
         native_cpu_cache_gib=next(iter(cache_capacities)) if len(cache_capacities) == 1 else None,
         prefix_routing=any(
             item["id"] == "affinity" and item["state"] == "configured" for item in bundle["optimizations"]["features"]
         ),
-        max_model_len=int(_option(tokens, {"--max-model-len"}, "rendered candidate") or candidate.max_model_len),
+        max_model_len=int(
+            _option_value(container, tokens, {"--max-model-len"}, "rendered candidate") or candidate.max_model_len
+        ),
         gpu_memory_utilization=float(
-            _option(tokens, {"--gpu-memory-utilization"}, "rendered candidate") or candidate.gpu_memory_utilization
+            _option_value(container, tokens, {"--gpu-memory-utilization"}, "rendered candidate")
+            or candidate.gpu_memory_utilization
         ),
         required_gpus=sum(bundle["validation"]["hardware"]["demand"].values()),
         score=None,
         score_source=None,
         slo_status="unknown",
         slo_confidence=0,
-        performance_estimate=None,
-        performance_estimate_source=None,
         evidence_ids=[],
         historical_benchmarks=[],
         allocatable_kv_cache_gib=None,
         per_request_kv_cache_gib=None,
         max_concurrent_requests=None,
     )
+    topology_matches = all(values[key] == getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS)
+    estimate_matches = (
+        values["provider_ref"] == candidate.provider_ref
+        and topology_matches
+        and values["native_cpu_cache_gib"] == candidate.native_cpu_cache_gib
+        and values["prefix_routing"] == candidate.prefix_routing
+        and values["max_model_len"] == candidate.max_model_len
+        and values["gpu_memory_utilization"] == candidate.gpu_memory_utilization
+    )
+    values["performance_estimate"] = candidate.performance_estimate if estimate_matches else None
+    values["performance_estimate_source"] = candidate.performance_estimate_source if estimate_matches else None
     if JOINT_SEARCH_ID in candidate.evidence_ids:
-        if any(values[key] != getattr(candidate, key) for key in JOINT_TOPOLOGY_FIELDS):
+        if not topology_matches:
             raise ValueError("The manifest changed a topology selected by joint recommendation.")
         expected_offloaded_roles = set(roles) if candidate.native_cpu_cache_gib is not None else set()
         if (
@@ -585,14 +622,6 @@ async def render_source_plan(service, run_id, payload, request):
         facts_seconds,
         time.perf_counter() - started,
     )
-    if (
-        service.get(run_id) is not original
-        or original.configuration_plan is not original_plan
-        or original.revision != payload.revision
-        or original.status != AgenticDeploymentStatus.AWAITING_APPROVAL
-        or run_id in service._approving
-    ):
-        raise ValueError("The plan changed during rendering; retry the current revision.")
     if not accepted:
         raise ValueError("No composition passed: " + "; ".join(dict.fromkeys(item["reason"] for item in rejected)))
     winner = original.selected_candidate.id
@@ -634,7 +663,25 @@ async def render_source_plan(service, run_id, payload, request):
         else list(candidates)
     )
     run.candidates = [updated.get(key, candidates[key]) for key in candidate_ids]
-    selected = updated[winner]
+    cluster_snapshot = getattr(refreshed, "cluster_snapshot", None)
+    if not isinstance(cluster_snapshot, dict):
+        cluster_snapshot = original.planning_cluster_snapshot or {}
+    run.candidates = await service._estimate_comparison_candidates(
+        original.request.model,
+        run.candidates,
+        original.request.planning_facts,
+        cluster_snapshot.get("hardware") or {},
+        selected_id=winner,
+    )
+    if (
+        service.get(run_id) is not original
+        or original.configuration_plan is not original_plan
+        or original.revision != payload.revision
+        or original.status != AgenticDeploymentStatus.AWAITING_APPROVAL
+        or run_id in service._approving
+    ):
+        raise ValueError("The plan changed during rendering; retry the current revision.")
+    selected = next(item for item in run.candidates if item.id == winner)
     run.selected_candidate = service._agentic_candidate(selected)
     if winner != original.selected_candidate.id:
         run.decision_evidence_ids = list(selected.evidence_ids)
@@ -669,6 +716,11 @@ async def render_source_plan(service, run_id, payload, request):
             update={
                 **decision_update,
                 "candidate_id": winner,
+                "alternative_reasons": {
+                    identifier: reason
+                    for identifier, reason in run.decision.alternative_reasons.items()
+                    if winner == original.selected_candidate.id and identifier in accepted
+                },
                 "fallback_candidate_ids": (
                     reviewed_ranking[1:]
                     if reviewed_ranking is not None

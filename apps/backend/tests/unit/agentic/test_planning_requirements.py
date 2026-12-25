@@ -18,7 +18,7 @@ from llm_d_lens.agentic.benchmark_evidence import (
     historical_query_context,
 )
 from llm_d_lens.agentic.benchmark_evidence import WorkloadProfile as BenchmarkWorkloadProfile
-from llm_d_lens.agentic.generator import AICandidateGenerator, _aic_prediction_satisfies_slo
+from llm_d_lens.agentic.generator import AICandidateGenerator
 from llm_d_lens.agentic.planner import (
     AICCandidatePrediction,
     DeterministicPlanner,
@@ -191,8 +191,7 @@ def test_p95_only_does_not_invent_a_mean():
 
 def test_explicit_p95_not_treated_as_an_unspecified_aic_statistic():
     facts = AICandidateGenerator._apply_preference_constraints(PlanningFacts(16, 80, 2), "P95 TTFT < 2s")
-    prediction = AICCandidatePrediction(mode="agg", tensor_parallel_size=1, replicas=1, ttft_ms=1000)
-    assert not _aic_prediction_satisfies_slo(facts, prediction)
+    assert not latency_target_passes(facts, "ttft", 1000)
     assert latency_target_passes(facts, "ttft", 1000, statistic="p95")
 
 
@@ -505,8 +504,7 @@ def test_generator_enriches_verified_homogeneous_mcp_hardware_and_model(availabl
 
 
 @pytest.mark.parametrize("operator,passes", [("<", False), ("<=", True)])
-def test_strict_latency_operator_is_enforced_by_aic_and_planner(operator, passes):
+def test_strict_latency_operator_is_enforced_by_planner(operator, passes):
     facts = AICandidateGenerator._apply_preference_constraints(PlanningFacts(16, 80, 2), f"TTFT {operator} 2s")
     prediction = AICCandidatePrediction(mode="agg", tensor_parallel_size=1, replicas=1, ttft_ms=2000)
-    assert _aic_prediction_satisfies_slo(facts, prediction) is passes
     assert DeterministicPlanner._aic_slo_passes(facts, prediction) is passes

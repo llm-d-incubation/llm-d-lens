@@ -18,7 +18,7 @@ import {
 import EvaluationConfigurationEditor from "./EvaluationConfigurationEditor";
 import BenchmarkInputs from "./evaluation/BenchmarkInputs";
 import EvaluationPlan from "./evaluation/EvaluationPlan";
-import { benchmarkIssues, benchmarkScenario, configurationContextLimit, SLICE_SWEEP_SHARED_PREFIX, SLICE_SWEEP_SLO, sliceSweepIssues } from "../model/benchmarkSettings";
+import { benchmarkIssues, benchmarkScenario, configurationContextLimit, fitRecommendedLengths, SLICE_SWEEP_SHARED_PREFIX, SLICE_SWEEP_SLO, sliceSweepIssues } from "../model/benchmarkSettings";
 import { Badge, Button, Modal, Spinner } from "../../../shared/ui";
 import { PageHeading } from "../../../shared/ui/PageHeader";
 import { StorageVolumeSelect } from "../../../shared/ui/StorageVolumeSelect";
@@ -257,7 +257,7 @@ function configurationFacts(artifact, provider) {
         tp,
         prefillReplicas,
         prefillTp,
-        gpu: replicas * tp + prefillReplicas * prefillTp,
+        gpu: artifact?.deployable_configuration?.provenance?.requested_accelerators ?? replicas * tp + prefillReplicas * prefillTp,
         runtime: content.runtime?.modelServer || content.runtime?.backend || "vLLM",
         blockSize: content.customParameters?.find?.((item) => item.name === "block-size")?.value
             || content.custom_parameters?.find?.((item) => item.name === "block-size")?.value,
@@ -589,10 +589,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         setLoading(true);
         setCatalog([]);
         setEditorResources(null);
-        const catalogRequest = loadGuideCatalog({ clusterId: selectedClusterId }).catch((error) => {
+        const catalogRequest = selectedClusterId ? loadGuideCatalog({ clusterId: selectedClusterId }).catch((error) => {
             catalogError = error.message || "Unable to load cluster guides";
             return { guides: [] };
-        });
+        }) : Promise.resolve({ guides: [] });
         Promise.all([catalogRequest, loadConfigurationCapabilities(), loadConfigurationArtifacts(), listModelNames().catch(() => [])])
             .then(([guideCatalog, capabilities, savedArtifacts, services]) => {
                 if (!active) return;
@@ -605,7 +605,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                 setModelServices(services || []);
                 setTargetId(services?.[0]?.id || "");
                 setTemplate((current) => guides.some((guide) => guide.id === current) ? current : guides[0]?.id || "");
-                if (startWithConfiguration) {
+                const reuseClone = returningIntent?.cloned_benchmark && savedArtifacts?.some(
+                    (artifact) => returningIntent.selected_artifact_ids?.includes(artifact.artifact_id),
+                );
+                if (startWithConfiguration && !reuseClone) {
                     const initialArtifact = (savedArtifacts || []).find((item) => item.artifact_id === returningIntent?.initial_artifact_id) || null;
                     const guideId = initialArtifact?.deployable_configuration?.provider_ref || returningIntent?.workloads?.[0]?.guide || guides[0]?.id || "";
                     setConfigurationEditor({ guideId, mode: initialArtifact ? "clone" : "defaults", artifact: initialArtifact, key: `model-market-${Date.now()}` });
@@ -740,8 +743,9 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const sharedContext = { entrySource, cluster: clusterLoading ? {} : cluster, clusterHardware, refreshClusterHardware, cachedRuntimeImages, model: sharedModel, modelSource, modelPath: modelSource === 'auto-cache' ? storageVolumes.find((item) => item.id === storageVolumeId)?.localDisk?.hostPath || '' : modelPath, storageVolumeId, modelServer: sharedRuntime, deploymentName, imageMode, image: runtimeImage, imageTouched, imageOverride: runtimeImageOverride, buildSourceUrl, storageVolume: storageVolumes.find((item) => item.id === storageVolumeId), cacheValidation, replicas: returningIntent?.workloads?.[0]?.replicas, tensorParallelSize: returningIntent?.workloads?.[0]?.tensor_parallel_size, maxModelLen: returningIntent?.runtime?.max_model_len };
     const compatibleSavedArtifacts = artifacts.filter((item) => matchesEvaluationSetup(item, sharedContext));
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
+    const contextLimit = targetMode === 'configurations' ? configurationContextLimit(selectedArtifacts) : 0;
     const sloAware = targetMode === 'configurations' && selectedArtifacts.some(item => artifactContent(item).guideSettings?.predictedLatencyMode === 'slo-aware');
-    const recommendedBenchmark = benchmarkFor(sloAware ? providers.get('predicted-latency-routing-slo') || provider : provider);
+    const recommendedBenchmark = fitRecommendedLengths(benchmarkFor(sloAware ? providers.get('predicted-latency-routing-slo') || provider : provider), contextLimit);
     const effectiveBenchmark = customBenchmark || recommendedBenchmark;
     const tests = suiteScenarios.length ? suiteScenarios : [benchmarkScenario(effectiveBenchmark, slaTargets)];
     const benchmarkErrors = [
@@ -750,7 +754,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             test.benchmark.harness !== 'inference-perf' || !(test.benchmark.matrix?.length || test.benchmark.shared_prefix))
             ? ['SLO-aware evaluation requires a streaming inference-perf matrix or shared-prefix workload with positive request budgets.'] : []),
         ...(targetMode === 'configurations' && selectedArtifacts.length > MAX_EVALUATION_CONFIGURATIONS ? [`An Evaluation supports at most ${MAX_EVALUATION_CONFIGURATIONS} configurations. Remove configurations before continuing.`] : []),
-        ...benchmarkIssues(effectiveBenchmark, slaTargets, configurationContextLimit(selectedArtifacts)),
+        ...benchmarkIssues(effectiveBenchmark, slaTargets, contextLimit),
         ...(targetMode === "configurations" ? sliceSweepIssues(selectedArtifacts, effectiveBenchmark, slaTargets) : []),
     ];
     const selectionFor = artifact => optimizationSelections[artifact.artifact_id] || ['full'];
@@ -760,7 +764,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     });
     const runCount = targetMode === "existing" ? tests.length : selectedArtifacts.reduce((sum, artifact) => sum + selectionFor(artifact).length, 0) * tests.length;
     const artifactSummaries = configurationPage.pagedItems.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
-    const preservedCloneRef = useRef(Boolean(returningIntent?.cloned_benchmark));
+    const clonedGuideRef = useRef(returningIntent?.cloned_benchmark ? template : null);
 
     useEffect(() => {
         let active = true;
@@ -769,10 +773,9 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     }, []);
 
     useEffect(() => {
-        if (preservedCloneRef.current) {
-            preservedCloneRef.current = false;
-            return;
-        }
+        // The catalog and providers arrive asynchronously. Keep the cloned workload until the Guide changes.
+        if (clonedGuideRef.current === template) return;
+        clonedGuideRef.current = null;
         setCustomBenchmark(null);
         setWorkloadMode("profile");
         const nextGuide = catalog.find((item) => item.id === template);
@@ -1408,8 +1411,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         setWorkloadMode(mode);
         setCustomBenchmark((previous) => {
             const current = baseBenchmark || previous || recommendedBenchmark;
+            const shareGptChat = mode === "dataset" && current.harness !== "aiperf" && !current.dataset_source;
+            const outputLimit = Math.min(128, Math.floor(contextLimit / 4));
             return ({
             ...current,
+            ...(shareGptChat ? { api_type: "chat", ignore_eos: false } : {}),
             workload: ["matrix", "shared-prefix", "dataset"].includes(mode) ? "sanity_random.yaml" : current.workload,
             matrix: mode === "matrix" ? current?.matrix?.length ? current.matrix : baseBenchmark?.matrix?.length ? baseBenchmark.matrix : [{ isl: 1024, osl: 128 }] : [],
             concurrency_stages: mode === "matrix" ? current?.concurrency_stages?.length ? current.concurrency_stages : baseBenchmark?.concurrency_stages?.length ? baseBenchmark.concurrency_stages : [{ concurrency: 1, num_requests: 32 }] : [],
@@ -1420,6 +1426,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             } : null,
             dataset_source: mode === "dataset" ? current?.dataset_source || {
                 kind: "sharegpt", dataset_name: "sharegpt", duration_seconds: 60, concurrency: 4,
+                ...(shareGptChat && outputLimit > 0 ? { max_input_tokens: contextLimit - outputLimit, max_output_tokens: outputLimit } : {}),
             } : null,
             workload_yaml: mode === "yaml" ? current?.workload_yaml || "load:\n  type: constant\n  stages:\n    - rate: 1\n      duration: 30\napi:\n  type: completion\n  streaming: true\ndata:\n  type: random\n  input_distribution: {min: 1024, max: 1024, mean: 1024, std_dev: 0}\n  output_distribution: {min: 128, max: 128, mean: 128, std_dev: 0}\n" : null,
         }); });
@@ -1641,7 +1648,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                                 {openMenuId === item.artifact_id && <div onClick={(event) => event.stopPropagation()} className="absolute right-3 top-12 z-20 w-36 rounded-lg border border-slate-700 bg-slate-950 p-1 text-xs shadow-xl"><button disabled={Boolean(cloningArtifactId)} onClick={() => cloneArtifact(item)} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800 disabled:opacity-40">{cloningArtifactId === item.artifact_id ? "Cloning…" : "Clone identical"}</button>{index > 0 && <button onClick={() => { setArtifactIds((current) => [item.artifact_id, ...current.filter((id) => id !== item.artifact_id)]); setTemplate(item.deployable_configuration?.provider_ref || template); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800">Use as Primary</button>}<button onClick={() => { setArtifactIds((current) => current.filter((id) => id !== item.artifact_id)); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left text-rose-300 hover:bg-rose-500/10">Remove from task</button></div>}
                                 <dl className="mt-auto grid grid-cols-2 gap-2 pt-4 text-[10px]">{[
                                     ['Topology', facts.topology], ['Accelerators', facts.gpu || '—'],
-                                    ['Max context', decode.maxModelLen || decode.max_model_len || content.model?.maxModelLen ? Number(decode.maxModelLen || decode.max_model_len || content.model?.maxModelLen).toLocaleString() : '—'],
+                                    ['Max context', (configurationContextLimit([item]) || null)?.toLocaleString() || '—'],
                                     ['Max sequences', decode.maxNumSeqs || decode.max_num_seqs || content.customParameters?.find((parameter) => parameter.name === 'max-num-seqs')?.value || '—'],
                                     ['Block size', facts.blockSize || 'Guide default'],
                                 ].map(([label, value]) => <div key={label} className="rounded-lg border border-slate-800/70 bg-theme-bg dark:bg-black/15 px-2.5 py-2"><dt className="text-[8px] uppercase tracking-wide text-slate-600">{label}</dt><dd className="mt-0.5 truncate font-semibold text-slate-200" title={String(value)}>{value}</dd></div>)}</dl>

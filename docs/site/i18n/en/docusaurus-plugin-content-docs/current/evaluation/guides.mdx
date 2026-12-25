@@ -18,6 +18,7 @@ subsequent choices must be compatible with the selected Guide. Use **Reset to ba
 | Separate input processing from token generation | **PD Disaggregation** | P/D versus an aggregated deployment with the same accelerator budget |
 | Route repeated prompts to instances that cache them | **Precise Prefix Cache Routing** | Precise versus **Optimized Baseline** |
 | Reuse cached prefixes that no longer fit in device memory | **Tiered Prefix Cache** | CPU offload versus **HBM-only baseline** |
+| Distribute experts and DP ranks across workers | **Wide Expert Parallelism** | Wide-EP versus an aggregated deployment with the same accelerator budget |
 | Route on a trained per-request latency predictor | **Predicted Latency Routing** | Predicted latency versus **Kubernetes Service** and **Optimized Baseline** |
 
 ## Create a Guide configuration
@@ -79,6 +80,52 @@ when deciding whether the configuration reduced repeated computation.
 The configuration editor supports CPU offload, not filesystem offload.
 If the repeated prefixes already fit in device memory, increase the prefix groups
 or shared-prefix length to test whether CPU caching helps under pressure.
+
+## Test wide expert parallelism
+
+1. In **Evaluation → New Task**, choose **Design configurations**, a cluster and a cached
+   mixture-of-experts model. In **Guide**, select **Wide-EP** directly to replace
+   **Optimized Baseline**. Compatible add-ons stay selected. Once the official vLLM template
+   check finishes, the menu shows the available combinations near the top.
+   **Tiered Prefix Cache** adds native CPU offload. On split templates it preserves
+   the built-in NIXL transport. **Precise Prefix Cache Routing** requires one local
+   DP rank per pod. You can select both add-ons when the template supports them.
+   A single-pool source cannot add P/D. Templates with separate prefill and decode
+   pools show P/D as already selected. Disabled options explain the restriction.
+   Use **Add another configuration** for a separate comparison run.
+   In **Wide-EP topology**, **Guide defaults** keeps the original layout. Choose
+   **Fewest accelerators** or **More KV cache headroom** to size from estimated
+   model memory and the selected card budget. You can override DP/EP ranks, TP
+   per rank, ranks per Pod and replicas for each available role. DP ranks must
+   divide evenly into Pods. For a two-role source with eight local rank ports,
+   setting both roles to 2 DP ranks, TP 1, 2 ranks per Pod and 1 replica requests
+   four cards total. Check the memory estimate and per-node availability before starting.
+2. Check the source revision. Some versions use separate prefill and decode workers. Others
+   use a single worker group across nodes. For a source that requests RDMA, leave
+   **Cache & network → RDMA NICs per pod** blank to keep its default, or enter a positive integer.
+   Lens preserves the source's transport settings. On B60, the hardware profile fills in missing
+   oneCCL collective settings. The `direct` algorithm can run over the `verbs` provider. B60 workers
+   that request RDMA also default to `CCL_ENABLE_SYCL_KERNELS=0`. Monitor generation throughput
+   on each DP rank during the run to detect stalls.
+   Explicit Guide values and user overrides take precedence. Leave **RDMA NIC MTU** blank
+   to let Lens select a common MTU for a multi-node worker group when the cluster reports
+   mixed values. If Lens cannot find enough matching nodes, check the warning before starting.
+   To filter for a specific MTU, enter its value. Lens does not change host networking.
+   Verify cross-node connectivity. Click
+   **Generate YAML** and check TP, DP, accelerator totals and NIC requests. The memory estimate
+   uses the configured weight precision and assumes even expert sharding. Verify actual memory
+   use after startup. Use **Full Guide** to test the deployment on its own. For a
+   comparison, add an aggregated baseline with the same accelerator budget and select **Direct vLLM**.
+3. Use distinct, non-shared-prefix prompts sent concurrently so no single DP rank is pinned by
+   prefix-cache affinity. In **Benchmark**, use **Manual stages**, for example 32 requests at
+   concurrency 8 followed by 64 at concurrency 32. Review the plan and click **Start Evaluation**.
+4. Check per-rank load, TTFT and ITL. For separate roles, also check P/D routing and KV transfer.
+   To confirm RDMA on an aggregated group, check allocated NICs, the collective runtime's selected
+   transport and traffic counters on the assigned NICs during the run. Successful HTTP requests
+   alone cannot verify the transport.
+5. To repeat a single-workload run, open its results and click **Clone**. If the saved configuration
+   is available, the wizard reuses it with the original benchmark. Check **YAML** for any NIC
+   selectors and confirm the dataset and concurrency in **Benchmark** before starting the new run.
 
 ## Test predicted latency routing
 

@@ -234,6 +234,125 @@ def precise_donor_manifest(block_size=64):
     ]
 
 
+def test_wide_ep_shell_preserves_dynamic_ranks_and_composes_both_donors():
+    import yaml
+
+    from llm_d_lens.configuration.guide_composition import (
+        compose_precise_routing_servers,
+        composition_servers,
+        wide_ep_composition,
+    )
+    from llm_d_lens.configuration.guide_settings import validate_configuration_extensions
+    from llm_d_lens.deploy.guide_runtime import runtime_argument
+
+    docs = manifest()
+    group = docs[0]
+    group["kind"] = "LeaderWorkerSet"
+    pod = group["spec"].pop("template")
+    pod["metadata"] = {"labels": {"llm-d.ai/guide": "wide-ep", "llm-d.ai/role": "decode"}}
+    group["spec"]["leaderWorkerTemplate"] = {"size": 2, "workerTemplate": pod}
+    server = pod["spec"]["containers"][0]
+    server["ports"] = [{"name": "modelserver", "containerPort": 8200}]
+    server["command"] = ["/bin/bash", "-euo", "pipefail", "-c"]
+    server["args"] = [
+        "START_RANK=$(( ${LWS_WORKER_INDEX:-0} * DP_SIZE_LOCAL ))\n"
+        "exec vllm serve example/model --block-size 64 --enable-expert-parallel "
+        "--data-parallel-start-rank ${START_RANK} --data-parallel-size $((LWS_GROUP_SIZE * DP_SIZE_LOCAL))"
+    ]
+    assert "pd-disaggregation" in wide_ep_composition(docs)["blocked"]
+    server["env"] = [{"name": "DP_SIZE_LOCAL", "value": "2"}]
+    assert "precise-prefix-cache-routing" in wide_ep_composition(docs)["blocked"]
+    server["env"][0]["value"] = "1"
+    precise = precise_donor_manifest()
+    args = composition_servers(precise)[0][1]["args"]
+    args[-1] = args[-1].replace("$(POD_IP):$(POD_PORT)@", "")
+    result = compose_precise_routing_servers(docs, precise, model="example/model")
+    result = compose_native_cpu_cache(result, donor(), guide="wide-ep", capacity_gib=4)
+    assert result[-1]["spec"]["ports"][0]["targetPort"] == "modelserver"
+    worker = composition_servers(result)[0][1]
+    assert worker["command"] == server["command"]
+    assert runtime_argument(worker, "data-parallel-size") == "$((LWS_GROUP_SIZE * DP_SIZE_LOCAL))"
+    assert runtime_argument(worker, "data-parallel-start-rank") == "${START_RANK}"
+    events = json.loads(runtime_argument(worker, "kv-events-config"))
+    assert events["topic"] == "kv@example/model"
+    assert events["endpoint"] == "tcp://*:$((5556 - START_RANK))"
+    assert events["replay_endpoint"] == "tcp://*:$((5559 - START_RANK))"
+    assert "--enable-scale-out" in worker["args"][0]
+    assert json.loads(runtime_argument(worker, "kv-transfer-config"))["kv_connector"] == "OffloadingConnector"
+    assert "--kv-events-config" not in server["args"][0]
+    content = {
+        "officialGuide": {"source": {"guide": "wide-ep"}},
+        "guideComposition": {"precisePrefixRouting": True, "nativeCpuCacheGiB": 4},
+    }
+    validate_configuration_extensions(content, yaml.safe_dump_all(result))
+    with pytest.raises(ValueError, match="KV|kv-events"):
+        validate_configuration_extensions(content, yaml.safe_dump_all(docs))
+
+
+def test_wide_ep_split_source_keeps_nixl_and_rejects_unsupported_transports():
+    from llm_d_lens.configuration.guide_composition import composition_servers, wide_ep_composition
+    from llm_d_lens.deploy.guide_runtime import runtime_argument
+
+    source = pd_manifest()
+    for doc in source:
+        worker = doc["spec"].pop("template")
+        doc["kind"] = "LeaderWorkerSet"
+        doc["spec"]["leaderWorkerTemplate"] = {"workerTemplate": worker}
+    assert wide_ep_composition(source) == {"splitRoles": True, "blocked": {}}
+    output = compose_native_cpu_cache(source, donor(), guide="wide-ep", capacity_gib=8)
+    for workload, server in composition_servers(output):
+        connector = json.loads(runtime_argument(server, "kv-transfer-config"))
+        assert connector["kv_connector"] == "MultiConnector"
+        assert connector["kv_connector_extra_config"]["connectors"][0]["kv_connector"] == "NixlConnector"
+        assert workload["pod"]["initContainers"]
+    composition_servers(source)[0][1]["args"][-1] = '{"kv_connector":"Other"}'
+    assert "tiered-prefix-cache" in wide_ep_composition(source)["blocked"]
+    with pytest.raises(ValueError, match="transport"):
+        compose_native_cpu_cache(source, donor(), guide="wide-ep", capacity_gib=8)
+    server = composition_servers(source)[0][1]
+    server["command"] = ["bash", "-c"]
+    server["args"] = ["unrecognized setup && vllm serve model"]
+    caps = wide_ep_composition(source)
+    assert caps["splitRoles"] is True
+    assert set(caps["blocked"]) == {"precise-prefix-cache-routing", "tiered-prefix-cache"}
+
+
+def test_wide_ep_split_shell_replaces_underscored_transfer_flag_without_losing_rank_or_role():
+    from llm_d_lens.configuration.guide_composition import composition_servers, wide_ep_composition
+    from llm_d_lens.deploy.guide_runtime import runtime_argument
+
+    source = pd_manifest()
+    roles = {"prefill": "kv_producer", "decode": "kv_consumer"}
+    for doc in source:
+        worker = doc["spec"].pop("template")
+        doc["kind"] = "LeaderWorkerSet"
+        doc["spec"]["leaderWorkerTemplate"] = {"workerTemplate": worker}
+        server = worker["spec"]["containers"][0]
+        connector = {"kv_connector": "NixlConnector", "kv_role": roles[doc["metadata"]["name"]]}
+        server["env"] = [{"name": "DP_SIZE_LOCAL", "value": "8"}]
+        server["command"] = ["bash", "-c"]
+        server["args"] = [
+            "START_RANK=$(( ${LWS_WORKER_INDEX:-0} * DP_SIZE_LOCAL ))\n"
+            "exec vllm serve example/model --data-parallel-start-rank $START_RANK "
+            f"--kv_transfer_config '{json.dumps(connector, indent=2)}' --enable-expert-parallel"
+        ]
+    caps = wide_ep_composition(source)
+    assert caps["splitRoles"] and set(caps["blocked"]) == {"precise-prefix-cache-routing"}
+    output = compose_native_cpu_cache(source, donor(), guide="wide-ep", capacity_gib=16)
+    for workload, server in composition_servers(output):
+        script = server["args"][0]
+        assert "--kv_transfer_config" not in script and script.count("--kv-transfer-config") == 1
+        assert runtime_argument(server, "data-parallel-start-rank") == "$START_RANK"
+        config = json.loads(runtime_argument(server, "kv-transfer-config"))
+        transport, cache = config["kv_connector_extra_config"]["connectors"]
+        assert transport["kv_connector"] == "NixlConnector"
+        assert transport["kv_role"] == config["kv_role"] == roles[workload["role"]]
+        assert cache["kv_connector"] == "OffloadingConnector"
+    worker = composition_servers(source)[0][1]
+    worker["args"][0] += " --kv-transfer-config='{}'"
+    assert "tiered-prefix-cache" in wide_ep_composition(source)["blocked"]
+
+
 def precise_router_values():
     return {
         "router": {
