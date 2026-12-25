@@ -1475,3 +1475,96 @@ async def test_cross_evaluation_comparison_reasons_and_deadline_cancellation(mon
     with pytest.raises(asyncio.CancelledError):
         await svc.recommend(request)
     assert svc._active == 0
+
+
+@pytest.mark.asyncio
+async def test_run_blis_disagg_search_early_stops_on_global_unsupported(tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis_mod
+    from llm_d_lens.estimate_tools.models import (
+        Candidate,
+        Configuration,
+        EffectiveConfiguration,
+        Evaluation,
+        Hardware,
+        MetricDefinition,
+        Model,
+        Objective,
+        Problem,
+        RecommendationRequest,
+        RecommendationSpace,
+        Role,
+        RoleSearchGrid,
+        RunControls,
+        SearchBudget,
+        Workload,
+    )
+
+    request = RecommendationRequest(
+        tools=["aisimulate", "blis"],
+        model=Model(name="Qwen/Qwen3-8B"),
+        hardware=Hardware(profile_id="intel-xpu", model="b60", nodes=1, devices_per_node=8),
+        configuration=Configuration(
+            mode="disagg",
+            engine="vllm",
+            roles=[Role(role="prefill", tp=1, replicas=1), Role(role="decode", tp=1, replicas=1)],
+        ),
+        workload=Workload(distribution="constant", input_tokens=512, output_tokens=128, concurrency=4),
+        objective=Objective(
+            metric=MetricDefinition(
+                name="output_tokens_per_sec",
+                unit="tokens/s",
+                statistic="mean",
+                formula="output_tokens_per_sec",
+                population="completed_requests",
+                window="simulated",
+            ),
+            direction="maximize",
+            tie_breaks=["device_count", "configuration_fingerprint"],
+        ),
+        budget=SearchBudget(max_evaluations=32, parallelism=2, wall_duration_s=30.0),
+        space=RecommendationSpace(
+            mode="find_configuration",
+            role_grids={
+                "prefill": RoleSearchGrid(tp=[1, 2], replicas=[1]),
+                "decode": RoleSearchGrid(tp=[1, 2], replicas=[1]),
+            },
+            prefix_routing=[False, True],
+        ),
+    )
+    calls = 0
+
+    class FakeBlis:
+        _DisaggSearchSpace = blis_mod._DisaggSearchSpace
+        _DisaggSearchRequest = blis_mod._DisaggSearchRequest
+        _TopologySearchResult = blis_mod._TopologySearchResult
+
+        async def _search_disaggregated(self, disagg_req, profile, temp_dir, cancel_event, *, prune_to_device_budget=False):
+            nonlocal calls
+            calls += 1
+            eff = EffectiveConfiguration.from_request(disagg_req)
+            ev = Evaluation(
+                tool="blis",
+                strategy="exact",
+                configuration_fingerprint=eff.fingerprint,
+                status="unsupported",
+                error=Problem(code="model_mapping_missing", message="Missing BLIS model mapping"),
+            )
+            return blis_mod._TopologySearchResult(
+                candidates=[Candidate(effective_configuration=eff, generated_by=["blis"], evaluations=[ev])],
+                ranked_fingerprints=[],
+                search_complete=True,
+            )
+
+    result = await service._run_blis_disagg_search(
+        FakeBlis(),
+        request,
+        profile=None,
+        temp_dir=tmp_path,
+        run_controls=RunControls(),
+        deadline=asyncio.get_running_loop().time() + 10.0,
+        max_evaluations=16,
+        parallelism=2,
+    )
+    assert calls == 1
+    assert isinstance(result, Problem)
+    assert result.code == "model_mapping_missing"

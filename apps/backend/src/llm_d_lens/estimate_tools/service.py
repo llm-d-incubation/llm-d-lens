@@ -299,6 +299,34 @@ def _blis_engine_setting_variants(request: RecommendationRequest) -> list[dict[s
     ]
 
 
+_GLOBAL_UNSUPPORTED_CODES = frozenset(
+    {
+        "model_mapping_missing",
+        "mode_not_supported",
+        "runtime_not_configured",
+        "search_not_verified",
+        "execution_platform_unsupported",
+    }
+)
+
+
+def _uniform_global_unsupported(candidates: list[Candidate]) -> Problem | None:
+    if not candidates:
+        return None
+    codes: set[str] = set()
+    first_error: Problem | None = None
+    for candidate in candidates:
+        if not candidate.evaluations:
+            return None
+        ev = candidate.evaluations[0]
+        if ev.status != "unsupported" or ev.error is None or ev.error.code not in _GLOBAL_UNSUPPORTED_CODES:
+            return None
+        codes.add(ev.error.code)
+        if first_error is None:
+            first_error = ev.error
+    return first_error if len(codes) == 1 else None
+
+
 async def _run_blis_disagg_search(
     blis,
     request: RecommendationRequest,
@@ -362,6 +390,13 @@ async def _run_blis_disagg_search(
                 return part
             search_complete = False
             termination_reason = part
+            break
+        global_unsupported = _uniform_global_unsupported(part.candidates)
+        if global_unsupported is not None:
+            if not candidates:
+                return global_unsupported
+            search_complete = False
+            termination_reason = termination_reason or global_unsupported
             break
         candidates.extend(part.candidates)
         used_evaluations += len(part.candidates)
@@ -693,6 +728,15 @@ class EstimateService:
     async def _recommend_blis(self, request: RecommendationRequest, deadline: float) -> ToolRecommendations:
         from .blis import service as blis
 
+        if request.skip_blis_search:
+            return ToolRecommendations(
+                tool="blis",
+                status="unsupported",
+                reason=Problem(
+                    code="cross_evaluation_only",
+                    message="BLIS full-grid sweep skipped; using cross-evaluation for top candidates",
+                ),
+            )
         if request.workload.distribution != "constant":
             return ToolRecommendations(
                 tool="blis",

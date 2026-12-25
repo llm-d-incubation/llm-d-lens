@@ -398,6 +398,7 @@ class RecommendationRequest(OptimizeRequest):
     aisimulate_max_num_batched_tokens: PositiveInt | None = None
     aisimulate_gpu_memory_utilization: float | None = None
     aisimulate_context_length: PositiveInt | None = None
+    skip_blis_search: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -415,8 +416,8 @@ class RecommendationRequest(OptimizeRequest):
         return value
 
     def evaluation_limit(self, tool: ToolId) -> int:
-        attempts = min(self.budget.max_evaluations, 512) - self.budget.cross_evaluations
-        aisimulate_limit = min(attempts // 2, 256)
+        attempts = min(self.budget.max_evaluations, 2048) - self.budget.cross_evaluations
+        aisimulate_limit = min(attempts // 2, 1024)
         return aisimulate_limit if tool == "aisimulate" else attempts - aisimulate_limit
 
     @model_validator(mode="after")
@@ -433,7 +434,7 @@ class RecommendationRequest(OptimizeRequest):
         if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
         if self.budget.cross_evaluations:
-            if min(self.budget.max_evaluations, 512) - self.budget.cross_evaluations < 2:
+            if min(self.budget.max_evaluations, 2048) - self.budget.cross_evaluations < 2:
                 raise ValueError("Cross-evaluation requires at least two remaining search attempts")
         if self.aisimulate_target == "pareto" and len(self.aisimulate_pareto_objectives) < 2:
             raise ValueError("AISimulate Pareto target requires at least two Pareto objectives")

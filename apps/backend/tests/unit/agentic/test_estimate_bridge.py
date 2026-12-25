@@ -641,9 +641,13 @@ def test_build_recommendation_request_scales_budget_with_valid_grid():
         resolved.facts,
         hw,
         mode="disagg",
+        cross_evaluations=3,
         offloads=offloads,
         prefix_routing=[False, True],
     )
-    assert disagg_req.budget.max_evaluations == 512
+    assert disagg_req.tools == ["aisimulate", "blis"]
+    assert disagg_req.skip_blis_search is True
+    assert disagg_req.budget.cross_evaluations == 6
+    assert disagg_req.budget.max_evaluations == 2048
     assert disagg_req.budget.wall_duration_s == 120.0
-    assert disagg_req.evaluation_limit("blis") == 256
+    assert disagg_req.evaluation_limit("blis") == 1021

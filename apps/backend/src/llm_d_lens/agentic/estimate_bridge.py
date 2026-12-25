@@ -269,10 +269,12 @@ def build_recommendation_request(
             * max(1, len(offloads or []))
             * max(1, len(prefix_routing or []))
         )
-    effective_cross = cross_evaluations
-    max_evaluations = min(512, max(16, blis_grid * 2 + effective_cross))
+    disagg_cross_only = mode == "disagg" and blis_grid > 256
+    effective_cross = max(cross_evaluations, 6) if (disagg_cross_only and cross_evaluations > 0) else cross_evaluations
+    max_evaluations = min(2048, max(16, blis_grid * 2 + effective_cross))
     return RecommendationRequest(
         tools=["aisimulate", "blis"],
+        skip_blis_search=disagg_cross_only,
         model=Model(name=model),
         hardware=hardware,
         configuration=configuration,
