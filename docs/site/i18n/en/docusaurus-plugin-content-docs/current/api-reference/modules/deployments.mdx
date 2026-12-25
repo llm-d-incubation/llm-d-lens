@@ -1131,6 +1131,12 @@ the same SDK release.
 The Configuration page's **Exact estimates** panel uses the tool-neutral API
 below. It does not replace the legacy AISimulate recommendation flow.
 
+For BLIS, **Check support** and **Estimate** can run while profile defaults load.
+If no block size is declared, the form initially uses `block_size: 16`; a matching
+profile can supply a different default for subsequent requests. Explicit values
+are preserved. Support checks and estimates still verify runtime integrity and
+whether the submitted settings are supported.
+
 The accelerator and observed node capacity are prefilled when the cluster reports
 an unambiguous device model and homogeneous node capacity. The Accelerator selector
 sets both the hardware profile and the device model. Architecture labels do
@@ -1301,6 +1307,7 @@ is retained only in backend logs, not exposed in API results.
     | Endpoint | Purpose |
     | --- | --- |
     | `GET /api/v1/estimate-tools` | Discover managed runtime availability and execution capabilities. |
+    | `GET /api/v1/estimate-tools/blis/defaults` | Read declared BLIS engine defaults without checking runtime integrity. Returns `null` if no runtime profile can be selected. Accepts an optional `runtime_profile` query parameter. |
     | `POST /api/v1/estimate-tools/support` | Check each selected tool against explicit inputs. |
     | `POST /api/v1/estimate-tools/estimate` | Run an `EstimateRequest`, returning independent `evaluations`. |
     | `POST /api/v1/estimate-tools/configurations/{artifact_id}/estimate` | Evaluate a readable saved configuration, enforcing saved tool choice and manifest identity. |

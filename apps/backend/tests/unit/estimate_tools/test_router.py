@@ -50,6 +50,41 @@ async def test_shared_discovery_and_blis_unavailable(app):
 
 
 @pytest.mark.asyncio
+async def test_declared_defaults_do_not_certify_a_changed_binary(app, monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools import service
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    binary = tmp_path / "blis"
+    binary.write_text("changed binary")
+    binary.chmod(0o700)
+    profile = blis.baseline_profile(binary=binary, inputs=tmp_path / "inputs").model_copy(
+        update={"catalog_execution": False}
+    )
+    estimator = EstimateService(blis_profiles=(profile,))
+    monkeypatch.setattr(service, "_default", estimator)
+    monkeypatch.setattr(routes, "default_estimator", lambda: estimator)
+
+    def unexpected_digest(_path):
+        pytest.fail("The defaults endpoint must not hash the BLIS binary")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        with monkeypatch.context() as metadata:
+            metadata.setattr(blis, "file_digest", unexpected_digest)
+            response = await client.get("/api/v1/estimate-tools/blis/defaults", params={"runtime_profile": profile.id})
+            assert response.status_code == 200
+            assert set(response.json()) == {"engine", "engine_version", "engine_settings"}
+            assert response.json()["engine_settings"]["block_size"] == 16
+            missing = await client.get("/api/v1/estimate-tools/blis/defaults", params={"runtime_profile": "unknown"})
+            assert missing.status_code == 200
+            assert missing.json() is None
+        data = profile.verified_request.model_dump(mode="json")
+        support = await client.post("/api/v1/estimate-tools/support", json=data)
+        assert support.json()[0]["reason"]["code"] == "binary_digest_mismatch"
+        result = await client.post("/api/v1/estimate-tools/estimate", json=data)
+        assert result.json()["evaluations"][0]["error"]["code"] == "binary_digest_mismatch"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("admin", [False, True])
 async def test_managed_install_requires_global_admin(app, monkeypatch, admin):
     from types import SimpleNamespace

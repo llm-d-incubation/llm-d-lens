@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import EstimateTools, { buildEstimateRequest, buildEstimateRequests, clusterEstimateHardware, editorEstimateContext, estimateCardCapacities, estimateCardSelection, estimateCardTopology, estimateHardwareOptions, estimateSemanticProblems, EstimateOutcome, prefillEstimateHardware, prefillEstimateSettings, selectedEstimateTools } from './EstimateTools.jsx';
-import { checkEstimateSupport, estimateConfiguration, loadEstimateTools } from './OptimizationWorkspace/configurationBackend.js';
+import { checkEstimateSupport, estimateConfiguration, loadBlisEngineDefaults } from './OptimizationWorkspace/configurationBackend.js';
 import { loadClusterOverview } from './OptimizationWorkspace/clusterBackend.js';
 import { canRunEstimate, comparisonEngineText, editComparisonEngineSettings, EstimateMetricComparison, sharedEstimateSettings } from './EstimateTools.jsx';
 
@@ -17,23 +17,21 @@ test('Manual dual vLLM estimates submit the same shared settings without leaking
     const form = renderToStaticMarkup(<EstimateTools context={effective} initialSelection={selection} alignSharedEngineSettings />);
     assert.doesNotMatch(form, /Shared vLLM engine settings/);
     assert.doesNotMatch(form, /AISimulate engine settings \(JSON\)/);
-    assert.doesNotMatch(form, /&quot;block_size&quot;/);
+    assert.match(form, /&quot;block_size&quot;: 16/);
 
     const blisDraft = { ...draft, engineSettings: '{"async_scheduling":true}' };
     const nativeDraft = { engineSettings: '{"cp_size":1}' };
-    const profile = { tool: 'blis', available: true, runtime_profile: 'managed', approved_inputs: [{
-        configuration: { engine: 'vllm', engine_version: '0.34', engine_settings: {
+    const profile = { engine: 'vllm', engine_version: '0.34', engine_settings: {
             block_size: 16, max_num_seqs: 64, max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9,
             max_model_len: 262144, async_scheduling: true,
-        } },
-    }] };
-    const resolved = sharedEstimateSettings(shared, { engine: 'vllm', engine_version: '0.34' }, [profile], 'managed', draft);
+    } };
+    const resolved = sharedEstimateSettings(shared, { engine: 'vllm', engine_version: '0.34' }, profile, draft);
     assert.deepEqual(resolved, { ...shared, max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9, max_model_len: 160 });
     const comparisonRequests = edits => buildEstimateRequests(effective, selection, {
         ...blisDraft, engineSettings: comparisonEngineText(blisDraft.engineSettings, edits.blis, edits.shared ?? resolved),
     }, {
         engineSettings: comparisonEngineText(nativeDraft.engineSettings, edits.native, edits.shared ?? resolved),
-    }, [profile]);
+    }, profile);
     const requests = comparisonRequests({});
     assert.deepEqual(requests.blis.configuration.engine_settings, { ...resolved, async_scheduling: true });
     assert.deepEqual(requests.aisimulate.configuration.engine_settings, { ...resolved, cp_size: 1 });
@@ -308,19 +306,15 @@ test('prefilling preserves manual and saved declarations across refresh and clea
     assert.equal(prefillEstimateHardware(updated, {}, new Set(['model'])).profile_id, '');
 });
 
-test('only BLIS receives the version of its unique or selected managed profile', () => {
+test('only BLIS receives the version declared by its matching profile', () => {
     const saved = { ...context, configuration: { ...context.configuration, engine_version: '0.31.0' } };
-    const profile = { tool: 'blis', available: true, runtime_profile: 'managed', approved_inputs: [{ configuration: { engine: 'vllm', engine_version: '0.32.0' } }] };
-    const other = { ...profile, runtime_profile: 'other', approved_inputs: [{ configuration: { engine: 'vllm', engine_version: '0.31.0' } }] };
-    const requests = (discovery, runtime_profiles) => buildEstimateRequests(saved, { tools: ['aisimulate', 'blis'], runtime_profiles }, draft, undefined, discovery);
-    const unique = requests([profile]);
+    const profile = { engine: 'vllm', engine_version: '0.32.0' };
+    const requests = defaults => buildEstimateRequests(saved, { tools: ['aisimulate', 'blis'] }, draft, undefined, defaults);
+    const unique = requests(profile);
     assert.equal(unique.blis.configuration.engine_version, '0.32.0');
     assert.equal(unique.aisimulate.configuration.engine_version, null);
-    assert.equal(requests([profile, other], { blis: 'managed' }).blis.configuration.engine_version, '0.32.0');
-    assert.equal(requests([profile, other], { blis: 'other' }).blis.configuration.engine_version, '0.31.0');
-    assert.equal(requests([profile, other]).blis.configuration.engine_version, null);
-    assert.equal(requests([profile], { blis: 'missing' }).blis.configuration.engine_version, null);
-    assert.equal(requests([{ ...profile, available: false }]).blis.configuration.engine_version, null);
+    assert.equal(requests(null).blis.configuration.engine_version, null);
+    assert.equal(requests({ ...profile, engine: 'sglang' }).blis.configuration.engine_version, null);
     assert.equal(saved.configuration.engine_version, '0.31.0');
 });
 
@@ -336,33 +330,61 @@ test('cluster prefilling distinguishes a device model from architecture labels',
     assert.doesNotMatch(html, /aria-label="Nodes"|aria-label="Devices per node"/);
 });
 
-test('BLIS prefills only required confirmed engine settings and preserves declarations', () => {
+test('BLIS prefills only required declared engine settings and preserves edits', () => {
     const required = { block_size: 16, max_num_seqs: 64, max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9 };
     const configuration = { ...context.configuration, engine_version: '0.32.0' };
-    const profile = { tool: 'blis', available: true, runtime_profile: 'managed', approved_inputs: [{ configuration: {
+    const profile = {
         ...configuration, engine_settings: { ...required, moe_backend: 'marlin', max_model_len: 262144 },
-    } }] };
+    };
     const settings = { gpu_memory_utilization: 0.8 };
-    const prefilled = prefillEstimateSettings(settings, configuration, [profile], 'managed');
+    const prefilled = prefillEstimateSettings(settings, configuration, profile);
     assert.deepEqual(prefilled, { ...required, gpu_memory_utilization: 0.8 });
     assert.deepEqual(settings, { gpu_memory_utilization: 0.8 });
-    assert.equal(prefillEstimateSettings(prefilled, configuration, [profile]), prefilled);
-    assert.equal(prefillEstimateSettings(settings, configuration, [profile], 'managed', true), settings);
-    assert.equal(prefillEstimateSettings(settings, configuration, [], 'managed'), settings);
-    assert.equal(prefillEstimateSettings(settings, configuration, [profile], 'other'), settings);
-    assert.equal(prefillEstimateSettings(settings, configuration, [profile, profile]), settings);
-    assert.equal(prefillEstimateSettings(settings, configuration, [{ ...profile, available: false }]), settings);
-    assert.equal(prefillEstimateSettings(settings, { ...configuration, engine_version: 'other' }, [profile]), settings);
-    assert.equal(prefillEstimateSettings(settings, { ...configuration, engine: 'other' }, [profile]), settings);
-    assert.equal(prefillEstimateSettings({}, configuration, [profile], 'managed', false, draft).max_model_len, 160);
-    assert.equal(prefillEstimateSettings({}, configuration, [profile], 'managed', false, { ...draft, prefixTokens: 32, includesPrefix: false }).max_model_len, 192);
-    assert.equal(prefillEstimateSettings({ max_model_len: 4096 }, configuration, [profile], 'managed', false, draft).max_model_len, 4096);
+    assert.equal(prefillEstimateSettings(prefilled, configuration, profile), prefilled);
+    assert.equal(prefillEstimateSettings(settings, configuration, profile, true), settings);
+    assert.equal(prefillEstimateSettings(settings, configuration, null), settings);
+    assert.equal(prefillEstimateSettings(settings, { ...configuration, engine_version: 'other' }, profile), settings);
+    assert.equal(prefillEstimateSettings(settings, { ...configuration, engine: 'other' }, profile), settings);
+    assert.equal(prefillEstimateSettings({}, configuration, profile, false, draft).max_model_len, 160);
+    assert.equal(prefillEstimateSettings({}, configuration, profile, false, { ...draft, prefixTokens: 32, includesPrefix: false }).max_model_len, 192);
+    assert.equal(prefillEstimateSettings({ max_model_len: 4096 }, configuration, profile, false, draft).max_model_len, 4096);
     for (const value of [64, 0, null]) {
-        assert.equal(prefillEstimateSettings({ block_size: value }, configuration, [profile]).block_size, value);
+        assert.equal(prefillEstimateSettings({ block_size: value }, configuration, profile).block_size, value);
     }
     const requests = buildEstimateRequests(context, { tools: ['aisimulate', 'blis'] }, { ...draft, engineSettings: JSON.stringify(prefilled) });
     assert.deepEqual(requests.blis.configuration.engine_settings, prefilled);
     assert.deepEqual(requests.aisimulate.configuration.engine_settings, {});
+});
+
+test('exact BLIS actions are available before discovery with a block size in the first request', () => {
+    const render = (initialBlisDefaults, estimateContext = context) => renderToStaticMarkup(<EstimateTools context={estimateContext} initialBlisDefaults={initialBlisDefaults} />);
+    const button = (html, label) => html.match(new RegExp(`<button\\b[^>]*>(?:(?!</button>)[\\s\\S])*?>${label}</button>`))?.[0];
+    const engineSettings = html => html.match(/<textarea\b[^>]*aria-label="BLIS engine settings \(JSON\)"[^>]*>([^<]*)<\/textarea>/)[1]
+        .replaceAll('&quot;', '"');
+    const request = (html, defaults) => buildEstimateRequests(
+        context, { tools: ['blis'] }, { ...draft, engineSettings: engineSettings(html) }, undefined, defaults,
+    ).blis;
+    const loading = render();
+    assert.match(loading, /Loading BLIS engine defaults/);
+    assert.doesNotMatch(button(loading, 'Check support'), / disabled=""/);
+    assert.doesNotMatch(button(loading, 'Estimate'), / disabled=""/);
+    assert.equal(request(loading).configuration.engine_settings.block_size, 16);
+
+    const runtimeSettings = { block_size: 64, max_num_seqs: 32, max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9 };
+    const profile = { engine: 'vllm', engine_version: '0.34', engine_settings: runtimeSettings };
+    const ready = render(profile);
+    assert.doesNotMatch(ready, /Loading BLIS engine defaults/);
+    assert.doesNotMatch(button(ready, 'Check support'), / disabled=""/);
+    assert.doesNotMatch(button(ready, 'Estimate'), / disabled=""/);
+    assert.equal(request(ready, profile).configuration.engine_settings.block_size, 64);
+
+    const declared = { ...context, configuration: { ...context.configuration, engine_settings: { block_size: 32 } } };
+    assert.equal(request(render(undefined, declared)).configuration.engine_settings.block_size, 32);
+    assert.equal(request(render(profile, declared), profile).configuration.engine_settings.block_size, 32);
+
+    const unavailable = render(null);
+    assert.doesNotMatch(button(unavailable, 'Check support'), / disabled=""/);
+    assert.equal(request(unavailable).configuration.engine_settings.block_size, 16);
 });
 
 test('hardware options are profile-driven, canonicalized, and deduplicated across sources and casing', () => {
@@ -480,7 +502,7 @@ test('switching accelerators preserves card counts when cluster capacity is unav
     assert.deepEqual(estimateCardSelection({ mode: 'all', count: 8 }, { all: [4], available: [2] }), { mode: 'all', count: 8 });
 });
 
-test('simulator displays BLIS (llm-d-supported) without a dropdown and shows installation status and version', () => {
+test('simulator displays BLIS profile metadata without claiming verified availability', () => {
     const checkingHtml = renderToStaticMarkup(createElement(EstimateTools, { context }));
     assert.match(checkingHtml, /aria-label="Simulator"[^>]*>.*BLIS \(llm-d-supported\).*Checking/);
     assert.doesNotMatch(checkingHtml, /<button[^>]*aria-label="Simulator"/);
@@ -494,23 +516,16 @@ test('simulator displays BLIS (llm-d-supported) without a dropdown and shows ins
 
     const installedHtml = renderToStaticMarkup(createElement(EstimateTools, {
         context,
-        initialDiscovery: [{
-            tool: 'blis',
-            available: true,
-            approved_inputs: [{ configuration: { engine: 'vllm', engine_version: '0.34.0+0fda86a35419' } }],
-        }],
+        initialBlisDefaults: { engine: 'vllm', engine_version: '0.34.0+0fda86a35419', engine_settings: {} },
     }));
-    assert.match(installedHtml, /BLIS \(llm-d-supported\).*Installed.*Version:.*0\.34\.0\+0fda86a35419/);
+    assert.match(installedHtml, /BLIS \(llm-d-supported\).*Configured.*Version:.*0\.34\.0\+0fda86a35419/);
+    assert.doesNotMatch(installedHtml, /Installed/);
 
     const notInstalledHtml = renderToStaticMarkup(createElement(EstimateTools, {
         context,
-        initialDiscovery: [{
-            tool: 'blis',
-            available: false,
-            reason: { code: 'runtime_not_configured', message: 'No managed BLIS runtime is configured' },
-        }],
+        initialBlisDefaults: null,
     }));
-    assert.match(notInstalledHtml, /BLIS \(llm-d-supported\).*Not installed/);
+    assert.match(notInstalledHtml, /BLIS \(llm-d-supported\).*No matching profile/);
     assert.doesNotMatch(notInstalledHtml, /Version:/);
 });
 
@@ -689,11 +704,12 @@ test('transport preserves abort signal, selected tools and saved artifact identi
         return Response.json(url.endsWith('support') || options.method !== 'POST' ? [] : { evaluations: [] });
     });
     const controller = new AbortController();
-    await loadEstimateTools({ signal: controller.signal });
+    await loadBlisEngineDefaults({ signal: controller.signal, runtimeProfile: 'managed/id' });
     const request = buildEstimateRequest(context, { tools: ['blis'] }, draft);
     await checkEstimateSupport(request, { signal: controller.signal });
     await estimateConfiguration(request, { signal: controller.signal, artifactId: 'saved/id' });
     assert.ok(calls.every(call => call.options.signal === controller.signal && call.options.credentials === 'include'));
+    assert.equal(calls[0].url, '/api/v1/estimate-tools/blis/defaults?runtime_profile=managed%2Fid');
     assert.deepEqual(JSON.parse(calls[1].options.body).tools, ['blis']);
     assert.equal(calls[2].url, '/api/v1/estimate-tools/configurations/saved%2Fid/estimate');
     assert.equal(calls.length, 3);

@@ -894,6 +894,10 @@ GPU 节省量更大的方案。未知的估算值不会被视为失败。
 
 配置页的 **Exact estimates** 使用以下工具中立接口，不替代现有的 AISimulate 推荐流程。
 
+使用 BLIS 时，不必等待 profile 默认值加载即可点击 **Check support** 或 **Estimate**。
+未声明块大小时，表单初始使用 `block_size: 16`；匹配的 profile 可为后续请求提供不同的默认值。
+显式声明的值会保留。支持检查和估算仍会校验运行时完整性和提交的参数是否受支持。
+
 集群报告的设备型号明确且节点容量一致时，会预填加速器和探测到的节点容量。
 Accelerator 下拉框同时设置硬件 profile 和设备型号。如果硬件 profile 能唯一匹配具体设备型号，附带的架构标签不会阻止预填。
 已保存的非空硬件声明和手动修改会保留；有歧义的字段仍留空。
@@ -1023,6 +1027,7 @@ BLIS stderr 只截取有限内容记录在后端日志，不会暴露在 API 结
     | 接口 | 用途 |
     | --- | --- |
     | `GET /api/v1/estimate-tools` | 发现受管运行时的可用性及执行能力。 |
+    | `GET /api/v1/estimate-tools/blis/defaults` | 读取已声明的 BLIS 引擎默认值，不校验运行时完整性。无法选定 profile 时返回 `null`。可选查询参数为 `runtime_profile`。 |
     | `POST /api/v1/estimate-tools/support` | 针对显式输入分别检查所选工具。 |
     | `POST /api/v1/estimate-tools/estimate` | 执行 `EstimateRequest`，返回相互独立的 `evaluations`。 |
     | `POST /api/v1/estimate-tools/configurations/{artifact_id}/estimate` | 评估有权读取的已保存配置，强制采用保存的工具选择并校验清单身份。 |

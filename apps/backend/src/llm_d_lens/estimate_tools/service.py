@@ -24,6 +24,7 @@ from .aic.models import AICEstimateRequest
 from .blis import RuntimeProfile
 from .models import (
     BatchResult,
+    BlisEngineDefaults,
     Candidate,
     CandidateComparison,
     CrossEvaluationSummary,
@@ -1109,6 +1110,47 @@ class EstimateService:
 
 
 _default: EstimateService | None = None
+
+
+def blis_engine_defaults(runtime_profile: str | None = None) -> BlisEngineDefaults | None:
+    """Read form defaults without checking that the runtime can execute."""
+    if _default is not None:
+        profiles = _default.profiles
+    else:
+        binary, inputs = os.environ.get("LENS_BLIS_BINARY"), os.environ.get("LENS_BLIS_INPUTS")
+        if bool(binary) != bool(inputs):
+            raise ValueError("LENS_BLIS_BINARY and LENS_BLIS_INPUTS must be configured together")
+        if binary and inputs:
+            from .blis.service import baseline_profile
+
+            version = os.environ.get("LENS_BLIS_V4_ENGINE_VERSION")
+            if bool(os.environ.get("LENS_BLIS_INPUTS_SHA256")) != bool(version):
+                raise ValueError("LENS_BLIS_INPUTS_SHA256 and LENS_BLIS_V4_ENGINE_VERSION must be configured together")
+            profile = baseline_profile(binary=Path(binary), inputs=Path(inputs))
+            if version:
+                profile.id = "blis-v4-operator"
+                profile.verified_request.configuration.engine_version = version
+            else:
+                # Legacy operator lock variants share the same declarations; support resolves the actual lock.
+                complete = baseline_profile(binary=profile.binary, inputs=profile.inputs, complete_catalog=True)
+                if runtime_profile in {profile.id, complete.id, f"{profile.id}-operator", f"{complete.id}-operator"}:
+                    profile.id = runtime_profile
+            profiles = (profile,)
+        else:
+            from .blis.install import installed_profile
+
+            profile = installed_profile(declarations_only=True)
+            profiles = (profile,) if profile is not None else ()
+    if runtime_profile is not None:
+        profiles = tuple(profile for profile in profiles if profile.id == runtime_profile)
+    if len(profiles) != 1:
+        return None
+    configuration = profiles[0].verified_request.configuration
+    return BlisEngineDefaults(
+        engine=configuration.engine,
+        engine_version=configuration.engine_version,
+        engine_settings=configuration.engine_settings,
+    )
 
 
 def activate_managed_blis(profile: RuntimeProfile) -> None:

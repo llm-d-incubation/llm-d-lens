@@ -288,17 +288,29 @@ MANAGED_SOURCE_REVISION = "a4207bedc7ecc372391f4bc81620793387300b02"
 
 
 def managed_source_profile(
-    *, binary: Path, inputs: Path, binary_digest: str, revision: str, engine_version: str, revisions: dict[str, str]
+    *,
+    binary: Path,
+    inputs: Path,
+    binary_digest: str,
+    revision: str,
+    engine_version: str,
+    revisions: dict[str, str],
+    declared_input_digests: tuple[str, str, str] | None = None,
 ) -> RuntimeProfile:
     profile = baseline_profile(binary=binary, inputs=inputs, complete_catalog=True)
     profile.verified_request.configuration.engine_version = engine_version
+    inputs_digest, catalog_digest, registry_digest = declared_input_digests or (
+        tree_digest(inputs),
+        tree_digest(inputs / "catalog"),
+        tree_digest(inputs / "registry"),
+    )
     return profile.model_copy(
         update={
             "id": f"blis-{revision[:8]}-managed-source-experimental",
             "binary_digest": binary_digest,
-            "inputs_digest": tree_digest(inputs),
-            "catalog_digest": tree_digest(inputs / "catalog"),
-            "registry_digest": tree_digest(inputs / "registry"),
+            "inputs_digest": inputs_digest,
+            "catalog_digest": catalog_digest,
+            "registry_digest": registry_digest,
             "native_result_version": 4,
             "cpu_offload_enabled": True,
             "disagg_enabled": True,

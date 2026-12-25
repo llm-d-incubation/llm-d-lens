@@ -84,7 +84,7 @@ def installation_root() -> Path:
     return storage_path("cache", "estimate-tools", _MANAGED_RUNTIME)
 
 
-def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None:
+def installed_profile(root: Path | None = None, *, declarations_only: bool = False) -> service.RuntimeProfile | None:
     root = root or installation_root()
     if not root.exists():
         return None
@@ -129,6 +129,16 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
                 raise ValueError("Managed BLIS installation record has invalid source metadata")
             unsigned = {key: value for key, value in manifest.items() if key != "signature"}
             _verify_record_signature(unsigned, signature)
+            declared_input_digests = None
+            if declarations_only:
+                input_digests = (
+                    manifest.get("inputs_digest"),
+                    manifest.get("catalog_digest"),
+                    manifest.get("registry_digest"),
+                )
+                if not all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in input_digests):
+                    raise ValueError("Managed BLIS installation record has invalid input digests")
+                declared_input_digests = input_digests
             profile = service.managed_source_profile(
                 binary=binary,
                 inputs=inputs,
@@ -136,6 +146,7 @@ def installed_profile(root: Path | None = None) -> service.RuntimeProfile | None
                 revision=revision,
                 engine_version=engine_version,
                 revisions=revisions,
+                declared_input_digests=declared_input_digests,
             ).model_copy(update={"result_digest": result_digest, "kernel_construction": kernel_construction})
         else:
             unsigned = manifest

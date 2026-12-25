@@ -40,8 +40,9 @@ export async function deleteConfigurationArtifact(artifactId) {
     await requestJson(`/api/v1/configurations/artifacts/${encodeURIComponent(artifactId)}`, { method: 'DELETE' });
 }
 
-export function loadEstimateTools(options = {}) {
-    return requestJson('/api/v1/estimate-tools', options, { strictJson: true });
+export function loadBlisEngineDefaults({ runtimeProfile, ...options } = {}) {
+    const query = runtimeProfile ? `?${new URLSearchParams({ runtime_profile: runtimeProfile })}` : '';
+    return requestJson(`/api/v1/estimate-tools/blis/defaults${query}`, options, { strictJson: true });
 }
 
 export function checkEstimateSupport(payload, options = {}) {

@@ -516,6 +516,12 @@ class Capability(Contract):
     reason: str | None = None
 
 
+class BlisEngineDefaults(Contract):
+    engine: str
+    engine_version: str | None
+    engine_settings: dict[str, JsonValue]
+
+
 class ToolSupport(Contract):
     tool: ToolId
     runtime_profile: str | None = None
