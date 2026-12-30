@@ -548,6 +548,11 @@ The legacy `/refine` and `/refine/stream` operations are no longer available.
 Create a new plan with updated requirements or preferences instead.
 Creation requests without `requirements` use non-joint search, without CPU KV
 offload or prefix routing search dimensions.
+For BLIS cross-evaluation evidence, `configuration_fingerprint` identifies the
+configuration evaluated by BLIS. If BLIS used a different configuration,
+`candidate_configuration_fingerprint` links it to the original candidate.
+Such results are marked `not_comparable` with reason `configuration_identity_differ`
+when both tools succeeded; they do not establish a shared SLO verdict.
 Completed new runs/revisions are recoverable from snapshots through the existing
 `GET /api/agentic-deployments/{run_id}` endpoint.
 

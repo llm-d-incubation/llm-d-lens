@@ -34,7 +34,6 @@ from .facts import PlanningEvidence, ResolvedPlanningFacts, _public_rag_hardware
 from .models import AgenticDeploymentCreateRequest
 from .planner import AICCandidatePrediction, PlannedCandidate, PlanningFacts
 
-logger = logging.getLogger(__name__)
 _diag_logger = logging.getLogger("uvicorn.error")
 
 _DEFAULT_RUN_CONTROLS = RunControls(seed=1, num_requests=64, horizon_s=60.0)
@@ -77,7 +76,9 @@ def _resolve_fallback_estimate_hardware(overview: dict[str, Any]) -> tuple[Hardw
 def resolve_estimate_hardware(resolved: ResolvedPlanningFacts) -> Hardware | None:
     """Resolve a tool-neutral Hardware contract from the planning cluster snapshot."""
     if resolved.facts.free_gpu_count < 1:
-        _diag_logger.info("event=estimate_hardware_skipped reason=no_free_gpus free_gpu_count=%d", resolved.facts.free_gpu_count)
+        _diag_logger.info(
+            "event=estimate_hardware_skipped reason=no_free_gpus free_gpu_count=%d", resolved.facts.free_gpu_count
+        )
         return None
     discovered = _public_rag_hardware(resolved.cluster_snapshot)
     if discovered is not None:
@@ -133,10 +134,7 @@ def build_estimate_workload(facts: PlanningFacts) -> Workload:
         else min(1.0, max(0.5, 16 / input_tokens))
     )
     prefix_tokens = int(round(input_tokens * shared_prefix_ratio)) if shared_prefix_ratio > 0 else 0
-    if input_tokens > 1:
-        prefix_tokens = min(prefix_tokens, input_tokens - 1)
-    else:
-        prefix_tokens = 0
+    prefix_tokens = min(prefix_tokens, input_tokens - 1) if input_tokens > 1 else 0
     request_rate = profile.request_rate if profile else None
     concurrency = int(profile.concurrency) if profile and profile.concurrency is not None else None
     if request_rate is None and concurrency is None:
@@ -246,11 +244,6 @@ def build_recommendation_request(
             sla_kwargs["aisimulate_tpot_target_ms"] = facts.tpot_slo_ms
     if mode == "agg":
         valid_topologies = sum(1 for tp in tps for replica_count in replicas if tp * replica_count <= max_gpus)
-        blis_grid = (
-            max(1, valid_topologies)
-            * max(1, len(offloads or []))
-            * max(1, len(prefix_routing or []))
-        )
     else:
         valid_topologies = sum(
             1
@@ -260,11 +253,7 @@ def build_recommendation_request(
             for d_r in replicas
             if p_tp * p_r + d_tp * d_r <= max_gpus
         )
-        blis_grid = (
-            max(1, valid_topologies)
-            * max(1, len(offloads or []))
-            * max(1, len(prefix_routing or []))
-        )
+    blis_grid = max(1, valid_topologies) * max(1, len(offloads or [])) * max(1, len(prefix_routing or []))
     disagg_cross_only = mode == "disagg" and blis_grid > 256
     effective_cross = max(cross_evaluations, 6) if (disagg_cross_only and cross_evaluations > 0) else cross_evaluations
     max_evaluations = min(2048, max(16, blis_grid * 2 + effective_cross))
@@ -445,16 +434,6 @@ async def recommend_via_estimate_service(
                     "tensor_parallel_size": colocated.tp,
                     "prefill_replicas": None,
                     "prefill_tensor_parallel_size": None,
-                    "native_cpu_cache_gib": (
-                        round(cfg.offload.tiers[0].bytes / (1024**3), 3)
-                        if cfg.offload and cfg.offload.tiers
-                        else None
-                    ),
-                    "prefix_routing": (
-                        bool(cfg.engine_settings["enable_prefix_caching"])
-                        if isinstance(cfg.engine_settings.get("enable_prefix_caching"), bool)
-                        else False
-                    ),
                 }
             else:
                 prefill = roles.get("prefill")
@@ -467,16 +446,6 @@ async def recommend_via_estimate_service(
                     "tensor_parallel_size": decode.tp,
                     "prefill_replicas": prefill.replicas,
                     "prefill_tensor_parallel_size": prefill.tp,
-                    "native_cpu_cache_gib": (
-                        round(cfg.offload.tiers[0].bytes / (1024**3), 3)
-                        if cfg.offload and cfg.offload.tiers
-                        else None
-                    ),
-                    "prefix_routing": (
-                        bool(cfg.engine_settings["enable_prefix_caching"])
-                        if isinstance(cfg.engine_settings.get("enable_prefix_caching"), bool)
-                        else False
-                    ),
                 }
             cand_evidence_ids = [rec_evidence_id]
             aisim_eval = next(
@@ -490,6 +459,8 @@ async def recommend_via_estimate_service(
             blis_eval = next((ev for ev in cand.evaluations if ev.tool == "blis"), None)
             if blis_eval is not None:
                 blis_ev_id = f"estimate:blis:{blis_eval.configuration_fingerprint}"
+                if blis_eval.candidate_configuration_fingerprint is not None:
+                    blis_ev_id += f":for:{blis_eval.candidate_configuration_fingerprint}"
                 cand_evidence_ids.append(blis_ev_id)
                 evidence.append(
                     PlanningEvidence(
@@ -504,6 +475,10 @@ async def recommend_via_estimate_service(
             specs.append(
                 {
                     **proposal_fields,
+                    "native_cpu_cache_gib": (
+                        round(cfg.offload.tiers[0].bytes / (1024**3), 3) if cfg.offload and cfg.offload.tiers else None
+                    ),
+                    "prefix_routing": cfg.engine_settings.get("enable_prefix_caching") is True,
                     "evidence_ids": cand_evidence_ids,
                     "mode": mode,
                     "rank": rank,
@@ -529,7 +504,11 @@ def build_blis_estimate_request(
     hardware = resolve_estimate_hardware(resolved)
     if hardware is None:
         return None
-    if candidate.provider_ref == "pd-disaggregation" and candidate.prefill_replicas and candidate.prefill_tensor_parallel_size:
+    if (
+        candidate.provider_ref == "pd-disaggregation"
+        and candidate.prefill_replicas
+        and candidate.prefill_tensor_parallel_size
+    ):
         configuration = Configuration(
             mode="disagg",
             engine="vllm",
@@ -581,7 +560,9 @@ async def verify_candidate_with_blis(
     """Run single-point BLIS verification via EstimateService.estimate for one candidate."""
     estimate_request = build_blis_estimate_request(model, candidate, resolved)
     if estimate_request is None:
-        _diag_logger.info("event=blis_verify_skipped candidate=%s model=%s reason=hardware_unresolved", candidate.id, model)
+        _diag_logger.info(
+            "event=blis_verify_skipped candidate=%s model=%s reason=hardware_unresolved", candidate.id, model
+        )
         return None
     try:
         batch = await default_estimator().estimate(estimate_request)
@@ -595,7 +576,9 @@ async def verify_candidate_with_blis(
         return None
     blis_eval = next((ev for ev in batch.evaluations if ev.tool == "blis"), None)
     if blis_eval is None:
-        _diag_logger.info("event=blis_verify_skipped candidate=%s model=%s reason=no_blis_evaluation", candidate.id, model)
+        _diag_logger.info(
+            "event=blis_verify_skipped candidate=%s model=%s reason=no_blis_evaluation", candidate.id, model
+        )
         return None
     _diag_logger.info(
         "event=blis_verify_result candidate=%s model=%s evidence_id=estimate:blis:%s status=%s error_code=%s",

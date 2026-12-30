@@ -26,6 +26,7 @@ from llm_d_lens.estimate_tools.models import (
     Hardware,
     Metric,
     Model,
+    Problem,
     RecommendationResult,
     Role,
     SearchOutcome,
@@ -108,7 +109,9 @@ def test_recommend_via_estimate_service_runs_agg_with_cross_eval_and_disagg(monk
             cfg = EffectiveConfiguration(
                 model=model,
                 hardware=hw,
-                configuration=Configuration(mode="agg", engine="vllm", roles=[Role(role="colocated", tp=2, replicas=2)]),
+                configuration=Configuration(
+                    mode="agg", engine="vllm", roles=[Role(role="colocated", tp=2, replicas=2)]
+                ),
             )
             aisim_ev = Evaluation(
                 tool="aisimulate",
@@ -131,7 +134,9 @@ def test_recommend_via_estimate_service_runs_agg_with_cross_eval_and_disagg(monk
             return RecommendationResult(
                 outcome="succeeded",
                 searches=[SearchOutcome(tool="aisimulate", status="succeeded", search_complete=True)],
-                candidates=[Candidate(effective_configuration=cfg, generated_by=["aisimulate"], evaluations=[aisim_ev, blis_ev])],
+                candidates=[
+                    Candidate(effective_configuration=cfg, generated_by=["aisimulate"], evaluations=[aisim_ev, blis_ev])
+                ],
                 search_complete=True,
             )
         cfg = EffectiveConfiguration(
@@ -410,7 +415,8 @@ def test_recommend_via_estimate_service_passes_joint_offload_and_prefix_routing(
     assert any(item.id.startswith("estimate:blis:") and item.status == "succeeded" for item in evidence)
 
 
-def test_agentic_create_skips_redundant_blis_estimate_when_recommend_cross_evaluated(monkeypatch):
+@pytest.mark.parametrize("search_status", ["succeeded", "failed", "timed_out", "unsupported", "adapted"])
+def test_agentic_create_reuses_only_successful_same_configuration_blis_evidence(monkeypatch, search_status):
     resolved = _resolved(free_gpus=4)
     hw = Hardware(profile_id="nvidia", model="NVIDIA-H100-80GB-HBM3", nodes=1, devices_per_node=4)
     model = Model(name="Qwen/Qwen3-8B")
@@ -435,12 +441,16 @@ def test_agentic_create_skips_redundant_blis_estimate_when_recommend_cross_evalu
                 _metric("throughput_tokens_per_sec", 450.0, unit="token/s", statistic="rate"),
             ],
         )
+        adapted = search_status == "adapted"
+        succeeded = search_status in {"succeeded", "adapted"}
         blis_ev = Evaluation(
             tool="blis",
             strategy="exact",
-            configuration_fingerprint=cfg.fingerprint,
-            status="succeeded",
-            metrics=[_metric("ttft_ms", 128.0)],
+            configuration_fingerprint="a" * 64 if adapted else cfg.fingerprint,
+            **({"candidate_configuration_fingerprint": cfg.fingerprint} if adapted else {}),
+            status="succeeded" if succeeded else search_status,
+            metrics=[_metric("ttft_ms", 128.0)] if succeeded else [],
+            error=None if succeeded else Problem(code="test_failure", message="Search did not verify the candidate"),
         )
         return RecommendationResult(
             outcome="succeeded",
@@ -455,7 +465,18 @@ def test_agentic_create_skips_redundant_blis_estimate_when_recommend_cross_evalu
 
     async def fake_estimate(req):
         estimate_calls.append(req)
-        raise AssertionError("Should not re-run BLIS estimate when recommend already cross-evaluated")
+        return BatchResult(
+            outcome="succeeded",
+            evaluations=[
+                Evaluation(
+                    tool="blis",
+                    strategy="exact",
+                    configuration_fingerprint=EffectiveConfiguration.from_request(req).fingerprint,
+                    status="succeeded",
+                    metrics=[_metric("ttft_ms", 126.0)],
+                )
+            ],
+        )
 
     monkeypatch.setattr(
         "llm_d_lens.agentic.service.require_active_session",
@@ -485,129 +506,16 @@ def test_agentic_create_skips_redundant_blis_estimate_when_recommend_cross_evalu
     run = asyncio.run(service.create(req))
 
     assert run.recommendation_source == "non_joint_search"
-    assert estimate_calls == []
-    assert any(ev.id.startswith("estimate:blis:") and ev.status == "succeeded" for ev in run.planning_evidence)
-    assert any(ev_id.startswith("estimate:blis:") for ev_id in run.decision_evidence_ids)
-
-
-def test_resolve_estimate_hardware_falls_back_to_aic_system_for_multi_entry_or_alias_models():
-    base = _resolved(free_gpus=4)
-    multi_entry = base.model_copy(
-        update={
-            "cluster_snapshot": {
-                "hardware": {
-                    "accelerators": [
-                        {"id": "intel-xpu", "gpuCount": 2, "models": ["Intel Arc Pro B60"]},
-                        {"id": "intel-xpu", "gpuCount": 2, "models": ["b60"]},
-                    ]
-                }
-            }
-        }
-    )
-    hw_multi = resolve_estimate_hardware(multi_entry)
-    assert hw_multi is not None
-    assert hw_multi.profile_id == "intel-xpu"
-    assert hw_multi.model == "b60"
-    assert hw_multi.devices_per_node == 4
-
-    single_alias = base.model_copy(
-        update={
-            "cluster_snapshot": {
-                "hardware": {
-                    "accelerators": [
-                        {"id": "intel-xpu", "gpuCount": 4, "models": ["Intel Arc Pro B60", "b60"]},
-                    ]
-                }
-            }
-        }
-    )
-    hw_alias = resolve_estimate_hardware(single_alias)
-    assert hw_alias is not None
-    assert hw_alias.profile_id == "intel-xpu"
-    assert hw_alias.model == "b60"
-
-
-def test_resolve_estimate_hardware_returns_none_when_system_ambiguous_or_missing():
-    base = _resolved(free_gpus=4)
-    empty_models = base.model_copy(
-        update={
-            "cluster_snapshot": {
-                "hardware": {
-                    "accelerators": [{"id": "intel-xpu", "gpuCount": 4, "models": []}],
-                }
-            }
-        }
-    )
-    assert resolve_estimate_hardware(empty_models) is None
-
-    mixed_systems = base.model_copy(
-        update={
-            "cluster_snapshot": {
-                "hardware": {
-                    "accelerators": [
-                        {"id": "nvidia", "gpuCount": 2, "models": ["NVIDIA-H100-80GB-HBM3"]},
-                        {"id": "intel-xpu", "gpuCount": 2, "models": ["b60"]},
-                    ]
-                }
-            }
-        }
-    )
-    assert resolve_estimate_hardware(mixed_systems) is None
-
-
-def test_recommend_via_estimate_service_passes_joint_offload_and_prefix_routing(monkeypatch):
-    seen_requests = []
-    hw = Hardware(profile_id="nvidia", model="NVIDIA-H100-80GB-HBM3", nodes=1, devices_per_node=4)
-    model = Model(name="Qwen/Qwen3-8B")
-
-    async def fake_recommend(req):
-        seen_requests.append(req)
-        cfg = EffectiveConfiguration(
-            model=model,
-            hardware=hw,
-            configuration=Configuration(
-                mode="agg",
-                engine="vllm",
-                roles=[Role(role="colocated", tp=2, replicas=2)],
-                offload=req.space.offloads[-1] if req.space.offloads else None,
-                engine_settings={"enable_prefix_caching": True} if True in req.space.prefix_routing else {},
-            ),
-        )
-        blis_ev = Evaluation(
-            tool="blis",
-            strategy="managed_sweep",
-            configuration_fingerprint=cfg.fingerprint,
-            status="succeeded",
-            metrics=[_metric("ttft_ms", 110.0)],
-        )
-        return RecommendationResult(
-            outcome="succeeded",
-            searches=[SearchOutcome(tool="blis", status="succeeded", search_complete=True)],
-            candidates=[Candidate(effective_configuration=cfg, generated_by=["blis"], evaluations=[blis_ev])],
-            search_complete=True,
-        )
-
-    monkeypatch.setattr(
-        "llm_d_lens.agentic.estimate_bridge.default_estimator",
-        lambda: SimpleNamespace(recommend=fake_recommend),
-    )
-    resolved = _resolved(free_gpus=4)
-    resolved = resolved.model_copy(update={"facts": replace(resolved.facts, cpu_buffer_gib=64.0)})
-    specs, _, evidence = asyncio.run(
-        recommend_via_estimate_service(
-            _request(forbidden_features=["pd_disaggregation"]),
-            resolved,
-            allow_cpu_offload=True,
-            allow_prefix_routing=True,
-        )
-    )
-    assert len(seen_requests) == 1
-    assert seen_requests[0].space.prefix_routing == [False, True]
-    assert len(seen_requests[0].space.offloads) >= 2
-    assert seen_requests[0].budget.cross_evaluations == 3
-    assert specs[0]["native_cpu_cache_gib"] == 8.0
-    assert specs[0]["prefix_routing"] is True
-    assert any(item.id.startswith("estimate:blis:") and item.status == "succeeded" for item in evidence)
+    assert len(estimate_calls) == (0 if search_status == "succeeded" else 1)
+    exact_evidence = [
+        ev
+        for ev in run.planning_evidence
+        if ev.source == "blis"
+        and ev.id in run.decision_evidence_ids
+        and not ev.details.get("candidate_configuration_fingerprint")
+    ]
+    assert len(exact_evidence) == 1
+    assert exact_evidence[0].status == "succeeded"
 
 
 def test_build_recommendation_request_scales_budget_with_valid_grid():

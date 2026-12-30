@@ -515,6 +515,8 @@ def _compare_candidate(candidate: Candidate) -> CandidateComparison | None:
     if len(aisim_ok) > 1 or len(blis_ok) > 1:
         return CandidateComparison(status="not_comparable", reason="ambiguous_evidence")
     ae, be = aisim_ok[0], blis_ok[0]
+    if ae.configuration_fingerprint != be.configuration_fingerprint:
+        return CandidateComparison(status="not_comparable", reason="configuration_identity_differ")
     if (
         ae.effective_inputs is None
         or be.effective_inputs is None
@@ -1004,19 +1006,19 @@ class EstimateService:
         prepared_fp = EffectiveConfiguration.from_request(prepared).fingerprint
         evaluation = await self._one(prepared, "blis", deadline)
         if evaluation.configuration_fingerprint != prepared_fp:
-            return Evaluation(
+            evaluation = Evaluation(
                 tool="blis",
                 strategy=evaluation.strategy,
                 runtime_profile=evaluation.runtime_profile,
-                configuration_fingerprint=cand_fp,
+                configuration_fingerprint=prepared_fp,
                 status="failed",
                 error=Problem(
                     code="configuration_identity_mismatch",
                     message="Target evaluation returned a mismatched configuration fingerprint",
                 ),
             )
-        if evaluation.configuration_fingerprint != cand_fp:
-            evaluation = evaluation.model_copy(update={"configuration_fingerprint": cand_fp})
+        if prepared_fp != cand_fp:
+            evaluation = evaluation.model_copy(update={"candidate_configuration_fingerprint": cand_fp})
         return evaluation
 
     async def recommend(self, request: RecommendationRequest | dict) -> RecommendationResult:

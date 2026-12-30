@@ -584,6 +584,7 @@ class Evaluation(Contract):
     runtime_profile: str | None = None
     run_id: str | None = None
     configuration_fingerprint: Digest
+    candidate_configuration_fingerprint: Digest | None = None
     status: ExecutionStatus
     constraint_assessment: ConstraintAssessment = "unknown"
     metrics: list[Metric] = Field(default_factory=list)
@@ -602,10 +603,16 @@ class Evaluation(Contract):
         data = handler(self)
         if self.effective_inputs is None:
             data.pop("effective_inputs", None)
+        if self.candidate_configuration_fingerprint is None:
+            data.pop("candidate_configuration_fingerprint", None)
         return data
 
     @model_validator(mode="after")
     def check_status(self) -> Self:
+        if self.candidate_configuration_fingerprint is not None and (
+            self.tool != "blis" or self.candidate_configuration_fingerprint == self.configuration_fingerprint
+        ):
+            raise ValueError("Only BLIS evaluations of a different configuration may reference a candidate fingerprint")
         if self.status == "succeeded" and self.error is not None:
             raise ValueError("Successful execution cannot carry a failure error")
         if self.status != "succeeded" and self.error is None:
@@ -617,6 +624,7 @@ class Evaluation(Contract):
 
 CrossEvaluationStopReason = Literal["exhausted", "quota_reached", "deadline_reached"]
 ComparisonReason = Literal[
+    "configuration_identity_differ",
     "effective_inputs_unknown",
     "effective_inputs_differ",
     "no_matching_metric",
@@ -697,8 +705,9 @@ class Candidate(Contract):
 
     @model_validator(mode="after")
     def check_identity(self) -> Self:
+        fingerprint = self.effective_configuration.fingerprint
         if any(
-            evaluation.configuration_fingerprint != self.effective_configuration.fingerprint
+            (evaluation.candidate_configuration_fingerprint or evaluation.configuration_fingerprint) != fingerprint
             for evaluation in self.evaluations
         ):
             raise ValueError("Evaluation fingerprint must match its effective configuration")

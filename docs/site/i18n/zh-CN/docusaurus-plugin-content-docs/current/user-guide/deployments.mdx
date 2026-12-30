@@ -21,6 +21,8 @@ AI 可按 **User preference（用户偏好）**给通过校验的组合打分，
 **Ready for your confirmation（等待确认）**给出简洁结论；检查失败时阻止部署并提供 **Retry checks（重试检查）**。
 部署确认会重新检查当前资源。
 
+规划只会为选中的候选复用同配置且成功的 BLIS 估算；否则，Lens 会尝试对该候选单独运行 BLIS 估算。
+
 固定源码中的适配器支持时，前缀亲和路由、P/D 分离和 CPU KV 卸载可以组合。
 在主机内存预算允许时，手动和 Agentic 规划都可以考虑 P/D 与 CPU KV 卸载的组合。
 P/D 加 CPU 卸载时，渲染会保留 NIXL 传输，并通过 `MultiConnector` 加入源码声明的缓存连接器；

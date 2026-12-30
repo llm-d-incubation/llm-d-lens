@@ -622,7 +622,15 @@ class AgenticDeploymentService:
             )
         decision = decision.model_copy(update={"fallback_candidate_ids": [item.id for item in scored_candidates[1:]]})
         selected = scored_candidates[0]
-        existing_blis_ids = [ev_id for ev_id in selected.evidence_ids if ev_id.startswith("estimate:blis:")]
+        existing_blis_ids = [
+            item.id
+            for item in resolved.evidence
+            if item.id in selected.evidence_ids
+            and item.source == "blis"
+            and item.status == "succeeded"
+            and not item.details.get("candidate_configuration_fingerprint")
+            and item.id == f"estimate:blis:{item.details.get('configuration_fingerprint')}"
+        ]
         if existing_blis_ids:
             _diag_logger.info("event=blis_verify_reused candidate=%s evidence_ids=%s", selected.id, existing_blis_ids)
         else:
@@ -636,9 +644,10 @@ class AgenticDeploymentService:
                     blis_evidence.id,
                     blis_evidence.status,
                 )
-                if all(item.id != blis_evidence.id for item in resolved.evidence):
-                    resolved = resolved.model_copy(update={"evidence": [*resolved.evidence, blis_evidence]})
-                selected = selected.model_copy(update={"evidence_ids": [*selected.evidence_ids, blis_evidence.id]})
+                evidence = [item for item in resolved.evidence if item.id != blis_evidence.id]
+                resolved = resolved.model_copy(update={"evidence": [*evidence, blis_evidence]})
+                if blis_evidence.id not in selected.evidence_ids:
+                    selected = selected.model_copy(update={"evidence_ids": [*selected.evidence_ids, blis_evidence.id]})
                 scored_candidates = [selected, *scored_candidates[1:]]
                 if blis_evidence.id not in decision.evidence_ids:
                     decision = decision.model_copy(update={"evidence_ids": [*decision.evidence_ids, blis_evidence.id]})

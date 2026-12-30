@@ -18,6 +18,10 @@ its synthetic assumptions. Source and resource checks are not performance measur
 **Ready for your confirmation** is a compact conclusion; failed checks block deployment and
 provide **Retry checks**. Deployment confirmation rechecks current capacity.
 
+Planning reuses a prior BLIS estimate for the selected candidate only if it
+succeeded on the same configuration. Otherwise, Lens attempts a separate BLIS
+estimate for the selected candidate.
+
 Prefix-affinity routing, P/D separation and CPU KV offload can be composed when the
 pinned source adapters support the combination. Manual and Agentic planning can consider
 P/D with CPU KV offload when the host-memory budget permits it. For P/D plus CPU offload,

@@ -1697,7 +1697,15 @@ async def test_cross_evaluate_one_adapts_aisimulate_engine_version_and_disagg_ro
     svc = service.EstimateService(blis_profiles=(profile,))
     ev = await svc._cross_evaluate_blis(request, cand, asyncio.get_running_loop().time() + 10.0)
     assert ev.status == "succeeded"
-    assert ev.configuration_fingerprint == aisim_eff.fingerprint
+    assert ev.configuration_fingerprint == EffectiveConfiguration.from_request(seen["req"]).fingerprint
+    assert ev.configuration_fingerprint != aisim_eff.fingerprint
+    assert ev.candidate_configuration_fingerprint == aisim_eff.fingerprint
+    cand.evaluations.append(ev)
+    round_tripped = Candidate.model_validate_json(cand.model_dump_json())
+    comparison = service._compare_candidate(round_tripped)
+    assert comparison is not None
+    assert comparison.status == "not_comparable"
+    assert comparison.reason == "configuration_identity_differ"
     assert seen["req"].configuration.engine_version == "0.34.0+0fda86a35419"
     assert seen["req"].configuration.engine_settings["block_size"] == 16
     assert seen["req"].configuration.engine_settings["max_model_len"] == 40960
