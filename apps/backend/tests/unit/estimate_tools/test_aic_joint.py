@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 from llm_d_lens.estimate_tools.aic.joint import recommend_joint
 from llm_d_lens.estimate_tools.models import (
@@ -30,7 +30,7 @@ def _install_fake_aisim(monkeypatch):
     sweeper_mod = ModuleType("aisim.sweeper")
     kv_mod = ModuleType("aisim.sweeper.kv_estimate")
 
-    class NoPerfDatabase(Exception):
+    class NoPerfDatabase(Exception):  # noqa: N818
         pass
 
     cap_mod.estimate_kv_bytes_per_token = lambda _model, tp_size=1, pp_size=1: 1024 // tp_size
@@ -48,7 +48,9 @@ def _agg_request() -> RecommendationRequest:
         model=Model(name="Qwen/Qwen3-8B"),
         hardware=Hardware(profile_id="intel-xpu", model="b60", nodes=1, devices_per_node=8),
         configuration=Configuration(mode="agg", engine="vllm", roles=[Role(role="colocated", tp=1, replicas=1)]),
-        workload=Workload(distribution="constant", input_tokens=512, output_tokens=128, concurrency=4, prefix_tokens=128),
+        workload=Workload(
+            distribution="constant", input_tokens=512, output_tokens=128, concurrency=4, prefix_tokens=128
+        ),
         constraints=Constraints(max_devices=8),
         objective=Objective(
             metric=MetricDefinition(

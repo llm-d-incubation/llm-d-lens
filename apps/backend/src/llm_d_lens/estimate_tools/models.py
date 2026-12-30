@@ -433,9 +433,8 @@ class RecommendationRequest(OptimizeRequest):
             raise ValueError("Dual-tool recommendation requires synthetic tokens and an explicit load")
         if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
-        if self.budget.cross_evaluations:
-            if min(self.budget.max_evaluations, 2048) - self.budget.cross_evaluations < 2:
-                raise ValueError("Cross-evaluation requires at least two remaining search attempts")
+        if self.budget.cross_evaluations and min(self.budget.max_evaluations, 2048) - self.budget.cross_evaluations < 2:
+            raise ValueError("Cross-evaluation requires at least two remaining search attempts")
         if self.aisimulate_target == "pareto" and len(self.aisimulate_pareto_objectives) < 2:
             raise ValueError("AISimulate Pareto target requires at least two Pareto objectives")
         if self.aisimulate_pareto_objectives and self.aisimulate_target != "pareto":

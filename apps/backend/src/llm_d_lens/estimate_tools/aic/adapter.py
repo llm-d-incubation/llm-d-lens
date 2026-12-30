@@ -675,9 +675,7 @@ async def recommend(request: RecommendationRequest) -> ToolRecommendations:
         )
         accounting = item["replay_metrics"]
         load_kind = (
-            load_domain[0]
-            if load_domain
-            else ("request_rate" if workload.request_rate is not None else "concurrency")
+            load_domain[0] if load_domain else ("request_rate" if workload.request_rate is not None else "concurrency")
         )
         load_value = (
             float(item["load"])

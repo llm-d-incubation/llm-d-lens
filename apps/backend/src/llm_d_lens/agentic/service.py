@@ -62,6 +62,7 @@ from llm_d_lens.deploy.contracts import (
 from llm_d_lens.deploy.providers.hardware_profile import cluster_accelerator, resolve_cluster_vllm_image
 from llm_d_lens.deploy.providers.target_node import validate_placement
 from llm_d_lens.deploy.slice_capacity import ClusterInventoryAuthError
+from llm_d_lens.estimate_tools.aic.joint import joint_candidate_rank_key
 from llm_d_lens.estimate_tools.aic.models import (
     DEFAULT_REPLAY_REQUESTS,
     AICEstimateRequest,
@@ -82,7 +83,6 @@ from .facts import (
     PlanningEvidence,
     PlanningHardwareSnapshot,
     ResolvedPlanningFacts,
-    joint_candidate_rank_key,
     resolve_planning_facts,
     resolve_public_rag_evidence,
     resolve_retrieval_hardware,
@@ -1547,7 +1547,11 @@ class AgenticDeploymentService:
         seen_evidence_ids = {item.id for item in resolved.evidence}
         merged_evidence = [
             *resolved.evidence,
-            *(item for item in estimate_evidence if item.id not in seen_evidence_ids and not seen_evidence_ids.add(item.id)),
+            *(
+                item
+                for item in estimate_evidence
+                if item.id not in seen_evidence_ids and not seen_evidence_ids.add(item.id)
+            ),
         ]
         offload_searched = any(spec.get("native_cpu_cache_gib") is not None for spec in specs)
         feature_search = {

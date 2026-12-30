@@ -371,8 +371,7 @@ async def recommend_joint(
     if not tps_pool:
         return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True)
     replicas_by_tp = {
-        tp: sorted({r for r in axes[role_key]["replicas"] if tp * r <= max_gpus}) or [1]
-        for tp in tps_pool
+        tp: sorted({r for r in axes[role_key]["replicas"] if tp * r <= max_gpus}) or [1] for tp in tps_pool
     }
 
     allow_prefix_routing = any(request.space.prefix_routing)
@@ -435,7 +434,9 @@ async def recommend_joint(
         tps = list(tps_pool)
         if offload_bytes is not None:
             for tp in tps_pool:
-                kv_bytes = await asyncio.to_thread(estimate_kv_bytes_per_token, request.model.name, tp_size=tp, pp_size=1)
+                kv_bytes = await asyncio.to_thread(
+                    estimate_kv_bytes_per_token, request.model.name, tp_size=tp, pp_size=1
+                )
                 host_blocks = offload_bytes // (block_size * kv_bytes * tp)
                 if host_blocks > 0:
                     kv_by_tp[tp] = kv_bytes
@@ -454,7 +455,9 @@ async def recommend_joint(
                 tensor_choices=tensor_choices,
                 replicas_by_tp=replicas_by_tp,
                 host_blocks=blocks_by_tp[first_tp] if offload_bytes is not None else None,
-                bytes_per_token=kv_by_tp[first_tp] if offload_bytes is not None and len(tensor_choices) == 1 else "auto",
+                bytes_per_token=(
+                    kv_by_tp[first_tp] if offload_bytes is not None and len(tensor_choices) == 1 else "auto"
+                ),
             )
             try:
                 report = await service.dynamo_recommend(config)

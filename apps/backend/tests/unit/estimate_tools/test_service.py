@@ -1252,7 +1252,15 @@ def _step12_request(**overrides):
     return RecommendationRequest.model_validate(data)
 
 
-def _step12_candidate(request: RecommendationRequest, tp: int, tool: str, *, metric_value: float = 12.0, window: str = "simulated", seed: int | None = 7):
+def _step12_candidate(
+    request: RecommendationRequest,
+    tp: int,
+    tool: str,
+    *,
+    metric_value: float = 12.0,
+    window: str = "simulated",
+    seed: int | None = 7,
+):
     from llm_d_lens.estimate_tools.models import EffectiveInputs, Metric
 
     cfg = EffectiveConfiguration(
@@ -1310,7 +1318,9 @@ async def test_cross_evaluation_overlap_order_and_one_way_blis(monkeypatch):
 
     async def fake_recommend_one(self, req, tool, deadline):
         if tool == "aisimulate":
-            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[a1, a2, x_aisim])
+            return ToolRecommendations(
+                tool="aisimulate", status="succeeded", search_complete=True, candidates=[a1, a2, x_aisim]
+            )
         return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[b_only, x_blis])
 
     async def fake_one(self, child_req, tool, deadline):
@@ -1355,7 +1365,9 @@ async def test_cross_evaluation_skips_overlap_and_falls_back_without_cross_eval(
 
     async def fake_recommend_one(self, req, tool, deadline):
         if tool == "aisimulate":
-            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[x_aisim, a1])
+            return ToolRecommendations(
+                tool="aisimulate", status="succeeded", search_complete=True, candidates=[x_aisim, a1]
+            )
         return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[x_blis])
 
     async def fake_one(self, child_req, tool, deadline):
@@ -1556,7 +1568,9 @@ async def test_run_blis_disagg_search_early_stops_on_global_unsupported(tmp_path
         _DisaggSearchRequest = blis_mod._DisaggSearchRequest
         _TopologySearchResult = blis_mod._TopologySearchResult
 
-        async def _search_disaggregated(self, disagg_req, profile, temp_dir, cancel_event, *, prune_to_device_budget=False):
+        async def _search_disaggregated(
+            self, disagg_req, profile, temp_dir, cancel_event, *, prune_to_device_budget=False
+        ):
             nonlocal calls
             calls += 1
             eff = EffectiveConfiguration.from_request(disagg_req)

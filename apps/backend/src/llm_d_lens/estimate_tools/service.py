@@ -297,9 +297,12 @@ def _prepare_blis_search_or_eval_request(
 ):
     updated = request.model_copy(deep=True)
     expected = profile.verified_request.configuration
-    if updated.configuration.engine == expected.engine and expected.engine_version:
-        if force_engine_version or updated.configuration.engine_version is None:
-            updated.configuration.engine_version = expected.engine_version
+    if (
+        updated.configuration.engine == expected.engine
+        and expected.engine_version
+        and (force_engine_version or updated.configuration.engine_version is None)
+    ):
+        updated.configuration.engine_version = expected.engine_version
     for key, fallback in _BLIS_REQUIRED_ENGINE_SETTINGS.items():
         if key not in updated.configuration.engine_settings:
             updated.configuration.engine_settings[key] = expected.engine_settings.get(key, fallback)
@@ -564,14 +567,10 @@ def _annotate_slos(candidate: Candidate, constraints: list[MetricConstraint]) ->
         aisim_val = aisim_by_key[key]
         blis_val = blis_by_key[key]
         aisim_passed = (
-            aisim_val <= constraint.threshold
-            if constraint.comparison == "le"
-            else aisim_val >= constraint.threshold
+            aisim_val <= constraint.threshold if constraint.comparison == "le" else aisim_val >= constraint.threshold
         )
         blis_passed = (
-            blis_val <= constraint.threshold
-            if constraint.comparison == "le"
-            else blis_val >= constraint.threshold
+            blis_val <= constraint.threshold if constraint.comparison == "le" else blis_val >= constraint.threshold
         )
         passing = [tool for tool, passed in (("aisimulate", aisim_passed), ("blis", blis_passed)) if passed]
         verdict = "both_pass" if len(passing) == 2 else "split" if len(passing) == 1 else "both_fail"
@@ -882,9 +881,7 @@ class EstimateService:
                         replicas=list(colocated_axes["replicas"]),
                         engine_settings=_blis_engine_setting_variants(request),
                         offloads=(
-                            list(request.space.offloads)
-                            if request.space.offloads
-                            else [request.configuration.offload]
+                            list(request.space.offloads) if request.space.offloads else [request.configuration.offload]
                         ),
                         ttft_target_ms=ttft_target,
                         tpot_target_ms=tpot_target,

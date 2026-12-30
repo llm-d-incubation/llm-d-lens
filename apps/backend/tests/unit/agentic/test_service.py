@@ -831,7 +831,8 @@ def test_manual_joint_search_ranks_simulated_topologies(
         }
 
     from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
-    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem
+    from llm_d_lens.estimate_tools.models import ToolRecommendations
     from llm_d_lens.estimate_tools.service import EstimateService
 
     async def fake_blis(_self, _req, _deadline):
@@ -842,7 +843,17 @@ def test_manual_joint_search_ranks_simulated_topologies(
         )
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware",
+        lambda _hw: (
+            SimpleNamespace(
+                id="nvidia",
+                planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set()),
+            ),
+            "h200_sxm",
+            "h200_sxm",
+        ),
+    )
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
@@ -929,7 +940,8 @@ def test_manual_joint_search_keeps_remaining_feature_dimension(monkeypatch, forb
         }
 
     from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
-    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem
+    from llm_d_lens.estimate_tools.models import ToolRecommendations
     from llm_d_lens.estimate_tools.service import EstimateService
 
     async def fake_blis(_self, _req, _deadline):
@@ -940,7 +952,17 @@ def test_manual_joint_search_keeps_remaining_feature_dimension(monkeypatch, forb
         )
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware",
+        lambda _hw: (
+            SimpleNamespace(
+                id="nvidia",
+                planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set()),
+            ),
+            "h200_sxm",
+            "h200_sxm",
+        ),
+    )
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
@@ -978,7 +1000,8 @@ def test_manual_joint_search_keeps_every_pd_preset_within_gpu_budget(monkeypatch
         raise AICDynamoUnsupportedTopologyError("Fixture has no simulator data.")
 
     from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
-    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem
+    from llm_d_lens.estimate_tools.models import ToolRecommendations
     from llm_d_lens.estimate_tools.service import EstimateService
 
     async def fake_blis(_self, _req, _deadline):
@@ -989,7 +1012,17 @@ def test_manual_joint_search_keeps_every_pd_preset_within_gpu_budget(monkeypatch
         )
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware",
+        lambda _hw: (
+            SimpleNamespace(
+                id="nvidia",
+                planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set()),
+            ),
+            "h200_sxm",
+            "h200_sxm",
+        ),
+    )
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
@@ -1071,7 +1104,8 @@ def test_manual_joint_search_rounds_score_to_one_decimal_and_prefers_more_optimi
         }
 
     from llm_d_lens.estimate_tools.aic import adapter as aic_adapter
-    from llm_d_lens.estimate_tools.models import Problem as EstProblem, ToolRecommendations
+    from llm_d_lens.estimate_tools.models import Problem as EstProblem
+    from llm_d_lens.estimate_tools.models import ToolRecommendations
     from llm_d_lens.estimate_tools.service import EstimateService
 
     async def fake_blis(_self, _req, _deadline):
@@ -1082,7 +1116,17 @@ def test_manual_joint_search_rounds_score_to_one_decimal_and_prefers_more_optimi
         )
 
     monkeypatch.setattr("llm_d_lens.agentic.service.resolve_planning_facts", resolve)
-    monkeypatch.setattr("llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware", lambda _hw: (SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())), "h200_sxm", "h200_sxm"))
+    monkeypatch.setattr(
+        "llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware",
+        lambda _hw: (
+            SimpleNamespace(
+                id="nvidia",
+                planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set()),
+            ),
+            "h200_sxm",
+            "h200_sxm",
+        ),
+    )
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.adapter.system_name", lambda _req: "h200_sxm")
     monkeypatch.setattr("aisim.capacity.estimate_kv_bytes_per_token", lambda *_args, **_kwargs: 65536)
     monkeypatch.setattr("llm_d_lens.estimate_tools.aic.service.dynamo_recommend", recommend)
@@ -1192,7 +1236,10 @@ def test_recommend_joint_merges_tp_per_mode_and_checks_auto_geometry(monkeypatch
     all_cands = [*agg_res.candidates, *disagg_res.candidates]
     assert {c.effective_configuration.configuration.mode for c in all_cands} == {"agg", "disagg"}
     assert {
-        (c.effective_configuration.configuration.offload is not None, bool(c.effective_configuration.configuration.engine_settings.get("enable_prefix_caching")))
+        (
+            c.effective_configuration.configuration.offload is not None,
+            bool(c.effective_configuration.configuration.engine_settings.get("enable_prefix_caching")),
+        )
         for c in all_cands
     } == {(False, False), (False, True), (True, False), (True, True)}
 
@@ -1299,7 +1346,10 @@ def test_agentic_joint_capacity_adaptation_requires_exact_simulation(monkeypatch
     monkeypatch.setattr(
         "llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware",
         lambda _hw: (
-            SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set())),
+            SimpleNamespace(
+                id="nvidia",
+                planning=SimpleNamespace(aic_system_for_models=lambda _m: "h200_sxm", model_family_names=set()),
+            ),
             "h200_sxm",
             "h200_sxm",
         ),
@@ -1470,7 +1520,10 @@ def test_agentic_unsupported_recommendation_returns_manual_draft_and_logs_failur
     monkeypatch.setattr(
         "llm_d_lens.agentic.estimate_bridge._resolve_fallback_estimate_hardware",
         lambda _hw: (
-            SimpleNamespace(id="nvidia", planning=SimpleNamespace(aic_system_for_models=lambda _m: "a100_pcie", model_family_names=set())),
+            SimpleNamespace(
+                id="nvidia",
+                planning=SimpleNamespace(aic_system_for_models=lambda _m: "a100_pcie", model_family_names=set()),
+            ),
             "a100_pcie",
             "a100_pcie",
         ),

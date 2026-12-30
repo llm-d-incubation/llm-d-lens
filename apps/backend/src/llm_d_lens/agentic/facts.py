@@ -11,7 +11,7 @@ from dataclasses import asdict, replace
 from math import isfinite
 from typing import Any, TypedDict
 
-from aisim.config.traffic import SyntheticSessionSource, SyntheticSource, TrafficPredictionLoad
+from aisim.config.traffic import SyntheticSource
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -43,7 +43,6 @@ from llm_d_lens.core.exceptions import (
 )
 from llm_d_lens.db.dao.public_benchmark_record_query import PublicBenchmarkRecordQueryDao
 from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICRequest
-from llm_d_lens.estimate_tools.aic.joint import joint_candidate_rank_key
 from llm_d_lens.estimate_tools.aic.service import (
     AICError,
     AICPlanningPolicyError,
@@ -932,7 +931,9 @@ async def simulate_joint_adaptation(
         }
         profile = facts.workload_profile
         input_tokens = int(profile.mean_input_tokens) if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
-        output_tokens = int(profile.mean_output_tokens) if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
+        output_tokens = (
+            int(profile.mean_output_tokens) if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
+        )
         shared_prefix_ratio = (
             profile.shared_prefix_ratio
             if profile and profile.shared_prefix_ratio is not None
@@ -941,7 +942,10 @@ async def simulate_joint_adaptation(
         load = (
             {"type": "constant_rate", "sessions_per_second": profile.request_rate * 1.05 / 2}
             if profile and profile.request_rate is not None
-            else {"type": "concurrency", "concurrency": int(profile.concurrency) if profile and profile.concurrency is not None else 10}
+            else {
+                "type": "concurrency",
+                "concurrency": int(profile.concurrency) if profile and profile.concurrency is not None else 10,
+            }
         )
         template = {
             "engine": {
@@ -963,7 +967,11 @@ async def simulate_joint_adaptation(
             "optimizer": {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 42},
             "traffic": {
                 "load": load,
-                "stop": {"sessions": max(64, 4 * int(profile.concurrency)) if profile and profile.concurrency is not None else 64},
+                "stop": {
+                    "sessions": (
+                        max(64, 4 * int(profile.concurrency)) if profile and profile.concurrency is not None else 64
+                    )
+                },
                 "source": {
                     "type": "synthetic-session",
                     "new_input_tokens_per_turn": input_tokens,
