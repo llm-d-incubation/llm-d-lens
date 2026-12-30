@@ -2185,6 +2185,7 @@ test('DeploymentWorkflow Alternatives view removes bottom Review buttons and use
             resource_estimate: { accelerators: 4, available_accelerators: 8 },
             validation: { status: 'resources_checked' },
             source_bundle: { files: [] },
+            source_candidates: { [selectedCand.id]: {}, [altCand.id]: {} },
         },
     };
     const selectPayloads = [];

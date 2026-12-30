@@ -55,7 +55,7 @@ def _blis_effective_inputs(request: EstimateRequest) -> EffectiveInputs | None:
     workload, run = request.workload, request.run
     if workload.distribution != "constant":
         return None
-    if run.seed is None or run.num_requests is None or run.horizon_s is None:
+    if run.seed is None or not run.num_requests or run.horizon_s is None:
         return None
     if workload.request_rate is None and workload.concurrency is None:
         return None
