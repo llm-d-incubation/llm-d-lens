@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
 import signal
 import sys
+from collections import Counter
 from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 
 from llm_d_lens.infrastructure.process import spawn
 from llm_d_lens.infrastructure.storage.paths import storage_path
@@ -23,18 +25,26 @@ from .blis import RuntimeProfile
 from .models import (
     BatchResult,
     Candidate,
+    CandidateComparison,
+    CrossEvaluationSummary,
     EffectiveConfiguration,
     EstimateRequest,
     Evaluation,
     ExecutionStatus,
+    MetricConstraint,
+    MetricDefinition,
     OptimizeRequest,
+    PreferredCandidate,
     Problem,
     RecommendationRequest,
     RecommendationResult,
     RunControls,
+    SearchBudget,
     SearchOutcome,
+    SLOAnnotation,
     ToolId,
     ToolRecommendations,
+    ToolSLOVerdict,
     ToolSupport,
 )
 
@@ -225,6 +235,39 @@ async def estimate(
     return await estimator.estimate(request)
 
 
+_BLIS_REQUIRED_ENGINE_SETTINGS: dict[str, JsonValue] = {
+    "block_size": 16,
+    "max_num_seqs": 64,
+    "max_num_batched_tokens": 8192,
+    "gpu_memory_utilization": 0.9,
+}
+
+_DEFAULT_BLIS_DISAGG_EPP_CONFIG = "\n".join(
+    [
+        "apiVersion: llm-d.ai/v1alpha1",
+        "kind: EndpointPickerConfig",
+        "plugins:",
+        "  - type: disagg-profile-handler",
+        "  - type: random-picker",
+        "schedulingProfiles:",
+        "  - name: prefill",
+        "    plugins:",
+        "      - pluginRef: random-picker",
+        "  - name: decode",
+        "    plugins:",
+        "      - pluginRef: random-picker",
+    ]
+)
+
+_DEFAULT_BLIS_DISAGG_ROUTER_SETTINGS: dict[str, JsonValue] = {
+    "epp_flags": [
+        "--endpoint-selector=llm-d.ai/inference-serving=true",
+        "--endpoint-target-ports=8000",
+        f"--config-text={_DEFAULT_BLIS_DISAGG_EPP_CONFIG}",
+    ]
+}
+
+
 def _blis_request_with_default_engine_version(
     request: EstimateRequest | OptimizeRequest,
     profiles: tuple[RuntimeProfile, ...],
@@ -244,6 +287,210 @@ def _blis_request_with_default_engine_version(
     return updated
 
 
+def _prepare_blis_search_or_eval_request(
+    request: EstimateRequest | RecommendationRequest,
+    profile: RuntimeProfile,
+    *,
+    force_engine_version: bool = False,
+    context_length: int | None = None,
+):
+    updated = request.model_copy(deep=True)
+    expected = profile.verified_request.configuration
+    if updated.configuration.engine == expected.engine and expected.engine_version:
+        if force_engine_version or updated.configuration.engine_version is None:
+            updated.configuration.engine_version = expected.engine_version
+    for key, fallback in _BLIS_REQUIRED_ENGINE_SETTINGS.items():
+        if key not in updated.configuration.engine_settings:
+            updated.configuration.engine_settings[key] = expected.engine_settings.get(key, fallback)
+    if "max_model_len" not in updated.configuration.engine_settings:
+        resolved_context = (
+            context_length
+            or getattr(updated, "aisimulate_context_length", None)
+            or max(4096, updated.workload.input_tokens + updated.workload.output_tokens)
+        )
+        updated.configuration.engine_settings["max_model_len"] = resolved_context
+    if updated.configuration.mode == "disagg" and not updated.configuration.router_settings:
+        updated.configuration.router_settings = dict(_DEFAULT_BLIS_DISAGG_ROUTER_SETTINGS)
+    if isinstance(updated, EstimateRequest):
+        updated.run = RunControls.model_validate(
+            {**profile.verified_request.run.model_dump(), **updated.run.model_dump(exclude_none=True)}
+        )
+    return updated
+
+
+def _blis_optimize_request(
+    request: RecommendationRequest,
+    run_controls: RunControls,
+    wall_duration_s: float,
+    max_evaluations: int,
+    parallelism: int,
+) -> OptimizeRequest:
+    sweep = OptimizeRequest.model_validate(
+        request.model_dump(
+            include=set(OptimizeRequest.model_fields),
+            exclude={"space": {"role_grids", "engine_settings", "offloads", "prefix_routing"}},
+        )
+    )
+    sweep.run = run_controls
+    sweep.budget.wall_duration_s = wall_duration_s
+    sweep.budget.max_evaluations = max_evaluations
+    sweep.budget.parallelism = parallelism
+    sweep.budget.cross_evaluations = 0
+    return sweep
+
+
+def _blis_joint_targets(request: RecommendationRequest) -> tuple[float | None, float | None, float | None]:
+    ttft_target = request.aisimulate_ttft_target_ms
+    tpot_target = request.aisimulate_tpot_target_ms
+    latency_target = request.aisimulate_e2e_target_ms
+    for constraint in request.constraints.metrics:
+        name = constraint.metric.name.lower()
+        if "ttft" in name:
+            ttft_target = constraint.threshold
+        elif "tpot" in name or "itl" in name:
+            tpot_target = constraint.threshold
+        elif "e2e" in name:
+            latency_target = constraint.threshold
+    if ttft_target is None and tpot_target is None and latency_target is None:
+        ttft_target = 2000.0
+    return ttft_target, tpot_target, latency_target
+
+
+def _blis_engine_setting_variants(request: RecommendationRequest) -> list[dict[str, JsonValue]]:
+    base_patches: list[dict[str, JsonValue]]
+    if request.space.engine_settings:
+        keys = list(request.space.engine_settings.keys())
+        base_patches = [
+            dict(zip(keys, values, strict=True))
+            for values in itertools.product(*(request.space.engine_settings[key] for key in keys))
+        ]
+    else:
+        base_patches = [{}]
+    if not request.space.prefix_routing:
+        return base_patches
+    return [
+        {**patch, "enable_prefix_caching": enabled}
+        for patch in base_patches
+        for enabled in request.space.prefix_routing
+    ]
+
+
+_GLOBAL_UNSUPPORTED_CODES = frozenset(
+    {
+        "model_mapping_missing",
+        "mode_not_supported",
+        "runtime_not_configured",
+        "search_not_verified",
+        "execution_platform_unsupported",
+    }
+)
+
+
+def _uniform_global_unsupported(candidates: list[Candidate]) -> Problem | None:
+    if not candidates:
+        return None
+    codes: set[str] = set()
+    first_error: Problem | None = None
+    for candidate in candidates:
+        if not candidate.evaluations:
+            return None
+        ev = candidate.evaluations[0]
+        if ev.status != "unsupported" or ev.error is None or ev.error.code not in _GLOBAL_UNSUPPORTED_CODES:
+            return None
+        codes.add(ev.error.code)
+        if first_error is None:
+            first_error = ev.error
+    return first_error if len(codes) == 1 else None
+
+
+async def _run_blis_disagg_search(
+    blis,
+    request: RecommendationRequest,
+    profile: RuntimeProfile,
+    temp_dir: Path,
+    run_controls: RunControls,
+    deadline: float,
+    max_evaluations: int,
+    parallelism: int,
+):
+    axes = request.recommendation_axes()
+    disagg_space = blis._DisaggSearchSpace(
+        prefill_tensor_parallel=list(axes["prefill"]["tp"]),
+        prefill_replicas=list(axes["prefill"]["replicas"]),
+        decode_tensor_parallel=list(axes["decode"]["tp"]),
+        decode_replicas=list(axes["decode"]["replicas"]),
+    )
+    offloads = list(request.space.offloads) if request.space.offloads else [request.configuration.offload]
+    engine_patches = _blis_engine_setting_variants(request)
+    candidates: list[Candidate] = []
+    ranked_fingerprints: list[str] = []
+    seen_ranked: set[str] = set()
+    used_evaluations = 0
+    search_complete = True
+    termination_reason: Problem | None = None
+    for offload, patch in itertools.product(offloads, engine_patches):
+        remaining = deadline - asyncio.get_running_loop().time()
+        remaining_budget = max_evaluations - used_evaluations
+        if remaining <= 0 or remaining_budget <= 0:
+            search_complete = False
+            termination_reason = termination_reason or Problem(
+                code="evaluation_budget_exhausted", message="Search exhausted its evaluation budget"
+            )
+            break
+        configuration = request.configuration.model_copy(deep=True)
+        configuration.offload = offload
+        configuration.engine_settings.update(patch)
+        disagg_request = blis._DisaggSearchRequest(
+            tools=["blis"],
+            runtime_profiles=request.runtime_profiles,
+            model=request.model,
+            hardware=request.hardware,
+            configuration=configuration,
+            workload=request.workload,
+            constraints=request.constraints,
+            run=run_controls,
+            objective=request.objective,
+            budget=SearchBudget(
+                max_evaluations=remaining_budget,
+                parallelism=parallelism,
+                wall_duration_s=remaining,
+                cross_evaluations=0,
+            ),
+            space=disagg_space,
+        )
+        part = await blis._search_disaggregated(
+            disagg_request, profile, temp_dir, asyncio.Event(), prune_to_device_budget=True
+        )
+        if isinstance(part, Problem):
+            if not candidates:
+                return part
+            search_complete = False
+            termination_reason = part
+            break
+        global_unsupported = _uniform_global_unsupported(part.candidates)
+        if global_unsupported is not None:
+            if not candidates:
+                return global_unsupported
+            search_complete = False
+            termination_reason = termination_reason or global_unsupported
+            break
+        candidates.extend(part.candidates)
+        used_evaluations += len(part.candidates)
+        for fingerprint in part.ranked_fingerprints:
+            if fingerprint not in seen_ranked:
+                seen_ranked.add(fingerprint)
+                ranked_fingerprints.append(fingerprint)
+        if not part.search_complete:
+            search_complete = False
+            termination_reason = termination_reason or part.termination_reason
+    return blis._TopologySearchResult(
+        candidates=candidates,
+        ranked_fingerprints=ranked_fingerprints,
+        search_complete=search_complete,
+        termination_reason=termination_reason,
+    )
+
+
 def _failure(request: EstimateRequest, tool: ToolId, status: ExecutionStatus, code: str, message: str) -> Evaluation:
     return Evaluation(
         tool=tool,
@@ -253,6 +500,90 @@ def _failure(request: EstimateRequest, tool: ToolId, status: ExecutionStatus, co
         status=status,
         error=Problem(code=code, message=message),
     )
+
+
+def _metric_key(metric: MetricDefinition) -> tuple[str, str, str, str, str, str]:
+    return (metric.name, metric.unit, metric.statistic, metric.formula, metric.population, metric.window)
+
+
+def _compare_candidate(candidate: Candidate) -> CandidateComparison | None:
+    aisim_ok = [ev for ev in candidate.evaluations if ev.tool == "aisimulate" and ev.status == "succeeded"]
+    blis_ok = [ev for ev in candidate.evaluations if ev.tool == "blis" and ev.status == "succeeded"]
+    if not aisim_ok or not blis_ok:
+        return None
+    if len(aisim_ok) > 1 or len(blis_ok) > 1:
+        return CandidateComparison(status="not_comparable", reason="ambiguous_evidence")
+    ae, be = aisim_ok[0], blis_ok[0]
+    if (
+        ae.effective_inputs is None
+        or be.effective_inputs is None
+        or ae.effective_inputs.has_unknown()
+        or be.effective_inputs.has_unknown()
+    ):
+        return CandidateComparison(status="not_comparable", reason="effective_inputs_unknown")
+    if ae.effective_inputs != be.effective_inputs:
+        return CandidateComparison(status="not_comparable", reason="effective_inputs_differ")
+    aisim_counts = Counter(_metric_key(metric) for metric in ae.metrics)
+    blis_counts = Counter(_metric_key(metric) for metric in be.metrics)
+    if any(count > 1 for count in aisim_counts.values()) or any(count > 1 for count in blis_counts.values()):
+        return CandidateComparison(status="not_comparable", reason="ambiguous_evidence")
+    blis_keys = set(blis_counts)
+    matched = [
+        MetricDefinition(
+            name=metric.name,
+            unit=metric.unit,
+            statistic=metric.statistic,
+            formula=metric.formula,
+            population=metric.population,
+            window=metric.window,
+        )
+        for metric in ae.metrics
+        if _metric_key(metric) in blis_keys
+    ]
+    if not matched:
+        return CandidateComparison(status="not_comparable", reason="no_matching_metric")
+    return CandidateComparison(status="comparable", matched_metrics=matched)
+
+
+def _annotate_slos(candidate: Candidate, constraints: list[MetricConstraint]) -> list[SLOAnnotation] | None:
+    if candidate.comparison is None or candidate.comparison.status != "comparable" or not constraints:
+        return None
+    ae = next(ev for ev in candidate.evaluations if ev.tool == "aisimulate" and ev.status == "succeeded")
+    be = next(ev for ev in candidate.evaluations if ev.tool == "blis" and ev.status == "succeeded")
+    aisim_by_key = {_metric_key(metric): metric.value for metric in ae.metrics}
+    blis_by_key = {_metric_key(metric): metric.value for metric in be.metrics}
+    matched_keys = {_metric_key(metric) for metric in candidate.comparison.matched_metrics}
+    annotations: list[SLOAnnotation] = []
+    for constraint in constraints:
+        key = _metric_key(constraint.metric)
+        if key not in matched_keys:
+            continue
+        aisim_val = aisim_by_key[key]
+        blis_val = blis_by_key[key]
+        aisim_passed = (
+            aisim_val <= constraint.threshold
+            if constraint.comparison == "le"
+            else aisim_val >= constraint.threshold
+        )
+        blis_passed = (
+            blis_val <= constraint.threshold
+            if constraint.comparison == "le"
+            else blis_val >= constraint.threshold
+        )
+        passing = [tool for tool, passed in (("aisimulate", aisim_passed), ("blis", blis_passed)) if passed]
+        verdict = "both_pass" if len(passing) == 2 else "split" if len(passing) == 1 else "both_fail"
+        annotations.append(
+            SLOAnnotation(
+                constraint=constraint,
+                verdict=verdict,
+                passing_tools=passing,
+                tool_verdicts=[
+                    ToolSLOVerdict(tool="aisimulate", value=aisim_val, passed=aisim_passed),
+                    ToolSLOVerdict(tool="blis", value=blis_val, passed=blis_passed),
+                ],
+            )
+        )
+    return annotations or None
 
 
 class EstimateService:
@@ -473,26 +804,21 @@ class EstimateService:
     async def _recommend_blis(self, request: RecommendationRequest, deadline: float) -> ToolRecommendations:
         from .blis import service as blis
 
+        if request.skip_blis_search:
+            return ToolRecommendations(
+                tool="blis",
+                status="unsupported",
+                reason=Problem(
+                    code="cross_evaluation_only",
+                    message="BLIS full-grid sweep skipped; using cross-evaluation for top candidates",
+                ),
+            )
         if request.workload.distribution != "constant":
             return ToolRecommendations(
                 tool="blis",
                 status="unsupported",
                 reason=Problem(
                     code="workload_not_representable", message="BLIS recommendation requires constant tokens"
-                ),
-            )
-        if (
-            request.space.mode != "find_configuration"
-            or request.configuration.mode != "agg"
-            or request.space.role_grids
-            or request.space.engine_settings
-            or any(role.pp != 1 or role.dp != 1 or role.expert_parallel for role in request.configuration.roles)
-        ):
-            return ToolRecommendations(
-                tool="blis",
-                status="unsupported",
-                reason=Problem(
-                    code="search_not_verified", message="BLIS recommendation requires an aggregated TP/replica grid"
                 ),
             )
         request = _blis_request_with_default_engine_version(request, self.profiles)
@@ -509,27 +835,102 @@ class EstimateService:
                 status="unsupported",
                 reason=Problem(code="search_not_verified", message="BLIS search requires a verified catalog profile"),
             )
+        request = _prepare_blis_search_or_eval_request(request, profile)
         scratch = storage_path("scratch", "estimate-tools")
         scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise TimeoutError
-        sweep = OptimizeRequest.model_validate(
-            request.model_dump(
-                include=set(OptimizeRequest.model_fields), exclude={"space": {"role_grids", "engine_settings"}}
-            )
-        )
-        sweep.run = RunControls.model_validate(
+        run_controls = RunControls.model_validate(
             {**profile.verified_request.run.model_dump(), **request.run.model_dump(exclude_none=True)}
         )
-        sweep.budget.wall_duration_s = remaining
-        sweep.budget.max_evaluations = request.evaluation_limit("blis")
-        sweep.budget.parallelism = request.budget.parallelism - 1
+        max_evaluations = request.evaluation_limit("blis")
+        parallelism = max(1, request.budget.parallelism - 1)
         with TemporaryDirectory(prefix="recommend-", dir=scratch) as temporary:
-            result = await blis._search_topologies(sweep, profile, Path(temporary), asyncio.Event())
+            temp_dir = Path(temporary)
+            if request.space.mode == "find_capacity":
+                sweep = _blis_optimize_request(request, run_controls, remaining, max_evaluations, parallelism)
+                result = await blis._sweep_capacity(sweep, profile, temp_dir, asyncio.Event())
+            elif request.configuration.mode == "disagg":
+                result = await _run_blis_disagg_search(
+                    blis, request, profile, temp_dir, run_controls, deadline, max_evaluations, parallelism
+                )
+            elif request.space.offloads or request.space.prefix_routing or request.space.engine_settings:
+                ttft_target, tpot_target, latency_target = _blis_joint_targets(request)
+                colocated_axes = request.recommendation_axes()["colocated"]
+                joint_sweep = blis._JointSweepRequest(
+                    tools=["blis"],
+                    runtime_profiles=request.runtime_profiles,
+                    model=request.model,
+                    hardware=request.hardware,
+                    configuration=request.configuration,
+                    workload=request.workload,
+                    constraints=request.constraints,
+                    run=run_controls,
+                    mode="economic" if request.aisimulate_target == "min_gpus" else "performance",
+                    budget=SearchBudget(
+                        max_evaluations=max_evaluations,
+                        parallelism=parallelism,
+                        wall_duration_s=remaining,
+                        cross_evaluations=0,
+                    ),
+                    space=blis._JointSearchSpace(
+                        tensor_parallel=list(colocated_axes["tp"]),
+                        replicas=list(colocated_axes["replicas"]),
+                        engine_settings=_blis_engine_setting_variants(request),
+                        offloads=(
+                            list(request.space.offloads)
+                            if request.space.offloads
+                            else [request.configuration.offload]
+                        ),
+                        ttft_target_ms=ttft_target,
+                        tpot_target_ms=tpot_target,
+                        latency_target_ms=latency_target,
+                    ),
+                )
+                result = await blis._search_joint(
+                    joint_sweep, profile, temp_dir, asyncio.Event(), prune_to_device_budget=True
+                )
+            else:
+                sweep = _blis_optimize_request(request, run_controls, remaining, max_evaluations, parallelism)
+                colocated_axes = request.recommendation_axes()["colocated"]
+                sweep.space.tensor_parallel = list(colocated_axes["tp"])
+                sweep.space.replicas = list(colocated_axes["replicas"])
+                result = await blis._search_topologies(
+                    sweep, profile, temp_dir, asyncio.Event(), prune_to_device_budget=True
+                )
         if isinstance(result, Problem):
             return ToolRecommendations(tool="blis", status="unsupported", reason=result)
-        evaluations = [evaluation for candidate in result.candidates for evaluation in candidate.evaluations]
+        if isinstance(result, blis._JointSweepResult):
+            candidates = [
+                Candidate(
+                    effective_configuration=point.effective_configuration,
+                    generated_by=["blis"],
+                    evaluations=[point.evaluation],
+                )
+                for point in result.points
+            ]
+            ranked_fingerprints = [rec.effective_configuration.fingerprint for rec in result.recommendations]
+        elif isinstance(result, blis._CapacitySweepResult):
+            candidates = [
+                Candidate(
+                    effective_configuration=point.effective_configuration,
+                    generated_by=["blis"],
+                    evaluations=[point.evaluation],
+                )
+                for point in result.points
+            ]
+            ranked_fingerprints = list(
+                dict.fromkeys(
+                    point.effective_configuration.fingerprint
+                    for point in result.points
+                    if point.evaluation.status == "succeeded"
+                )
+            )
+        else:
+            candidates = result.candidates
+            ranked_fingerprints = result.ranked_fingerprints
+        evaluations = [evaluation for candidate in candidates for evaluation in candidate.evaluations]
         if not any(evaluation.status == "succeeded" for evaluation in evaluations):
             status = (
                 "unsupported" if evaluations and all(item.status == "unsupported" for item in evaluations) else "failed"
@@ -540,7 +941,7 @@ class EstimateService:
                 search_complete=result.search_complete,
                 reason=result.termination_reason or next((item.error for item in evaluations if item.error), None),
             )
-        indexed = {candidate.effective_configuration.fingerprint: candidate for candidate in result.candidates}
+        indexed = {candidate.effective_configuration.fingerprint: candidate for candidate in candidates}
         warnings = ["Only BLIS candidates satisfying the requested constraints and objective definition are included."]
         if unsuccessful := sum(evaluation.status != "succeeded" for evaluation in evaluations):
             warnings.append(f"{unsuccessful} BLIS evaluations did not succeed.")
@@ -549,7 +950,7 @@ class EstimateService:
             status="succeeded",
             search_complete=result.search_complete,
             reason=result.termination_reason,
-            candidates=[indexed[fingerprint] for fingerprint in result.ranked_fingerprints],
+            candidates=[indexed[fingerprint] for fingerprint in ranked_fingerprints if fingerprint in indexed],
             warnings=warnings,
         )
 
@@ -572,6 +973,50 @@ class EstimateService:
             return ToolRecommendations(
                 tool=tool, status="failed", reason=Problem(code="tool_search_failed", message=f"{tool} search failed")
             )
+
+    async def _cross_evaluate_blis(
+        self, request: RecommendationRequest, candidate: Candidate, deadline: float
+    ) -> Evaluation:
+        from .blis import service as blis
+
+        cand_fp = candidate.effective_configuration.fingerprint
+        child = EstimateRequest(
+            tools=["blis"],
+            runtime_profiles={"blis": request.runtime_profiles["blis"]} if "blis" in request.runtime_profiles else {},
+            model=candidate.effective_configuration.model,
+            hardware=candidate.effective_configuration.hardware,
+            configuration=candidate.effective_configuration.configuration,
+            workload=request.workload,
+            constraints=request.constraints,
+            run=request.run.model_copy(update={"wall_timeout_s": None}),
+        )
+        profile = blis.resolve(child, self.profiles)
+        if isinstance(profile, RuntimeProfile):
+            prepared = _prepare_blis_search_or_eval_request(
+                child,
+                profile,
+                force_engine_version=True,
+                context_length=request.aisimulate_context_length,
+            )
+        else:
+            prepared = _blis_request_with_default_engine_version(child, self.profiles)
+        prepared_fp = EffectiveConfiguration.from_request(prepared).fingerprint
+        evaluation = await self._one(prepared, "blis", deadline)
+        if evaluation.configuration_fingerprint != prepared_fp:
+            return Evaluation(
+                tool="blis",
+                strategy=evaluation.strategy,
+                runtime_profile=evaluation.runtime_profile,
+                configuration_fingerprint=cand_fp,
+                status="failed",
+                error=Problem(
+                    code="configuration_identity_mismatch",
+                    message="Target evaluation returned a mismatched configuration fingerprint",
+                ),
+            )
+        if evaluation.configuration_fingerprint != cand_fp:
+            evaluation = evaluation.model_copy(update={"configuration_fingerprint": cand_fp})
+        return evaluation
 
     async def recommend(self, request: RecommendationRequest | dict) -> RecommendationResult:
         request = RecommendationRequest.model_validate(request)
@@ -597,6 +1042,59 @@ class EstimateService:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(self._recommend_one(request, tool, deadline)) for tool in request.tools]
             results = [task.result() for task in tasks]
+            candidates = Candidate.union(candidate for result in results for candidate in result.candidates)
+            cross_evaluation: CrossEvaluationSummary | None = None
+            preferred: PreferredCandidate | None = None
+            if request.budget.cross_evaluations > 0:
+                results_by_tool = {result.tool: result for result in results}
+                aisim_result = results_by_tool.get("aisimulate")
+                blis_result = results_by_tool.get("blis")
+                by_fingerprint = {candidate.effective_configuration.fingerprint: candidate for candidate in candidates}
+                attempted = 0
+                skipped = 0
+                stop_reason = "exhausted"
+                if aisim_result is not None and aisim_result.status == "succeeded" and aisim_result.candidates:
+                    seen: set[str] = set()
+                    for aisim_cand in aisim_result.candidates:
+                        fp = aisim_cand.effective_configuration.fingerprint
+                        if fp in seen:
+                            continue
+                        seen.add(fp)
+                        merged = by_fingerprint[fp]
+                        if any(ev.tool == "blis" and ev.status == "succeeded" for ev in merged.evaluations):
+                            skipped += 1
+                            continue
+                        if asyncio.get_running_loop().time() >= deadline:
+                            stop_reason = "deadline_reached"
+                            break
+                        if attempted >= request.budget.cross_evaluations:
+                            stop_reason = "quota_reached"
+                            break
+                        attempted += 1
+                        merged.evaluations.append(await self._cross_evaluate_blis(request, merged, deadline))
+                cross_evaluation = CrossEvaluationSummary(
+                    attempted=attempted,
+                    skipped=skipped,
+                    stop_reason=stop_reason,
+                )
+                for candidate in candidates:
+                    candidate.comparison = _compare_candidate(candidate)
+                    if (
+                        candidate.comparison is not None
+                        and candidate.comparison.status == "comparable"
+                        and "aisimulate" in candidate.generated_by
+                    ):
+                        candidate.slo_annotations = _annotate_slos(candidate, request.constraints.metrics)
+                if aisim_result is not None and aisim_result.candidates:
+                    preferred = PreferredCandidate(
+                        configuration_fingerprint=aisim_result.candidates[0].effective_configuration.fingerprint,
+                        generating_tool="aisimulate",
+                    )
+                elif blis_result is not None and blis_result.candidates:
+                    preferred = PreferredCandidate(
+                        configuration_fingerprint=blis_result.candidates[0].effective_configuration.fingerprint,
+                        generating_tool="blis",
+                    )
         finally:
             self._active -= 1
         successes = sum(result.status == "succeeded" for result in results)
@@ -604,7 +1102,9 @@ class EstimateService:
             outcome="succeeded" if successes == len(results) else "partial" if successes else "failed",
             searches=[SearchOutcome.model_validate(result.model_dump(exclude={"candidates"})) for result in results],
             search_complete=all(result.status == "succeeded" and result.search_complete for result in results),
-            candidates=Candidate.union(candidate for result in results for candidate in result.candidates),
+            candidates=candidates,
+            cross_evaluation=cross_evaluation,
+            preferred=preferred,
         )
 
 

@@ -42,9 +42,9 @@ from llm_d_lens.core.exceptions import (
     UnauthenticatedError,
 )
 from llm_d_lens.db.dao.public_benchmark_record_query import PublicBenchmarkRecordQueryDao
-from llm_d_lens.estimate_tools.aic.models import AICRequest
+from llm_d_lens.estimate_tools.aic.models import DEFAULT_INPUT_TOKENS, DEFAULT_OUTPUT_TOKENS, AICRequest
+from llm_d_lens.estimate_tools.aic.joint import joint_candidate_rank_key
 from llm_d_lens.estimate_tools.aic.service import (
-    AICDynamoUnsupportedTopologyError,
     AICError,
     AICPlanningPolicyError,
     check_support,
@@ -778,59 +778,8 @@ class _JointCandidate(TypedDict):
     metrics: dict[str, float | None]
 
 
-def joint_candidate_rank_key(row: _JointCandidate) -> tuple[float, int, int]:
-    """Order joint-search candidates by 1-decimal score, more optimizations, then fewer GPUs."""
-    return (
-        -round(row["optimization_score"], 1),
-        -sum((row["cache_gib"] is not None, row["prefix_routing"], row["provider_ref"] == "pd-disaggregation")),
-        row["used_gpus"],
-    )
-
-
 def _joint_offload_budget(facts: PlanningFacts) -> float:
     return min(8.0, facts.cpu_buffer_gib * CPU_CACHE_BUFFER_SHARE / facts.free_gpu_count)
-
-
-def _joint_attempt_config(
-    base: dict[str, Any],
-    worker: dict[str, Any],
-    *,
-    mode: str,
-    roles: tuple[str, ...],
-    tensor_choices: list[int],
-    replicas_by_tp: dict[int, list[int]],
-    host_blocks: int | None,
-    bytes_per_token: int | str,
-) -> dict[str, Any]:
-    kv_cache = {**worker["kv_cache"], "bytes_per_token": bytes_per_token}
-    if host_blocks is not None:
-        kv_cache["host_offload"] = {
-            "scope": "dp_rank_local",
-            "num_host_blocks": host_blocks,
-            "d2h_bandwidth_gbps": 32,
-            "h2d_bandwidth_gbps": 32,
-        }
-    worker_config = {
-        **worker,
-        "parallelism": {
-            "preset": False,
-            "replicas": {"choices": sorted({r for tp in tensor_choices for r in replicas_by_tp[tp]})},
-            "tensor": {"choices": tensor_choices},
-            "pipeline": {"choices": [1]},
-            "attention_data": {"choices": [1]},
-        },
-        "kv_cache": kv_cache,
-    }
-    return {
-        **base,
-        "engine": {**base["engine"], "mode": mode, "workers": dict.fromkeys(roles, worker_config)},
-        "optimizer": {
-            "algorithm": "random",
-            "max_trials": 15 if len(tensor_choices) > 1 else 12,
-            "parallelism": 1,
-            "seed": 42,
-        },
-    }
 
 
 def _finite_number(value: Any) -> float | None:
@@ -966,9 +915,73 @@ async def simulate_joint_adaptation(
         return {**attempt, "failure": "Configuration is outside the supported joint simulation space."}, None
 
     template = next(
-        (run["input"] for run in evidence.details["runs"] if run["input"]["engine"]["mode"] == mode),
+        (run["input"] for run in evidence.details.get("runs", []) if run["input"]["engine"]["mode"] == mode),
         None,
     )
+    if template is None and not evidence.details.get("runs"):
+        roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
+        worker_template = {
+            "kv_cache": {"block_size": 16},
+            "parallelism": {
+                "preset": False,
+                "replicas": {"choices": [1]},
+                "tensor": {"choices": [tp]},
+                "pipeline": {"choices": [1]},
+                "attention_data": {"choices": [1]},
+            },
+        }
+        profile = facts.workload_profile
+        input_tokens = int(profile.mean_input_tokens) if profile and profile.mean_input_tokens else DEFAULT_INPUT_TOKENS
+        output_tokens = int(profile.mean_output_tokens) if profile and profile.mean_output_tokens else DEFAULT_OUTPUT_TOKENS
+        shared_prefix_ratio = (
+            profile.shared_prefix_ratio
+            if profile and profile.shared_prefix_ratio is not None
+            else min(1.0, max(0.5, 16 / input_tokens))
+        )
+        load = (
+            {"type": "constant_rate", "sessions_per_second": profile.request_rate * 1.05 / 2}
+            if profile and profile.request_rate is not None
+            else {"type": "concurrency", "concurrency": int(profile.concurrency) if profile and profile.concurrency is not None else 10}
+        )
+        template = {
+            "engine": {
+                "mode": mode,
+                "model": evidence.details.get("model_name") or "model",
+                "workers": dict.fromkeys(roles, worker_template),
+            },
+            "router": {"policy": {"choices": ["round_robin"]}},
+            "optimization": {
+                "target": {
+                    "balanced": "throughput_per_gpu",
+                    "latency": "e2e_latency",
+                    "throughput": "throughput",
+                    "cost": "min_gpus",
+                    "reliability": "min_gpus",
+                }[facts.objective],
+                "constraints": {"max_candidate_gpus": facts.free_gpu_count},
+            },
+            "optimizer": {"algorithm": "random", "max_trials": 1, "parallelism": 1, "seed": 42},
+            "traffic": {
+                "load": load,
+                "stop": {"sessions": max(64, 4 * int(profile.concurrency)) if profile and profile.concurrency is not None else 64},
+                "source": {
+                    "type": "synthetic-session",
+                    "new_input_tokens_per_turn": input_tokens,
+                    "output_tokens_per_turn": output_tokens,
+                    "session": {"turns": 2, "shared_prefix_ratio": shared_prefix_ratio, "prefix_groups": 8},
+                },
+            },
+        }
+        sla: dict[str, float] = {}
+        if facts.end_to_end_latency_slo_ms is not None:
+            sla["e2e_ms"] = float(facts.end_to_end_latency_slo_ms)
+        else:
+            if facts.ttft_slo_ms is not None:
+                sla["ttft_ms"] = float(facts.ttft_slo_ms)
+            if facts.tpot_slo_ms is not None:
+                sla["tpot_ms"] = float(facts.tpot_slo_ms)
+        if sla:
+            template["evaluation"] = {"sla": sla}
     if template is None:
         return {**attempt, "failure": "No joint simulation input exists for this serving mode."}, None
     config = deepcopy(template)
@@ -1046,296 +1059,6 @@ async def simulate_joint_adaptation(
     if failures:
         return {**attempt, "failure": "; ".join(failures)}, None
     return attempt, row
-
-
-def _resolve_joint_workload(facts: PlanningFacts) -> tuple[SyntheticSessionSource, int, float | None]:
-    """Validate and resolve token counts, shared-prefix ratio, and load for joint search."""
-    profile = facts.workload_profile
-    traffic: dict[str, Any] = {"type": "synthetic-session", "session": {"turns": 2, "prefix_groups": 8}}
-    if profile:
-        for field, value in (
-            ("new_input_tokens_per_turn", profile.mean_input_tokens),
-            ("output_tokens_per_turn", profile.mean_output_tokens),
-        ):
-            if value is not None:
-                if int(value) != value:
-                    raise ValueError("Joint recommendation requires whole input and output token counts.")
-                traffic[field] = int(value)
-        if profile.shared_prefix_ratio is not None:
-            traffic["session"]["shared_prefix_ratio"] = profile.shared_prefix_ratio
-    source = SyntheticSessionSource.model_validate(traffic)
-    if source.new_input_tokens_per_turn + source.output_tokens_per_turn > facts.context_length:
-        raise ValueError(
-            "Joint recommendation workload exceeds the model context length. "
-            "Specify shorter input/output token counts or increase the context length."
-        )
-    ratio = source.session.shared_prefix_ratio
-    if ratio > 0 and source.new_input_tokens_per_turn * ratio < _MIN_SHARED_PREFIX_TOKENS:
-        raise ValueError("Joint recommendation needs at least one 16-token shared block.")
-    concurrency_value = profile.concurrency if profile else None
-    qps = profile.request_rate if profile else None
-    if concurrency_value is not None and qps is not None:
-        raise ValueError("Joint recommendation requires either concurrency or QPS, not both.")
-    if qps is not None and (_finite_number(qps) is None or qps <= 0):
-        raise ValueError("Joint recommendation requires a positive finite QPS.")
-    if concurrency_value is not None and (
-        _finite_number(concurrency_value) is None
-        or not 1 <= concurrency_value <= 1024
-        or int(concurrency_value) != concurrency_value
-    ):
-        raise ValueError("Joint recommendation requires whole-number concurrency between 1 and 1024.")
-    concurrency = (
-        int(concurrency_value)
-        if concurrency_value is not None
-        else TrafficPredictionLoad.model_validate({"type": "concurrency"}).concurrency
-    )
-    return source, concurrency, qps
-
-
-async def manual_joint_search(
-    resolved: ResolvedPlanningFacts,
-    model: str,
-    *,
-    max_num_seqs: int,
-    max_num_batched_tokens: int,
-    provider_ref: str | None,
-    allow_cpu_offload: bool = True,
-    allow_prefix_routing: bool = True,
-    require_cpu_offload: bool = False,
-    require_prefix_routing: bool = False,
-) -> PlanningEvidence:
-    from aisim.capacity import estimate_kv_bytes_per_token
-    from aisim.sweeper.kv_estimate import NoPerfDatabase, resolve_backend_version
-
-    facts = resolved.facts
-    if not allow_cpu_offload and not allow_prefix_routing:
-        raise ValueError("Joint recommendation requires CPU KV offload or prefix routing to be searchable.")
-    if facts.free_gpu_count < 1:
-        raise ValueError("Joint recommendation requires available accelerators.")
-    if provider_ref not in {None, "optimized-baseline", "pd-disaggregation"}:
-        raise ValueError("Joint recommendation supports aggregated vLLM or P/D serving.")
-    source, concurrency, qps = _resolve_joint_workload(facts)
-    hardware = _aic_system(resolved.cluster_snapshot.get("hardware") or {})
-    try:
-        backend_version = resolve_backend_version(hardware, "vllm")
-    except NoPerfDatabase as error:
-        raise ValueError(f"No AISimulate vLLM performance database is available for {hardware}.") from error
-    block_size = 16
-    if qps is not None:
-        load = {"type": "constant_rate", "sessions_per_second": qps * 1.05 / 2}
-        stop_sessions = 64
-    elif concurrency is not None:
-        load = {"type": "concurrency", "concurrency": concurrency}
-        stop_sessions = max(64, 4 * concurrency)
-    else:
-        load = {"type": "concurrency"}
-        stop_sessions = 64
-    budget = _joint_offload_budget(facts) if allow_cpu_offload else 0
-    offload_search_enabled = allow_cpu_offload and budget >= 1
-    if (require_cpu_offload or (allow_cpu_offload and not allow_prefix_routing)) and not offload_search_enabled:
-        raise ValueError("Joint recommendation needs at least 1 GiB of CPU cache budget per possible replica.")
-    if allow_cpu_offload and not offload_search_enabled:
-        logger.info(
-            "Manual joint recommendation: skipping CPU KV offload because the per-replica budget is below 1 GiB."
-        )
-    targets = {
-        key: value
-        for key, value in {
-            "p95_ttft_ms": facts.ttft_slo_ms,
-            "p95_tpot_ms": facts.tpot_slo_ms,
-            "p95_e2e_latency_ms": facts.end_to_end_latency_slo_ms,
-        }.items()
-        if value is not None
-    }
-    optimization_target = {
-        "balanced": "throughput_per_gpu",
-        "latency": "e2e_latency",
-        "throughput": "throughput",
-        "cost": "min_gpus",
-        "reliability": "min_gpus",
-    }[facts.objective]
-    if optimization_target == "min_gpus" and not targets:
-        raise ValueError("Joint recommendation needs at least one latency target to minimize accelerators.")
-    if facts.end_to_end_latency_slo_ms is not None:
-        native_sla = {"e2e_ms": facts.end_to_end_latency_slo_ms}
-    else:
-        native_sla = {
-            key: value
-            for key, value in {
-                "ttft_ms": facts.ttft_slo_ms,
-                "itl_ms": facts.tpot_slo_ms,
-            }.items()
-            if value is not None
-        }
-    constraints: dict[str, int | float] = {"max_candidate_gpus": facts.free_gpu_count}
-    if qps is not None and optimization_target == "min_gpus":
-        constraints["min_goodput_rps"] = qps
-    modes = [
-        mode
-        for mode, provider, minimum in (
-            ("aggregated", "optimized-baseline", 1),
-            ("disaggregated", "pd-disaggregation", 2),
-        )
-        if (provider_ref is None or provider == provider_ref) and facts.free_gpu_count >= minimum
-    ]
-
-    replicas_by_tp = {
-        tp: sorted({min(count, limit) for count in (1, 2, 4, 8, limit)})
-        for tp in (1, 2, 4, 8)
-        if (limit := facts.free_gpu_count // tp)
-    }
-    base_config = {
-        "traffic": {
-            "source": source.model_dump(exclude_unset=True),
-            "load": load,
-            "stop": {"sessions": stop_sessions},
-        },
-        "engine": {
-            "model": model,
-            "hardware": hardware,
-            "backend": "vllm",
-            "backend_version": backend_version,
-            "context_length": facts.context_length,
-        },
-        "router": (
-            {"policy": {"choices": ["round_robin", "kv_router"]}, "prefill_load_model": {"type": {"choices": ["none"]}}}
-            if allow_prefix_routing
-            else {"policy": "round_robin"}
-        ),
-        "optimization": {"target": optimization_target, "constraints": constraints},
-        **({"evaluation": {"sla": native_sla}} if targets else {}),
-    }
-    worker = {
-        "scheduler": {"max_sequences": max_num_seqs, "max_batched_tokens": max_num_batched_tokens},
-        "kv_cache": {
-            "block_size": block_size,
-            "prefix_caching": True,
-            "capacity": {"type": "default", "memory_fraction": facts.gpu_memory_utilization},
-        },
-    }
-
-    async def recommend_mode(
-        mode: str,
-        offload_enabled: bool,
-        kv_by_tp: dict[int, int],
-        blocks_by_tp: dict[int, int],
-    ) -> tuple[list[dict[str, Any]], list[_JointCandidate]]:
-        roles = ("aggregated",) if mode == "aggregated" else ("prefill", "decode")
-        tps = [tp for tp in replicas_by_tp if facts.free_gpu_count // tp >= len(roles)]
-        if offload_enabled:
-            tps = [tp for tp in tps if tp in blocks_by_tp]
-
-        async def recommend(tensor_choices: list[int]) -> tuple[dict[str, Any], list[_JointCandidate]]:
-            first_tp = tensor_choices[0]
-            config = _joint_attempt_config(
-                base_config,
-                worker,
-                mode=mode,
-                roles=roles,
-                tensor_choices=tensor_choices,
-                replicas_by_tp=replicas_by_tp,
-                host_blocks=blocks_by_tp[first_tp] if offload_enabled else None,
-                bytes_per_token=kv_by_tp[first_tp] if offload_enabled and len(tensor_choices) == 1 else "auto",
-            )
-            logger.info(
-                "Manual joint recommendation: mode=%s tp=%s cpu_kv_offload=%s prefix_routing=%s load=%s target=%s",
-                mode,
-                tensor_choices,
-                offload_enabled,
-                allow_prefix_routing,
-                load,
-                optimization_target,
-            )
-            attempt: dict[str, Any] = {"input": config}
-            try:
-                report = await dynamo_recommend(config)
-            except AICDynamoUnsupportedTopologyError as error:
-                attempt["unsupported"] = str(error)
-                return attempt, []
-            attempt["counts"] = report.get("counts")
-            candidates, fallback = _joint_report_candidates(report, config, replicas_by_tp, kv_by_tp, targets, qps)
-            if fallback is not None:
-                attempt["fallback_reason"] = fallback
-            return attempt, candidates
-
-        runs: list[dict[str, Any]] = []
-        results: list[_JointCandidate] = []
-        if len(tps) > 1 and (not offload_enabled or len({blocks_by_tp[tp] for tp in tps}) == 1):
-            attempt, results = await recommend(tps)
-            runs.append(attempt)
-            if results:
-                return runs, results
-            reason = attempt.get("unsupported") or attempt.get("fallback_reason") or "No eligible merged candidate."
-            attempt["fallback_reason"] = reason
-            logger.info("Manual joint recommendation: mode=%s falling back to pinned TP: %s", mode, reason)
-        for tp in tps:
-            attempt, candidates = await recommend([tp])
-            runs.append(attempt)
-            results.extend(candidates)
-        return runs, results
-
-    try:
-        async with asyncio.timeout(240):
-            kv_by_tp, blocks_by_tp = {}, {}
-            if offload_search_enabled:
-                for tp in (1, 2, 4, 8):
-                    if tp > facts.free_gpu_count:
-                        break
-                    kv_bytes = await asyncio.to_thread(estimate_kv_bytes_per_token, model, tp_size=tp, pp_size=1)
-                    host_blocks = int(budget * _GIB) // (block_size * kv_bytes * tp)
-                    if host_blocks:
-                        kv_by_tp[tp], blocks_by_tp[tp] = kv_bytes, host_blocks
-            offload_variants = [False, True] if offload_search_enabled else [False]
-            tasks = [
-                asyncio.create_task(recommend_mode(mode, offload, kv_by_tp, blocks_by_tp))
-                for mode in modes
-                for offload in offload_variants
-            ]
-            try:
-                outcomes = await asyncio.gather(*tasks)
-            finally:
-                pending = [task for task in tasks if not task.done()]
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-    except (TimeoutError, AICError, KeyError, TypeError) as error:
-        logger.warning("Manual joint recommendation failed: %s", error)
-        message = error.public_message if isinstance(error, AICError) else None
-        raise ValueError(message or "AISimulate Dynamo failed to return a complete joint recommendation.") from error
-    configs = [attempt for attempts, _ in outcomes for attempt in attempts]
-    results = [candidate for _, candidates in outcomes for candidate in candidates]
-    if not results:
-        if configs and all("unsupported" in config for config in configs):
-            raise ValueError("AISimulate has no supported topology for this joint search on the selected hardware.")
-        raise ValueError("No evaluated topology met the selected joint-search feature constraints.")
-    if require_prefix_routing and not any(candidate["prefix_routing"] for candidate in results):
-        raise ValueError("No evaluated topology supports the required prefix routing.")
-    return PlanningEvidence(
-        id=JOINT_SEARCH_ID,
-        source="aic",
-        status="available",
-        details={
-            "runs": configs,
-            "candidates": [
-                {**row, "optimization_score": round(row["optimization_score"], 1)}
-                for row in sorted(results, key=joint_candidate_rank_key)
-            ],
-            "optimization_target": optimization_target,
-            "simulated_p95_targets": targets,
-            "deployment_router": "llm-d EPP",
-            "feature_search": {
-                "cpu_kv_offload": offload_search_enabled,
-                "prefix_routing": allow_prefix_routing,
-                "cpu_kv_offload_skip_reason": (
-                    "Insufficient per-replica CPU memory budget."
-                    if allow_cpu_offload and not offload_search_enabled
-                    else None
-                ),
-            },
-            "deployment_slo_verified": False,
-        },
-    )
 
 
 async def _supplementary_evidence(

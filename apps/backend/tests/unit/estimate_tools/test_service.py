@@ -315,7 +315,7 @@ async def test_aisimulate_recommendation_maps_pd_topology_and_fixed_settings(mon
             "host_offload": {"num_host_blocks": 1024, "d2h_bandwidth_gbps": 32.0, "h2d_bandwidth_gbps": 32.0},
         },
     }
-    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -328,7 +328,7 @@ async def test_blis_recommendation_projects_shared_search_space(monkeypatch, tmp
     monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
     request = RecommendationRequest.model_validate(recommendation_payload())
 
-    async def search(sweep, _profile, _scratch, _cancelled):
+    async def search(sweep, _profile, _scratch, _cancelled, **_kwargs):
         assert sweep.space.model_dump() == {
             "mode": "find_configuration",
             "tensor_parallel": [1, 2, 4],
@@ -345,6 +345,174 @@ async def test_blis_recommendation_projects_shared_search_space(monkeypatch, tmp
         )
 
     monkeypatch.setattr(blis, "_search_topologies", search)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "succeeded"
+    assert len(result.candidates) == 1
+
+
+@pytest.mark.asyncio
+async def test_blis_recommendation_uses_joint_sweep_when_offload_or_prefix_routing_set(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["space"] = {
+        "mode": "find_configuration",
+        "tensor_parallel": [2],
+        "replicas": [1],
+        "offloads": [None, {"tiers": [{"tier": "cpu_dram", "bytes": 1024 * 1024 * 1024}]}],
+        "prefix_routing": [False, True],
+    }
+    request = RecommendationRequest.model_validate(data)
+    captured = {}
+
+    async def search_joint(joint_request, *_args, **_kwargs):
+        captured["request"] = joint_request
+        candidate = tool_candidates(request, "blis", [2]).candidates[0]
+        evaluation = candidate.evaluations[0]
+        point = blis._SweepPoint(
+            effective_configuration=candidate.effective_configuration,
+            workload=joint_request.workload,
+            run=joint_request.run,
+            evaluation=evaluation,
+        )
+        recommendation = blis._JointRecommendation(
+            effective_configuration=candidate.effective_configuration,
+            point_fingerprint=point.fingerprint,
+            workload=joint_request.workload,
+            measured_throughput=10.0,
+            throughput_per_device=5.0,
+            device_count=2,
+            metrics=evaluation.metrics,
+        )
+        return blis._JointSweepResult(
+            points=[point],
+            search_complete=True,
+            recommendations=[recommendation],
+            mode=joint_request.mode,
+        )
+
+    monkeypatch.setattr(blis, "_search_joint", search_joint)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "succeeded"
+    assert len(result.candidates) == 1
+    assert captured["request"].budget.cross_evaluations == 0
+    assert captured["request"].space.engine_settings == [
+        {"enable_prefix_caching": False},
+        {"enable_prefix_caching": True},
+    ]
+    assert len(captured["request"].space.offloads) == 2
+
+
+@pytest.mark.asyncio
+async def test_blis_recommendation_dispatches_disagg_with_offload_and_prefix_routing(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["configuration"] = {
+        "mode": "disagg",
+        "engine": "vllm",
+        "roles": [{"role": "prefill", "tp": 1, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+    }
+    data["budget"] = {"max_evaluations": 16, "parallelism": 4, "wall_duration_s": 60.0, "cross_evaluations": 0}
+    data["space"] = {
+        "mode": "find_configuration",
+        "role_grids": {"prefill": {"tp": [1, 2], "replicas": [1]}, "decode": {"tp": [1], "replicas": [1]}},
+        "offloads": [None, {"tiers": [{"tier": "cpu_dram", "bytes": 1024 * 1024 * 1024}]}],
+        "prefix_routing": [False, True],
+    }
+    request = RecommendationRequest.model_validate(data)
+    disagg_calls = []
+
+    async def search_disagg(disagg_request, *_args, **_kwargs):
+        disagg_calls.append(disagg_request)
+        candidate = tool_candidates(request, "blis", [1]).candidates[0]
+        return blis._TopologySearchResult(
+            candidates=[candidate],
+            ranked_fingerprints=[candidate.effective_configuration.fingerprint],
+            search_complete=True,
+        )
+
+    monkeypatch.setattr(blis, "_search_disaggregated", search_disagg)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "succeeded"
+    assert len(disagg_calls) == 4
+    assert disagg_calls[0].space.prefill_tensor_parallel == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_blis_recommendation_disagg_returns_underlying_unsupported_problem(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["configuration"] = {
+        "mode": "disagg",
+        "engine": "vllm",
+        "roles": [{"role": "prefill", "tp": 1, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+    }
+    data["budget"] = {"max_evaluations": 16, "parallelism": 4, "wall_duration_s": 60.0, "cross_evaluations": 0}
+    data["space"] = {"mode": "find_configuration", "tensor_parallel": [1], "replicas": [1]}
+    request = RecommendationRequest.model_validate(data)
+
+    async def search_disagg(*_args, **_kwargs):
+        return Problem(code="mode_not_supported", message="P/D search is not enabled by this managed profile")
+
+    monkeypatch.setattr(blis, "_search_disaggregated", search_disagg)
+    result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
+        request, asyncio.get_running_loop().time() + 5
+    )
+    assert result.status == "unsupported"
+    assert result.reason is not None
+    assert result.reason.code == "mode_not_supported"
+
+
+@pytest.mark.asyncio
+async def test_blis_recommendation_dispatches_find_capacity(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis
+
+    profile = blis.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    monkeypatch.setattr(blis, "resolve", lambda _request, _profiles: profile)
+    monkeypatch.setattr(blis, "availability", lambda _profile: SimpleNamespace(available=True))
+    monkeypatch.setattr(service, "storage_path", lambda *_parts: tmp_path)
+    data = recommendation_payload()
+    data["budget"] = {"max_evaluations": 16, "parallelism": 4, "wall_duration_s": 60.0, "cross_evaluations": 0}
+    data["space"] = {"mode": "find_capacity", "concurrencies": [4, 8]}
+    request = RecommendationRequest.model_validate(data)
+
+    async def sweep_capacity(sweep_request, *_args):
+        candidate = tool_candidates(request, "blis", [1]).candidates[0]
+        point = blis._SweepPoint(
+            effective_configuration=candidate.effective_configuration,
+            workload=sweep_request.workload,
+            run=sweep_request.run,
+            evaluation=candidate.evaluations[0],
+        )
+        return blis._CapacitySweepResult(
+            points=[point],
+            search_complete=True,
+            load_kind="concurrency",
+            feasible_loads=[4],
+            highest_feasible_load=4,
+        )
+
+    monkeypatch.setattr(blis, "_sweep_capacity", sweep_capacity)
     result = await service.EstimateService(blis_profiles=(profile,))._recommend_blis(
         request, asyncio.get_running_loop().time() + 5
     )
@@ -894,7 +1062,7 @@ async def test_aisimulate_recommendation_supports_engine_setting_search_axes(mon
         "prefill": {"max_num_seqs": 8, "block_size": 16},
         "decode": {"max_num_seqs": 32, "block_size": 64, "gpu_memory_utilization": 0.9},
     }
-    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unsupported"
+    assert (await service.EstimateService()._recommend_blis(request, 0)).status == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -1066,3 +1234,473 @@ def test_recommendation_topologies_uses_moe_tp_1_for_dense_models_with_aisim_014
         (2, 2, 1),
         (4, 4, 1),
     ]
+
+
+def _step12_request(**overrides):
+    data = recommendation_payload()
+    data["configuration"] = {
+        "mode": "agg",
+        "engine": "vllm",
+        "engine_version": "0.8.0",
+        "roles": [{"role": "colocated", "tp": 1, "replicas": 1}],
+    }
+    data["hardware"] = {"profile_id": "h100", "model": "H100", "nodes": 1, "devices_per_node": 8}
+    data["run"] = {"seed": 7, "num_requests": 8, "horizon_s": 10.0}
+    data["budget"] = {"max_evaluations": 9, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 2}
+    data["space"] = {"mode": "find_configuration", "tensor_parallel": [1, 2, 4], "replicas": [1]}
+    data.update(overrides)
+    return RecommendationRequest.model_validate(data)
+
+
+def _step12_candidate(request: RecommendationRequest, tp: int, tool: str, *, metric_value: float = 12.0, window: str = "simulated", seed: int | None = 7):
+    from llm_d_lens.estimate_tools.models import EffectiveInputs, Metric
+
+    cfg = EffectiveConfiguration(
+        model=request.model,
+        hardware=request.hardware,
+        configuration=request.configuration.model_copy(
+            update={"roles": [request.configuration.roles[0].model_copy(update={"tp": tp, "replicas": 1})]}
+        ),
+    )
+    ev = Evaluation(
+        tool=tool,
+        strategy="native_recommendation" if tool == "aisimulate" else "exact",
+        configuration_fingerprint=cfg.fingerprint,
+        status="succeeded",
+        metrics=[
+            Metric(
+                name="e2e_ms",
+                value=metric_value,
+                unit="ms",
+                statistic="mean",
+                formula="shared_e2e_formula",
+                population="completed_requests",
+                window=window,
+            )
+        ],
+        effective_inputs=EffectiveInputs(
+            prompt_tokens=request.workload.input_tokens,
+            prefix_tokens=0,
+            output_tokens=request.workload.output_tokens,
+            length_distribution="constant",
+            random_range_ratio=1.0,
+            load_kind="request_rate",
+            load_value=float(request.workload.request_rate),
+            arrival_policy="constant",
+            num_requests=request.run.num_requests or 8,
+            seed=seed,
+            termination_policy="horizon_and_requests",
+            horizon_s=request.run.horizon_s,
+            request_deadline_policy="none",
+        ),
+    )
+    return Candidate(effective_configuration=cfg, generated_by=[tool], evaluations=[ev])
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_overlap_order_and_one_way_blis(monkeypatch):
+    request = _step12_request(tools=["blis", "aisimulate"])
+    a1 = _step12_candidate(request, 1, "aisimulate", metric_value=10.0)
+    a2 = _step12_candidate(request, 2, "aisimulate", metric_value=20.0)
+    x_aisim = _step12_candidate(request, 4, "aisimulate", metric_value=30.0)
+    x_blis = _step12_candidate(request, 4, "blis", metric_value=25.0)
+    b_only = _step12_candidate(request, 8, "blis", metric_value=40.0)
+
+    dispatched: list[int] = []
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[a1, a2, x_aisim])
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[b_only, x_blis])
+
+    async def fake_one(self, child_req, tool, deadline):
+        assert tool == "blis"
+        assert child_req.run.wall_timeout_s is None
+        tp = child_req.configuration.roles[0].tp
+        dispatched.append(tp)
+        return _step12_candidate(request, tp, "blis", metric_value=15.0).evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    result = await service.EstimateService().recommend(request)
+    # Visited in AISimulate's native order [A1(tp=1), A2(tp=2), X(tp=4)]; X skipped, B(tp=8) not sent to AISimulate.
+    assert dispatched == [1, 2]
+    assert result.cross_evaluation is not None
+    assert result.cross_evaluation.attempted == 2
+    assert result.cross_evaluation.skipped == 1
+    assert result.cross_evaluation.stop_reason == "exhausted"
+    assert result.preferred is not None
+    assert result.preferred.configuration_fingerprint == a1.effective_configuration.fingerprint
+    assert result.preferred.generating_tool == "aisimulate"
+
+    by_tp = {c.effective_configuration.configuration.roles[0].tp: c for c in result.candidates}
+    assert by_tp[1].generated_by == ["aisimulate"]
+    assert [ev.tool for ev in by_tp[1].evaluations] == ["aisimulate", "blis"]
+    assert by_tp[1].comparison is not None and by_tp[1].comparison.status == "comparable"
+    assert by_tp[4].comparison is not None and by_tp[4].comparison.status == "comparable"
+    assert by_tp[8].comparison is None
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_skips_overlap_and_falls_back_without_cross_eval(monkeypatch):
+    request = _step12_request(
+        budget={"max_evaluations": 10, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 3}
+    )
+    x_aisim = _step12_candidate(request, 4, "aisimulate")
+    a1 = _step12_candidate(request, 1, "aisimulate")
+    x_blis = _step12_candidate(request, 4, "blis")
+
+    dispatched: list[int] = []
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[x_aisim, a1])
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[x_blis])
+
+    async def fake_one(self, child_req, tool, deadline):
+        tp = child_req.configuration.roles[0].tp
+        dispatched.append(tp)
+        return _step12_candidate(request, tp, "blis").evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    result = await service.EstimateService().recommend(request)
+    assert dispatched == [1]
+    assert result.cross_evaluation.attempted == 1
+    assert result.cross_evaluation.skipped == 1
+    assert result.cross_evaluation.stop_reason == "exhausted"
+
+    # BLIS-only fallback: AISimulate returns no candidates -> no cross-evaluation, preferred is BLIS.
+    dispatched.clear()
+
+    async def fake_recommend_fallback(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(tool="aisimulate", status="succeeded", search_complete=True, candidates=[])
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[x_blis])
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_fallback)
+    fallback_result = await service.EstimateService().recommend(request)
+    assert dispatched == []
+    assert fallback_result.cross_evaluation.attempted == 0
+    assert fallback_result.cross_evaluation.skipped == 0
+    assert fallback_result.cross_evaluation.stop_reason == "exhausted"
+    assert fallback_result.preferred.generating_tool == "blis"
+    assert fallback_result.preferred.configuration_fingerprint == x_blis.effective_configuration.fingerprint
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_identity_drift_and_slo_annotations(monkeypatch):
+    from llm_d_lens.estimate_tools.models import MetricConstraint, MetricDefinition
+
+    slo_le = MetricConstraint(
+        metric=MetricDefinition(
+            name="e2e_ms",
+            unit="ms",
+            statistic="mean",
+            formula="shared_e2e_formula",
+            population="completed_requests",
+            window="simulated",
+        ),
+        comparison="le",
+        threshold=15.0,
+    )
+    request = _step12_request(
+        constraints={"metrics": [slo_le.model_dump()]},
+        budget={"max_evaluations": 10, "parallelism": 2, "wall_duration_s": 30.0, "cross_evaluations": 4},
+    )
+    c_both_pass = _step12_candidate(request, 1, "aisimulate", metric_value=10.0)
+    c_split = _step12_candidate(request, 2, "aisimulate", metric_value=10.0)
+    c_both_fail = _step12_candidate(request, 4, "aisimulate", metric_value=20.0)
+    c_mismatch = _step12_candidate(request, 8, "aisimulate", metric_value=10.0)
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(
+                tool="aisimulate",
+                status="succeeded",
+                search_complete=True,
+                candidates=[c_both_pass, c_split, c_both_fail, c_mismatch],
+            )
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[])
+
+    async def fake_one(self, child_req, tool, deadline):
+        tp = child_req.configuration.roles[0].tp
+        if tp == 8:
+            # Return a mismatched fingerprint!
+            return _step12_candidate(request, 1, "blis", metric_value=5.0).evaluations[0]
+        val = {1: 12.0, 2: 20.0, 4: 25.0}[tp]
+        return _step12_candidate(request, tp, "blis", metric_value=val).evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    result = await service.EstimateService().recommend(request)
+    by_tp = {c.effective_configuration.configuration.roles[0].tp: c for c in result.candidates}
+    assert by_tp[1].slo_annotations[0].verdict == "both_pass"
+    assert by_tp[1].slo_annotations[0].passing_tools == ["aisimulate", "blis"]
+    assert by_tp[2].slo_annotations[0].verdict == "split"
+    assert by_tp[2].slo_annotations[0].passing_tools == ["aisimulate"]
+    assert [v.value for v in by_tp[2].slo_annotations[0].tool_verdicts] == [10.0, 20.0]
+    assert by_tp[4].slo_annotations[0].verdict == "both_fail"
+    assert by_tp[4].slo_annotations[0].passing_tools == []
+    # Post-execution fingerprint mismatch -> failed evaluation, no metrics, no comparison, no slo_annotations
+    blis_ev_8 = next(ev for ev in by_tp[8].evaluations if ev.tool == "blis")
+    assert blis_ev_8.status == "failed"
+    assert blis_ev_8.error.code == "configuration_identity_mismatch"
+    assert blis_ev_8.metrics == []
+    assert by_tp[8].comparison is None
+    assert by_tp[8].slo_annotations is None
+    # Preferred remains AISimulate's first candidate regardless of annotations
+    assert result.preferred.configuration_fingerprint == c_both_pass.effective_configuration.fingerprint
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluation_comparison_reasons_and_deadline_cancellation(monkeypatch):
+    request = _step12_request()
+    c_unknown = _step12_candidate(request, 1, "aisimulate", seed=None)
+    c_window_mismatch = _step12_candidate(request, 2, "aisimulate", window="replay_duration_ms=100")
+
+    async def fake_recommend_one(self, req, tool, deadline):
+        if tool == "aisimulate":
+            return ToolRecommendations(
+                tool="aisimulate", status="succeeded", search_complete=True, candidates=[c_unknown, c_window_mismatch]
+            )
+        return ToolRecommendations(tool="blis", status="succeeded", search_complete=True, candidates=[])
+
+    async def fake_one(self, child_req, tool, deadline):
+        tp = child_req.configuration.roles[0].tp
+        return _step12_candidate(request, tp, "blis", window="simulated").evaluations[0]
+
+    monkeypatch.setattr(service.EstimateService, "_recommend_one", fake_recommend_one)
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+
+    svc = service.EstimateService()
+    result = await svc.recommend(request)
+    assert svc._active == 0
+    by_tp = {c.effective_configuration.configuration.roles[0].tp: c for c in result.candidates}
+    assert by_tp[1].comparison.status == "not_comparable"
+    assert by_tp[1].comparison.reason == "effective_inputs_unknown"
+    assert by_tp[2].comparison.status == "not_comparable"
+    assert by_tp[2].comparison.reason == "no_matching_metric"
+
+    # Cancellation during cross-evaluation propagates and cleans up admission slot
+    async def cancel_one(self, child_req, tool, deadline):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(service.EstimateService, "_one", cancel_one)
+    with pytest.raises(asyncio.CancelledError):
+        await svc.recommend(request)
+    assert svc._active == 0
+
+
+@pytest.mark.asyncio
+async def test_run_blis_disagg_search_early_stops_on_global_unsupported(tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis_mod
+    from llm_d_lens.estimate_tools.models import (
+        Candidate,
+        Configuration,
+        EffectiveConfiguration,
+        Evaluation,
+        Hardware,
+        MetricDefinition,
+        Model,
+        Objective,
+        Problem,
+        RecommendationRequest,
+        RecommendationSpace,
+        Role,
+        RoleSearchGrid,
+        RunControls,
+        SearchBudget,
+        Workload,
+    )
+
+    request = RecommendationRequest(
+        tools=["aisimulate", "blis"],
+        model=Model(name="Qwen/Qwen3-8B"),
+        hardware=Hardware(profile_id="intel-xpu", model="b60", nodes=1, devices_per_node=8),
+        configuration=Configuration(
+            mode="disagg",
+            engine="vllm",
+            roles=[Role(role="prefill", tp=1, replicas=1), Role(role="decode", tp=1, replicas=1)],
+        ),
+        workload=Workload(distribution="constant", input_tokens=512, output_tokens=128, concurrency=4),
+        objective=Objective(
+            metric=MetricDefinition(
+                name="output_tokens_per_sec",
+                unit="tokens/s",
+                statistic="mean",
+                formula="output_tokens_per_sec",
+                population="completed_requests",
+                window="simulated",
+            ),
+            direction="maximize",
+            tie_breaks=["device_count", "configuration_fingerprint"],
+        ),
+        budget=SearchBudget(max_evaluations=32, parallelism=2, wall_duration_s=30.0),
+        space=RecommendationSpace(
+            mode="find_configuration",
+            role_grids={
+                "prefill": RoleSearchGrid(tp=[1, 2], replicas=[1]),
+                "decode": RoleSearchGrid(tp=[1, 2], replicas=[1]),
+            },
+            prefix_routing=[False, True],
+        ),
+    )
+    calls = 0
+
+    class FakeBlis:
+        _DisaggSearchSpace = blis_mod._DisaggSearchSpace
+        _DisaggSearchRequest = blis_mod._DisaggSearchRequest
+        _TopologySearchResult = blis_mod._TopologySearchResult
+
+        async def _search_disaggregated(self, disagg_req, profile, temp_dir, cancel_event, *, prune_to_device_budget=False):
+            nonlocal calls
+            calls += 1
+            eff = EffectiveConfiguration.from_request(disagg_req)
+            ev = Evaluation(
+                tool="blis",
+                strategy="exact",
+                configuration_fingerprint=eff.fingerprint,
+                status="unsupported",
+                error=Problem(code="model_mapping_missing", message="Missing BLIS model mapping"),
+            )
+            return blis_mod._TopologySearchResult(
+                candidates=[Candidate(effective_configuration=eff, generated_by=["blis"], evaluations=[ev])],
+                ranked_fingerprints=[],
+                search_complete=True,
+            )
+
+    result = await service._run_blis_disagg_search(
+        FakeBlis(),
+        request,
+        profile=None,
+        temp_dir=tmp_path,
+        run_controls=RunControls(),
+        deadline=asyncio.get_running_loop().time() + 10.0,
+        max_evaluations=16,
+        parallelism=2,
+    )
+    assert calls == 1
+    assert isinstance(result, Problem)
+    assert result.code == "model_mapping_missing"
+
+
+@pytest.mark.asyncio
+async def test_prepare_blis_search_or_eval_request_fills_engine_and_router_defaults(tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis_mod
+
+    profile = blis_mod.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    profile.verified_request.configuration.engine_version = "0.34.0+0fda86a35419"
+    profile.verified_request.configuration.engine_settings = {
+        "block_size": 16,
+        "max_num_seqs": 64,
+        "max_num_batched_tokens": 8192,
+        "max_model_len": 262144,
+        "gpu_memory_utilization": 0.9,
+    }
+    agg_req = RecommendationRequest.model_validate(
+        {
+            **_step12_request().model_dump(),
+            "model": {"name": "Qwen/Qwen3-30B-A3B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA A100 80GB SXM4", "nodes": 1, "devices_per_node": 3},
+            "aisimulate_context_length": 40960,
+            "configuration": {"mode": "agg", "engine": "vllm", "engine_settings": {"enable_prefix_caching": True}},
+        }
+    )
+    prepared_agg = service._prepare_blis_search_or_eval_request(agg_req, profile)
+    assert prepared_agg.configuration.engine_version == "0.34.0+0fda86a35419"
+    assert prepared_agg.configuration.engine_settings["block_size"] == 16
+    assert prepared_agg.configuration.engine_settings["max_num_seqs"] == 64
+    assert prepared_agg.configuration.engine_settings["max_num_batched_tokens"] == 8192
+    assert prepared_agg.configuration.engine_settings["max_model_len"] == 40960
+    assert prepared_agg.configuration.engine_settings["gpu_memory_utilization"] == 0.9
+    assert prepared_agg.configuration.engine_settings["enable_prefix_caching"] is True
+    assert prepared_agg.configuration.router_settings == {}
+
+    disagg_req = agg_req.model_copy(deep=True)
+    disagg_req.configuration.mode = "disagg"
+    disagg_req.configuration.roles = [
+        {"role": "prefill", "tp": 2, "replicas": 1},
+        {"role": "decode", "tp": 1, "replicas": 1},
+    ]
+    prepared_disagg = service._prepare_blis_search_or_eval_request(disagg_req, profile)
+    assert prepared_disagg.configuration.router_settings["epp_flags"]
+    assert any("disagg-profile-handler" in str(f) for f in prepared_disagg.configuration.router_settings["epp_flags"])
+
+
+@pytest.mark.asyncio
+async def test_cross_evaluate_one_adapts_aisimulate_engine_version_and_disagg_router(monkeypatch, tmp_path):
+    from llm_d_lens.estimate_tools.blis import service as blis_mod
+
+    profile = blis_mod.baseline_profile(binary=tmp_path / "blis", inputs=tmp_path / "inputs")
+    profile.verified_request.configuration.engine_version = "0.34.0+0fda86a35419"
+    profile.verified_request.configuration.engine_settings = {
+        "block_size": 16,
+        "max_num_seqs": 64,
+        "max_num_batched_tokens": 8192,
+        "max_model_len": 262144,
+        "gpu_memory_utilization": 0.9,
+    }
+    base_req = _step12_request()
+    request = RecommendationRequest.model_validate(
+        {
+            **base_req.model_dump(),
+            "model": {"name": "Qwen/Qwen3-30B-A3B"},
+            "hardware": {"profile_id": "nvidia", "model": "NVIDIA A100 80GB SXM4", "nodes": 1, "devices_per_node": 3},
+            "aisimulate_context_length": 40960,
+            "configuration": {
+                "mode": "disagg",
+                "engine": "vllm",
+                "roles": [{"role": "prefill", "tp": 2, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+            },
+        }
+    )
+    aisim_eff = EffectiveConfiguration.model_validate(
+        {
+            "model": request.model.model_dump(),
+            "hardware": request.hardware.model_dump(),
+            "configuration": {
+                "mode": "disagg",
+                "engine": "vllm",
+                "engine_version": "0.15.1",
+                "roles": [{"role": "prefill", "tp": 2, "replicas": 1}, {"role": "decode", "tp": 1, "replicas": 1}],
+            },
+        }
+    )
+    cand = Candidate(
+        effective_configuration=aisim_eff,
+        generated_by=["aisimulate"],
+        evaluations=[
+            Evaluation(
+                tool="aisimulate",
+                strategy="engine_replay",
+                configuration_fingerprint=aisim_eff.fingerprint,
+                status="succeeded",
+            )
+        ],
+    )
+    seen: dict[str, object] = {}
+
+    async def fake_one(self, child_req, tool, deadline):
+        seen["req"] = child_req
+        return Evaluation(
+            tool="blis",
+            strategy="exact",
+            configuration_fingerprint=EffectiveConfiguration.from_request(child_req).fingerprint,
+            status="succeeded",
+        )
+
+    monkeypatch.setattr(service.EstimateService, "_one", fake_one)
+    svc = service.EstimateService(blis_profiles=(profile,))
+    ev = await svc._cross_evaluate_blis(request, cand, asyncio.get_running_loop().time() + 10.0)
+    assert ev.status == "succeeded"
+    assert ev.configuration_fingerprint == aisim_eff.fingerprint
+    assert seen["req"].configuration.engine_version == "0.34.0+0fda86a35419"
+    assert seen["req"].configuration.engine_settings["block_size"] == 16
+    assert seen["req"].configuration.engine_settings["max_model_len"] == 40960
+    assert seen["req"].configuration.router_settings["epp_flags"]
+    assert seen["req"].run.seed == 7
+    assert seen["req"].run.request_deadline_s == profile.verified_request.run.request_deadline_s
