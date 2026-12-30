@@ -141,6 +141,24 @@ def test_managed_source_record_preserves_the_built_binary_digest(monkeypatch, tm
     manifest.write_text(json.dumps(signed))
     assert install.installed_profile(tmp_path) == profile
 
+    with monkeypatch.context() as metadata:
+
+        def unexpected_digest(_path):
+            pytest.fail("Reading declared engine defaults must not hash runtime artifacts")
+
+        metadata.setattr(install.service, "tree_digest", unexpected_digest)
+        metadata.setattr(install.service, "file_digest", unexpected_digest)
+        metadata.setattr(install, "installation_root", lambda: tmp_path)
+        metadata.setattr(service, "_default", None)
+        metadata.delenv("LENS_BLIS_BINARY", raising=False)
+        metadata.delenv("LENS_BLIS_INPUTS", raising=False)
+        defaults = service.blis_engine_defaults(profile.id)
+        assert defaults is not None
+        assert defaults.engine_version == "test"
+        assert defaults.engine_settings["block_size"] == 16
+        assert service.blis_engine_defaults("unknown") is None
+        assert service._default is None
+
     # Key rotation: old key still verifies
     monkeypatch.setattr(
         install,
@@ -154,6 +172,8 @@ def test_managed_source_record_preserves_the_built_binary_digest(monkeypatch, tm
     manifest.write_text(json.dumps({**signed, "binary_digest": "c" * 64}))
     with pytest.raises(ValueError, match="signature is invalid"):
         install.installed_profile(tmp_path)
+    with pytest.raises(ValueError, match="signature is invalid"):
+        install.installed_profile(tmp_path, declarations_only=True)
 
     # Signed record with kernel_construction="refused" does not get promoted to "confirmed"
     refused_record = {**record, "kernel_construction": "refused"}

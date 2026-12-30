@@ -8,7 +8,15 @@ import math
 from collections.abc import Iterable
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 ToolId = Literal["aisimulate", "blis"]
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
@@ -296,12 +304,21 @@ class SearchSpace(Contract):
 class RecommendationSpace(SearchSpace):
     role_grids: dict[Literal["colocated", "prefill", "decode"], RoleSearchGrid] = Field(default_factory=dict)
     engine_settings: dict[str, list[JsonValue]] = Field(default_factory=dict)
+    offloads: list[KVOffload | None] = Field(default_factory=list)
+    prefix_routing: list[Annotated[bool, Field(strict=True)]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_grid(self) -> Self:
         for values in self.engine_settings.values():
             if not values or len({json.dumps(item, sort_keys=True) for item in values}) != len(values):
                 raise ValueError("Engine setting grids require non-empty distinct values")
+        offload_keys = [value.model_dump_json() if value is not None else "null" for value in self.offloads]
+        if len(set(offload_keys)) != len(offload_keys):
+            raise ValueError("Offload grids must not contain duplicates")
+        if len(set(self.prefix_routing)) != len(self.prefix_routing):
+            raise ValueError("Prefix routing grids must not contain duplicates")
+        if self.mode == "find_capacity" and (self.offloads or self.prefix_routing):
+            raise ValueError("Capacity search does not support offload or prefix routing grids")
         return self._check_grid(has_role_grids=bool(self.role_grids))
 
 
@@ -377,6 +394,11 @@ class RecommendationRequest(OptimizeRequest):
     aisimulate_estimation_mode: Literal["auto", "op_level", "fpm_interpolation", "fpm_regression"] | None = None
     aisimulate_prefill_hardware_profile_id: NonemptyString | None = None
     aisimulate_decode_hardware_profile_id: NonemptyString | None = None
+    aisimulate_max_num_seqs: PositiveInt | None = None
+    aisimulate_max_num_batched_tokens: PositiveInt | None = None
+    aisimulate_gpu_memory_utilization: float | None = None
+    aisimulate_context_length: PositiveInt | None = None
+    skip_blis_search: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -394,8 +416,9 @@ class RecommendationRequest(OptimizeRequest):
         return value
 
     def evaluation_limit(self, tool: ToolId) -> int:
-        attempts = min(self.budget.max_evaluations, 256)
-        return (attempts + (tool == "blis")) // 2
+        attempts = min(self.budget.max_evaluations, 2048) - self.budget.cross_evaluations
+        aisimulate_limit = min(attempts // 2, 1024)
+        return aisimulate_limit if tool == "aisimulate" else attempts - aisimulate_limit
 
     @model_validator(mode="after")
     def check_recommendation_scope(self) -> Self:
@@ -410,8 +433,8 @@ class RecommendationRequest(OptimizeRequest):
             raise ValueError("Dual-tool recommendation requires synthetic tokens and an explicit load")
         if self.budget.max_evaluations < 2 or self.budget.parallelism < 2:
             raise ValueError("Dual-tool recommendation needs at least two attempts and two parallel slots")
-        if self.budget.cross_evaluations:
-            raise ValueError("Candidate union does not automatically cross-evaluate candidates")
+        if self.budget.cross_evaluations and min(self.budget.max_evaluations, 2048) - self.budget.cross_evaluations < 2:
+            raise ValueError("Cross-evaluation requires at least two remaining search attempts")
         if self.aisimulate_target == "pareto" and len(self.aisimulate_pareto_objectives) < 2:
             raise ValueError("AISimulate Pareto target requires at least two Pareto objectives")
         if self.aisimulate_pareto_objectives and self.aisimulate_target != "pareto":
@@ -428,7 +451,8 @@ class RecommendationRequest(OptimizeRequest):
             raise ValueError("AISimulate min_goodput_rps is only supported with target='min_gpus'")
         axes_by_role = self.recommendation_axes()
         topology_count = math.prod(max(1, len(axis)) for axes in axes_by_role.values() for axis in axes.values())
-        if topology_count > 4096:
+        joint_variants = max(1, len(self.space.offloads)) * max(1, len(self.space.prefix_routing))
+        if topology_count * joint_variants > 4096:
             raise ValueError("Recommendation topology grid exceeds the server limit of 4096")
         engine_count = math.prod(
             [len(values) for values in self.space.engine_settings.values()]
@@ -491,6 +515,12 @@ class Capability(Contract):
     reason: str | None = None
 
 
+class BlisEngineDefaults(Contract):
+    engine: str
+    engine_version: str | None
+    engine_settings: dict[str, JsonValue]
+
+
 class ToolSupport(Contract):
     tool: ToolId
     runtime_profile: str | None = None
@@ -508,12 +538,52 @@ class ToolSupport(Contract):
     warnings: list[str] = Field(default_factory=list)
 
 
+class EffectiveInputs(Contract):
+    prompt_tokens: Annotated[int, Field(strict=True, ge=0)] | None = None
+    prefix_tokens: Annotated[int, Field(strict=True, ge=0)] | None = None
+    output_tokens: PositiveInt | None = None
+    length_distribution: Literal["constant", "native_mean", "native_random", "blis_native"] | None = None
+    random_range_ratio: PositiveFloat | None = None
+    load_kind: Literal["request_rate", "concurrency"] | None = None
+    load_value: PositiveFloat | None = None
+    arrival_policy: Literal["constant"] | None = None
+    num_requests: PositiveInt | None = None
+    seed: Annotated[int, Field(strict=True, ge=0)] | None = None
+    termination_policy: Literal["requests_only", "horizon_and_requests"] | None = None
+    horizon_s: PositiveFloat | None = None
+    request_deadline_policy: Literal["none", "explicit"] | None = None
+    request_deadline_s: PositiveFloat | None = None
+
+    def has_unknown(self) -> bool:
+        required = (
+            self.prompt_tokens,
+            self.prefix_tokens,
+            self.output_tokens,
+            self.length_distribution,
+            self.load_kind,
+            self.load_value,
+            self.arrival_policy,
+            self.num_requests,
+            self.seed,
+            self.termination_policy,
+            self.request_deadline_policy,
+        )
+        if any(value is None for value in required):
+            return True
+        if self.length_distribution == "native_random" and self.random_range_ratio is None:
+            return True
+        if self.termination_policy == "horizon_and_requests" and self.horizon_s is None:
+            return True
+        return bool(self.request_deadline_policy == "explicit" and self.request_deadline_s is None)
+
+
 class Evaluation(Contract):
     tool: ToolId
     strategy: NonemptyString
     runtime_profile: str | None = None
     run_id: str | None = None
     configuration_fingerprint: Digest
+    candidate_configuration_fingerprint: Digest | None = None
     status: ExecutionStatus
     constraint_assessment: ConstraintAssessment = "unknown"
     metrics: list[Metric] = Field(default_factory=list)
@@ -525,9 +595,23 @@ class Evaluation(Contract):
     evidence_maturity: Literal["unknown", "experimental", "calibrated", "validated"] = "unknown"
     warnings: list[str] = Field(default_factory=list)
     error: Problem | None = None
+    effective_inputs: EffectiveInputs | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        data = handler(self)
+        if self.effective_inputs is None:
+            data.pop("effective_inputs", None)
+        if self.candidate_configuration_fingerprint is None:
+            data.pop("candidate_configuration_fingerprint", None)
+        return data
 
     @model_validator(mode="after")
     def check_status(self) -> Self:
+        if self.candidate_configuration_fingerprint is not None and (
+            self.tool != "blis" or self.candidate_configuration_fingerprint == self.configuration_fingerprint
+        ):
+            raise ValueError("Only BLIS evaluations of a different configuration may reference a candidate fingerprint")
         if self.status == "succeeded" and self.error is not None:
             raise ValueError("Successful execution cannot carry a failure error")
         if self.status != "succeeded" and self.error is None:
@@ -537,10 +621,70 @@ class Evaluation(Contract):
         return self
 
 
+CrossEvaluationStopReason = Literal["exhausted", "quota_reached", "deadline_reached"]
+ComparisonReason = Literal[
+    "configuration_identity_differ",
+    "effective_inputs_unknown",
+    "effective_inputs_differ",
+    "no_matching_metric",
+    "ambiguous_evidence",
+]
+
+
+class CrossEvaluationSummary(Contract):
+    attempted: Annotated[int, Field(strict=True, ge=0)]
+    skipped: Annotated[int, Field(strict=True, ge=0)]
+    stop_reason: CrossEvaluationStopReason
+
+
+class CandidateComparison(Contract):
+    status: Literal["comparable", "not_comparable"]
+    matched_metrics: list[MetricDefinition] = Field(default_factory=list)
+    reason: ComparisonReason | None = None
+
+    @model_validator(mode="after")
+    def check_status(self) -> Self:
+        if self.status == "comparable":
+            if self.reason is not None or not self.matched_metrics:
+                raise ValueError("Comparable candidates require matched metrics and no failure reason")
+        elif self.reason is None or self.matched_metrics:
+            raise ValueError("Non-comparable candidates require a reason and no matched metrics")
+        return self
+
+
+class ToolSLOVerdict(Contract):
+    tool: ToolId
+    value: Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
+    passed: bool
+
+
+class SLOAnnotation(Contract):
+    constraint: MetricConstraint
+    verdict: Literal["both_pass", "split", "both_fail"]
+    passing_tools: list[ToolId] = Field(default_factory=list)
+    tool_verdicts: list[ToolSLOVerdict] = Field(min_length=2, max_length=2)
+
+
+class PreferredCandidate(Contract):
+    configuration_fingerprint: Digest
+    generating_tool: ToolId
+
+
 class Candidate(Contract):
     effective_configuration: EffectiveConfiguration
     generated_by: list[ToolId] = Field(min_length=1)
     evaluations: list[Evaluation] = Field(default_factory=list)
+    comparison: CandidateComparison | None = None
+    slo_annotations: list[SLOAnnotation] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        data = handler(self)
+        if self.comparison is None:
+            data.pop("comparison", None)
+        if self.slo_annotations is None:
+            data.pop("slo_annotations", None)
+        return data
 
     @classmethod
     def union(cls, candidates: Iterable[Candidate]) -> list[Candidate]:
@@ -560,8 +704,9 @@ class Candidate(Contract):
 
     @model_validator(mode="after")
     def check_identity(self) -> Self:
+        fingerprint = self.effective_configuration.fingerprint
         if any(
-            evaluation.configuration_fingerprint != self.effective_configuration.fingerprint
+            (evaluation.candidate_configuration_fingerprint or evaluation.configuration_fingerprint) != fingerprint
             for evaluation in self.evaluations
         ):
             raise ValueError("Evaluation fingerprint must match its effective configuration")
@@ -600,6 +745,17 @@ class RecommendationResult(Contract):
     searches: list[SearchOutcome]
     candidates: list[Candidate]
     search_complete: bool
+    cross_evaluation: CrossEvaluationSummary | None = None
+    preferred: PreferredCandidate | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        data = handler(self)
+        if self.cross_evaluation is None:
+            data.pop("cross_evaluation", None)
+        if self.preferred is None:
+            data.pop("preferred", None)
+        return data
 
 
 class Task(Contract):

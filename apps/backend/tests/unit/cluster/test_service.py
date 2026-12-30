@@ -2120,7 +2120,8 @@ def test_hardware_summary_exposes_per_vendor_buckets():
     ]
 
 
-def test_node_summary_reads_accelerator_models_from_profile_labels():
+@pytest.mark.parametrize("model", ["NVIDIA-A100-SXM4-80GB", "NVIDIA-A100-80GB-PCIe", "NVIDIA A100"])
+def test_node_summary_reads_accelerator_models_from_profile_labels(model):
     from llm_d_lens.cluster.models import NodeSummary
 
     node = {
@@ -2128,15 +2129,15 @@ def test_node_summary_reads_accelerator_models_from_profile_labels():
             "name": "node-a",
             "labels": {
                 "feature.node.kubernetes.io/pci-10de.present": "true",
-                "nvidia.com/gpu.product": "NVIDIA-A100-SXM4-80GB",
+                "nvidia.com/gpu.product": model,
             },
         },
         "spec": {},
         "status": {"capacity": {"nvidia.com/gpu": "8"}, "conditions": []},
     }
     summary = service._node_summary(node)
-    assert summary["gpuModelsByProfile"] == {"nvidia": ["NVIDIA-A100-SXM4-80GB"]}
-    assert NodeSummary.model_validate(summary).gpu_models_by_profile == {"nvidia": ["NVIDIA-A100-SXM4-80GB"]}
+    assert summary["gpuModelsByProfile"] == {"nvidia": [model]}
+    assert NodeSummary.model_validate(summary).gpu_models_by_profile == {"nvidia": [model]}
 
 
 @pytest.mark.parametrize(

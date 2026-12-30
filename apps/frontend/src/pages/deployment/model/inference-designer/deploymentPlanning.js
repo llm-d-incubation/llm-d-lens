@@ -61,6 +61,12 @@ function rememberUnsupported(result, candidates, commit, accelerator) {
 
 const BARE_FLAGS = new Set(['enable-auto-tool-choice', 'enable-prefix-caching', 'enforce-eager']);
 
+function isJointSearchCandidate(run, candidate) {
+    return run.recommendation_source === 'joint_search'
+        || candidate?.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID)
+        || candidate?.evidence?.includes(JOINT_SEARCH_EVIDENCE_ID);
+}
+
 export function candidateCompositionDraft(run, candidate, catalog, profile, entry, volume, { strictTopology = false } = {}) {
     const requirements = run.request.requirements;
     const overrides = {};
@@ -73,12 +79,20 @@ export function candidateCompositionDraft(run, candidate, catalog, profile, entr
     const selectedGuides = [guide === 'tiered-prefix-cache' ? 'optimized-baseline' : guide];
     const userChoices = new Set(Object.keys(overrides));
     const manual = run.request.planning_mode === 'manual';
-    const joint = manual && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID);
-    if (candidate.prefix_routing != null && overrides.affinity === undefined && (joint || !manual || candidate.prefix_routing)) {
+    const joint = manual && isJointSearchCandidate(run, candidate);
+    if (joint && typeof candidate.prefix_routing === 'boolean') {
+        const routing = candidate.prefix_routing;
+        if (['affinity', 'index'].some(id => Object.hasOwn(overrides, id) && overrides[id] !== routing)
+            || (routing && overrides.prefix === false)) {
+            throw new Error('The joint-search routing choice conflicts with explicit prefix-cache requirements. Generate a new plan.');
+        }
+        overrides.affinity = routing;
+        overrides.index = routing;
+        if (routing) overrides.prefix = true;
+    } else if (candidate.prefix_routing != null && overrides.affinity === undefined && (!manual || candidate.prefix_routing)) {
         overrides.affinity = candidate.prefix_routing;
     }
     if (joint) {
-        if (candidate.prefix_routing != null) overrides.index ??= candidate.prefix_routing;
         if (!candidate.native_cpu_cache_gib) overrides.cache ??= false;
         strictTopology = true;
     }
@@ -159,7 +173,7 @@ export async function renderDeploymentPlan(run, { compare = false, editedDraft, 
                 || (candidate.id === run.selected_candidate.id ? run.configuration_plan?.source_draft : null);
             const skipped = !savedDraft && known[combinationKey(catalog.commit, profile.upstream_variant, candidate)];
             if (skipped) return { candidate_id: candidate.id, error: skipped };
-            if (!savedDraft && !(run.request.planning_mode === 'manual' && candidate.evidence_ids?.includes(JOINT_SEARCH_EVIDENCE_ID))) {
+            if (!savedDraft && !(run.request.planning_mode === 'manual' && isJointSearchCandidate(run, candidate))) {
                 retriableGenerated = true;
             }
             let draft = savedDraft ? resolveCompositionDraft(catalog, savedDraft)
@@ -201,6 +215,6 @@ export function deploymentEditorSnapshot(run) {
     const plan = run.configuration_plan;
     if (!plan?.source_bundle || !plan.source_draft) throw new Error('Generate the current source composition before editing.');
     const candidate = run.selected_candidate;
-    const jointCandidate = candidate?.evidence?.includes(JOINT_SEARCH_EVIDENCE_ID) ? candidate : undefined;
+    const jointCandidate = isJointSearchCandidate(run, candidate) ? candidate : undefined;
     return { draft: plan.source_draft, result: compositionResult(plan.source_bundle, plan.source_draft), jointCandidate };
 }
